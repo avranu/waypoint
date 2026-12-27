@@ -400,6 +400,7 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 		session = "held for the session"
 		wait    = "waits on the server"
 		ended   = "ended and told"
+		fix     = "dispatches pre-PR fixer"
 	)
 	type cell struct {
 		audit   string
@@ -421,8 +422,11 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 			if c.own == "none" && c.handed {
 				open = false
 			}
-			if open && c.live {
-				return session
+			if open {
+				if c.live {
+					return session
+				}
+				return fix
 			}
 			return opens
 		case c.audit == "queued" || c.audit == "running":
@@ -500,6 +504,9 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 			}
 			return ended
 		}
+		if bp := e.bpOf(r); bp != nil && bp.FixAttempts > 0 {
+			return fix
+		}
 		in, ierr := e.s.roundInOf(e.ctx, r)
 		if ierr != nil {
 			t.Fatal(ierr)
@@ -509,6 +516,8 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 			return session
 		case doWait:
 			return wait
+		case doFix:
+			return fix
 		default:
 			return fmt.Sprintf("other (%+v)", out)
 		}
@@ -650,10 +659,9 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 	}
 }
 
-// The not-verified item: a round whose decision scheduled another waits for
-// that one as long as it is under way. Once it ends without opening anything,
-// the earlier round is released at its limit, unarmed, and only once; it was
-// reviewed, so that is not a pull request opened with no review (WP-2119).
+// A superseded round waits while its successor is under way. Once the
+// successor ends without opening anything, the earlier round escalates at its
+// limit without opening an unarmed PR (WP-2622, WP-ADR176).
 func TestSupersededRoundReleasedUnarmedOnce(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -671,15 +679,18 @@ func TestSupersededRoundReleasedUnarmedOnce(t *testing.T) {
 		t.Fatalf("opened %d pull requests while the next round is under way, want 0", n)
 	}
 	_, _, _, _, r2 := e.decision(r1)
-	e.exec(`UPDATE work_log SET state = ?, reason = 'skipped by test' WHERE id = ?`, RoundSkipped, r2)
+	e.exec(`UPDATE work_log SET state = ?, reason = 'Cancelled by admin' WHERE id = ?`, RoundSkipped, r2)
 	e.exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, r2)
 	advance()
-	if n := len(e.g.created); n != 1 {
-		t.Fatalf("opened %d pull requests, want the superseded round's one", n)
+	if n := len(e.g.created); n != 0 {
+		t.Fatalf("opened %d pull requests after superseded successor failed, want 0 (never open unarmed)", n)
 	}
-	var armed int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed); err != nil || armed != 0 {
-		t.Fatalf("armed %d pull requests, %v: want 0", armed, err)
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set on escalated superseded round, got %+v", bp)
+	}
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Fatalf("expected 1 escalation request for superseded round %d, got %d (%v)", r1, reqCount, err)
 	}
 	in, err := e.s.roundInOf(e.ctx, r1)
 	if err != nil || in.Decisions == 0 {
@@ -725,10 +736,10 @@ func TestResumedRoundWithNoReviewOpensNothing(t *testing.T) {
 	}
 }
 
-// A ship's question and the sweep give the same answer for the same facts: a
-// round with findings still undecided is told to the session within the wait,
-// and past it (or with no session) is released. A ship's facts always include
-// a session (whoever ships is present), so reviewAgain asks with Session set.
+// A live wp ship ALWAYS holds and tells the session to decide undecided
+// findings (even past heldScreenWait); the sweep tells the session within the
+// wait and dispatches the pre-PR fixer once past the wait or with no session
+// (WP-2622, WP-ADR176).
 func TestUndecidedAnswerIsTheSameForAShipAndTheSweep(t *testing.T) {
 	for _, session := range []bool{true, false} {
 		for _, since := range []time.Duration{0, heldScreenWait - time.Minute, heldScreenWait, heldScreenWait + time.Hour} {
@@ -736,28 +747,26 @@ func TestUndecidedAnswerIsTheSameForAShipAndTheSweep(t *testing.T) {
 			sweep := decideRound(in)
 			in.ShipOpens = true
 			ship := decideRound(in)
-			wantTell := session && since < heldScreenWait
-			want := doRelease
-			if wantTell {
-				want = doTell
+			wantSweep := doFix
+			if session && since < heldScreenWait {
+				wantSweep = doTell
 			}
-			if sweep.Do != want || ship.Do != want {
-				t.Errorf("session %v, %v since the change: sweep %d, ship %d, want %d", session, since, sweep.Do, ship.Do, want)
+			if sweep.Do != wantSweep {
+				t.Errorf("session %v, %v since the change: sweep %d, want %d", session, since, sweep.Do, wantSweep)
 			}
-			if wantTell && (ship.Need != needMarks || ship.For == "" || ship.Until <= 0) {
-				t.Errorf("a ship's tell: %+v", ship)
+			if ship.Do != doTell || ship.Need != needMarks || ship.For == "" || ship.Until <= 0 {
+				t.Errorf("session %v, %v since the change: ship = %+v, want doTell(needMarks)", session, since, ship)
 			}
-			if !wantTell && (ship.Why == "" || ship.Why != sweep.Why) {
-				t.Errorf("the release says %q (ship) and %q (sweep)", ship.Why, sweep.Why)
+			if wantSweep == doFix && sweep.Why == "" {
+				t.Errorf("sweep doFix without reason: %+v", sweep)
 			}
 		}
 	}
 }
 
 // A ship is someone present: the round's own session being gone (roundInOf
-// says Session false) doesn't release a ship inside the wait. reviewAgain asks
-// as the session, so the answer is to show the findings, and the sweep's own
-// answer for the same round stays a release.
+// says Session false) tells the shipping session to decide the findings, while
+// the sweep dispatches the pre-PR fixer on the pushed branch (WP-2622).
 func TestShipInsideTheWaitAsksEvenWithTheRoundsSessionGone(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r := e.review("Merge loses an update")
@@ -768,8 +777,8 @@ func TestShipInsideTheWaitAsksEvenWithTheRoundsSessionGone(t *testing.T) {
 	if err != nil || in.Session || in.Undecided == 0 {
 		t.Fatalf("facts = %+v, %v: want undecided findings and no session", in, err)
 	}
-	if out := decideRound(in); out.Do != doRelease {
-		t.Fatalf("the sweep's answer = %+v: want a release", out)
+	if out := decideRound(in); out.Do != doFix {
+		t.Fatalf("the sweep's answer = %+v: want doFix", out)
 	}
 	in.ShipOpens, in.Session = true, true
 	if out := decideRound(in); out.Do != doTell || out.Need != needMarks {
@@ -777,13 +786,11 @@ func TestShipInsideTheWaitAsksEvenWithTheRoundsSessionGone(t *testing.T) {
 	}
 }
 
-// Past heldScreenWait the ship is not held for findings nobody decided: it
-// opens the pull request as the sweep's release would, the findings are
-// carried on the pull request and hold its merge, and the round's record says
-// why it was released.
+// Even past heldScreenWait, a live wp ship holds for undecided findings instead
+// of opening an unarmed PR (WP-2622, WP-ADR176).
 func TestShipPastTheWaitIsNotHeldForUndecidedFindings(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
-	r := e.review("Merge loses an update")
+	_ = e.review("Merge loses an update")
 	e.stopWith("Reviewed; shipping later.")
 	if _, err := e.s.AgentPause(e.ctx, e.ag, e.task.Key, ""); err != nil {
 		t.Fatal(err)
@@ -797,21 +804,8 @@ func TestShipPastTheWaitIsNotHeldForUndecidedFindings(t *testing.T) {
 	}
 	e.gateOpen(e.task.Key)
 	res, err := e.ship(e.task.Key, ShipAuto)
-	if err != nil || strings.Contains(res.Held, "still to decide") || res.Pull == nil {
-		t.Fatalf("ship = %+v, %v: want the pull request opened", res, err)
-	}
-	_, au := e.roundAuditRow(r)
-	var prID int64
-	if err := e.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, au.ID).Scan(&prID); err != nil || prID != res.Pull.ID {
-		t.Fatalf("the audit's pull request = %d (%v), want %d: the findings weren't carried", prID, err, res.Pull.ID)
-	}
-	reasons, _, err := e.s.auditHolds(e.ctx, res.Pull.ID, 0)
-	if err != nil || !strings.Contains(strings.Join(reasons, "\n"), fmt.Sprintf("audit #%d", au.ID)) {
-		t.Fatalf("the carried critical finding doesn't hold the merge: %v, %v", reasons, err)
-	}
-	var reason string
-	if err := e.s.db.R.QueryRow(`SELECT reason FROM work_log WHERE id = ?`, r).Scan(&reason); err != nil || !strings.Contains(reason, "weren't decided") {
-		t.Fatalf("the round's record says %q (%v), want why it was released", reason, err)
+	if err != nil || !strings.Contains(res.Held, "still to decide") || res.Pull != nil {
+		t.Fatalf("ship = %+v, %v: want held for undecided findings with no PR opened", res, err)
 	}
 }
 

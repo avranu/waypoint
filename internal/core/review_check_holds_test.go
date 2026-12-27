@@ -30,9 +30,11 @@ func carriedCheckHolds(t *testing.T, checkNewest bool) {
 	e.endCheck(e.box, "done", "[x.1] Merge loses an update")
 	e.s.Wait()
 	if len(e.g.created) == 0 {
-		if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1, why: "the session never took it up"}); err != nil {
-			t.Fatal(err)
+		res, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) { in.Reason = "open PR for carried check test" })
+		if err != nil || res.Pull == nil {
+			t.Fatalf("open PR: %+v, %v", res, err)
 		}
+		e.s.carryAudits(e.ctx, r1, res.Pull.ID, res.Pull.Number)
 	}
 	var prID, checkID int64
 	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
@@ -69,7 +71,7 @@ func TestUncheckedLowRejectionsAreListedNotHeld(t *testing.T) {
 	e.stopWith("Waiting for the check of my marks.")
 	e.endCheck(e.box, "cancelled")
 	e.s.Wait()
-	if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1, why: "the review's report never came"}); err != nil {
+	if err := e.s.shipReviewed(e.ctx, r1); err != nil {
 		t.Fatal(err)
 	}
 	var prID int64

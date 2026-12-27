@@ -1017,33 +1017,6 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doEnd:
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
-	case doRelease:
-		if bp.facts != nil && bp.facts.noUndecidedRelease {
-			todo, lines, err := s.againTodoLines(ctx, audit)
-			if err != nil {
-				return "", "", err
-			}
-			if len(todo) > 0 {
-				s.recordShipHold(ctx, actor, g.issueID, g.taskPID, audit, round, holdRound, len(todo))
-				return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
-					g.label(), audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
-			}
-		}
-		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
-		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, round, in.AuditID, in.Check)
-		if uerr != nil {
-			return "", "", uerr
-		}
-		if unverifiedPost {
-			s.noteUncheckedPostCheck(ctx, round)
-			if bp.facts != nil {
-				bp.facts.uncheckedPostCheck = round
-			}
-		}
-		if bp.facts != nil {
-			bp.facts.released = round
-		}
-		return "", "", nil
 	}
 	if audit == 0 {
 		return "", "", nil
@@ -4132,6 +4105,8 @@ func (bp *beforePR) clearShip() {
 	bp.UncheckedPostCheck = false
 	bp.DecidedHeadSHA = ""
 	bp.LoopEscalation = nil
+	bp.FixJobID, bp.FixAttempts, bp.FixAt, bp.FixModel = 0, 0, 0, ""
+	bp.RecoveryAuditID, bp.RecoveryAttempts, bp.RecoveryAt = 0, 0, 0
 	bp.facts = nil
 }
 

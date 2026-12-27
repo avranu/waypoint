@@ -54,6 +54,10 @@ const (
 	sessionReviewShown = 6 * time.Hour
 	// roundCancelledBy starts the reason of a round a person cancelled.
 	roundCancelledBy = "Cancelled by "
+	// heldBranchMoveRestartCap bounds consecutive branch-move successor rounds
+	// since the last completed round on a branch, decoupled from reviewRoundsCap
+	// (WP-2428).
+	heldBranchMoveRestartCap = reviewRoundsCap
 )
 
 // runHeldForReview is true of an agent_runs row with a review before its
@@ -169,13 +173,14 @@ func (s *Service) shipReviewed(ctx context.Context, roundID int64) error {
 // a review that didn't run: the pull request then opens without it, and
 // the texts say so; "" is a review that ran.
 type shipRoundIn struct {
-	round   int64
-	session int64
-	user    *User
-	userID  int64
-	agent   string
-	why     string
-	ended   bool
+	round      int64
+	session    int64
+	user       *User
+	userID     int64
+	agent      string
+	why        string
+	ended      bool
+	allowEnded bool
 }
 
 // shipRun is what one ship of a round has read and decided as it goes, so
@@ -208,6 +213,12 @@ type shipRun struct {
 // round and its run (shipRecord), and tell the session and the person
 // (shipTell).
 func (s *Service) shipRound(ctx context.Context, in shipRoundIn) error {
+	// Per WP:R-677 / WP-ADR176 (WP-2622): never open an unarmed fallback PR
+	// when a pre-PR review did not complete; keep the branch pushed and
+	// escalate cleanly.
+	if in.why != "" {
+		return s.escalateUnsettledRound(ctx, in.round, nil, in.why)
+	}
 	defer s.shipLocks.lock(in.round)()
 	sh, err := s.shipRead(ctx, in)
 	if err != nil || sh == nil {
@@ -277,7 +288,7 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	}
 	sh.reviewed, sh.unchecked, sh.ran = reviewed, unchecked, ran
 	sh.in = in
-	if reviewed {
+	if reviewed && !in.allowEnded {
 		// The run must still be open: a ship of the session's own ends it,
 		// and then there is nothing left for Waypoint to do.
 		open, err := roundRunOpen(ctx, s.db.R, r.id)
@@ -497,7 +508,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 				AND w.id > coalesce((SELECT max(c.id) FROM work_log c
 					WHERE c.kind = 'review' AND c.issue_id = ? AND c.state = ? AND c.before_pr != '' AND `+roundBranchSQL("c")+` = ?), ?)`,
 				r.issueID, RoundInterrupted, roundRestarted, bp.Branch,
-				r.issueID, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+				r.issueID, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= heldBranchMoveRestartCap {
 				return err
 			}
 		} else {
@@ -507,7 +518,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 				AND w.id > coalesce((SELECT max(c.id) FROM work_log c
 					WHERE c.kind = 'review' AND c.issue_id IS NULL AND c.session_id IS ? AND c.state = ? AND c.before_pr != '' AND `+roundBranchSQL("c")+` = ?), ?)`,
 				r.sessionID.Int64, RoundInterrupted, roundRestarted, bp.Branch,
-				r.sessionID.Int64, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+				r.sessionID.Int64, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= heldBranchMoveRestartCap {
 				return err
 			}
 		}
@@ -759,7 +770,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent, AllowDuplicate: bp.AllowDuplicate,
-		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
+		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, roundID: r.id, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed && !sh.holdOnly && sh.pin != "" {
 		in2.expectedHeadSHA = sh.pin
@@ -986,36 +997,24 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 	} else {
 		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
 			// A quota-skipped head stays unarmed whether this ship skipped
-			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
+			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4), and
+			// an unchecked post-fix mark check (WP-2120) or branch hold read
+			// error fails closed until verified. Unreviewed fallback opens never
+			// reach shipArm (WP-2622, WP-ADR176).
 			quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
-			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
-			if !capUnarmed {
-				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
-					capUnarmed = true
-				}
-			}
-			if !reviewed || capUnarmed || quotaHeld {
-				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
-				// an unreviewed/timed-out pre-PR review, a round cap with
-				// standing critical/high defects, or a low-quota skipped review
-				// opens the PR so work isn't lost, but never arms auto-merge —
-				// and disarms any existing non-human arm on the branch's PR.
-				if capUnarmed {
+			postCheckUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
+			if postCheckUnarmed || quotaHeld {
+				if postCheckUnarmed {
 					s.carryAudits(ctx, r.id, pr.ID, pr.Number)
 				}
-				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
-				if capUnarmed {
-					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
-				} else if quotaHeld {
+				whyUnarmed := res.UnarmedReason
+				if quotaHeld {
 					whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
 					if sh.retroKey != "" {
 						whyUnarmed = fmt.Sprintf("its pre-PR adversarial review was skipped for low Claude quota (retrospective review queued as %s) — review it and arm or merge by hand", sh.retroKey)
 					}
 				}
-				keepAfter := int64(0)
-				if reviewed && (capUnarmed || quotaHeld) {
-					keepAfter = s.roundDecidedAt(ctx, r.id)
-				}
+				keepAfter := s.roundDecidedAt(ctx, r.id)
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
 					armed = true
 				} else if perr == nil && cur.ArmedAt != nil {
@@ -1025,10 +1024,8 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
-					if capUnarmed || quotaHeld {
-						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
-							s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
-						}
+					if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
+						s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
 					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
@@ -2143,16 +2140,19 @@ func errString(err error) string {
 }
 
 // heldCarries says a round's held ship leaves the round waiting on something
-// that has a deadline (decideRound's wait or tell): then nothing is lost by
-// not trying again until that changes.
+// that has a deadline (decideRound's wait, tell, fix, or recover), or handed
+// off to a successor review round (Superseded): then nothing is lost by not
+// trying again until that changes.
 func (s *Service) heldCarries(ctx context.Context, round int64) bool {
 	in, err := s.roundInOf(ctx, round)
 	if err != nil {
 		return false
 	}
 	switch out := decideRound(in); out.Do {
-	case doWait, doTell:
+	case doWait, doTell, doFix, doRecover:
 		return true
+	case doNothing:
+		return in.Superseded
 	}
 	return false
 }

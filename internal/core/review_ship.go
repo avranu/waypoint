@@ -49,6 +49,7 @@ func (s *Service) onCheckSettled(ctx context.Context, e *Event) {
 		ctx, cancel := context.WithTimeout(context.Background(), shipBudget)
 		defer cancel()
 		s.continueAfterCheck(ctx, id)
+		s.continueAfterRecoveryAudit(ctx, id)
 	})
 }
 
@@ -211,8 +212,18 @@ func (s *Service) continueAfterCheck(ctx context.Context, auditID int64) {
 		return
 	}
 	r, err := roundByID(ctx, s.db.R, round)
-	if err != nil || r == nil || r.state != RoundRunning {
+	if err != nil || r == nil {
 		return
+	}
+	if r.state != RoundRunning {
+		bp := roundBeforePR(ctx, s.db.R, round)
+		if r.state != RoundDone || bp == nil {
+			return
+		}
+		open, oerr := roundRunOpen(ctx, s.db.R, round)
+		if oerr != nil || (open && bp.FixAttempts == 0 && bp.RecoveryAttempts == 0) {
+			return
+		}
 	}
 	out, err := s.advanceRound(ctx, round)
 	s.log.InfoContext(ctx, "round advanced after its check", "round", round, "audit", auditID, "do", out.Do, "why", out.Why, "left", out.Settled, "err", err)
@@ -377,8 +388,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id = w.issue_id AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
-						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
-						AND coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+							OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
@@ -406,8 +417,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id IS NULL AND ci.before_pr != '' AND `+roundBranchSQL("ci")+` = `+roundBranchSQL("w")+` AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
-						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
-						AND coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+							OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
@@ -460,7 +471,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 			}
 			continue
 		}
-		if out.Do != doShip && out.Do != doShipCarried && out.Do != doRelease && out.Do != doFinish && out.Do != doReleaseAfterRunEnded && out.Do != doSettle && (out.Do != doEnd || (!in.ShipSpent && out.Told == "")) {
+		if out.Do != doShip && out.Do != doShipCarried && out.Do != doFix && out.Do != doRecover && out.Do != doEscalate && out.Do != doFinish && out.Do != doSettle && (out.Do != doEnd || (!in.ShipSpent && out.Told == "")) {
 			continue
 		}
 		if out.Do != doEnd && !s.shipDue(ctx, id, now) {

@@ -148,7 +148,7 @@ func TestRoundOfASessionStillWorkingIsNotReleased(t *testing.T) {
 		t.Fatal("the test's finding should be undecided")
 	}
 	out := decideRound(in)
-	if out.Do == doReleaseAfterRunEnded || out.Do == doRelease || out.Do == doShip || out.Do == doShipCarried {
+	if out.Do == doFix || out.Do == doRecover || out.Do == doEscalate || out.Do == doShip || out.Do == doShipCarried {
 		t.Fatalf("decideRound = %+v: a session still deciding its findings keeps the round", out)
 	}
 	if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
@@ -262,8 +262,8 @@ func TestRoundSessionPausedRunCarriesTheRoundWhileItHoldsTheClaim(t *testing.T) 
 	if in.Taken || !in.RunOpen {
 		t.Fatalf("Taken = %v, RunOpen = %v: want the session's paused run with the claim to carry the round", in.Taken, in.RunOpen)
 	}
-	if out := decideRound(in); out.Do == doReleaseAfterRunEnded || out.Do == doNothing {
-		t.Fatalf("decideRound = %+v: want the round carried, not released or left", out)
+	if out := decideRound(in); out.Do == doFix || out.Do == doRecover || out.Do == doEscalate || out.Do == doNothing {
+		t.Fatalf("decideRound = %+v: want the round carried, not escalated or left", out)
 	}
 	e.exec(`UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ?`, e.task.ID)
 	if in := e.factsOf(r1); in.Taken || in.RunOpen {
@@ -384,15 +384,21 @@ func TestOpenRunOnAnotherTaskDoesNotTakeThisOne(t *testing.T) {
 func TestRoundWindowCountsFromTheSessionsLaterRun(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.fixedRound()
+	// Use low severity so the agreeing mark check ships directly without
+	// scheduling a second review round.
+	e.exec(`UPDATE code_audit_findings SET severity = 'low' WHERE audit_id = (SELECT audit_id FROM work_log WHERE id = ?)`, r1)
 	e.expireRun(r1)
 	e.setClock(e.clockNow().Add(strandedShipWindow))
 	e.openRun(e.task.ID, e.session)
 	e.setClock(e.clockNow().Add(time.Hour))
 	e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'expired' WHERE issue_id = ? AND ended_at IS NULL`, e.clockNow().UnixMilli(), e.task.ID)
-	if out := decideRound(e.factsOf(r1)); out.Do != doReleaseAfterRunEnded {
-		t.Fatalf("decideRound = %+v: want the round opened, its window counted from the session's later run", out)
+	if out := decideRound(e.factsOf(r1)); out.Do != doShip {
+		t.Fatalf("decideRound = %+v: want the cleanly finished round shipped armed, its window counted from the session's later run", out)
 	}
 	e.s.shipSettledRounds(e.ctx)
+	e.s.Wait()
+	// Cleanly reviewed fixedRound runs its mark check before opening armed.
+	e.endCheck(e.box, "done")
 	e.s.Wait()
 	if bp := e.bpOf(r1); bp == nil || !bp.ShipDone {
 		t.Fatalf("before_pr = %+v: want the sweep to have shipped the round", bp)

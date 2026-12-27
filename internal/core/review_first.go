@@ -143,6 +143,14 @@ type beforePR struct {
 	QuotaDeferred      bool                 `json:"quota_deferred,omitempty"`
 	DecidedHeadSHA     string               `json:"decided_head_sha,omitempty"`
 	LoopEscalation     *prePRLoopEscalation `json:"loop_escalation,omitempty"`
+	// Automated pre-PR review recovery and bounded runner fixer state (WP-2622, WP-ADR176).
+	FixJobID         int64  `json:"fix_job_id,omitempty"`
+	FixAttempts      int    `json:"fix_attempts,omitempty"`
+	FixAt            int64  `json:"fix_at,omitempty"`
+	FixModel         string `json:"fix_model,omitempty"`
+	RecoveryAuditID  int64  `json:"recovery_audit_id,omitempty"`
+	RecoveryAttempts int    `json:"recovery_attempts,omitempty"`
+	RecoveryAt       int64  `json:"recovery_at,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -161,10 +169,6 @@ type shipFacts struct {
 	// enforced (structuredRequiresShipReview) or explicitly requested (WP-2834).
 	noUndecidedRelease bool
 	released           int64
-	// capUnarmed is unused for new WP-2392 cap halts (which never open an
-	// unarmed PR); retained temporarily for pr_open.go compatibility until
-	// post-WP-2378 cleanup removes the legacy branch there.
-	capUnarmed         int64
 	capBlocking        int
 	uncheckedPostCheck int64
 }
@@ -748,6 +752,45 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		}
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
+	}
+	if in.byWaypoint && in.roundID != 0 && intent == ShipAuto {
+		r, rerr := roundByID(ctx, s.db.R, in.roundID)
+		if rerr != nil {
+			return false, "", "", rerr
+		}
+		if r != nil {
+			var sx *AgentSession
+			if r.sessionID.Valid && r.sessionID.Int64 != 0 {
+				sx, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, r.sessionID.Int64), s.nowMS())
+			}
+			taskPID := p.ID
+			if r.issueID != 0 {
+				var ipid int64
+				if s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, r.issueID).Scan(&ipid) == nil && ipid != 0 {
+					taskPID = ipid
+				}
+			}
+			g := &reviewGate{x: sx, pid: p.ID, taskPID: taskPID, issueID: r.issueID, key: r.key, branch: head, run: r.runID.Int64, byWaypoint: true}
+			if actor.User != nil {
+				_, g.lim, rerr = s.autopilotFor(ctx, s.db.R, actor.User.ID, p.ID)
+				if rerr != nil {
+					return false, "", "", rerr
+				}
+			}
+			asked, stacked := strings.TrimSpace(in.Base), ""
+			if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
+				stacked = base
+			}
+			bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, AllowDuplicate: in.AllowDuplicate, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, facts: in.facts}
+			if roundDecidable(r.state, r.startedAt.Valid) {
+				held, n, aerr := s.reviewAgain(ctx, actor, g, bp, r.id, r.id, head)
+				if aerr != nil || held != "" {
+					return false, held, n, aerr
+				}
+				return true, "", n, nil
+			}
+			return true, "", "", nil
+		}
 	}
 	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {

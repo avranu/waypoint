@@ -3622,6 +3622,21 @@ func (s *Service) deliverCheckMessage(ctx context.Context, a *CodeAudit, text, k
 	}
 }
 
+// deliverSessionAuditMessage queues an audit/recovery notice on sessionID and
+// wakes both Stop-hook/ship waiters and push-capable sessions without adding an
+// upward reference from package group review to wakeups (WP-2622, WP-ADR151).
+func (s *Service) deliverSessionAuditMessage(ctx context.Context, sessionID, auditID int64, text, key string) {
+	m, err := s.storeMessage(ctx, sessionID, text, key, messageFrom{}, false)
+	if err != nil {
+		s.log.WarnContext(ctx, "review: queue recovery audit findings for session", "audit", auditID, "session", sessionID, "err", err)
+		return
+	}
+	if m.State == MessageQueued {
+		s.stopWaits.wake(sessionID)
+		s.postToIdleSession(ctx, sessionID)
+	}
+}
+
 // auditNewsKey is the step key of the message telling a session an audit
 // ended (tellAudit).
 func auditNewsKey(id int64, status string) string {

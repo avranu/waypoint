@@ -895,45 +895,47 @@ func TestHeldShipUrgentOnOpenPR(t *testing.T) {
 // the session, saying what became of the round; a step whose open run has
 // no round held before its pull request isn't stopped for it (c3785).
 func TestReviewBeforePRUnshipped(t *testing.T) {
-	t.Run("a runner too old to type it opens the pull request without it", func(t *testing.T) {
+	t.Run("a runner too old to type it escalates without opening an unarmed PR", func(t *testing.T) {
 		a, _, g := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'auditbox'`)
 		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
 		_, _ = a.s.AgentTake(a.ctx, a.ag, first.Key, "")
 		if _, err := a.ship(first.Key, ShipAuto); err != nil {
 			t.Fatal(err)
 		}
+		id := a.heldRound()
 		a.stopWith("Waiting for the review.")
 		_, _ = a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot"]' WHERE name = 'box'`)
 		a.tick(61 * time.Second)
-		if st := a.step(); st.state == StepStopped {
-			t.Fatalf("step = %+v", st)
+		if len(a.jobs) != 0 || len(g.created) != 0 {
+			t.Fatalf("jobs %d, opened %d (want 0 unarmed PRs)", len(a.jobs), len(g.created))
 		}
-		if len(a.jobs) != 0 || len(g.created) != 1 {
-			t.Fatalf("jobs %d, opened %d", len(a.jobs), len(g.created))
+		if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+			t.Fatalf("expected ShipStop set on escalated round, got %+v", bp)
 		}
 		var body string
-		_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%opened without its adversarial review'`).Scan(&body)
+		_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%pre-PR review did not settle%'`).Scan(&body)
 		if !strings.Contains(body, "before adversarial reviews") {
 			t.Errorf("notice = %q", body)
 		}
 	})
-	t.Run("opened without it, a task's ci-urgent tag is told to someone", func(t *testing.T) {
+	t.Run("urgent task whose runner is too old escalates without opening an unarmed PR", func(t *testing.T) {
 		a, _, g := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'auditbox'`)
 		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Labels: []string{CIUrgentLabel}})
 		_, _ = a.s.AgentTake(a.ctx, a.ag, first.Key, "")
 		if _, err := a.ship(first.Key, ShipAuto); err != nil {
 			t.Fatal(err)
 		}
+		id := a.heldRound()
 		a.stopWith("Waiting for the review.")
 		_, _ = a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot"]' WHERE name = 'box'`)
 		a.tick(61 * time.Second)
-		if len(g.created) != 1 || !slices.Contains(g.created[0].Labels, CIUrgentLabel) {
-			t.Fatalf("opened %+v", g.created)
+		if len(g.created) != 0 {
+			t.Fatalf("opened %+v, want 0 unarmed PRs", g.created)
 		}
-		var body string
-		_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%opened without its adversarial review'`).Scan(&body)
-		if !strings.Contains(body, first.Key+" is tagged ci-urgent") || !strings.Contains(body, "--off") {
-			t.Errorf("notice = %q", body)
+		if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+			t.Fatalf("expected ShipStop set on escalated round, got %+v", bp)
 		}
 	})
 	t.Run("no round held before the pull request", func(t *testing.T) {
