@@ -473,6 +473,8 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 			// once the park lifts.
 			if rerr := s.reqReviews.RequeueWait(ctx, requestID); rerr != nil {
 				s.log.WarnContext(ctx, "request review: requeue on wait", "request", requestID, "err", rerr)
+			} else {
+				s.log.InfoContext(ctx, "request review deferred while gateway cools down", "request", requestID, "why", waitErr.why, "until", waitErr.until.UTC().Format(time.RFC3339))
 			}
 			return
 		}

@@ -43,7 +43,9 @@ const (
 	// noBarCooldownWait is how long an isolated free-bar caller backs off when
 	// the gateway reports transient candidate-cooldown no_model_at_bar without
 	// a Retry-After header (such as an SSE stream error after HTTP 200 headers
-	// were flushed, or a 503 omitting Retry-After; WP-2951).
+	// were flushed, or a 503 omitting Retry-After; WP-2951). Explicit gateway
+	// Retry-After headers still govern up to maxBusyWait; 5m aligns with
+	// requestReviewRetryAfter while avoiding 1-minute sweep storms.
 	noBarCooldownWait = 5 * time.Minute
 )
 
@@ -257,13 +259,12 @@ func (s *Service) modelUnavailableStreak(pid int64, model string) int {
 
 // usesIsolatedFreeBarPark reports whether routing should park no_model_at_bar
 // waits under a task-scoped free-bar key rather than the shared route key.
-// Non-safety callers that do not allow paid models (paid == "never" or "" —
-// e.g. request_review, fix_check, verify_review, reply, held_edit, periodic
-// fallbacks) must never park shared route names (like review,free) for
-// paid-allowed callers (review, stage_arbiter) or flip normalWaits (WP-2829,
-// WP-2870, WP-2951).
+// Applies to non-safety callers with paid == "never" (WP-2870) or an explicit
+// isolatedBarPark opt-in (e.g. fixCheckRouting; WP-2951), so they never park
+// shared route names (like review,free) for paid-allowed callers (review,
+// stage_arbiter) or flip normalWaits (WP-2829).
 func usesIsolatedFreeBarPark(r *gatewayRouting) bool {
-	return r != nil && !r.safetyFloor && (r.paid == "" || r.paid == "never")
+	return r != nil && !r.safetyFloor && (r.paid == "never" || r.isolatedBarPark)
 }
 
 // isNoModelAtBarError reports whether err is a gateway no_model_at_bar error
@@ -277,16 +278,6 @@ func isNoModelAtBarError(err error) bool {
 	return errors.As(err, &me) && me.noModelAtBar()
 }
 
-// hasCooldownOrLimitSignal reports whether a gateway error message indicates
-// candidate models exist at the bar but are temporarily cooling down or at a
-// limit (as opposed to permanent structural unavailability).
-func hasCooldownOrLimitSignal(s string) bool {
-	low := strings.ToLower(s)
-	return strings.Contains(low, "cooling down") ||
-		strings.Contains(low, "at a limit") ||
-		strings.Contains(low, "at limit")
-}
-
 // isTransientBarCooldown reports whether err is a transient gateway
 // no_model_at_bar or all-candidates-cooling-down refusal — including SSE
 // HTTP 200 *modelError chunks and HTTP 503 responses that omit Retry-After
@@ -298,14 +289,16 @@ func isTransientBarCooldown(err error) bool {
 	}
 	var le *llmError
 	if errors.As(err, &le) {
+		cooldown := le.cooldownHint || hasCooldownOrLimitSignal(le.body)
 		if le.noModelAtBar() {
 			if le.retryAfter > 0 && le.retryAfter <= maxGatewayWait {
 				return true
 			}
-			return hasCooldownOrLimitSignal(le.body)
+			return cooldown
 		}
+		candidate := le.candidateHint || strings.Contains(strings.ToLower(le.body), "candidate")
 		return (le.status == http.StatusServiceUnavailable || le.status == http.StatusTooManyRequests) &&
-			hasCooldownOrLimitSignal(le.body) && strings.Contains(strings.ToLower(le.body), "candidate")
+			cooldown && candidate
 	}
 	var me *modelError
 	if errors.As(err, &me) {
@@ -318,25 +311,41 @@ func isTransientBarCooldown(err error) bool {
 	return false
 }
 
+// freeBarParkPrefix returns the key prefix shared by freeBarParkNames and
+// clearTaskFreeBarPark for isolated task-scoped free-bar parks.
+func freeBarParkPrefix(task string) string {
+	if task == "" {
+		return "free-bar:"
+	}
+	return "free-bar:" + task + ":"
+}
+
 // freeBarParkNames returns an isolated askPark names key for a non-safety
-// free-only no_model_at_bar wait so it backs off only that caller without
+// free-bar no_model_at_bar wait so it backs off only that caller without
 // parking shared route names (e.g. review,free) for paid-allowed callers
 // (WP-2870, WP-2951).
 func freeBarParkNames(task, names string) string {
-	if task == "" {
-		return "free-bar:" + names
+	return freeBarParkPrefix(task) + names
+}
+
+// barParkKey returns the askPark names key for a no_model_at_bar wait and
+// whether it is isolated from shared route parks and normalWaits (WP-2951).
+func barParkKey(r *gatewayRouting, task, names string) (key string, isolated bool) {
+	if usesIsolatedFreeBarPark(r) {
+		return freeBarParkNames(task, names), true
 	}
-	return "free-bar:" + task + ":" + names
+	return names, false
 }
 
 // clearTaskFreeBarPark clears any task-scoped isolated free-bar busy park for
-// task (leaving daily-quota parks, shared route parks, and other tasks intact),
-// used when a human explicitly triggers a manual retry (WP-2951).
+// task, leaving daily-quota parks, other tasks, and shared route parks intact
+// (a single request's manual retry must not unpark a shared route rate limit
+// protecting other callers like PR reviews; WP-2951).
 func (s *Service) clearTaskFreeBarPark(task string) {
 	if task == "" {
 		return
 	}
-	prefix := "free-bar:" + task + ":"
+	prefix := freeBarParkPrefix(task)
 	b := &s.aib
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -392,24 +401,19 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 				wait = maxBusyWait
 			}
 			until := now.Add(wait)
-			if usesIsolatedFreeBarPark(r) && le.noModelAtBar() {
-				// A non-safety free-only caller (e.g. request_review, fix_check,
-				// or periodic fallback sharing review,free / review-verify,free)
-				// missing its bar on free models must not park shared
-				// askPark/normalWaits for paid-allowed reviews or surplus
-				// capacity. Park under an isolated free-bar key with
-				// floorMiss=true while still returning *aiWaitError so callers
-				// back off cleanly (WP-2870, WP-2951).
-				s.park(pid, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx), until, true)
-				return &aiWaitError{until: until, why: "busy"}
+			if le.noModelAtBar() {
+				if key, isolated := barParkKey(r, aiTaskOf(ctx), names); isolated {
+					s.park(pid, key, priorityOf(ctx), aiTaskOf(ctx), until, true)
+					return &aiWaitError{until: until, why: "busy"}
+				}
 			}
 			s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor && le.noModelAtBar())
 			return &aiWaitError{until: until, why: "busy"}
 		}
 	}
-	if usesIsolatedFreeBarPark(r) && isTransientBarCooldown(err) {
+	if key, isolated := barParkKey(r, aiTaskOf(ctx), names); isolated && isTransientBarCooldown(err) {
 		until := now.Add(noBarCooldownWait)
-		s.park(pid, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx), until, true)
+		s.park(pid, key, priorityOf(ctx), aiTaskOf(ctx), until, true)
 		return &aiWaitError{until: until, why: "busy"}
 	}
 	return nil
@@ -601,7 +605,7 @@ func (s *Service) screenAIWait(ctx context.Context) *aiWaitError {
 // currently parked for task — on daily quota, on its shared route key (e.g.
 // from a gateway-wide review cooldown), or on its task-scoped free-bar park
 // (WP-2870, WP-2951). A runner CLI entry or any unparked provider/batch returns
-// nil so fallback providers still run.
+// nil so fallback and paid entries still run.
 func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainModel) *aiWaitError {
 	if len(chain) == 0 {
 		return nil
@@ -611,6 +615,14 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 	if gwID != 0 {
 		if _, ok := s.LLM.(gatewayLLM); ok {
 			fbID = s.gatewayWith(ctx, GatewayFallbacks)
+		}
+	}
+	// Resolve whether fbID is kind="openai" outside b.mu to match runChainAt's
+	// exact fallback-batching rule (ai_chain.go).
+	fbOpenAI := false
+	if fbID != 0 {
+		if p, err := s.aiProvider(ctx, fbID); err == nil && p != nil && p.Kind == "openai" {
+			fbOpenAI = true
 		}
 	}
 	now := s.now()
@@ -626,7 +638,7 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 		pid := cm.ProviderID
 		asked := []string{cm.Model}
 		wildcard := strings.ContainsAny(cm.Model, "*?[")
-		if pid == fbID && !cm.Paid {
+		if pid == fbID && fbOpenAI && !cm.Paid {
 			for ; i+1 < len(chain) && len(asked) <= maxGatewayFallbacks; i++ {
 				next := chain[i+1]
 				if next.CLI != "" || next.ProviderID != pid || next.Paid {
@@ -641,7 +653,7 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 		w := &aiWaitError{why: "quota"}
 		if pk, ok := b.parked[pid]; ok && now.Before(pk.until) {
 			w.until = pk.until
-		} else if pid == gwID {
+		} else {
 			w.why = "busy"
 			if !wildcard {
 				names := strings.Join(asked, ",")
@@ -650,8 +662,9 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 						w.until = bp.until
 					}
 				}
-			}
-			if w.until.IsZero() {
+			} else {
+				// Wildcard patterns resolve dynamically in runChainAt, so match
+				// any active task-scoped busy park on this provider.
 				for k, bp := range b.busy {
 					if k.pid == pid && k.priority == "" && bp.task == task && now.Before(bp.until) && bp.until.After(w.until) {
 						w.until = bp.until

@@ -203,8 +203,18 @@ func (c *httpLLM) send(ctx context.Context, p *AIProvider, method, path string, 
 		}
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
-		errType, errCode, hasEnv := gatewayErrorFields(string(eb))
-		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv, served: resp.Header.Get(servedModelHeader)}
+		rawBody := string(eb)
+		errType, errCode, hasEnv := gatewayErrorFields(rawBody)
+		le := &llmError{
+			status:        resp.StatusCode,
+			body:          excerpt(rawBody, 300),
+			errType:       errType,
+			errCode:       errCode,
+			hasEnvelope:   hasEnv,
+			cooldownHint:  hasCooldownOrLimitSignal(rawBody),
+			candidateHint: strings.Contains(strings.ToLower(rawBody), "candidate"),
+			served:        resp.Header.Get(servedModelHeader),
+		}
 		wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if ok {
 			le.retryAfter = wait
@@ -264,13 +274,25 @@ func (e *modelError) noModelAtBar() bool {
 }
 
 type llmError struct {
-	status      int
-	body        string
-	retryAfter  time.Duration
-	errType     string
-	errCode     string
-	hasEnvelope bool
-	served      string
+	status        int
+	body          string
+	retryAfter    time.Duration
+	errType       string
+	errCode       string
+	hasEnvelope   bool
+	cooldownHint  bool
+	candidateHint bool
+	served        string
+}
+
+// hasCooldownOrLimitSignal reports whether a gateway error message indicates
+// candidate models exist at the bar but are temporarily cooling down or at a
+// limit (as opposed to permanent structural unavailability; WP-2951).
+func hasCooldownOrLimitSignal(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "cooling down") ||
+		strings.Contains(low, "at a limit") ||
+		strings.Contains(low, "at limit")
 }
 
 // envelope returns the gateway error type and code parsed before body

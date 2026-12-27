@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -104,14 +105,14 @@ func TestRequestReviewStreamingNoModelAtBarCooldownDefersWithoutBurningAttempts(
 			t.Fatal("request_review SSE cooldown flipped normalWaits(pid) to true")
 		}
 
-		// Sweeps during the cooldown window must back off cleanly with 0 upstream hits.
-		for range 3 {
-			now = now.Add(time.Minute)
+		// Sweeps during the cooldown window (including 1s before expiry) must back off cleanly with 0 upstream hits.
+		for _, step := range []time.Duration{time.Minute, time.Minute, 2*time.Minute + 59*time.Second} {
+			now = now.Add(step)
 			r.s.sweepRequestReviews(r.ctx)
 			r.s.Wait()
 		}
 		if got := hits.Load(); got != 1 {
-			t.Fatalf("gateway hits during cooldown sweeps = %d, want 1", got)
+			t.Fatalf("gateway hits during cooldown sweeps (up to 4m59s) = %d, want 1", got)
 		}
 		if err := r.s.db.R.QueryRow(`SELECT status, attempts FROM request_reviews WHERE request_id = ?`, req.ID).Scan(&status, &attempts); err != nil {
 			t.Fatalf("read request_reviews during cooldown: %v", err)
@@ -120,9 +121,9 @@ func TestRequestReviewStreamingNoModelAtBarCooldownDefersWithoutBurningAttempts(
 			t.Fatalf("during cooldown request_reviews = (status=%q, attempts=%d), want (pending, 0)", status, attempts)
 		}
 
-		// Once cooldown expires and the gateway recovers, the sweep completes the review.
+		// At the exact 5m expiry edge (!now.Before(until)) and with gateway recovered, the sweep completes the review.
 		cooling.Store(false)
-		now = now.Add(6 * time.Minute)
+		now = now.Add(time.Second)
 		r.s.sweepRequestReviews(r.ctx)
 		r.s.Wait()
 
@@ -137,6 +138,9 @@ func TestRequestReviewStreamingNoModelAtBarCooldownDefersWithoutBurningAttempts(
 
 	t.Run("http_503_without_retry_after_cooldown_defers_and_manual_retry_works", func(t *testing.T) {
 		r := newReqEnv(t)
+		if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, r.session); err != nil {
+			t.Fatal(err)
+		}
 		now := r.s.now()
 		r.s.SetClock(func() time.Time { return now })
 
@@ -197,6 +201,9 @@ func TestRequestReviewStreamingNoModelAtBarCooldownDefersWithoutBurningAttempts(
 		})
 		r.s.Wait()
 
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("initial 503 cooldown gateway hits = %d, want 1 (must preserve cross-family exclude)", got)
+		}
 		var status string
 		var attempts int
 		if err := r.s.db.R.QueryRow(`SELECT status, attempts FROM request_reviews WHERE request_id = ?`, req.ID).Scan(&status, &attempts); err != nil {
@@ -350,8 +357,8 @@ func TestVerifyFindingsNoModelAtBarCooldownBacksOffAcrossSweepAndRuns(t *testing
 			if got := hits.Load(); got != 1 {
 				t.Fatalf("first verifyFindings hit gateway %d times across 5 findings, want 1", got)
 			}
-			if out1.checked != 0 || out1.skipped != 1 {
-				t.Fatalf("first verifyFindings outcome = %+v, want checked=0 skipped=1", out1)
+			if out1.checked != 0 || out1.skipped != 1 || out1.deferred != 5 {
+				t.Fatalf("first verifyFindings outcome = %+v, want checked=0 skipped=1 deferred=5", out1)
 			}
 			// Shared review,free park and normalWaits must stay clean so paid-allowed reviews are never blocked.
 			if w := se.s.askParkedTask(pid, gatewayReviewRoute+","+gatewayFreeRoute, "", "review"); w != nil {
@@ -361,12 +368,12 @@ func TestVerifyFindingsNoModelAtBarCooldownBacksOffAcrossSweepAndRuns(t *testing
 				t.Fatal("fix_check cooldown flipped normalWaits(pid) to true")
 			}
 
-			// A second sweep/push during cooldown makes 0 gateway calls and emits 0 "verify a finding" WARN logs.
-			now = now.Add(time.Minute)
+			// A second sweep/push during cooldown (including 1s before expiry) makes 0 gateway calls and emits 0 WARN logs.
+			now = now.Add(noBarCooldownWait - time.Second)
 			se.setClock(now)
 			out2 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
 			if got := hits.Load(); got != 1 {
-				t.Fatalf("second verifyFindings during cooldown hit gateway %d times total, want 1", got)
+				t.Fatalf("second verifyFindings during cooldown (at 4m59s) hit gateway %d times total, want 1", got)
 			}
 			if out2.checked != 0 {
 				t.Fatalf("second verifyFindings outcome = %+v, want checked=0", out2)
@@ -379,9 +386,9 @@ func TestVerifyFindingsNoModelAtBarCooldownBacksOffAcrossSweepAndRuns(t *testing
 				t.Fatalf("expected 0 WARN 'verify a finding' logs during gateway cooldown, got:\n%s", logs)
 			}
 
-			// After cooldown expires and gateway recovers, verifyFindings verifies all 5 changed findings.
+			// At exact cooldown expiry (!now.Before(until)) and gateway recovery, verifyFindings verifies all 5 changed findings.
 			cooling.Store(false)
-			now = now.Add(6 * time.Minute)
+			now = now.Add(time.Second)
 			se.setClock(now)
 			out3 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
 			if out3.checked != 5 || out3.fixed != 5 {
@@ -446,11 +453,389 @@ func TestVerifyFindingsPermanentNoModelAtBarShortCircuitsPushWithoutParkingNextP
 	if out.checked != 0 || len(out.log) == 0 || out.log[0].Outcome != "no_model_at_bar" {
 		t.Fatalf("outcome = %+v, want checked=0 with no_model_at_bar attempt", out)
 	}
-	// Permanent no_model_at_bar without cooldown signal must not park fix_check or shared routes.
-	if w := se.s.taskChainWait(se.ctx, "fix_check", chain); w != nil {
+	// Permanent no_model_at_bar without cooldown signal must not park fix_check or shared routes,
+	// and a subsequent push must still reach the gateway.
+	if w := se.s.taskChainWait(se.ctx, fixCheckAITask, chain); w != nil {
 		t.Fatalf("permanent no_model_at_bar parked fix_check: %+v", w)
 	}
 	if se.s.normalWaits(pid) {
 		t.Fatal("permanent no_model_at_bar flipped normalWaits")
+	}
+	_ = se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+	g.mu.Lock()
+	secondHits := len(g.bodies)
+	g.mu.Unlock()
+	if secondHits != 2 {
+		t.Fatalf("second push after permanent no_model_at_bar hit gateway %d times total, want 2", secondHits)
+	}
+}
+
+// Audit #6944.3: an unparked Paid entry on the same gateway must still run for
+// every remaining finding after the free batch cools down.
+func TestVerifyFindingsPaidFallbackAnswersAllFindingsDespiteFreeBarCooldown(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable)"
+	se := newShipEnv(t, "github")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	var runID int64
+	if err := se.s.db.R.QueryRow(`SELECT id FROM bot_runs WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`DELETE FROM bot_findings WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var freeHits, paidHits atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Model == "paid/x" {
+			paidHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(servedModelHeader, "paid/x")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "paid/x",
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"role":    "assistant",
+						"content": `{"verdict":"fixed","reason":"Fixed by paid fallback."}`,
+					},
+				}},
+			})
+			return
+		}
+		freeHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`))
+	}))
+	defer gw.Close()
+
+	se.s.LLM = gatewayClient()
+	if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := se.s.gatewayID(se.ctx)
+	chain := []ChainModel{
+		{ProviderID: pid, Model: gatewayReviewRoute},
+		{ProviderID: pid, Model: gatewayFreeRoute},
+		{ProviderID: pid, Model: "paid/x", Paid: true},
+	}
+
+	var rows []*findingRow
+	for i := 1; i <= 5; i++ {
+		res, err := se.s.db.W.Exec(`INSERT INTO bot_findings(pr_id, run_id, path, line, severity, claim, state, head_sha, created_at)
+			VALUES (?, ?, 'a.go', ?, 'high', ?, ?, '1111111aaaa', ?)`,
+			pr.ID, runID, i*10, fmt.Sprintf("issue %d", i), FindingOpen, se.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		rows = append(rows, &findingRow{
+			BotFinding: BotFinding{ID: id, Path: "a.go", State: FindingOpen, Severity: "high", Claim: fmt.Sprintf("issue %d", i)},
+			headSHA:    "1111111aaaa",
+		})
+	}
+	se.sg.fileAt["1111111aaaa:a.go"] = "before\n"
+	se.sg.fileAt["2222222bbbb:a.go"] = "after\n"
+
+	run := &BotRun{ID: runID, PR: pr}
+	out := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+	if out.checked != 5 || out.fixed != 5 {
+		t.Fatalf("with paid fallback verifyFindings = %+v, want checked=5 fixed=5 (freeHits=%d paidHits=%d)", out, freeHits.Load(), paidHits.Load())
+	}
+	if freeHits.Load() != 1 || paidHits.Load() != 5 {
+		t.Fatalf("hits = (free=%d, paid=%d), want (1, 5)", freeHits.Load(), paidHits.Load())
+	}
+}
+
+// Audit #6944.4: when a gateway is cooling down and a working direct fallback
+// fails on one finding (e.g. bad output), verifyFindings must still check the
+// remaining findings with the unparked fallback.
+func TestVerifyFindingsDirectFallbackFailureDoesNotDeferRemainingFindings(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable)"
+	se := newShipEnv(t, "github")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	var runID int64
+	if err := se.s.db.R.QueryRow(`SELECT id FROM bot_runs WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`DELETE FROM bot_findings WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`))
+	}))
+	defer gw.Close()
+
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var raw bytes.Buffer
+		_, _ = raw.ReadFrom(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		// Finding #1 fails with invalid JSON; findings #2..#5 succeed.
+		content := `{"verdict":"fixed","reason":"Fixed on direct fallback."}`
+		if strings.Contains(raw.String(), `issue 1\n`) {
+			content = `{"wrong":"shape"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "direct-model",
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": content,
+				},
+			}},
+		})
+	}))
+	defer direct.Close()
+
+	se.s.LLM = gatewayClient()
+	if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gwID := se.s.gatewayID(se.ctx)
+	kind, name, base, key := "openai", "direct-provider", direct.URL+"/v1", "test-key"
+	dp, err := se.s.CreateAIProvider(se.ctx, se.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base, APIKey: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := []ChainModel{
+		{ProviderID: gwID, Model: gatewayReviewRoute},
+		{ProviderID: dp.ID, Model: "direct-model"},
+	}
+
+	var rows []*findingRow
+	for i := 1; i <= 5; i++ {
+		res, err := se.s.db.W.Exec(`INSERT INTO bot_findings(pr_id, run_id, path, line, severity, claim, state, head_sha, created_at)
+			VALUES (?, ?, 'a.go', ?, 'high', ?, ?, '1111111aaaa', ?)`,
+			pr.ID, runID, i*10, fmt.Sprintf("issue %d", i), FindingOpen, se.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		rows = append(rows, &findingRow{
+			BotFinding: BotFinding{ID: id, Path: "a.go", State: FindingOpen, Severity: "high", Claim: fmt.Sprintf("issue %d", i)},
+			headSHA:    "1111111aaaa",
+		})
+	}
+	se.sg.fileAt["1111111aaaa:a.go"] = "before\n"
+	se.sg.fileAt["2222222bbbb:a.go"] = "after\n"
+
+	run := &BotRun{ID: runID, PR: pr}
+	out := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+	if out.checked != 4 || out.fixed != 4 {
+		t.Fatalf("direct fallback after 1 bad-output finding: verifyFindings = %+v, want checked=4 fixed=4", out)
+	}
+}
+
+// Audit #6944.7 & #6944.30: taskChainWait honors busy parks on non-gateway
+// providers and shared route parks from other tasks, while ignoring unrelated
+// task-scoped free-bar parks.
+func TestTaskChainWaitHonorsNonGatewayAndSharedParks(t *testing.T) {
+	e := newEnv(t)
+	now := e.clockNow()
+	e.setClock(now)
+	gw := httptest.NewServer(&fakeGateway{answer: `{"ok":true}`})
+	defer gw.Close()
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gwID := e.s.gatewayID(e.ctx)
+	kind, name, base, key := "ollama", "local-ollama", "http://127.0.0.1:11434", ""
+	other, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{Name: &name, Kind: &kind, BaseURL: &base, APIKey: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-gateway provider with a busy park must be treated as parked.
+	otherChain := []ChainModel{{ProviderID: other.ID, Model: "qwen3"}}
+	e.s.parkAsk(other.ID, "qwen3", "", requestReviewAITask, now.Add(5*time.Minute))
+	if w := e.s.requestReviewAIWait(e.ctx, otherChain); w == nil {
+		t.Fatal("requestReviewAIWait ignored busy park on non-gateway provider, want non-nil wait")
+	}
+
+	// An unrelated task's isolated free-bar park must NOT defer request_review.
+	gwChain := []ChainModel{{ProviderID: gwID, Model: gatewayReviewRoute}, {ProviderID: gwID, Model: gatewayFreeRoute}}
+	e.s.park(gwID, freeBarParkNames("fix_check", gatewayReviewRoute+","+gatewayFreeRoute), "", "fix_check", now.Add(5*time.Minute), true)
+	if w := e.s.requestReviewAIWait(e.ctx, gwChain); w != nil {
+		t.Fatalf("fix_check isolated park deferred request_review: %+v", w)
+	}
+
+	// A shared route park set by review on review,free DOES defer request_review.
+	e.s.parkAsk(gwID, gatewayReviewRoute+","+gatewayFreeRoute, "", "review", now.Add(5*time.Minute))
+	if w := e.s.requestReviewAIWait(e.ctx, gwChain); w == nil {
+		t.Fatal("shared review,free park did not defer requestReviewAIWait")
+	}
+}
+
+// Audit #6944.6, #6944.9, #6944.11, #6944.31, #6944.33: isolated free-bar
+// parking applies only to paid="never" and explicit isolatedBarPark callers,
+// never to paid="allowed", general paid="" callers, or safetyFloor+exclude
+// callers; clearTaskFreeBarPark clears only that task's free-bar keys.
+func TestIsolatedFreeBarParkScopingAndNegativeSpace(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable)"
+	e := newEnv(t)
+	now := e.clockNow()
+	e.setClock(now)
+	gw := httptest.NewServer(&fakeGateway{answer: `{"ok":true}`})
+	defer gw.Close()
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+	names := gatewayReviewRoute + "," + gatewayFreeRoute
+
+	sseErr := &modelError{name: "api_error", code: gatewayNoModelAtBar, msg: cooldownMsg}
+	httpErr := &llmError{status: http.StatusServiceUnavailable, errType: "api_error", errCode: gatewayNoModelAtBar, hasEnvelope: true, body: `{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`}
+
+	// 1. Paid-allowed (reviewRouting) and general paid="" (meaningRouting) must NOT park on no-Retry-After cooldown.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+	}{
+		{"review_paid_allowed_sse", withGatewayRouting(aiContext(e.ctx, "review"), reviewRouting(1)), sseErr},
+		{"review_paid_allowed_503", withGatewayRouting(aiContext(e.ctx, "review"), reviewRouting(1)), httpErr},
+		{"meaning_paid_empty_sse", withGatewayRouting(aiContext(e.ctx, gatewayJudgePurpose), meaningRouting("test")), sseErr},
+		{"meaning_paid_empty_503", withGatewayRouting(aiContext(e.ctx, gatewayJudgePurpose), meaningRouting("test")), httpErr},
+		{"safety_floor_sse", withGatewayRouting(aiContext(e.ctx, "rejection_verify"), &gatewayRouting{prefix: "wp-reject", paid: "allowed", weakest: reviewFloorBar, safetyFloor: true, perRequestExclude: true}), sseErr},
+	} {
+		if w := e.s.noteWait(tc.ctx, pid, names, tc.err); w != nil {
+			t.Fatalf("%s: noteWait = %+v, want nil", tc.name, w)
+		}
+	}
+	if !isSafetyNoModelAtBar(sseErr) {
+		t.Fatal("isSafetyNoModelAtBar(sseErr) = false, want true")
+	}
+	if w := e.s.askParkedTask(pid, names, "", "review"); w != nil {
+		t.Fatalf("negative-space callers poisoned shared askPark: %+v", w)
+	}
+	if e.s.normalWaits(pid) {
+		t.Fatal("negative-space callers flipped normalWaits")
+	}
+
+	// 2. Both request_review and fix_check park via the same helper under distinct isolated keys and identical TTL.
+	wReq := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, requestReviewAITask), requestReviewRouting(1)), pid, names, sseErr)
+	wFix := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, "fix_check"), fixCheckRouting(1)), pid, names, httpErr)
+	if wReq == nil || wFix == nil || !wReq.until.Equal(now.Add(noBarCooldownWait)) || !wFix.until.Equal(now.Add(noBarCooldownWait)) {
+		t.Fatalf("isolated parks = (req=%+v, fix=%+v), want both until %v", wReq, wFix, now.Add(noBarCooldownWait))
+	}
+
+	// 3. clearTaskFreeBarPark removes only request_review's free-bar key, preserving quota, shared route, and fix_check.
+	e.s.parkAI(pid, now.Add(time.Hour))
+	e.s.parkAsk(pid, names, "", "review", now.Add(15*time.Minute))
+	e.s.clearTaskFreeBarPark(requestReviewAITask)
+
+	if w := e.s.askParkedTask(pid, freeBarParkNames(requestReviewAITask, names), "", requestReviewAITask); w != nil {
+		t.Fatalf("request_review free-bar park survived clearTaskFreeBarPark: %+v", w)
+	}
+	if w := e.s.askParkedTask(pid, freeBarParkNames("fix_check", names), "", "fix_check"); w == nil {
+		t.Fatal("clearTaskFreeBarPark(request_review) cleared fix_check free-bar park")
+	}
+	if w := e.s.askParkedTask(pid, names, "", "review"); w == nil {
+		t.Fatal("clearTaskFreeBarPark(request_review) cleared shared review,free park")
+	}
+	if w := e.s.gatewayParked(e.ctx, pid); w == nil {
+		t.Fatal("clearTaskFreeBarPark(request_review) cleared daily quota park")
+	}
+}
+
+// Audit #6944.10, #6944.28, #6944.29: verbatim production payloads, >300-char
+// truncation boundary, negative cases for isTransientBarCooldown, and
+// shouldFallbackWithoutExclude SSE/cooldown table coverage.
+func TestIsTransientBarCooldownAndShouldFallbackTable(t *testing.T) {
+	verbatimMsg := "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable); last: provider:orcarouter reached its daily request limit (50)"
+	verbatim503 := `{"error":{"message":"` + verbatimMsg + `","type":"api_error","code":"no_model_at_bar"}}`
+
+	// Verify HTTP transport preserves cooldown detection even when a long prefix
+	// pushes "cooling down" past the 300-char llmError.body excerpt boundary.
+	longPrefix := strings.Repeat("candidate-detail-", 22) // >350 chars before cooldown signal
+	long503 := `{"error":{"message":"nothing at the quality bar (` + longPrefix + `); all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit)","type":"api_error","code":"no_model_at_bar"}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(long503))
+	}))
+	defer srv.Close()
+	cl := gatewayClient()
+	_, _, transportErr := cl.Complete(t.Context(), &AIProvider{Kind: "openai", BaseURL: srv.URL + "/v1", apiKey: "k"}, "review", "sys", "prompt", map[string]any{"type": "object"})
+	if !isTransientBarCooldown(transportErr) {
+		t.Fatalf("isTransientBarCooldown(>300-char truncated 503) = false (err=%v), want true", transportErr)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"verbatim_503_cooldown_no_retry_after", &llmError{status: 503, errType: "api_error", errCode: gatewayNoModelAtBar, hasEnvelope: true, body: verbatim503}, true},
+		{"verbatim_sse_cooldown", &modelError{name: "api_error", code: gatewayNoModelAtBar, msg: verbatimMsg}, true},
+		{"503_no_bar_retry_after", &llmError{status: 503, retryAfter: 10 * time.Minute, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: `{"error":{"code":"no_model_at_bar","message":"busy"}}`}, true},
+		{"503_no_bar_retry_after_over_max_falls_back_to_body", &llmError{status: 503, retryAfter: 48 * time.Hour, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: verbatim503}, true},
+		{"503_unavailable_all_candidates_cooling", &llmError{status: 503, errCode: "unavailable", hasEnvelope: true, body: `{"error":{"code":"unavailable","message":"all 12 candidate models cooling down"}}`}, true},
+		{"429_candidates_at_limit", &llmError{status: 429, body: `{"error":{"message":"all 12 candidate models at a limit"}}`}, true},
+		{"sse_candidates_cooling_without_no_bar_code", &modelError{name: "api_error", code: "unavailable", msg: "all 12 candidate models cooling down"}, true},
+		{"permanent_503_no_bar_no_signal", &llmError{status: 503, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: `{"error":{"code":"no_model_at_bar","message":"no cross-family model exists at bar"}}`}, false},
+		{"permanent_503_candidate_without_cooldown", &llmError{status: 503, errCode: "unavailable", hasEnvelope: true, body: `{"error":{"code":"unavailable","message":"candidate model misconfigured"}}`}, false},
+		{"permanent_sse_no_bar_no_signal", &modelError{name: "api_error", code: gatewayNoModelAtBar, msg: "no cross-family model exists at bar"}, false},
+		{"generic_500", &llmError{status: 500, body: "internal error"}, false},
+	} {
+		if got := isTransientBarCooldown(tc.err); got != tc.want {
+			t.Errorf("isTransientBarCooldown(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"503_cooldown_no_retry_after_waits", &llmError{status: 503, errType: "api_error", errCode: gatewayNoModelAtBar, hasEnvelope: true, body: verbatim503}, false},
+		{"sse_cooldown_waits", &modelError{name: "api_error", code: gatewayNoModelAtBar, msg: verbatimMsg}, false},
+		{"permanent_sse_no_bar_falls_back", &modelError{name: "api_error", code: gatewayNoModelAtBar, msg: "no cross-family model exists at bar"}, true},
+		{"permanent_503_no_bar_falls_back", &llmError{status: 503, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: `{"error":{"code":"no_model_at_bar","message":"no cross-family model exists at bar"}}`}, true},
+	} {
+		if got := shouldFallbackWithoutExclude(tc.err); got != tc.want {
+			t.Errorf("shouldFallbackWithoutExclude(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
