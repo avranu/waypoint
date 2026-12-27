@@ -277,12 +277,22 @@ func discoverCodexTranscripts(home string) []usageFile {
 	return out
 }
 
+func validHarnessSessionID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	if strings.ContainsAny(id, "/\\\x00") {
+		return false
+	}
+	return filepath.Base(id) == id
+}
+
 // locateHarnessSessionFiles finds the local transcript file(s) belonging to a
 // non-Claude runner job keyed by its driver session ID (not Claude's checkout
 // directory slug).
 func locateHarnessSessionFiles(cliName, sessionID string) []string {
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
+	if !validHarnessSessionID(sessionID) {
 		return nil
 	}
 	home, _ := harnessHomeFn()
@@ -301,6 +311,10 @@ func locateHarnessSessionFiles(cliName, sessionID string) []string {
 	case "antigravity":
 		for _, brainDir := range antigravityBrainRoots(home) {
 			logsDir := filepath.Join(brainDir, sessionID, ".system_generated", "logs")
+			rel, err := filepath.Rel(brainDir, logsDir)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				continue
+			}
 			add(filepath.Join(logsDir, "transcript_full.jsonl"))
 			add(filepath.Join(logsDir, "transcript.jsonl"))
 		}
@@ -343,7 +357,11 @@ func antigravityConvOfPath(p string) (brainDir, convID string, ok bool) {
 	if j < 0 || j == len(conv)-1 || path.Base(conv[:j]) != "brain" {
 		return "", "", false
 	}
-	return filepath.FromSlash(conv[:j]), conv[j+1:], true
+	convID = conv[j+1:]
+	if convID == "." || convID == ".." {
+		return "", "", false
+	}
+	return filepath.FromSlash(conv[:j]), convID, true
 }
 
 // harnessFileOfPath reconstructs a non-Claude usageFile from a path stored in

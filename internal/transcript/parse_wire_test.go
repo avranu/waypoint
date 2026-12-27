@@ -104,4 +104,22 @@ func TestParseForHarnessMultiHarnessFacts(t *testing.T) {
 			t.Fatalf("Context = %v, want 1250 (1000 input + 250 cache_read)", mc.Context)
 		}
 	})
+
+	t.Run("duplicate_tool_use_id_dedupes_and_attaches_result", func(t *testing.T) {
+		raw := strings.Join([]string{
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:01Z","payload":{"type":"function_call","call_id":"dup-call-1","name":"exec_command","arguments":"{\"cmd\":\"echo one\"}"}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"function_call","call_id":"dup-call-1","name":"exec_command","arguments":"{\"cmd\":\"echo one\"}"}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"function_call_output","call_id":"dup-call-1","output":"Process exited with code 0\nOutput:\none"}}`,
+		}, "\n") + "\n"
+		res, err := ParseForHarness(strings.NewReader(raw), "codex/main.jsonl", "codex", "codex-dup-tool")
+		if err != nil {
+			t.Fatalf("ParseForHarness: %v", err)
+		}
+		if len(res.ToolCalls) != 1 {
+			t.Fatalf("expected 1 deduplicated tool call, got %d: %+v", len(res.ToolCalls), res.ToolCalls)
+		}
+		if res.ToolCalls[0].ExitCode == nil || *res.ToolCalls[0].ExitCode != 0 {
+			t.Fatalf("result not attached to deduplicated tool call: %+v", res.ToolCalls[0])
+		}
+	})
 }

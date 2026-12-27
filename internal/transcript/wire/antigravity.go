@@ -69,8 +69,8 @@ type agyLine struct {
 	ThinkingTokens  int64           `json:"thinking_tokens"`
 	TotalTokens     int64           `json:"total_tokens"`
 	ToolCalls       []struct {
-		Name string         `json:"name"`
-		Args map[string]any `json:"args"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
 	} `json:"tool_calls"`
 }
 
@@ -243,7 +243,7 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 				if tc.Name == "" {
 					continue
 				}
-				rawArgs, _ := json.Marshal(tc.Args)
+				rawArgs := tc.Args
 				callID := fmt.Sprintf("agy-step-%d-tc-%d", stepIndex, i)
 				tb := NormalizeTool(HarnessAntigravity, callID, tc.Name, rawArgs, false)
 				if err := emit(Block{
@@ -295,7 +295,7 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		if resp := firstNonEmpty(l.Content, l.Response, l.Text); strings.TrimSpace(resp) != "" {
 			p.response = resp
 		}
-		if l.Model != "" || l.InputTokens+l.OutputTokens+l.ThinkingTokens+l.CacheReadTokens+l.TotalTokens > 0 {
+		if l.InputTokens+l.OutputTokens+l.ThinkingTokens+l.CacheReadTokens+l.TotalTokens > 0 {
 			p.hasUsage = true
 			p.inputTokens = l.InputTokens
 			p.cacheReadTokens = l.CacheReadTokens
@@ -479,14 +479,22 @@ func (d *agyDecoder) finish(emit func(Block) error) error {
 	return d.flushPending(emit)
 }
 
-func agyCommandInput(name string, args map[string]any) bool {
+func agyCommandInput(name string, rawArgs json.RawMessage) bool {
 	switch name {
 	case "send_command_input":
 		return true
 	case "manage_task":
-		action, _ := args["Action"].(string)
-		if action == "" {
-			action, _ = args["action"].(string)
+		var fields map[string]json.RawMessage
+		if len(rawArgs) == 0 || json.Unmarshal(rawArgs, &fields) != nil {
+			return false
+		}
+		var action string
+		for _, k := range []string{"Action", "action"} {
+			if raw, ok := fields[k]; ok {
+				if json.Unmarshal(raw, &action) == nil && action != "" {
+					break
+				}
+			}
 		}
 		return strings.EqualFold(strings.TrimSpace(unquoteAgyString(action)), "send_input")
 	}

@@ -73,6 +73,43 @@ func TestSessionEventsPruningPreservesDurablePromptAndSubagentRows(t *testing.T)
 	if toolCount > sessionEventsKept+1 {
 		t.Fatalf("ordinary tool rows = %d, want <= %d after trim", toolCount, sessionEventsKept+1)
 	}
+
+	// Now exceed sessionDurableEventsKept with prompt rows and verify Stop-time
+	// pruning bounds durable rows while preserving the earliest sessionPromptHeadKept
+	// prompt rows (for ClassifySessionKind) and the newest durable rows (c12420).
+	tx2, err := e.s.db.W.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range sessionDurableEventsKept + 150 {
+		if _, err := tx2.Exec(`INSERT INTO session_events(session_id, kind, detail, typed_kind, created_at) VALUES (?, 'prompt', ?, '', ?)`,
+			sid, fmt.Sprintf("prompt-%d", i), now+10000+int64(i)); err != nil {
+			_ = tx2.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(e.clockNow().Add(time.Minute))
+	if _, err := e.s.SessionHook(e.ctx, ag, []HookEvent{hook("box", "long-sess", "Stop", nil)}); err != nil {
+		t.Fatal(err)
+	}
+	var promptCount int
+	if err := e.s.db.R.QueryRow(`SELECT COUNT(*) FROM session_events WHERE session_id = ? AND kind = 'prompt'`, sid).Scan(&promptCount); err != nil {
+		t.Fatal(err)
+	}
+	maxExpected := sessionDurableEventsKept + sessionPromptHeadKept + 1
+	if promptCount > maxExpected {
+		t.Fatalf("prompt rows = %d, want <= %d after durable trim", promptCount, maxExpected)
+	}
+	var headDetail string
+	if err := e.s.db.R.QueryRow(`SELECT detail FROM session_events WHERE session_id = ? AND kind = 'prompt' ORDER BY id ASC LIMIT 1`, sid).Scan(&headDetail); err != nil {
+		t.Fatal(err)
+	}
+	if headDetail != "initial human prompt" {
+		t.Fatalf("earliest prompt lost after durable trim: got %q, want %q", headDetail, "initial human prompt")
+	}
 }
 
 // TestMultiHarnessFactsDerivationPrefixLookupAndCrossQuery proves:
@@ -485,5 +522,30 @@ func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) 
 	runDisagree, err := e.s.DeriveSessionFacts(e.ctx)
 	if err != nil || runDisagree.Waiting != 1 || runDisagree.Derived != 1 {
 		t.Fatalf("DeriveSessionFacts should see harness=codex at v8 on file=main as stale (waiting=1, derived=1), got %+v err=%v", runDisagree, err)
+	}
+
+	// 9. recordFactFailure must resolve harness & parser_version using piece kind
+	//    (matching deriveFactFile) so a failed non-Claude file whose path has no
+	//    harness prefix is not re-queued on every run before factsRetry (c12425).
+	if _, err := e.s.db.W.Exec(`INSERT INTO transcript_pieces (user_id, machine, session, file, kind, gen, fp, from_off, to_off, raw_bytes, stored_bytes, sha256, redacted, path, created_at)
+		VALUES (?, 'box', 'codex-hole-sess', 'custom-codex.jsonl', 'codex', 0, 'fp1', 100, 200, 100, 50, 'deadbeef', 1, 'missing/hole.gz', ?)`,
+		e.admin.ID(), base.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	runFail1, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runFail1.Waiting != 1 || runFail1.Failed != 1 {
+		t.Fatalf("first derive of broken codex piece = %+v err=%v, want waiting=1 failed=1", runFail1, err)
+	}
+	var failHarness string
+	var failVer int
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(harness, ''), parser_version FROM session_fact_files WHERE session = 'codex-hole-sess' AND file = 'custom-codex.jsonl'`).Scan(&failHarness, &failVer); err != nil {
+		t.Fatal(err)
+	}
+	if failHarness != wire.HarnessCodex || failVer != transcript.ParserVersionFor(wire.HarnessCodex) {
+		t.Fatalf("failed codex row = (harness=%q, ver=%d), want (%q, %d)", failHarness, failVer, wire.HarnessCodex, transcript.ParserVersionFor(wire.HarnessCodex))
+	}
+	runFail2, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runFail2.Waiting != 0 {
+		t.Fatalf("second derive right after failure must not re-queue failed codex file: %+v err=%v", runFail2, err)
 	}
 }

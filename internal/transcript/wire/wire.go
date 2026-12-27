@@ -563,8 +563,13 @@ func NormalizeTool(harnessName, callID, rawTool string, rawArgs json.RawMessage,
 }
 
 func populateToolFields(tb *ToolUseBlock, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
 	var m map[string]any
-	if len(raw) == 0 || json.Unmarshal(raw, &m) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&m) != nil {
 		return
 	}
 	if bg, ok := parseBoolField(m["run_in_background"]); ok {
@@ -655,16 +660,32 @@ func extractEditPaths(m map[string]any) []string {
 // unquoteAgyArgs decodes Antigravity compact transcript.jsonl's JSON-stringified
 // argument values (quoted strings like "\"go test\"", stringified ints/bools
 // like "10000"/"true", and stringified arrays/objects like "[{...}]") so
-// downstream normalizers see real typed JSON values.
+// downstream normalizers see real typed JSON values. Non-string values keep
+// their original json.RawMessage bytes so >2^53 integers never lose precision
+// via float64 round-trips (c12427).
 func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
-	var m map[string]any
+	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) != nil {
 		return raw
 	}
+	changed := false
 	for k, v := range m {
-		if s, ok := v.(string); ok {
-			m[k] = decodeAgyCompactValue(k, s)
+		trimmed := bytes.TrimSpace(v)
+		if len(trimmed) == 0 || trimmed[0] != '"' {
+			continue
 		}
+		var s string
+		if json.Unmarshal(trimmed, &s) != nil {
+			continue
+		}
+		decoded := decodeAgyCompactValue(k, s)
+		if enc, err := json.Marshal(decoded); err == nil && !bytes.Equal(trimmed, enc) {
+			m[k] = enc
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
 	}
 	out, err := json.Marshal(m)
 	if err != nil {
@@ -674,7 +695,8 @@ func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
 }
 
 // agyStringKeys are Antigravity tool arg keys that must remain strings even if
-// their text happens to look numeric or boolean (e.g. a Recipient ID or Path).
+// their text happens to look numeric or boolean (e.g. a Recipient ID, Path, or
+// SearchDirectory).
 var agyStringKeys = map[string]bool{
 	"CommandLine": true, "command": true, "Command": true,
 	"Input": true, "input": true,
@@ -682,12 +704,16 @@ var agyStringKeys = map[string]bool{
 	"NotebookPath": true, "notebook_path": true,
 	"Description": true, "description": true,
 	"Path": true, "AbsolutePath": true, "TargetFile": true, "file_path": true, "path": true,
+	"SearchDirectory": true, "DirectoryPath": true, "SearchPath": true, "search_directory": true, "directory_path": true,
 	"Prompt": true, "prompt": true, "Message": true, "message": true,
-	"Recipient": true, "recipient": true, "to": true,
+	"Recipient": true, "recipient": true, "to": true, "RecipientKind": true, "recipient_kind": true,
 	"Query": true, "query": true, "Pattern": true, "pattern": true,
 	"Target": true, "Replacement": true, "Content": true,
-	"Cwd": true, "cwd": true, "WorkingDirectory": true,
-	"TypeName": true, "Role": true, "Model": true, "Action": true, "TaskId": true,
+	"Cwd": true, "cwd": true, "WorkingDirectory": true, "working_directory": true,
+	"TypeName": true, "type_name": true, "subagent_type": true, "AgentType": true,
+	"Role": true, "role": true, "Model": true, "model": true,
+	"Action": true, "action": true, "TaskId": true,
+	"skill": true, "name": true, "plan": true,
 }
 
 func decodeAgyCompactValue(key, s string) any {
@@ -705,12 +731,12 @@ func decodeAgyCompactValue(key, s string) any {
 	if agyStringKeys[key] {
 		return s
 	}
-	// JSON-encoded object or array: "[{...}]" or "{...}".
+	// JSON-encoded object or array: "[{...}]" or "{...}". Return raw JSON bytes
+	// directly so nested integers above 2^53 never pass through float64.
 	if (trimmed[0] == '[' && trimmed[len(trimmed)-1] == ']') ||
 		(trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}') {
-		var parsed any
-		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-			return parsed
+		if json.Valid([]byte(trimmed)) {
+			return json.RawMessage(trimmed)
 		}
 	}
 	// JSON-encoded boolean.
@@ -723,6 +749,9 @@ func decodeAgyCompactValue(key, s string) any {
 	// JSON-encoded integer/float for non-string keys (e.g. WaitMsBeforeAsync, StartLine, EndLine).
 	if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return n
+	}
+	if _, err := strconv.ParseUint(trimmed, 10, 64); err == nil {
+		return json.Number(trimmed)
 	}
 	if f, err := strconv.ParseFloat(trimmed, 64); err == nil && strings.ContainsAny(trimmed, ".eE") {
 		return f

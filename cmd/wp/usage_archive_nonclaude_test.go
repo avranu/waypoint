@@ -433,4 +433,32 @@ func TestLocateHarnessSessionFilesCodexExactBoundary(t *testing.T) {
 	if len(gotYear) != 1 || gotYear[0] != bareExact {
 		t.Fatalf("locateHarnessSessionFiles(codex, 2026) = %v, want [%s]", gotYear, bareExact)
 	}
+
+	// Antigravity path traversal defense: sessionID with '..' or path separators
+	// must be rejected and never escape brainDir (c12424).
+	agyBase := filepath.Join(home, ".gemini", "antigravity-cli")
+	outsideLogs := filepath.Join(agyBase, "outside", ".system_generated", "logs")
+	if err := os.MkdirAll(outsideLogs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideLogs, "transcript_full.jsonl"), []byte(`{"step_index":1,"type":"USER_INPUT","content":"secret"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	validLogs := filepath.Join(agyBase, "brain", "conv-valid-1", ".system_generated", "logs")
+	if err := os.MkdirAll(validLogs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	validFull := filepath.Join(validLogs, "transcript_full.jsonl")
+	if err := os.WriteFile(validFull, []byte(`{"step_index":1,"type":"USER_INPUT","content":"ok"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"..", ".", "../outside", "a/b", `a\b`, "conv\x00x"} {
+		if got := locateHarnessSessionFiles("antigravity", bad); len(got) != 0 {
+			t.Fatalf("locateHarnessSessionFiles(antigravity, %q) = %v, want empty", bad, got)
+		}
+	}
+	gotValid := locateHarnessSessionFiles("antigravity", "conv-valid-1")
+	if len(gotValid) != 1 || gotValid[0] != validFull {
+		t.Fatalf("locateHarnessSessionFiles(antigravity, conv-valid-1) = %v, want [%s]", gotValid, validFull)
+	}
 }

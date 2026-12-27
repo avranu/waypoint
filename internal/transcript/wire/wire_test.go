@@ -347,6 +347,75 @@ func TestAntigravityACPProseGenericToolResultsAndCompactArgs(t *testing.T) {
 	if _, ok := m["WaitMsBeforeAsync"].(float64); !ok {
 		t.Fatalf("WaitMsBeforeAsync should decode to number, got %T (%v)", m["WaitMsBeforeAsync"], m["WaitMsBeforeAsync"])
 	}
+
+	// Verify SearchDirectory and DirectoryPath stay strings so Grep/Glob
+	// pattern fallback never drops numeric/bool-looking values (c12428).
+	globBlocks, _, err := DecodeAll(strings.NewReader(strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","tool_calls":[{"name":"find_by_name","args":{"SearchDirectory":"123"}},{"name":"list_dir","args":{"DirectoryPath":"true"}}]}`,
+	}, "\n")+"\n"), Options{File: "antigravity/transcript.jsonl", Kind: "antigravity_compact"})
+	if err != nil {
+		t.Fatalf("DecodeAll glob compact: %v", err)
+	}
+	var patterns []string
+	for _, b := range globBlocks {
+		if b.Kind == BlockToolUse && b.Tool != nil {
+			patterns = append(patterns, b.Tool.Pattern)
+		}
+	}
+	if len(patterns) != 2 || patterns[0] != "123" || patterns[1] != "true" {
+		t.Fatalf("glob SearchDirectory/DirectoryPath patterns = %v, want [123 true]", patterns)
+	}
+
+	// Verify >2^53 integers round-trip losslessly through both unquoteAgyArgs
+	// and full Antigravity DecodeAll (direct numbers and stringified containers) (c12427).
+	bigInt := "9007199254740993"
+	rawCompact := json.RawMessage(`{"id":` + bigInt + `,"nested":"{\"big\":` + bigInt + `}","arr":"[` + bigInt + `]","CommandLine":"\"echo ok\""}`)
+	unqBig := string(unquoteAgyArgs(rawCompact))
+	if strings.Count(unqBig, bigInt) != 3 {
+		t.Fatalf("unquoteAgyArgs lost >2^53 integer precision: %s", unqBig)
+	}
+	agyBigLine := `{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","tool_calls":[{"name":"custom_tool","args":{"id":` + bigInt + `,"nested":"{\"big\":` + bigInt + `}"}}]}` + "\n"
+	bigBlocks, _, err := DecodeAll(strings.NewReader(agyBigLine), Options{File: "antigravity/transcript_full.jsonl", Kind: "antigravity"})
+	if err != nil {
+		t.Fatalf("DecodeAll bigInt: %v", err)
+	}
+	var sawBigTool bool
+	for _, b := range bigBlocks {
+		if b.Kind == BlockToolUse && b.Tool != nil {
+			sawBigTool = true
+			if !strings.Contains(string(b.Tool.RawInput), bigInt) || strings.Count(string(b.Tool.Input), bigInt) != 2 {
+				t.Fatalf("Antigravity tool args lost >2^53 precision: raw=%s input=%s", b.Tool.RawInput, b.Tool.Input)
+			}
+		}
+	}
+	if !sawBigTool {
+		t.Fatalf("expected BlockToolUse for bigInt test")
+	}
+
+	// Verify a later partial PLANNER_RESPONSE with model but no token counts
+	// never zeroes out earlier usage for the same step, and a model-only step
+	// without token counts emits no bogus all-zero usage block (c12422).
+	partialInput := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","input_tokens":500,"cache_read_tokens":100,"output_tokens":75,"thinking_tokens":25}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","content":"final answer"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-4-neon","content":"model only without usage"}`,
+	}, "\n") + "\n"
+	partialBlocks, _, err := DecodeAll(strings.NewReader(partialInput), Options{File: "antigravity/transcript_full.jsonl", Kind: "antigravity"})
+	if err != nil {
+		t.Fatalf("DecodeAll partial usage: %v", err)
+	}
+	var partialUsages []*UsageBlock
+	for _, b := range partialBlocks {
+		if b.Kind == BlockUsage && b.Usage != nil {
+			partialUsages = append(partialUsages, b.Usage)
+		}
+	}
+	if len(partialUsages) != 1 {
+		t.Fatalf("expected exactly 1 UsageBlock (model-only step 2 skipped), got %d: %+v", len(partialUsages), partialUsages)
+	}
+	if *partialUsages[0].Input != 500 || *partialUsages[0].CacheRead != 100 || *partialUsages[0].Output != 100 || partialUsages[0].Thinking == nil || *partialUsages[0].Thinking != 25 {
+		t.Fatalf("partial model-only record clobbered earlier usage: %+v", partialUsages[0])
+	}
 }
 
 func TestCodexRawInputValidityExitCodeHeaderAndBoolSubagent(t *testing.T) {

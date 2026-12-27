@@ -1476,7 +1476,16 @@ type TimelineEntry struct {
 	At     time.Time `json:"at"`
 }
 
-const sessionEventsKept = 1500
+const (
+	sessionEventsKept = 1500
+	// sessionDurableEventsKept bounds durable provenance rows (prompt,
+	// subagent, and typed_kind != '') per session so long-lived sessions
+	// cannot grow session_events indefinitely (c12420), while
+	// sessionPromptHeadKept preserves the earliest prompt rows that
+	// ClassifySessionKind reads (ORDER BY id ASC LIMIT 20).
+	sessionDurableEventsKept = 2000
+	sessionPromptHeadKept    = 20
+)
 
 // PromptWithheldLine is the timeline line of a prompt whose text was not sent.
 const PromptWithheldLine = "(prompt text not recorded: wp hook --no-prompts)"
@@ -2493,7 +2502,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		// Exempt prompt, typed_kind, and subagent rows (alongside outstanding)
 		// from the 1,500-row rolling cap so durable SessionKind and
 		// TypedCarriesPerson vs TypedWaypointAlone provenance survive long
-		// sessions (WP-2845, WP-ADR181).
+		// sessions (WP-2845, WP-ADR181), while bounding durable rows
+		// separately so long-lived sessions cannot grow session_events
+		// indefinitely (c12420).
 		res, err := t.ExecContext(ctx, `DELETE FROM session_events
 			WHERE session_id = ? AND kind NOT IN (?, 'prompt', 'subagent') AND typed_kind = ''
 			  AND id < (SELECT id FROM session_events
@@ -2503,8 +2514,24 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			if err := s.addDrop(ctx, t, actor, cmp(x.Machine, "unknown"), DropSessionEventsTrim, "session_events", n, at); err != nil {
+		trimmed, _ := res.RowsAffected()
+		resDurable, err := t.ExecContext(ctx, `DELETE FROM session_events
+			WHERE session_id = ? AND kind != ? AND (kind IN ('prompt', 'subagent') OR typed_kind != '')
+			  AND id NOT IN (SELECT id FROM session_events
+			    WHERE session_id = ? AND kind = 'prompt'
+			    ORDER BY id ASC LIMIT ?)
+			  AND id < (SELECT id FROM session_events
+			    WHERE session_id = ? AND kind != ? AND (kind IN ('prompt', 'subagent') OR typed_kind != '')
+			    ORDER BY id DESC LIMIT 1 OFFSET ?)`,
+			x.ID, outstandingKind, x.ID, sessionPromptHeadKept, x.ID, outstandingKind, sessionDurableEventsKept)
+		if err != nil {
+			return err
+		}
+		if nd, _ := resDurable.RowsAffected(); nd > 0 {
+			trimmed += nd
+		}
+		if trimmed > 0 {
+			if err := s.addDrop(ctx, t, actor, cmp(x.Machine, "unknown"), DropSessionEventsTrim, "session_events", trimmed, at); err != nil {
 				return err
 			}
 		}

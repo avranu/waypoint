@@ -234,8 +234,14 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 			if tb == nil {
 				break
 			}
-			if _, dup := toolIdx[b.UID]; dup {
-				break
+			toolKey := tb.ID
+			if toolKey == "" {
+				toolKey = b.UID
+			}
+			if toolKey != "" {
+				if _, dup := toolIdx[toolKey]; dup {
+					break
+				}
 			}
 			tc := ToolCall{
 				Row:        Row{Uid: b.UID, Seq: b.Seq, At: b.At, Thread: thread},
@@ -295,10 +301,14 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 					RequestedModel: strp(tb.RequestedModel),
 					Background:     tb.Background,
 				}
-				spawnIdx[tb.ID] = len(res.Spawns)
+				if tb.ID != "" {
+					spawnIdx[tb.ID] = len(res.Spawns)
+				}
 				res.Spawns = append(res.Spawns, sp)
 			}
-			toolIdx[tb.ID] = len(res.ToolCalls)
+			if toolKey != "" {
+				toolIdx[toolKey] = len(res.ToolCalls)
+			}
 			res.ToolCalls = append(res.ToolCalls, tc)
 
 			// Normalize cross-harness skill loads into fact_injected_files

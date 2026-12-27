@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"path"
 	"strconv"
@@ -32,7 +33,9 @@ func decodeMap(raw json.RawMessage) map[string]any {
 		return nil
 	}
 	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&m) != nil {
 		return nil
 	}
 	return m
@@ -49,8 +52,20 @@ func firstString(m map[string]any, keys ...string) string {
 
 func firstInt(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
-		if f, ok := m[k].(float64); ok {
-			return int(f), true
+		switch v := m[k].(type) {
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n), true
+			}
+			if f, err := v.Float64(); err == nil {
+				return int(f), true
+			}
+		case float64:
+			return int(v), true
+		case int64:
+			return int(v), true
+		case int:
+			return v, true
 		}
 	}
 	return 0, false
@@ -201,11 +216,6 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 		}
 		return "SendMessage", rawArgs
 	default:
-		if rest, ok := strings.CutPrefix(rawTool, "mcp_"); ok {
-			if server, tool, ok := strings.Cut(rest, "_"); ok && server != "" && tool != "" {
-				return "mcp__" + server + "__" + tool, rawArgs
-			}
-		}
 		return rawTool, rawArgs
 	}
 }

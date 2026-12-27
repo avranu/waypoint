@@ -67,7 +67,7 @@ func resolvedFactHarness(storedHarness, file, kind string) string {
 // time before which a failed attempt may be retried, and ?4/?5/?6 the
 // independent parser versions for Antigravity, Codex, and OpenCode so bumping
 // one harness never re-derives unchanged archives of other harnesses.
-var factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest
+var factsWaitingSQL = `SELECT p.user_id, p.machine, p.session, p.file, p.gen, MAX(p.to_off) AS end_off, SUM(p.raw_bytes) AS raw, MAX(p.created_at) AS newest, COALESCE(MAX(NULLIF(p.kind, '')), '') AS kind
 	FROM transcript_pieces p
 	LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 	GROUP BY p.user_id, p.machine, p.session, p.file, p.gen
@@ -104,6 +104,7 @@ type factFile struct {
 	machine string
 	session string
 	file    string
+	kind    string
 	gen     int
 	end     int64
 	raw     int64
@@ -134,7 +135,7 @@ func (s *Service) DeriveSessionFacts(ctx context.Context) (FactsRun, error) {
 	var due []factFile
 	for rows.Next() {
 		var f factFile
-		if err := rows.Scan(&f.userID, &f.machine, &f.session, &f.file, &f.gen, &f.end, &f.raw, &f.newest); err != nil {
+		if err := rows.Scan(&f.userID, &f.machine, &f.session, &f.file, &f.gen, &f.end, &f.raw, &f.newest, &f.kind); err != nil {
 			_ = rows.Close()
 			return run, err
 		}
@@ -441,13 +442,15 @@ func (s *Service) deriveFactFile(ctx context.Context, f factFile) (int, error) {
 // recordFactFailure notes a failed attempt, keeping what the last success left.
 func (s *Service) recordFactFailure(ctx context.Context, f factFile, cause error) error {
 	msg := clip(cause.Error(), 300)
-	pver := transcript.ParserVersionFor(wire.DetectHarness(f.file, "", nil))
+	harnessName := wire.DetectHarness(f.file, f.kind, nil)
+	pver := transcript.ParserVersionFor(harnessName)
 	return s.write(ctx, nil, func(t *tx) error {
-		_, err := t.ExecContext(ctx, `INSERT INTO session_fact_files (user_id, machine, session, file, gen, parser_version, attempted_to, error, error_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		_, err := t.ExecContext(ctx, `INSERT INTO session_fact_files (user_id, machine, session, file, gen, parser_version, attempted_to, error, error_at, harness)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (user_id, machine, session, file, gen) DO UPDATE SET parser_version = excluded.parser_version, attempted_to = excluded.attempted_to,
-				error = excluded.error, error_at = excluded.error_at`,
-			f.userID, f.machine, f.session, f.file, f.gen, pver, f.end, msg, s.nowMS())
+				error = excluded.error, error_at = excluded.error_at,
+				harness = COALESCE(NULLIF(session_fact_files.harness, ''), excluded.harness)`,
+			f.userID, f.machine, f.session, f.file, f.gen, pver, f.end, msg, s.nowMS(), harnessName)
 		return err
 	})
 }
