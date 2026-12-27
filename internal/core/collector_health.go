@@ -9,8 +9,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"git.jmann.me/claude/waypoint/internal/transcript"
 )
 
 const (
@@ -161,35 +159,27 @@ var collectors = []collector{
 		about:   "the server derives per-event facts (model calls, tool calls, turns, compactions...) from each archived transcript file once it has been quiet for 10 minutes (RunSessionFacts); a file that failed is in session_fact_files.error",
 		waiting: `SELECT COUNT(*), MIN(newest) FROM (` + factsWaitingSQL + `)`,
 		args: func(now time.Time) []any {
+			claudeVer, agyVer, codexVer, ocVer, _, maxVer := harnessParserVersionBounds()
 			return []any{
 				now.Add(-factsQuiet).UnixMilli(),
-				transcript.ParserVersionFor("claude"),
+				claudeVer,
 				now.Add(-factsRetry).UnixMilli(),
-				transcript.ParserVersionFor("antigravity"),
-				transcript.ParserVersionFor("codex"),
-				transcript.ParserVersionFor("opencode"),
+				agyVer,
+				codexVer,
+				ocVer,
+				maxVer,
 			}
 		},
 		output:  `SELECT MAX(f.derived_at) FROM session_fact_files f`,
 		problem: (*Service).factsProblem,
 		also: map[string]collectorQuery{
-			"failed": {factsFailedSQL, nil},
-			"unknown": {factsUnknownSQL, []any{
-				transcript.ParserVersionFor("claude"), "", "",
-				transcript.ParserVersionFor("antigravity"),
-				transcript.ParserVersionFor("codex"),
-				transcript.ParserVersionFor("opencode"),
-			}},
-			"undecoded": {factsIgnoredSQL, []any{
-				transcript.ParserVersionFor("claude"), "undecoded/", "undecoded/",
-				transcript.ParserVersionFor("antigravity"),
-				transcript.ParserVersionFor("codex"),
-				transcript.ParserVersionFor("opencode"),
-			}},
+			"failed":    {factsFailedSQL, nil},
+			"unknown":   {factsUnknownSQL, []any{harnessMinParserVersion()}},
+			"undecoded": {factsIgnoredSQL, []any{harnessMinParserVersion()}},
 		},
 		scans: map[string]string{
 			"p": "transcript_pieces is read whole, grouped by file, every 5 minutes: one row per stored piece, no index leads with created_at",
-			"f": "session_fact_files has one row per archived file: read whole once an hour for the newest derive and the problem line (json_each over each row's counts)",
+			"f": "session_fact_files has one row per archived file: read whole once an hour for the newest derive and the problem line",
 		},
 	},
 	{

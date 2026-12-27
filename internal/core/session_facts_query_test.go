@@ -669,4 +669,46 @@ func TestSessionFactsPerHarnessVersionMainKindEventTimeAndIndexes(t *testing.T) 
 	if gotAuditKind != SessionKindReview {
 		t.Fatalf("hooked JobAudit session classified as %q, want %q", gotAuditKind, SessionKindReview)
 	}
+
+	// 15. Claude subagent files under subagents/ whose piece kind matches a
+	//     non-Claude harness name (e.g. "codex" or "antigravity") must be
+	//     classified consistently as Claude across DeriveSessionFacts,
+	//     FactsUnknown, and deriveFactFile even when harness IS NULL (c12556).
+	for _, kind := range []string{"codex", "antigravity", "opencode"} {
+		sess := "claude-sub-named-" + kind
+		ingest(sess, "subagents/agent-1.jsonl", kind,
+			`{"type":"user","uuid":"u1","timestamp":"2026-12-25T10:00:00Z","isSidechain":true,"agentId":"1","message":{"role":"user","content":"sub"}}`+"\n")
+	}
+	e.setClock(e.clockNow().Add(factsQuiet + time.Minute))
+	runSubs, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runSubs.Derived != 3 {
+		t.Fatalf("derive subagents named after harnesses = %+v err=%v, want derived=3", runSubs, err)
+	}
+	for _, kind := range []string{"codex", "antigravity", "opencode"} {
+		sess := "claude-sub-named-" + kind
+		var h string
+		var ver int
+		if err := e.s.db.R.QueryRow(`SELECT coalesce(harness, ''), parser_version FROM session_fact_files WHERE session = ?`, sess).Scan(&h, &ver); err != nil {
+			t.Fatal(err)
+		}
+		if h != wire.HarnessClaude || ver != transcript.ParserVersionFor(wire.HarnessClaude) {
+			t.Fatalf("subagent %s stored (harness=%q, ver=%d), want (claude, %d)", sess, h, ver, transcript.ParserVersionFor(wire.HarnessClaude))
+		}
+		if _, err := e.s.db.W.Exec(`UPDATE session_fact_files SET harness = NULL, unknown = '{"sub_kind_check": 1}' WHERE session = ?`, sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Pre-backfill NULL-harness subagent rows at Claude v8 must NOT be re-queued
+	// as stale AND must be counted by FactsUnknown.
+	runSubsAgain, err := e.s.DeriveSessionFacts(e.ctx)
+	if err != nil || runSubsAgain.Waiting != 0 || runSubsAgain.Derived != 0 {
+		t.Fatalf("pre-backfill Claude subagent rows with non-Claude kind names should not be stale: %+v err=%v", runSubsAgain, err)
+	}
+	unkSubs, err := e.s.FactsUnknown(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unkSubs["sub_kind_check"] != 3 {
+		t.Fatalf("FactsUnknown sub_kind_check = %d, want 3 (all: %+v)", unkSubs["sub_kind_check"], unkSubs)
+	}
 }

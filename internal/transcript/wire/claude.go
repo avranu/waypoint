@@ -12,10 +12,17 @@ import (
 )
 
 type claudeDecoder struct {
-	opts       Options
-	st         *Stats
-	fileThread string
-	emitted    bool
+	opts              Options
+	st                *Stats
+	fileThread        string
+	emitted           bool
+	fallbackSeq       int
+	fallbackAt        *int64
+	fallbackThread    string
+	fallbackSidechain bool
+	msgTxtSeq         map[string]int
+	msgThinkSeq       map[string]int
+	msgToolSeq        map[string]int
 }
 
 func newClaudeDecoder(opts Options, st *Stats) *claudeDecoder {
@@ -24,7 +31,14 @@ func newClaudeDecoder(opts Options, st *Stats) *claudeDecoder {
 		b := strings.TrimSuffix(path.Base(opts.File), ".jsonl")
 		thread = strings.TrimPrefix(b, "agent-")
 	}
-	return &claudeDecoder{opts: opts, st: st, fileThread: thread}
+	return &claudeDecoder{
+		opts:        opts,
+		st:          st,
+		fileThread:  thread,
+		msgTxtSeq:   map[string]int{},
+		msgThinkSeq: map[string]int{},
+		msgToolSeq:  map[string]int{},
+	}
 }
 
 type claudeRec struct {
@@ -105,7 +119,13 @@ func (d *claudeDecoder) feed(seq int, line []byte, emit func(Block) error) error
 	}
 	sidechain := r.Sidechain || thread != MainThread
 
-	if !d.emitted && (r.Cwd != "" || r.GitBranch != "" || r.Version != "" || d.opts.RawSession != "") {
+	if !d.emitted && d.fallbackSeq == 0 {
+		d.fallbackSeq = seq
+		d.fallbackAt = ts
+		d.fallbackThread = thread
+		d.fallbackSidechain = sidechain
+	}
+	if !d.emitted && (r.Cwd != "" || r.GitBranch != "" || r.Version != "") {
 		d.emitted = true
 		if err := emit(Block{
 			Kind:           BlockSessionMeta,
@@ -332,13 +352,15 @@ func (d *claudeDecoder) decodeAssistant(seq int, r *claudeRec, ts *int64, thread
 			if bl.Text == "" {
 				continue
 			}
+			idx := d.msgTxtSeq[baseUID]
+			d.msgTxtSeq[baseUID] = idx + 1
 			if err := emit(Block{
 				Kind:       BlockAssistantProse,
 				Harness:    HarnessClaude,
 				Role:       RoleAssistant,
 				Seq:        seq,
 				At:         ts,
-				UID:        fmt.Sprintf("%s:txt:%d", baseUID, i),
+				UID:        fmt.Sprintf("%s:txt:%d", baseUID, idx),
 				Thread:     thread,
 				Sidechain:  sidechain,
 				Text:       bl.Text,
@@ -356,13 +378,15 @@ func (d *claudeDecoder) decodeAssistant(seq int, r *claudeRec, ts *int64, thread
 			if txt == "" {
 				continue
 			}
+			idx := d.msgThinkSeq[baseUID]
+			d.msgThinkSeq[baseUID] = idx + 1
 			if err := emit(Block{
 				Kind:      BlockThinking,
 				Harness:   HarnessClaude,
 				Role:      RoleAssistant,
 				Seq:       seq,
 				At:        ts,
-				UID:       fmt.Sprintf("%s:think:%d", baseUID, i),
+				UID:       fmt.Sprintf("%s:think:%d", baseUID, idx),
 				Thread:    thread,
 				Sidechain: sidechain,
 				Text:      txt,
@@ -376,7 +400,9 @@ func (d *claudeDecoder) decodeAssistant(seq int, r *claudeRec, ts *int64, thread
 		case "tool_use":
 			callID := bl.ID
 			if callID == "" {
-				callID = fmt.Sprintf("%s:tc:%d", baseUID, i)
+				idx := d.msgToolSeq[baseUID]
+				d.msgToolSeq[baseUID] = idx + 1
+				callID = fmt.Sprintf("%s:tc:%d", baseUID, idx)
 			}
 			msgID := m.ID
 			if byScript {
@@ -491,7 +517,31 @@ func (d *claudeDecoder) decodeAttachment(seq int, r *claudeRec, ts *int64, threa
 	})
 }
 
-func (d *claudeDecoder) finish(emit func(Block) error) error { return nil }
+func (d *claudeDecoder) finish(emit func(Block) error) error {
+	if d.emitted || d.opts.RawSession == "" || d.fallbackSeq == 0 {
+		return nil
+	}
+	d.emitted = true
+	thread := d.fallbackThread
+	if thread == "" {
+		thread = d.fileThread
+	}
+	return emit(Block{
+		Kind:      BlockSessionMeta,
+		Harness:   HarnessClaude,
+		Role:      RoleSystem,
+		Seq:       d.fallbackSeq,
+		At:        d.fallbackAt,
+		UID:       "claude-meta",
+		Thread:    thread,
+		Sidechain: d.fallbackSidechain,
+		Meta: &SessionMetaBlock{
+			CanonicalSession: CanonicalSession(HarnessClaude, d.opts.RawSession),
+			RawSession:       d.opts.RawSession,
+			IsSubagent:       d.fallbackSidechain || IsSubagentFile(d.opts.File, d.opts.Kind),
+		},
+	})
+}
 
 func claudeResultText(raw json.RawMessage) (*int64, string) {
 	raw = bytes.TrimSpace(raw)

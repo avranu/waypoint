@@ -94,8 +94,8 @@ func TestParseForHarnessMultiHarnessFacts(t *testing.T) {
 			t.Fatalf("expected 1 deduplicated model call, got %d: %+v", len(res.ModelCalls), res.ModelCalls)
 		}
 		mc := res.ModelCalls[0]
-		if mc.Input == nil || *mc.Input != 1000 || mc.CacheRead == nil || *mc.CacheRead != 250 || mc.Output == nil || *mc.Output != 80 {
-			t.Fatalf("merged token fields wrong: %+v", mc)
+		if mc.Input == nil || *mc.Input != 1000 || mc.CacheRead == nil || *mc.CacheRead != 250 || mc.Output == nil || *mc.Output != 95 {
+			t.Fatalf("merged token fields wrong: %+v (want Input=1000, CacheRead=250, Output=95=80+15)", mc)
 		}
 		if mc.Thinking == nil || *mc.Thinking != 15 {
 			t.Fatalf("earlier Thinking was clobbered by nil duplicate field: %+v", mc)
@@ -157,6 +157,49 @@ func TestParseForHarnessMultiHarnessFacts(t *testing.T) {
 		}
 		if len(resOC.Turns) != 0 || resOC.Ignored["user/sidechain_prompt"] != 1 {
 			t.Fatalf("opencode subagent turns=%d ignored=%+v, want 0 turns and 1 sidechain_prompt", len(resOC.Turns), resOC.Ignored)
+		}
+	})
+
+	t.Run("codex_cached_input_dedupe_and_synthetic_turns", func(t *testing.T) {
+		// Proves Codex cached_input_tokens is not double-counted in Context,
+		// duplicate token_count refreshes do not create extra ModelCalls, and
+		// Codex injected user context / OpenCode synthetic user parts do not
+		// inflate fact_turns (c12540, c12541, c12552, c12555).
+		codexRaw := strings.Join([]string{
+			`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566770055","cwd":"/repo"}}`,
+			`{"type":"turn_context","timestamp":"2026-12-25T10:00:01Z","payload":{"model":"gpt-5.4"}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"message","role":"user","content":"<environment_context><cwd>/repo</cwd></environment_context>"}}`,
+			`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"message","role":"user","content":"fix the bug"}}`,
+			`{"type":"event_msg","timestamp":"2026-12-25T10:00:04Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":50},"total_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":50}}}}`,
+			`{"type":"event_msg","timestamp":"2026-12-25T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":50},"total_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":50}}}}`,
+		}, "\n") + "\n"
+		res, err := ParseForHarness(strings.NewReader(codexRaw), "codex/main.jsonl", "codex", "codex-019d792c-3d21-7a91-b3c1-445566770055")
+		if err != nil {
+			t.Fatalf("ParseForHarness(codex): %v", err)
+		}
+		if len(res.Turns) != 1 {
+			t.Fatalf("codex turns = %d, want 1 (injected context excluded)", len(res.Turns))
+		}
+		if len(res.ModelCalls) != 1 {
+			t.Fatalf("codex model calls = %d, want 1 (duplicate token_count skipped)", len(res.ModelCalls))
+		}
+		mc := res.ModelCalls[0]
+		if *mc.Input != 600 || *mc.CacheRead != 200 || *mc.Context != 800 {
+			t.Fatalf("codex call = (in=%d cr=%d ctx=%d), want (600, 200, 800)", *mc.Input, *mc.CacheRead, *mc.Context)
+		}
+
+		ocRaw := strings.Join([]string{
+			`{"type":"opencode_session_init","id":"ses_syn_turn","time_created":1000}`,
+			`{"type":"opencode_message","id":"m1","session_id":"ses_syn_turn","time_created":1000,"data":{"role":"user"}}`,
+			`{"type":"opencode_part","id":"p1","message_id":"m1","session_id":"ses_syn_turn","time_created":1000,"data":{"type":"text","synthetic":true,"text":"Called the Read tool"}}`,
+			`{"type":"opencode_part","id":"p2","message_id":"m1","session_id":"ses_syn_turn","time_created":1001,"data":{"type":"text","text":"human prompt"}}`,
+		}, "\n") + "\n"
+		resOC, err := ParseForHarness(strings.NewReader(ocRaw), "opencode/session.jsonl", "opencode", "opencode-ses_syn_turn")
+		if err != nil {
+			t.Fatalf("ParseForHarness(opencode): %v", err)
+		}
+		if len(resOC.Turns) != 1 {
+			t.Fatalf("opencode turns = %d, want 1 (synthetic part excluded)", len(resOC.Turns))
 		}
 	})
 }

@@ -219,27 +219,40 @@ func IsUUID(s string) bool {
 	return uuidExactRE.MatchString(strings.TrimSpace(s))
 }
 
-// DetectHarness resolves the harness name from file key, kind, and optionally
-// the first non-empty JSONL line when file/kind do not name a harness.
-func DetectHarness(file, kind string, firstLine []byte) string {
+// detectHarnessByFileAndKind resolves the harness name from file key and piece
+// kind alone. Canonical file-path namespaces take precedence over piece kind
+// because Claude subagent files live under subagents/ and store the Claude
+// subagent's agentType in kind (which can itself be "codex", "opencode", or
+// "antigravity").
+func detectHarnessByFileAndKind(file, kind string) string {
 	f := strings.ToLower(strings.TrimSpace(file))
 	k := strings.ToLower(strings.TrimSpace(kind))
 	switch {
-	case strings.HasPrefix(f, "antigravity/") || k == HarnessAntigravity || k == "antigravity_compact" || k == "antigravity_subagent" || strings.HasPrefix(k, "antigravity/"):
+	case strings.HasPrefix(f, "antigravity/"):
 		return HarnessAntigravity
-	case strings.HasPrefix(f, "codex/") || k == HarnessCodex || k == "codex_subagent" || strings.HasPrefix(k, "codex/"):
-		// Claude subagents under subagents/% may carry an agentType named "codex".
-		if strings.HasPrefix(f, "subagents/") {
-			return HarnessClaude
-		}
+	case strings.HasPrefix(f, "codex/"):
 		return HarnessCodex
-	case strings.HasPrefix(f, "opencode/") || k == HarnessOpenCode || k == "opencode_subagent" || strings.HasPrefix(k, "opencode/"):
-		if strings.HasPrefix(f, "subagents/") {
-			return HarnessClaude
-		}
+	case strings.HasPrefix(f, "opencode/"):
 		return HarnessOpenCode
-	case f == "main" || strings.HasPrefix(f, "subagents/"):
+	case strings.HasPrefix(f, "subagents/"):
 		return HarnessClaude
+	case k == HarnessAntigravity || k == "antigravity_compact" || k == "antigravity_subagent" || strings.HasPrefix(k, "antigravity/"):
+		return HarnessAntigravity
+	case k == HarnessCodex || k == "codex_subagent" || strings.HasPrefix(k, "codex/"):
+		return HarnessCodex
+	case k == HarnessOpenCode || k == "opencode_subagent" || strings.HasPrefix(k, "opencode/"):
+		return HarnessOpenCode
+	case f == "main" || k == "main" || k == HarnessClaude:
+		return HarnessClaude
+	}
+	return ""
+}
+
+// DetectHarness resolves the harness name from file key, kind, and optionally
+// the first non-empty JSONL line when file/kind do not name a harness.
+func DetectHarness(file, kind string, firstLine []byte) string {
+	if h := detectHarnessByFileAndKind(file, kind); h != "" {
+		return h
 	}
 	if len(firstLine) > 0 {
 		var probe struct {
@@ -252,7 +265,7 @@ func DetectHarness(file, kind string, firstLine []byte) string {
 				return HarnessOpenCode
 			case probe.Type == "session_meta" || probe.Type == "response_item" || probe.Type == "turn_context" || probe.Type == "event_msg":
 				return HarnessCodex
-			case probe.StepIndex != nil || probe.Type == "PLANNER_RESPONSE" || probe.Type == "USER_INPUT" || probe.Type == "COMMAND_STATUS":
+			case probe.StepIndex != nil || probe.Type == "PLANNER_RESPONSE" || probe.Type == "USER_INPUT" || probe.Type == "COMMAND_STATUS" || probe.Type == "GENERIC":
 				return HarnessAntigravity
 			}
 		}
@@ -409,24 +422,11 @@ func (d *unsupportedHarnessDecoder) finish(_ func(Block) error) error { return n
 // fabricating HarnessClaude for explicitly unknown file prefixes or unrecognized
 // JSONL line shapes.
 func detectHarnessStrict(file, kind string, firstLine []byte) string {
+	if h := detectHarnessByFileAndKind(file, kind); h != "" {
+		return h
+	}
 	f := strings.ToLower(strings.TrimSpace(file))
 	k := strings.ToLower(strings.TrimSpace(kind))
-	switch {
-	case strings.HasPrefix(f, "antigravity/") || k == HarnessAntigravity || k == "antigravity_compact" || k == "antigravity_subagent" || strings.HasPrefix(k, "antigravity/"):
-		return HarnessAntigravity
-	case strings.HasPrefix(f, "codex/") || k == HarnessCodex || k == "codex_subagent" || strings.HasPrefix(k, "codex/"):
-		if strings.HasPrefix(f, "subagents/") {
-			return HarnessClaude
-		}
-		return HarnessCodex
-	case strings.HasPrefix(f, "opencode/") || k == HarnessOpenCode || k == "opencode_subagent" || strings.HasPrefix(k, "opencode/"):
-		if strings.HasPrefix(f, "subagents/") {
-			return HarnessClaude
-		}
-		return HarnessOpenCode
-	case f == "main" || strings.HasPrefix(f, "subagents/") || k == "main" || k == HarnessClaude:
-		return HarnessClaude
-	}
 	if len(firstLine) > 0 {
 		var probe struct {
 			Type       string `json:"type"`

@@ -866,7 +866,7 @@ func (s *Service) crossSessionCoverage(ctx context.Context, uids []int64, everyo
 		where = strings.Join(ws, " AND ")
 	}
 	// #nosec G202 -- where is built from fixed column predicates; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, coalesce(MAX(p.kind), ''), coalesce(f.harness, ''), MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.file, COALESCE(MAX(NULLIF(p.kind, '')), ''), coalesce(f.harness, ''), MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
 		WHERE `+where+`

@@ -9,6 +9,14 @@ import (
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
+type agyStepTokens struct {
+	inputTokens     *int64
+	cacheReadTokens *int64
+	outputTokens    *int64
+	thinkingTokens  *int64
+	totalTokens     *int64
+}
+
 type agyPendingStep struct {
 	stepIndex       int
 	seq             int
@@ -26,21 +34,27 @@ type agyPendingStep struct {
 }
 
 type agyDecoder struct {
-	opts           Options
-	st             *Stats
-	metaSent       bool
-	stepCalls      map[int]int // step_index -> number of tool_calls already emitted
-	pending        *agyPendingStep
-	pendingToolIDs []string // FIFO tool call IDs emitted by PLANNER_RESPONSE awaiting GENERIC results
-	activeCmd      string   // most recent Antigravity shell call ID awaiting COMMAND_STATUS
-	lastAt         *int64
+	opts            Options
+	st              *Stats
+	metaSent        bool
+	stepCalls       map[int]int            // step_index -> number of tool_calls already emitted
+	stepTokens      map[int]*agyStepTokens // step_index -> accumulated raw token fields across flushes (c12557)
+	stepToCall      map[int]string         // expected result step_index (S+1+i) -> callID (c12549)
+	hasPlannerStep  bool
+	lastPlannerStep int
+	pending         *agyPendingStep
+	pendingToolIDs  []string // current planner step tool call IDs awaiting results when step_index is absent
+	activeCmd       string   // most recent Antigravity shell call ID awaiting COMMAND_STATUS
+	lastAt          *int64
 }
 
 func newAntigravityDecoder(opts Options, st *Stats) *agyDecoder {
 	return &agyDecoder{
-		opts:      opts,
-		st:        st,
-		stepCalls: map[int]int{},
+		opts:       opts,
+		st:         st,
+		stepCalls:  map[int]int{},
+		stepTokens: map[int]*agyStepTokens{},
+		stepToCall: map[int]string{},
 	}
 }
 
@@ -239,11 +253,14 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		}
 	}
 
+	hasExplicitStep := false
 	stepIndex := seq
 	if l.StepIndex != nil {
 		stepIndex = *l.StepIndex
+		hasExplicitStep = true
 	} else if l.Step != nil {
 		stepIndex = *l.Step
+		hasExplicitStep = true
 	}
 
 	// When step_index advances away from the pending PLANNER_RESPONSE step,
@@ -256,6 +273,15 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 
 	switch {
 	case l.Type == "PLANNER_RESPONSE":
+		if !d.hasPlannerStep || d.lastPlannerStep != stepIndex {
+			// A new planner step supersedes any uncompleted fallback queue
+			// from earlier turns so one missing result never shifts subsequent
+			// tool calls (c12549).
+			d.pendingToolIDs = nil
+			d.activeCmd = ""
+			d.lastPlannerStep = stepIndex
+			d.hasPlannerStep = true
+		}
 		// Emit only incremental delta tool calls (>= prevCount for this step_index).
 		prevCount := d.stepCalls[stepIndex]
 		if len(l.ToolCalls) > prevCount {
@@ -283,6 +309,9 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 					Tool:      tb,
 				}); err != nil {
 					return err
+				}
+				if hasExplicitStep {
+					d.stepToCall[stepIndex+1+i] = callID
 				}
 				d.pendingToolIDs = append(d.pendingToolIDs, callID)
 				if tb.Name == harness.ToolBash && !agyCommandInput(tc.Name, tc.Args) {
@@ -318,15 +347,31 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 		}
 		if agyPosToken(l.InputTokens) || agyPosToken(l.OutputTokens) || agyPosToken(l.ThinkingTokens) || agyPosToken(l.CacheReadTokens) || agyPosToken(l.TotalTokens) {
 			p.hasUsage = true
-			agyMergeToken(&p.inputTokens, l.InputTokens)
-			agyMergeToken(&p.cacheReadTokens, l.CacheReadTokens)
-			agyMergeToken(&p.outputTokens, l.OutputTokens)
-			agyMergeToken(&p.thinkingTokens, l.ThinkingTokens)
-			agyMergeToken(&p.totalTokens, l.TotalTokens)
+			// Merge into persistent per-step raw token state so a step flushed
+			// and later rewritten without thinking_tokens still computes
+			// Output = output + thinking cleanly (c12557).
+			stTok := d.stepTokens[stepIndex]
+			if stTok == nil {
+				stTok = &agyStepTokens{}
+				d.stepTokens[stepIndex] = stTok
+			}
+			agyMergeToken(&stTok.inputTokens, l.InputTokens)
+			agyMergeToken(&stTok.cacheReadTokens, l.CacheReadTokens)
+			agyMergeToken(&stTok.outputTokens, l.OutputTokens)
+			agyMergeToken(&stTok.thinkingTokens, l.ThinkingTokens)
+			agyMergeToken(&stTok.totalTokens, l.TotalTokens)
+			p.inputTokens = stTok.inputTokens
+			p.cacheReadTokens = stTok.cacheReadTokens
+			p.outputTokens = stTok.outputTokens
+			p.thinkingTokens = stTok.thinkingTokens
+			p.totalTokens = stTok.totalTokens
 		}
 		return nil
 
 	case l.Type == "USER_INPUT" || (l.Type == "" && strings.EqualFold(l.Role, "user")):
+		d.pendingToolIDs = nil
+		d.activeCmd = ""
+		d.hasPlannerStep = false
 		txt := firstNonEmpty(l.Content, l.Text)
 		if strings.TrimSpace(txt) == "" {
 			d.st.Ignored["USER_INPUT/(empty)"]++
@@ -352,22 +397,39 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 
 	case l.Type == "GENERIC":
 		// Live Antigravity ACP and CLI logs record tool execution results as
-		// GENERIC steps (with content, exit_code, error, media). They MUST emit
-		// as BlockToolResult (RoleTool) — never BlockSystem — so HidesCommandText()
-		// role != 'tool' isolation is never breached.
+		// GENERIC steps (with content, exit_code, error, media) at
+		// step_index = S+1+i. They MUST emit as BlockToolResult (RoleTool) —
+		// never BlockSystem — so HidesCommandText() role != 'tool' isolation
+		// is never breached. Only consume pending tool state on terminal
+		// records so RUNNING updates never detach the terminal result (c12548, c12549).
 		outText := strings.TrimSpace(firstNonEmpty(l.Error, l.Content, l.Output, l.Text))
 		st := strings.ToUpper(strings.TrimSpace(l.Status))
 		terminal := agyIsTerminalStatus(st) || l.ExitCode != nil || l.Error != ""
 		var toolID string
-		if len(d.pendingToolIDs) > 0 {
-			toolID = d.pendingToolIDs[0]
-			d.pendingToolIDs = d.pendingToolIDs[1:]
-			if toolID == d.activeCmd {
-				d.activeCmd = ""
+		matchedStep := false
+		if hasExplicitStep {
+			if id, ok := d.stepToCall[stepIndex]; ok {
+				toolID = id
+				matchedStep = true
 			}
-		} else if d.activeCmd != "" {
-			toolID = d.activeCmd
-			d.activeCmd = ""
+		}
+		if toolID == "" && !hasExplicitStep {
+			if len(d.pendingToolIDs) > 0 {
+				toolID = d.pendingToolIDs[0]
+			} else if d.activeCmd != "" {
+				toolID = d.activeCmd
+			}
+		}
+		if terminal {
+			if matchedStep {
+				delete(d.stepToCall, stepIndex)
+			}
+			if toolID != "" {
+				d.removePendingTool(toolID)
+				if toolID == d.activeCmd {
+					d.activeCmd = ""
+				}
+			}
 		}
 		outBytes := int64(len(outText))
 		res := &ToolResultBlock{
@@ -415,15 +477,21 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			return nil
 		}
 		isErr := st == "ERROR" || st == "FAILED" || agyIsCanceled(st) || l.Error != "" || (l.ExitCode != nil && *l.ExitCode != 0)
-		toolID := d.activeCmd
-		d.activeCmd = ""
-		if toolID != "" {
-			for i, id := range d.pendingToolIDs {
-				if id == toolID {
-					d.pendingToolIDs = append(d.pendingToolIDs[:i], d.pendingToolIDs[i+1:]...)
-					break
-				}
+		var toolID string
+		if hasExplicitStep {
+			if id, ok := d.stepToCall[stepIndex]; ok {
+				toolID = id
+				delete(d.stepToCall, stepIndex)
 			}
+		}
+		if toolID == "" {
+			toolID = d.activeCmd
+		}
+		if toolID != "" {
+			if toolID == d.activeCmd {
+				d.activeCmd = ""
+			}
+			d.removePendingTool(toolID)
 		}
 		outBytes := int64(len(outText))
 		res := &ToolResultBlock{
@@ -497,6 +565,15 @@ func (d *agyDecoder) feed(seq int, line []byte, emit func(Block) error) error {
 			d.st.Ignored[l.Type]++
 		}
 		return nil
+	}
+}
+
+func (d *agyDecoder) removePendingTool(toolID string) {
+	for i, id := range d.pendingToolIDs {
+		if id == toolID {
+			d.pendingToolIDs = append(d.pendingToolIDs[:i], d.pendingToolIDs[i+1:]...)
+			return
+		}
 	}
 }
 

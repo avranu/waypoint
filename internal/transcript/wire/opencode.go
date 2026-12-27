@@ -105,12 +105,13 @@ type ocMsgData struct {
 }
 
 type ocPartData struct {
-	Type  string `json:"type"`
-	ID    string `json:"id"`
-	Text  string `json:"text"`
-	Tool  string `json:"tool"` // v1 tool name
-	Name  string `json:"name"` // v2 tool name
-	State *struct {
+	Type      string `json:"type"`
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	Synthetic bool   `json:"synthetic"` // generated tool/attachment text on user messages (c12555)
+	Tool      string `json:"tool"`      // v1 tool name
+	Name      string `json:"name"`      // v2 tool name
+	State     *struct {
 		Status   string          `json:"status"`
 		Input    json.RawMessage `json:"input"`
 		Output   string          `json:"output"`  // v1 string output
@@ -227,7 +228,7 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 		return nil
 	}
 	switch head.Type {
-	case "opencode_session", "opencode_session_init":
+	case "opencode_session", "opencode_session_init", "opencode_session_meta":
 		var s ocSessionLine
 		if err := json.Unmarshal(line, &s); err != nil {
 			d.st.Ignored["undecoded/opencode_session"]++
@@ -239,6 +240,9 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 		} else {
 			if s.ID != "" {
 				d.meta.ID = s.ID
+			}
+			if s.ProjectID != "" {
+				d.meta.ProjectID = s.ProjectID
 			}
 			if s.ParentID != "" {
 				d.meta.ParentID = s.ParentID
@@ -252,11 +256,17 @@ func (d *openCodeDecoder) feed(seq int, line []byte, emit func(Block) error) err
 			if s.Version != "" {
 				d.meta.Version = s.Version
 			}
+			if s.Agent != "" {
+				d.meta.Agent = s.Agent
+			}
 			if s.Model != "" {
 				d.meta.Model = s.Model
 			}
 			if s.TimeCreated > 0 && d.meta.TimeCreated == 0 {
 				d.meta.TimeCreated = s.TimeCreated
+			}
+			if s.TimeUpdated > d.meta.TimeUpdated {
+				d.meta.TimeUpdated = s.TimeUpdated
 			}
 		}
 		return nil
@@ -481,6 +491,28 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 			if strings.TrimSpace(pd.Text) == "" {
 				return false, nil
 			}
+			// OpenCode marks generated attachment/tool text on user messages
+			// with synthetic: true (e.g. "Called the Read tool" or attached
+			// file contents). Never emit these as human BlockUserProse, and
+			// carry RoleTool so HidesCommandText() filters them cleanly (c12555).
+			if pd.Synthetic {
+				return false, emit(Block{
+					Kind:      BlockSystem,
+					Harness:   HarnessOpenCode,
+					Role:      RoleTool,
+					Seq:       p.seq,
+					At:        at,
+					UID:       p.id,
+					Thread:    thread,
+					Sidechain: isSub,
+					Text:      pd.Text,
+					MessageID: p.messageID,
+					Model:     model,
+					Cwd:       cwd,
+					RawType:   "opencode_part/text/synthetic",
+					System:    &SystemBlock{Subtype: "synthetic"},
+				})
+			}
 			switch role {
 			case "user":
 				return true, emit(Block{
@@ -636,10 +668,26 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 			at = ptr(m.timeCreated)
 		}
 		if role == "assistant" && md.Tokens != nil {
+			// OpenCode's tokens.output excludes tokens.reasoning (verified
+			// against live opencode.db in usage_harnesses.go). Include
+			// reasoning in Output because fact_model_calls defines
+			// thinking_tokens as part of output_tokens (c12544).
+			var outTok *int64
+			if md.Tokens.Output != nil || md.Tokens.Reasoning != nil {
+				var o, r int64
+				if md.Tokens.Output != nil && *md.Tokens.Output > 0 {
+					o = *md.Tokens.Output
+				}
+				if md.Tokens.Reasoning != nil && *md.Tokens.Reasoning > 0 {
+					r = *md.Tokens.Reasoning
+				}
+				v := o + r
+				outTok = &v
+			}
 			u := &UsageBlock{
 				Model:      model,
 				Input:      md.Tokens.Input,
-				Output:     md.Tokens.Output,
+				Output:     outTok,
 				Thinking:   md.Tokens.Reasoning,
 				CacheRead:  md.Tokens.CacheRead,
 				CacheWrite: md.Tokens.CacheW,
@@ -756,8 +804,31 @@ func (d *openCodeDecoder) finish(emit func(Block) error) error {
 				} else if len(partsByMsg[mid]) == 0 {
 					d.st.Ignored["opencode_message/synthetic"]++
 				}
+			case "assistant":
+				if errStr := extractOCError(md.Error); errStr != "" {
+					if err := emit(Block{
+						Kind:      BlockSystem,
+						Harness:   HarnessOpenCode,
+						Role:      RoleSystem,
+						Seq:       m.seq,
+						At:        at,
+						UID:       mid + ":error",
+						Thread:    thread,
+						Sidechain: isSub,
+						Text:      errStr,
+						MessageID: mid,
+						Model:     model,
+						Cwd:       cwd,
+						RawType:   "opencode_message/assistant_error",
+						System:    &SystemBlock{Subtype: "assistant_error", Level: "error"},
+					}); err != nil {
+						return err
+					}
+				} else if len(partsByMsg[mid]) == 0 && md.Tokens == nil {
+					d.st.Ignored["opencode_message/assistant_empty"]++
+				}
 			default:
-				if role != "assistant" && role != "" {
+				if role != "" {
 					if txt := strings.TrimSpace(firstNonEmpty(md.Text, extractOCError(md.Error))); txt != "" {
 						if err := emit(Block{
 							Kind:      BlockSystem,

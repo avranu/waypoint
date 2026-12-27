@@ -180,8 +180,8 @@ func TestCodexUUIDAndSessionMetaSubagentFork(t *testing.T) {
 	if len(tools) != 2 || tools[0].Name != "Bash" || tools[0].Command != "go test ./..." || tools[1].Name != "Edit" || len(tools[1].FilePaths) != 1 || tools[1].FilePaths[0] != "main.go" {
 		t.Fatalf("tools = %+v", tools)
 	}
-	if usage == nil || *usage.Input != 800 || *usage.Output != 90 || *usage.CacheRead != 200 {
-		t.Fatalf("usage = %+v", usage)
+	if usage == nil || *usage.Input != 600 || *usage.Output != 90 || *usage.CacheRead != 200 {
+		t.Fatalf("usage = %+v (want uncached Input=600, Output=90, CacheRead=200)", usage)
 	}
 }
 
@@ -658,5 +658,239 @@ func TestOpenCodeCreationOrderSorting(t *testing.T) {
 	want := []string{"user:pu", "tool:p1", "tool:p2"}
 	if strings.Join(order, ",") != strings.Join(want, ",") {
 		t.Fatalf("opencode creation order = %v, want %v", order, want)
+	}
+}
+
+func TestCodexTokenAccountingDedupeDeltaInjectedContextAndArrayOutput(t *testing.T) {
+	input := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-25T10:00:00Z","payload":{"id":"019d792c-3d21-7a91-b3c1-445566770099","cwd":"/repo"}}`,
+		`{"type":"turn_context","timestamp":"2026-12-25T10:00:01Z","payload":{"cwd":"/repo","model":"gpt-5.4"}}`,
+		// Injected user context blocks must emit BlockSystem, not BlockUserProse (c12552).
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/repo</cwd>\n</environment_context>"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:03Z","payload":{"type":"message","role":"user","content":"# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nbe careful\n</INSTRUCTIONS>"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:04Z","payload":{"type":"message","role":"user","content":"real human question"}}`,
+		// Tool with array output (c12553) and failed apply_patch with structured JSON exit_code (c12554).
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:05Z","payload":{"type":"function_call","call_id":"arr_1","name":"view_image","arguments":"{\"path\":\"a.png\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:06Z","payload":{"type":"function_call_output","call_id":"arr_1","output":[{"type":"input_text","text":"image loaded"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:07Z","payload":{"type":"custom_tool_call","call_id":"patch_1","name":"apply_patch","input":"*** Begin Patch\n*** Update File: a.go\n*** End Patch"}}`,
+		`{"type":"response_item","timestamp":"2026-12-25T10:00:08Z","payload":{"type":"custom_tool_call_output","call_id":"patch_1","output":"{\"output\":\"apply_patch verification failed\",\"metadata\":{\"exit_code\":1}}"}}`,
+		// Token count #1 + duplicate UI refresh with identical total_token_usage (c12541, c12543) + total-only delta (c12551).
+		`{"type":"event_msg","timestamp":"2026-12-25T10:00:09Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":90},"total_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":90}}}}`,
+		`{"type":"event_msg","timestamp":"2026-12-25T10:00:10Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":90},"total_token_usage":{"input_tokens":800,"cached_input_tokens":200,"output_tokens":90}}}}`,
+		`{"type":"event_msg","timestamp":"2026-12-25T10:00:11Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1300,"cached_input_tokens":300,"output_tokens":140}}}}`,
+	}, "\n") + "\n"
+
+	blocks, st, err := DecodeAll(strings.NewReader(input), Options{File: "codex/main.jsonl", Kind: "codex"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	if st.Ignored["undecoded/response_item"] != 0 {
+		t.Fatalf("array output caused undecoded/response_item: %+v", st.Ignored)
+	}
+	var userMsgs []string
+	var usages []*UsageBlock
+	results := map[string]*ToolResultBlock{}
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockUserProse:
+			userMsgs = append(userMsgs, b.Text)
+		case BlockUsage:
+			usages = append(usages, b.Usage)
+		case BlockToolResult:
+			results[b.Result.ToolUseID] = b.Result
+		}
+	}
+	if len(userMsgs) != 1 || userMsgs[0] != "real human question" {
+		t.Fatalf("injected user context leaked into BlockUserProse: %v", userMsgs)
+	}
+	if r := results["arr_1"]; r == nil || r.Output != "image loaded" {
+		t.Fatalf("array output not decoded: %+v", r)
+	}
+	if r := results["patch_1"]; r == nil || r.ExitCode == nil || *r.ExitCode != 1 || r.IsError == nil || !*r.IsError || r.Output != "apply_patch verification failed" {
+		t.Fatalf("apply_patch structured JSON exit not decoded: %+v", r)
+	}
+	if len(usages) != 2 {
+		t.Fatalf("expected 2 usage blocks (deduped refresh + total-only delta), got %d: %+v", len(usages), usages)
+	}
+	// Call 1: 800 - 200 = 600 uncached input, 200 cache read, 90 output.
+	if *usages[0].Input != 600 || *usages[0].CacheRead != 200 || *usages[0].Output != 90 {
+		t.Fatalf("usage[0] = %+v", usages[0])
+	}
+	// Call 2 (total-only delta): delta in=500, delta cached=100 -> uncached=400, cached=100, output=50.
+	if *usages[1].Input != 400 || *usages[1].CacheRead != 100 || *usages[1].Output != 50 {
+		t.Fatalf("usage[1] = %+v", usages[1])
+	}
+}
+
+func TestAntigravityGenericNonTerminalStepIndexAndCrossFlushThinking(t *testing.T) {
+	input := strings.Join([]string{
+		// Step 1 emits 2 tool calls; tc-0 never receives a result (interrupted),
+		// tc-1 receives a non-terminal RUNNING GENERIC then a terminal DONE GENERIC at step_index 3 (1+1+1).
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:01Z","model":"gemini-4-neon","input_tokens":500,"output_tokens":20,"thinking_tokens":15,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"sleep 99\""}},{"name":"read_file","args":{"Path":"\"a.go\""}}]}`,
+		`{"step_index":3,"type":"GENERIC","status":"RUNNING","created_at":"2026-12-25T10:00:02Z","content":"reading..."}`,
+		`{"step_index":3,"type":"GENERIC","status":"DONE","created_at":"2026-12-25T10:00:03Z","exit_code":0,"content":"package main"}`,
+		// New planner step 5 emits tc-0; its GENERIC at step 6 must pair with agy-step-5-tc-0, never stale agy-step-1-tc-0.
+		`{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:04Z","model":"gemini-4-neon","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"go test\""}}]}`,
+		`{"step_index":6,"type":"GENERIC","status":"ERROR","created_at":"2026-12-25T10:00:05Z","exit_code":1,"error":"test failed"}`,
+		// Step 1 rewritten after flush without thinking_tokens: Output must retain preserved thinking (80+15=95).
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-25T10:00:06Z","model":"gemini-4-neon","input_tokens":1000,"output_tokens":80}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "antigravity/transcript_full.jsonl", Kind: "antigravity"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var step3Results []*ToolResultBlock
+	var step6Result *ToolResultBlock
+	var lastStep1Usage *UsageBlock
+	for _, b := range blocks {
+		if b.Kind == BlockToolResult && b.Result != nil {
+			switch b.Result.ToolUseID {
+			case "agy-step-1-tc-1":
+				step3Results = append(step3Results, b.Result)
+			case "agy-step-5-tc-0":
+				step6Result = b.Result
+			case "agy-step-1-tc-0":
+				t.Fatalf("unmatched step-1-tc-0 stole another call's result: %+v", b.Result)
+			}
+		}
+		if b.Kind == BlockUsage && b.UID == "agy-step-1" {
+			lastStep1Usage = b.Usage
+		}
+	}
+	if len(step3Results) != 2 || step3Results[0].IsError != nil || step3Results[1].ExitCode == nil || *step3Results[1].ExitCode != 0 {
+		t.Fatalf("non-terminal + terminal GENERIC pairing wrong: %+v", step3Results)
+	}
+	if step6Result == nil || step6Result.ExitCode == nil || *step6Result.ExitCode != 1 || step6Result.IsError == nil || !*step6Result.IsError {
+		t.Fatalf("step 5 result pairing wrong: %+v", step6Result)
+	}
+	if lastStep1Usage == nil || lastStep1Usage.Output == nil || *lastStep1Usage.Output != 95 || lastStep1Usage.Thinking == nil || *lastStep1Usage.Thinking != 15 {
+		t.Fatalf("step 1 rewritten after flush lost thinking in Output: %+v", lastStep1Usage)
+	}
+}
+
+func TestOpenCodeReasoningOutputSyntheticUserPartsAndAssistantError(t *testing.T) {
+	input := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_oc_fix","directory":"/repo","time_created":1000}`,
+		`{"type":"opencode_session_meta","id":"ses_oc_fix","title":"Updated Title","version":"2.6.1","model":"gpt-5","time_updated":2500}`,
+		`{"type":"opencode_message","id":"m_user","session_id":"ses_oc_fix","time_created":1000,"data":{"role":"user"}}`,
+		`{"type":"opencode_part","id":"p_real","message_id":"m_user","session_id":"ses_oc_fix","time_created":1000,"data":{"type":"text","text":"please inspect main.go"}}`,
+		`{"type":"opencode_part","id":"p_syn","message_id":"m_user","session_id":"ses_oc_fix","time_created":1001,"data":{"type":"text","synthetic":true,"text":"Called the Read tool with file contents: SECRET"}}`,
+		`{"type":"opencode_message","id":"m_asst","session_id":"ses_oc_fix","time_created":1500,"data":{"role":"assistant","modelID":"gpt-5","tokens":{"input":100,"output":94,"reasoning":2744}}}`,
+		`{"type":"opencode_message","id":"m_err","session_id":"ses_oc_fix","time_created":2000,"data":{"role":"assistant","modelID":"gpt-5","error":{"name":"APIError","data":{"message":"rate limit exceeded"}}}}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "opencode/session.jsonl", Kind: "opencode"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var userTexts []string
+	var sawSyntheticTool, sawAsstErr bool
+	var meta *SessionMetaBlock
+	var usage *UsageBlock
+	for _, b := range blocks {
+		switch b.Kind {
+		case BlockSessionMeta:
+			meta = b.Meta
+		case BlockUserProse:
+			userTexts = append(userTexts, b.Text)
+		case BlockUsage:
+			usage = b.Usage
+		case BlockSystem:
+			if b.RawType == "opencode_part/text/synthetic" {
+				if b.Role != RoleTool {
+					t.Fatalf("synthetic part role = %q, want %q", b.Role, RoleTool)
+				}
+				sawSyntheticTool = true
+			}
+			if b.RawType == "opencode_message/assistant_error" && strings.Contains(b.Text, "rate limit exceeded") {
+				sawAsstErr = true
+			}
+		}
+	}
+	if meta == nil || meta.Title != "Updated Title" || meta.HarnessVersion != "2.6.1" {
+		t.Fatalf("opencode_session_meta not merged: %+v", meta)
+	}
+	if len(userTexts) != 1 || userTexts[0] != "please inspect main.go" {
+		t.Fatalf("synthetic part leaked into BlockUserProse: %v", userTexts)
+	}
+	if !sawSyntheticTool {
+		t.Fatalf("expected synthetic part to emit BlockSystem with RoleTool")
+	}
+	if usage == nil || usage.Output == nil || *usage.Output != 2838 || usage.Thinking == nil || *usage.Thinking != 2744 {
+		t.Fatalf("opencode usage = %+v, want Output=2838 (94+2744) Thinking=2744", usage)
+	}
+	if !sawAsstErr {
+		t.Fatalf("assistant error-only message was dropped")
+	}
+}
+
+func TestClaudeMultiRecordMessageUIDsAndDeferredSessionMeta(t *testing.T) {
+	// Leading metadata-less records must NOT prematurely lock in empty
+	// BlockSessionMeta, and multi-record assistant blocks sharing message.id
+	// must get distinct UIDs (c12550, c12558).
+	input := strings.Join([]string{
+		`{"type":"file-history-snapshot","timestamp":"2026-12-25T10:00:00Z"}`,
+		`{"type":"assistant","uuid":"u1","timestamp":"2026-12-25T10:00:01Z","cwd":"/work/app","gitBranch":"feat/y","version":"2.1.0","message":{"id":"msg_shared","model":"claude-sonnet","content":[{"type":"thinking","thinking":"first thought"}]}}`,
+		`{"type":"assistant","uuid":"u2","timestamp":"2026-12-25T10:00:02Z","cwd":"/work/app","message":{"id":"msg_shared","model":"claude-sonnet","content":[{"type":"text","text":"first prose"}]}}`,
+		`{"type":"assistant","uuid":"u3","timestamp":"2026-12-25T10:00:03Z","cwd":"/work/app","message":{"id":"msg_shared","model":"claude-sonnet","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"a.go"}}]}}`,
+		`{"type":"assistant","uuid":"u4","timestamp":"2026-12-25T10:00:04Z","cwd":"/work/app","message":{"id":"msg_shared","model":"claude-sonnet","content":[{"type":"thinking","thinking":"second thought"}]}}`,
+		`{"type":"assistant","uuid":"u5","timestamp":"2026-12-25T10:00:05Z","cwd":"/work/app","message":{"id":"msg_shared","model":"claude-sonnet","content":[{"type":"text","text":"second prose"}]}}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "main", Kind: "main", RawSession: "sess-claude-1"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var meta *SessionMetaBlock
+	seenUID := map[string]bool{}
+	var txtUIDs, thinkUIDs []string
+	for _, b := range blocks {
+		if b.Kind == BlockSessionMeta {
+			meta = b.Meta
+			continue
+		}
+		if seenUID[b.UID] {
+			t.Fatalf("duplicate block UID %q in multi-record assistant message", b.UID)
+		}
+		seenUID[b.UID] = true
+		if b.Kind == BlockAssistantProse {
+			txtUIDs = append(txtUIDs, b.UID)
+		}
+		if b.Kind == BlockThinking {
+			thinkUIDs = append(thinkUIDs, b.UID)
+		}
+	}
+	if meta == nil || meta.Cwd != "/work/app" || meta.GitBranch != "feat/y" || meta.HarnessVersion != "2.1.0" {
+		t.Fatalf("meta = %+v, want cwd/branch/version populated past leading snapshot line", meta)
+	}
+	if len(txtUIDs) != 2 || len(thinkUIDs) != 2 {
+		t.Fatalf("txtUIDs=%v thinkUIDs=%v, want 2 each", txtUIDs, thinkUIDs)
+	}
+
+	// Stream with ONLY metadata-less records still emits fallback meta at EOF.
+	onlySnap := `{"type":"file-history-snapshot","timestamp":"2026-12-25T10:00:00Z"}` + "\n"
+	snapBlocks, _, err := DecodeAll(strings.NewReader(onlySnap), Options{File: "main", Kind: "main", RawSession: "sess-fallback"})
+	if err != nil {
+		t.Fatalf("DecodeAll fallback: %v", err)
+	}
+	if len(snapBlocks) != 1 || snapBlocks[0].Kind != BlockSessionMeta || snapBlocks[0].Meta.CanonicalSession != "sess-fallback" {
+		t.Fatalf("fallback meta blocks = %+v", snapBlocks)
+	}
+}
+
+func TestDetectHarnessSubagentsPrecedence(t *testing.T) {
+	// Claude subagents under subagents/ always belong to Claude even if their
+	// agentType/kind is named after another harness (c12556).
+	for _, kind := range []string{"codex", "opencode", "antigravity", "antigravity_subagent", "codex_subagent", "opencode_subagent"} {
+		if got := DetectHarness("subagents/agent-1.jsonl", kind, nil); got != HarnessClaude {
+			t.Fatalf("DetectHarness(subagents/agent-1.jsonl, %q) = %q, want claude", kind, got)
+		}
+		if got := detectHarnessStrict("subagents/agent-1.jsonl", kind, nil); got != HarnessClaude {
+			t.Fatalf("detectHarnessStrict(subagents/agent-1.jsonl, %q) = %q, want claude", kind, got)
+		}
+	}
+	if got := DetectHarness("custom-codex.jsonl", "codex", nil); got != HarnessCodex {
+		t.Fatalf("DetectHarness(custom-codex.jsonl, codex) = %q, want codex", got)
 	}
 }

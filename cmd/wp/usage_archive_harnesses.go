@@ -30,6 +30,7 @@ type archiveOpenCodeState struct {
 	MsgAtCur   map[string]bool `json:"msg_at_cur,omitempty"`  // message IDs already sent at exact MsgCursor ms
 	PartAtCur  map[string]bool `json:"part_at_cur,omitempty"` // part IDs already sent at exact PartCursor ms
 	BaseFP     string          `json:"base_fp,omitempty"`     // immutable hash of line 1 (opencode_session_init)
+	MetaFP     string          `json:"meta_fp,omitempty"`     // hash of last emitted opencode_session_meta line (c12539)
 	Off        int64           `json:"off,omitempty"`         // raw byte offset where server's copy of Gen ends
 	Hash       string          `json:"hash,omitempty"`        // legacy snapshot hash (for pre-delta state migration)
 	Gen        int             `json:"gen,omitempty"`         // server generation of the active stream
@@ -422,13 +423,32 @@ func openCodeDSN(dbPath string) string {
 }
 
 type ocSession struct {
-	ID          string
-	ParentID    string
-	Directory   string
-	TimeCreated int64
-	TimeUpdated int64
-	EffUpdated  int64
-	EstBytes    int64
+	ID              string
+	ProjectID       string
+	ParentID        string
+	Slug            string
+	Directory       string
+	Title           string
+	Version         string
+	Agent           string
+	Model           string
+	Cost            float64
+	TokensInput     int64
+	TokensOutput    int64
+	TokensReasoning int64
+	TokensCacheRead int64
+	TokensCacheW    int64
+	TimeCreated     int64
+	TimeUpdated     int64
+	EffUpdated      int64
+	EstBytes        int64
+}
+
+func (s ocSession) hasRichMeta() bool {
+	return s.ProjectID != "" || s.Slug != "" || s.Title != "" || s.Version != "" ||
+		s.Agent != "" || s.Model != "" || s.Cost != 0 ||
+		s.TokensInput != 0 || s.TokensOutput != 0 || s.TokensReasoning != 0 ||
+		s.TokensCacheRead != 0 || s.TokensCacheW != 0
 }
 
 func openCodeSessionInitLine(s ocSession) ([]byte, error) {
@@ -449,6 +469,83 @@ func openCodeSessionInitLine(s ocSession) ([]byte, error) {
 		return nil, err
 	}
 	return append(line, '\n'), nil
+}
+
+// openCodeSessionMetaLine encodes the mutable session metadata record appended
+// after opencode_session_init (and re-appended whenever session fields change)
+// so title, slug, version, agent, model, cost, token totals, and project_id
+// are never lost while line 1 / BaseFP remains immutable (c12539).
+func openCodeSessionMetaLine(s ocSession) ([]byte, error) {
+	line, err := json.Marshal(struct {
+		Type            string  `json:"type"`
+		ID              string  `json:"id"`
+		ProjectID       string  `json:"project_id,omitempty"`
+		ParentID        string  `json:"parent_id,omitempty"`
+		Slug            string  `json:"slug,omitempty"`
+		Directory       string  `json:"directory,omitempty"`
+		Title           string  `json:"title,omitempty"`
+		Version         string  `json:"version,omitempty"`
+		Agent           string  `json:"agent,omitempty"`
+		Model           string  `json:"model,omitempty"`
+		Cost            float64 `json:"cost,omitempty"`
+		TokensInput     int64   `json:"tokens_input,omitempty"`
+		TokensOutput    int64   `json:"tokens_output,omitempty"`
+		TokensReasoning int64   `json:"tokens_reasoning,omitempty"`
+		TokensCacheRead int64   `json:"tokens_cache_read,omitempty"`
+		TokensCacheW    int64   `json:"tokens_cache_write,omitempty"`
+		TimeCreated     int64   `json:"time_created,omitempty"`
+		TimeUpdated     int64   `json:"time_updated,omitempty"`
+	}{
+		Type:            "opencode_session_meta",
+		ID:              s.ID,
+		ProjectID:       s.ProjectID,
+		ParentID:        s.ParentID,
+		Slug:            s.Slug,
+		Directory:       s.Directory,
+		Title:           s.Title,
+		Version:         s.Version,
+		Agent:           s.Agent,
+		Model:           s.Model,
+		Cost:            s.Cost,
+		TokensInput:     s.TokensInput,
+		TokensOutput:    s.TokensOutput,
+		TokensReasoning: s.TokensReasoning,
+		TokensCacheRead: s.TokensCacheRead,
+		TokensCacheW:    s.TokensCacheW,
+		TimeCreated:     s.TimeCreated,
+		TimeUpdated:     s.TimeUpdated,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return append(line, '\n'), nil
+}
+
+func openCodeMetaFP(metaLine []byte) string {
+	b := bytes.TrimSuffix(metaLine, []byte("\n"))
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+func openCodeTableColumns(ctx context.Context, q sqlQueryer, table string) (map[string]bool, error) {
+	// #nosec G202 -- table is a fixed constant ("session" or "session_v2")
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	return cols, rows.Err()
 }
 
 func openCodeBaseFP(initLine []byte) string {
@@ -522,6 +619,13 @@ func exportOpenCodeDelta(ctx context.Context, q sqlQueryer, schema openCodeSchem
 			return ocExportedDelta{}, err
 		}
 		buf.Write(initLine)
+		if s.hasRichMeta() {
+			metaLine, err := openCodeSessionMetaLine(s)
+			if err != nil {
+				return ocExportedDelta{}, err
+			}
+			buf.Write(metaLine)
+		}
 		msgCur, partCur = -1, -1
 		msgAtCur, partAtCur = nil, nil
 	}
@@ -735,10 +839,36 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	if schema == openCodeSchemaV2 {
 		sessTbl, msgTbl, partTbl = "session_v2", "session_message", "session_part"
 	}
-	// #nosec G202 -- table names are fixed constants selected by schema version
-	query := `SELECT s.id, coalesce(s.parent_id, ''), coalesce(s.directory, ''),
-			coalesce(s.time_created, 0), coalesce(s.time_updated, 0),
-			MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) AS eff_updated,
+	sessCols, err := openCodeTableColumns(ctx, listTx, sessTbl)
+	if err != nil {
+		_ = listTx.Rollback()
+		if ctx.Err() != nil {
+			a.stop = "time limit; the rest goes next time"
+		} else {
+			a.drop("unreadable_file")
+		}
+		return
+	}
+	optStr := func(col string) string {
+		if sessCols[col] {
+			return "coalesce(s." + col + ", '')"
+		}
+		return "''"
+	}
+	optNum := func(col string) string {
+		if sessCols[col] {
+			return "coalesce(s." + col + ", 0)"
+		}
+		return "0"
+	}
+	// #nosec G202 -- table and column names are fixed constants selected by schema version
+	query := `SELECT s.id, ` + optStr("project_id") + `, ` + optStr("parent_id") + `, ` + optStr("slug") + `,
+			` + optStr("directory") + `, ` + optStr("title") + `, ` + optStr("version") + `,
+			` + optStr("agent") + `, ` + optStr("model") + `,
+			` + optNum("cost") + `, ` + optNum("tokens_input") + `, ` + optNum("tokens_output") + `,
+			` + optNum("tokens_reasoning") + `, ` + optNum("tokens_cache_read") + `, ` + optNum("tokens_cache_write") + `,
+			` + optNum("time_created") + `, ` + optNum("time_updated") + `,
+			MAX(` + optNum("time_updated") + `, coalesce(m.max_u, 0), coalesce(p.max_u, 0)) AS eff_updated,
 			coalesce(m.bytes, 0) + coalesce(p.bytes, 0) AS est_bytes
 		FROM ` + sessTbl + ` s
 		LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u, SUM(length(data)) AS bytes FROM ` + msgTbl + ` GROUP BY session_id) m ON m.session_id = s.id
@@ -749,7 +879,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		query += `s.id = ?`
 		qargs = append(qargs, o.OpenCodeSession)
 	} else {
-		query += `MAX(coalesce(s.time_updated, 0), coalesce(m.max_u, 0), coalesce(p.max_u, 0)) >= ?`
+		query += `MAX(` + optNum("time_updated") + `, coalesce(m.max_u, 0), coalesce(p.max_u, 0)) >= ?`
 		qargs = append(qargs, cutoffMS)
 	}
 	query += ` ORDER BY eff_updated DESC`
@@ -766,7 +896,9 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 	var sessions []ocSession
 	for rows.Next() {
 		var s ocSession
-		if err := rows.Scan(&s.ID, &s.ParentID, &s.Directory, &s.TimeCreated, &s.TimeUpdated, &s.EffUpdated, &s.EstBytes); err != nil {
+		if err := rows.Scan(&s.ID, &s.ProjectID, &s.ParentID, &s.Slug, &s.Directory, &s.Title, &s.Version,
+			&s.Agent, &s.Model, &s.Cost, &s.TokensInput, &s.TokensOutput, &s.TokensReasoning,
+			&s.TokensCacheRead, &s.TokensCacheW, &s.TimeCreated, &s.TimeUpdated, &s.EffUpdated, &s.EstBytes); err != nil {
 			_ = rows.Close()
 			_ = listTx.Rollback()
 			a.drop("unreadable_file")
@@ -836,6 +968,16 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			continue
 		}
 		baseFP := openCodeBaseFP(initLine)
+		var metaLine []byte
+		var metaFP string
+		if s.hasRichMeta() {
+			metaLine, err = openCodeSessionMetaLine(s)
+			if err != nil {
+				a.drop("unreadable_file")
+				continue
+			}
+			metaFP = openCodeMetaFP(metaLine)
+		}
 		if st == nil {
 			st = &archiveOpenCodeState{}
 		}
@@ -870,6 +1012,12 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 			}
 			continue
 		}
+		// On incremental appends, also emit an updated opencode_session_meta
+		// record whenever session-level metadata (title, model, cost, tokens,
+		// etc.) changed since the last upload (c12539).
+		if isAppend && metaFP != st.MetaFP && len(metaLine) > 0 {
+			delta.raw = append(append([]byte(nil), metaLine...), delta.raw...)
+		}
 		if len(delta.raw) == 0 {
 			st.Updated = s.EffUpdated
 			a.st.OpenCode[s.ID] = st
@@ -895,6 +1043,7 @@ func (a *archiver) archiveOpenCode(o usageSyncOptions, since time.Duration) {
 		if ok {
 			st.Updated = s.EffUpdated
 			st.BaseFP = baseFP
+			st.MetaFP = metaFP
 			st.Off = newOff
 			st.Gen = actualGen
 			st.MsgCursor = delta.msgCursor

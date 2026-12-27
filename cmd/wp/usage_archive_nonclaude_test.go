@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -559,5 +562,85 @@ func TestOpenCodeFailedNeedFullRebuildPreservesGenAndCreationOrder(t *testing.T)
 	}
 	if got.Gen != 0 || got.Off != 123 || got.PartCursor != 2500 {
 		t.Fatalf("failed rebuild mutated state: Gen=%d Off=%d PartCursor=%d, want (0, 123, 2500)", got.Gen, got.Off, got.PartCursor)
+	}
+}
+
+func TestOpenCodeMetadataPreservedAndUpdatedAcrossAppends(t *testing.T) {
+	// Proves OpenCode archiving keeps line-1 opencode_session_init immutable
+	// (same BaseFP/Gen across appends) while preserving and updating title,
+	// slug, version, agent, model, cost, token totals, and project_id via
+	// appended opencode_session_meta records (c12539).
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	nowMS := time.Now().UnixMilli()
+	for _, stmt := range []string{
+		`CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, slug TEXT, directory TEXT, title TEXT, version TEXT, agent TEXT, model TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER)`,
+		`CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)`,
+		`CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO session VALUES ('ses_meta', 'proj_1', '', 'slug-1', '/work/app', 'Initial Title', '1.4.0', 'build', 'gpt-5', 0.25, 100, 50, 10, 20, 5, ?, ?)`, nowMS-10000, nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO message VALUES ('m1', 'ses_meta', ?, ?, '{"role":"user"}')`, nowMS-9000, nowMS-5000); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WP_OPENCODE_DB", dbPath)
+	var chunks []string
+	var fps []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gr, err := gzip.NewReader(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, _ := io.ReadAll(gr)
+		_ = gr.Close()
+		chunks = append(chunks, string(raw))
+		fps = append(fps, r.URL.Query().Get("fp"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"stored","gen":0,"have":%s}`, r.URL.Query().Get("to"))
+	}))
+	defer srv.Close()
+
+	a := &archiver{
+		c:        &cli{dir: home, cfg: Config{Server: srv.URL, Token: "t"}},
+		st:       archiveState{Dropped: map[string]int64{}, OpenCode: map[string]*archiveOpenCodeState{}},
+		deadline: time.Now().Add(time.Minute),
+		res:      &archiveResult{Dropped: map[string]int64{}},
+	}
+	a.archiveOpenCode(usageSyncOptions{OpenCodeSession: "ses_meta"}, 0)
+	if len(chunks) != 1 {
+		t.Fatalf("expected 1 initial chunk, got %d", len(chunks))
+	}
+	for _, want := range []string{`"type":"opencode_session_init"`, `"type":"opencode_session_meta"`, `"project_id":"proj_1"`, `"slug":"slug-1"`, `"title":"Initial Title"`, `"version":"1.4.0"`, `"agent":"build"`, `"model":"gpt-5"`, `"tokens_reasoning":10`} {
+		if !strings.Contains(chunks[0], want) {
+			t.Fatalf("initial chunk missing %s:\n%s", want, chunks[0])
+		}
+	}
+	origFP := a.st.OpenCode["ses_meta"].BaseFP
+
+	// Update mutable session metadata (title, cost, tokens) without adding messages.
+	if _, err := db.Exec(`UPDATE session SET title = 'Renamed Title', cost = 1.75, tokens_output = 420, time_updated = ? WHERE id = 'ses_meta'`, nowMS-1000); err != nil {
+		t.Fatal(err)
+	}
+	a.archiveOpenCode(usageSyncOptions{OpenCodeSession: "ses_meta"}, 0)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks after metadata update, got %d", len(chunks))
+	}
+	if fps[0] != fps[1] || a.st.OpenCode["ses_meta"].BaseFP != origFP {
+		t.Fatalf("metadata update broke append-only stream: fps=%v origFP=%q newFP=%q", fps, origFP, a.st.OpenCode["ses_meta"].BaseFP)
+	}
+	if !strings.Contains(chunks[1], `"type":"opencode_session_meta"`) || !strings.Contains(chunks[1], `"title":"Renamed Title"`) || !strings.Contains(chunks[1], `"tokens_output":420`) {
+		t.Fatalf("incremental chunk missing updated metadata:\n%s", chunks[1])
 	}
 }

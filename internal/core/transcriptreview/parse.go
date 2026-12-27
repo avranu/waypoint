@@ -333,6 +333,7 @@ type rawEnvelope struct {
 	MessageID   string          `json:"message_id"`
 	Role        string          `json:"role"`
 	MsgType     string          `json:"msg_type"`
+	PartType    string          `json:"part_type"`
 	Directory   string          `json:"directory"`
 	TimeCreated int64           `json:"time_created"`
 	Data        json.RawMessage `json:"data"`
@@ -347,7 +348,7 @@ func (p *streamParser) parseLine(line []byte) {
 		return
 	}
 	switch {
-	case env.Type == "opencode_session" || env.Type == "opencode_session_init":
+	case env.Type == "opencode_session" || env.Type == "opencode_session_init" || env.Type == "opencode_session_meta":
 		if env.Directory != "" {
 			p.setCwd(env.Directory)
 		}
@@ -753,8 +754,9 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 	if json.Unmarshal(env.Data, &part) != nil {
 		return
 	}
-	partKey := firstNonEmpty(part.ID, env.ID)
-	switch part.Type {
+	partKey := firstNonEmpty(env.ID, part.ID)
+	partType := strings.ToLower(strings.TrimSpace(firstNonEmpty(part.Type, env.PartType)))
+	switch partType {
 	case "reasoning":
 		if txt := strings.TrimSpace(part.Text); txt != "" {
 			p.upsertOpenCodeReasoning(partKey, Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
@@ -970,12 +972,12 @@ func openCodeCall(toolName string, raw json.RawMessage) (string, map[string]any)
 	case "bash", "shell":
 		return harness.ToolBash, map[string]any{"command": str("command")}
 	case "edit", "multiedit":
-		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("path"), str("filePath"), str("file_path"))}
 	case "write":
-		return harness.ToolWrite, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+		return harness.ToolWrite, map[string]any{"file_path": firstNonEmpty(str("path"), str("filePath"), str("file_path"))}
 	case "patch", "apply_patch":
 		var paths []any
-		if f := firstNonEmpty(str("filePath"), str("file_path")); f != "" {
+		if f := firstNonEmpty(str("path"), str("filePath"), str("file_path")); f != "" {
 			paths = append(paths, f)
 		}
 		for _, f := range harness.ExtractPatchPaths(firstNonEmpty(str("patchText"), str("patch"), str("input"))) {

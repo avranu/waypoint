@@ -11,6 +11,32 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
+type codexTokenUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	TotalTokens           int64 `json:"total_tokens"`
+}
+
+func (u codexTokenUsage) empty() bool {
+	return u.InputTokens == 0 && u.CachedInputTokens == 0 && u.OutputTokens == 0 && u.ReasoningOutputTokens == 0 && u.TotalTokens == 0
+}
+
+// codexOutputTokens computes billable output tokens including reasoning. In
+// OpenAI Responses API / Codex rollouts, output_tokens already includes
+// reasoning_output_tokens (total_tokens == input_tokens + output_tokens). Only
+// add reasoning when total_tokens proves reasoning was excluded, or output is 0.
+func codexOutputTokens(u codexTokenUsage) int64 {
+	if u.OutputTokens == 0 && u.ReasoningOutputTokens > 0 {
+		return u.ReasoningOutputTokens
+	}
+	if u.ReasoningOutputTokens > 0 && u.TotalTokens > 0 && u.TotalTokens == u.InputTokens+u.OutputTokens+u.ReasoningOutputTokens {
+		return u.OutputTokens + u.ReasoningOutputTokens
+	}
+	return u.OutputTokens
+}
+
 type codexDecoder struct {
 	opts         Options
 	st           *Stats
@@ -21,6 +47,8 @@ type codexDecoder struct {
 	cwd          string
 	model        string
 	usageSeq     int
+	prevTotal    codexTokenUsage
+	hasPrevTotal bool
 	callNonShell map[string]bool
 }
 
@@ -66,7 +94,7 @@ type codexPayload struct {
 	Name      string          `json:"name"`
 	Arguments string          `json:"arguments"`
 	Input     string          `json:"input"`
-	Output    string          `json:"output"`
+	Output    json.RawMessage `json:"output"`
 	Content   json.RawMessage `json:"content"`
 	Summary   json.RawMessage `json:"summary"`
 	Text      string          `json:"text"`
@@ -74,13 +102,9 @@ type codexPayload struct {
 	Cwd   string `json:"cwd"`
 	Model string `json:"model"`
 	Info  *struct {
-		LastTokenUsage *struct {
-			InputTokens           *int64 `json:"input_tokens"`
-			CachedInputTokens     *int64 `json:"cached_input_tokens"`
-			OutputTokens          *int64 `json:"output_tokens"`
-			ReasoningOutputTokens *int64 `json:"reasoning_output_tokens"`
-			TotalTokens           *int64 `json:"total_tokens"`
-		} `json:"last_token_usage"`
+		Model           string           `json:"model"`
+		LastTokenUsage  *codexTokenUsage `json:"last_token_usage"`
+		TotalTokenUsage *codexTokenUsage `json:"total_token_usage"`
 	} `json:"info"`
 }
 
@@ -172,9 +196,74 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 			d.st.Ignored["undecoded/event_msg"]++
 			return nil
 		}
-		if pl.Type == "token_count" && pl.Info != nil && pl.Info.LastTokenUsage != nil {
+		if pl.Type == "token_count" && pl.Info != nil {
+			if pl.Info.Model != "" {
+				d.model = pl.Info.Model
+			}
+			// Codex frequently re-emits identical token_count events on UI or
+			// rate-limit refreshes. Dedupe against cumulative total_token_usage
+			// and derive deltas when only total_token_usage is present
+			// (c12541, c12543, c12551).
+			var u codexTokenUsage
+			var have bool
+			if pl.Info.TotalTokenUsage != nil && !pl.Info.TotalTokenUsage.empty() {
+				cur := *pl.Info.TotalTokenUsage
+				if d.hasPrevTotal && cur == d.prevTotal {
+					d.st.Ignored["event_msg/token_count_dup"]++
+					return nil
+				}
+				if pl.Info.LastTokenUsage != nil && !pl.Info.LastTokenUsage.empty() {
+					u = *pl.Info.LastTokenUsage
+				} else if d.hasPrevTotal && cur.InputTokens >= d.prevTotal.InputTokens && cur.OutputTokens >= d.prevTotal.OutputTokens {
+					u = codexTokenUsage{
+						InputTokens:           cur.InputTokens - d.prevTotal.InputTokens,
+						CachedInputTokens:     max(cur.CachedInputTokens-d.prevTotal.CachedInputTokens, 0),
+						OutputTokens:          cur.OutputTokens - d.prevTotal.OutputTokens,
+						ReasoningOutputTokens: max(cur.ReasoningOutputTokens-d.prevTotal.ReasoningOutputTokens, 0),
+						TotalTokens:           max(cur.TotalTokens-d.prevTotal.TotalTokens, 0),
+					}
+				} else {
+					u = cur
+				}
+				d.prevTotal = cur
+				d.hasPrevTotal = true
+				have = !u.empty()
+			} else if pl.Info.LastTokenUsage != nil && !pl.Info.LastTokenUsage.empty() {
+				u = *pl.Info.LastTokenUsage
+				d.prevTotal.InputTokens += u.InputTokens
+				d.prevTotal.CachedInputTokens += u.CachedInputTokens
+				d.prevTotal.OutputTokens += u.OutputTokens
+				d.prevTotal.ReasoningOutputTokens += u.ReasoningOutputTokens
+				d.prevTotal.TotalTokens += u.TotalTokens
+				d.hasPrevTotal = true
+				have = true
+			}
+			if !have {
+				d.st.Ignored["event_msg/token_count"]++
+				return nil
+			}
 			d.usageSeq++
-			u := pl.Info.LastTokenUsage
+			// Codex input_tokens already includes cached_input_tokens; subtract
+			// cached tokens so Input holds fresh uncached input and Context
+			// (Input + CacheRead + CacheWrite) never double-counts cached input
+			// (c12540, c12542).
+			cached := max(u.CachedInputTokens, 0)
+			uncachedIn := max(u.InputTokens-cached, 0)
+			outTok := codexOutputTokens(u)
+			ub := &UsageBlock{
+				Model:  d.model,
+				Input:  ptr(uncachedIn),
+				Output: ptr(outTok),
+			}
+			if cached > 0 {
+				ub.CacheRead = ptr(cached)
+			}
+			if u.ReasoningOutputTokens > 0 {
+				ub.Thinking = ptr(u.ReasoningOutputTokens)
+			}
+			if u.TotalTokens > 0 {
+				ub.Total = ptr(u.TotalTokens)
+			}
 			return emit(Block{
 				Kind:      BlockUsage,
 				Harness:   HarnessCodex,
@@ -187,14 +276,7 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 				Model:     d.model,
 				Cwd:       d.cwd,
 				RawType:   "event_msg/token_count",
-				Usage: &UsageBlock{
-					Model:     d.model,
-					Input:     u.InputTokens,
-					Output:    u.OutputTokens,
-					Thinking:  u.ReasoningOutputTokens,
-					CacheRead: u.CachedInputTokens,
-					Total:     u.TotalTokens,
-				},
+				Usage:     ub,
 			})
 		}
 		d.st.Ignored["event_msg/"+pl.Type]++
@@ -219,6 +301,22 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 			uid := firstNonEmpty(pl.ID, fmt.Sprintf("codex-msg-%d", seq))
 			switch strings.ToLower(strings.TrimSpace(pl.Role)) {
 			case "user":
+				if isCodexInjectedUserContext(txt) {
+					return emit(Block{
+						Kind:      BlockSystem,
+						Harness:   HarnessCodex,
+						Role:      RoleSystem,
+						Seq:       seq,
+						At:        ts,
+						UID:       uid,
+						Thread:    thread,
+						Sidechain: d.isSubagent,
+						Text:      txt,
+						Cwd:       d.cwd,
+						RawType:   "response_item/message/injected",
+						System:    &SystemBlock{Subtype: "injected_context"},
+					})
+				}
 				origin := "human"
 				if d.isSubagent {
 					origin = "subagent"
@@ -324,12 +422,8 @@ func (d *codexDecoder) feed(seq int, line []byte, emit func(Block) error) error 
 			if callID != "" {
 				uid = callID + ":result"
 			}
-			body := pl.Output
-			var exitCode int64
-			var hasExit bool
-			if !d.callNonShell[callID] {
-				exitCode, body, hasExit = parseCodexOutputExit(pl.Output)
-			}
+			rawOut := extractCodexOutput(pl.Output)
+			exitCode, body, hasExit := parseCodexOutputExit(rawOut, !d.callNonShell[callID])
 			outBytes := int64(len(body))
 			res := &ToolResultBlock{
 				ToolUseID:   callID,
@@ -511,8 +605,50 @@ func extractCodexText(raw json.RawMessage) string {
 	return ""
 }
 
-func parseCodexOutputExit(out string) (code int64, body string, ok bool) {
+func isCodexInjectedUserContext(txt string) bool {
+	low := strings.ToLower(strings.TrimSpace(txt))
+	for _, pref := range []string{
+		"<environment_context>",
+		"<user_instructions>",
+		"<permissions instructions>",
+		"<instructions>",
+		"# agents.md instructions for ",
+		"<developer_instructions>",
+		"<collaboration_mode>",
+		"<turn_aborted>",
+	} {
+		if strings.HasPrefix(low, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCodexOutput(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return s
+		}
+		return ""
+	}
+	if raw[0] == '[' {
+		if txt := extractCodexText(raw); txt != "" {
+			return txt
+		}
+		return string(raw)
+	}
+	return string(raw)
+}
+
+func parseCodexOutputExit(out string, parseShellHeaders bool) (code int64, body string, ok bool) {
 	trimmed := strings.TrimSpace(out)
+	// Always decode Codex's structured JSON wrapper {"output":...,"metadata":{"exit_code":N}}
+	// regardless of tool type (e.g. apply_patch -> Edit; c12554).
 	if strings.HasPrefix(trimmed, "{") {
 		var js struct {
 			Output   string `json:"output"`
@@ -523,6 +659,9 @@ func parseCodexOutputExit(out string) (code int64, body string, ok bool) {
 		if json.Unmarshal([]byte(trimmed), &js) == nil && js.Metadata != nil && js.Metadata.ExitCode != nil {
 			return *js.Metadata.ExitCode, js.Output, true
 		}
+	}
+	if !parseShellHeaders {
+		return 0, out, false
 	}
 	// Check anchored start of output first (e.g. "Exit code: 1\n...").
 	if m := codexExitRE.FindStringSubmatch(trimmed); len(m) == 2 {
