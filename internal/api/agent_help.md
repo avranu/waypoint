@@ -134,7 +134,7 @@ Only people decide: you cannot answer, approve or run your own request. `wp requ
 - `wp code index --status` shows what is indexed; `--rebuild` starts over. A clean default-branch checkout uploads its summary (hotspots, fixes, co-change) to Waypoint once a day by itself.
 
 # cli
-Install: curl -fsSL <server>/cli | sh   then: wp auth login (approve the code in the browser; add --agent provider/model for an agent token).
+Install: curl -fsSL <server>/cli | sh (PowerShell: irm <server>/cli.ps1 | iex)   then: wp auth login (approve the code in the browser; add --agent provider/model for an agent token).
 Commands work in the project of the git repo they run in (-p PROJECT for another, -A for all; a repo no project has is an error, not "everything"). Start with `wp context`.
 wp next [KEY] [--step S] [--peek] · wp take KEY · wp batch · wp ship [KEY] [-m "summary"] · wp release [-m why] [--until W] [--after KEY] [--request R-N] [--reviewed] [--person] · wp hold [KEY] [UNTIL] [-m why] [--after KEY] [--request R-N] [--reviewed] [--person] · wp spec [TOPIC] · wp define TERM · wp search WORDS [--kind issues,design] [--archived] · wp design add ID "text" · wp glossary add TERM "definition" · wp ls [PROJECT] [query] · wp show [CODE...] (an issue, R-12, ADR7, PL13 or #12) · wp new [TYPE] "title" · wp mv [KEY] STATUS · wp comment [KEY] "text" · wp files [KEY] · wp attach TARGET FILE · wp page new [CATEGORY] "title" · wp page show PL13 · wp code find QUERY · wp code show FILE[:SYMBOL] · wp code risk · wp code why FILE · wp pause · wp resume · wp project show · wp hook claude. KEY defaults to the task you took in this directory. `wp help --all` is the full reference; --json for JSON.
 
