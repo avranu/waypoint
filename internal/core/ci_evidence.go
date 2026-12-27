@@ -17,9 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/testevidence"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/testevidence"
 )
 
 const (
