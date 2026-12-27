@@ -102,15 +102,28 @@ type Input struct {
 	IssueDescription string
 	IssueComments    []IssueComment
 
-	Message   string
-	Files     []FileChange
-	Cells     []CommandCell
-	Tool      *ToolInput
-	Rules     []RuleOption
-	RuleRepo  string
-	Questions []QuestionInput
-	Watches   []string
-	Refusals  []RefusalInput
+	Message           string
+	Files             []FileChange
+	Cells             []CommandCell
+	Tool              *ToolInput
+	Rules             []RuleOption
+	RuleRepo          string
+	Questions         []QuestionInput
+	Watches           []string
+	Refusals          []RefusalInput
+	WorkspaceProjects []WorkspaceProject
+}
+
+// WorkspaceProject summarizes another active Waypoint project (and its
+// attached repos and non-ephemeral environments) visible to the request's
+// recipient, giving the adversarial reviewer cross-project awareness of
+// existing services and infrastructure (WP-2864).
+type WorkspaceProject struct {
+	Key          string
+	Name         string
+	Description  string
+	Repos        []string
+	Environments []string
 }
 
 // IssueComment is a compact excerpt of a comment on the request's linked issue.

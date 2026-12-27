@@ -37,9 +37,11 @@ const (
 
 const (
 	requestReviewAITask = "request_review"
-	// requestReviewFloorBar pins the minimum OpenLLMs quality floor to the
-	// same competent free-tier baseline used by code reviews (reviewFloorBar).
-	requestReviewFloorBar = reviewFloorBar
+	// requestReviewFloorBar raises the minimum OpenLLMs quality floor for
+	// request adversarial reviews to elevatedAuditBar ("claude haiku") so
+	// weak free flash models (like zai/glm-4.5-flash) cannot rubber-stamp bad
+	// architecture or unverified remote downloads (WP-2864).
+	requestReviewFloorBar = elevatedAuditBar
 	// requestReviewTimeout matches runAI's 2-minute per-attempt timeout in ai.go
 	// (extended up to 12m by runChainAt when multi-turn repo tools are active).
 	requestReviewTimeout = 2 * time.Minute
@@ -541,6 +543,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
+	requestreview.ApplyGuardrails(in, rev)
 	rev.Truncated = truncated
 	if filingFam != "" && modelFamilyOf(used.Model) == filingFam {
 		rev.SameFamily = true
@@ -715,6 +718,7 @@ func (s *Service) buildRequestReviewInput(ctx context.Context, r *Request) reque
 			Repeats: rf.Repeats,
 		})
 	}
+	in.WorkspaceProjects = s.loadRequestReviewWorkspace(ctx, r)
 	return in
 }
 
