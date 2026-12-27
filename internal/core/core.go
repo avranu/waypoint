@@ -614,7 +614,8 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
-	s.initModelWatch()
+	s.modelWatch = modelwatch.NewStore(s.k)
+	s.modelWatchSlots = make(chan struct{}, 4) // concurrent model watch LLM calls
 	s.reqReviews = requestreview.NewStore(s.k)
 	s.reqReviewSlots = make(chan struct{}, 2)
 	s.reqReviewing = map[int64]context.CancelFunc{}

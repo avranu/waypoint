@@ -30,6 +30,9 @@ const (
 	runnerInputMax        = 4 << 20
 )
 
+// modelWatchTakeoverSource marks the jobs that take over a downgraded session (WP-2694).
+const modelWatchTakeoverSource = "model_takeover"
+
 var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource, modelWatchTakeoverSource}
 
 // default timeouts, seconds (JobAutopilot / JobAutopilotStart = 1500s + 5m runnerExpireAfter = 30m, matching autopilotRunningJobMax; audit 2541.1)

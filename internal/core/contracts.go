@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
@@ -171,10 +172,10 @@ type SessionJob struct {
 	T3Provider string `json:"t3_provider,omitempty"`
 	// Takeover marks a trusted-model takeover session launched on an isolated
 	// worktree snapshot after a model downgrade or safety block (WP-2694).
-	Takeover            bool                    `json:"takeover,omitempty"`
-	DowngradeID         int64                   `json:"downgrade_id,omitempty"`
-	TakeoverFromSession string                  `json:"takeover_from_session,omitempty"`
-	TakeoverDirective   *HookDowngradeDirective `json:"takeover_directive,omitempty"`
+	Takeover            bool                               `json:"takeover,omitempty"`
+	DowngradeID         int64                              `json:"downgrade_id,omitempty"`
+	TakeoverFromSession string                             `json:"takeover_from_session,omitempty"`
+	TakeoverDirective   *modelwatch.HookDowngradeDirective `json:"takeover_directive,omitempty"`
 }
 
 // MessageJob is the input of a message job (WP-D22): post Body to the

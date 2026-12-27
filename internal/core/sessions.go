@@ -257,7 +257,7 @@ type HookEvent struct {
 	// SafetySignals carries provider safety classifier refusals or silent
 	// requested-vs-served model mismatches observed from the local transcript
 	// tail during a hook invocation (WP-2694).
-	SafetySignals []HookSafetySignal `json:"safety_signals,omitempty"`
+	SafetySignals []modelwatch.HookSafetySignal `json:"safety_signals,omitempty"`
 	// RecentCommands carries shell/tool commands executed during this turn
 	// (extracted from the local transcript tail at Stop, redacted and omitted
 	// under --no-prompts) so Model Watch can detect silent git-revert/subversion
@@ -343,7 +343,7 @@ type HookResult struct {
 	BundlePending bool `json:"bundle_pending,omitempty"`
 	// DowngradeStop directs CLI hooks to immediately stop the session because
 	// its model downgraded under the user's Model Watch policy (WP-2694).
-	DowngradeStop *HookDowngradeDirective `json:"downgrade_stop,omitempty"`
+	DowngradeStop *modelwatch.HookDowngradeDirective `json:"downgrade_stop,omitempty"`
 	// DowngradeStopUnknown is true when the server could not verify active
 	// downgrade stops (e.g., DB query error); hooks must NOT clear local stops.
 	DowngradeStopUnknown bool `json:"downgrade_stop_unknown,omitempty"`
