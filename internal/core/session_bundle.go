@@ -209,8 +209,8 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
-	if !m.passive && (strings.HasPrefix(m.stepKey, "safety_release:") || strings.HasPrefix(m.stepKey, "request:")) {
-		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+	if !m.passive && isCurrencyCheckedWakeup(m.stepKey) {
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, sessionID, m.stepKey)
 		if err != nil {
 			s.log.WarnContext(ctx, "session bundle: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
 			return false

@@ -1729,7 +1729,7 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 		t.Fatalf("2547.3: expected CLI-polled session to be excluded by canRunStageReview, got ok=%v why=%q", ok, why)
 	}
 	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent)
-		VALUES (?, 'Stage findings for CLI session', ?, ?, 0, '')`, cliSessID, fmt.Sprintf("stage:%d:r1:revising", runsPlan[0].ID), e.s.nowMS()); err != nil {
+		VALUES (?, 'Stage findings for CLI session', ?, ?, 0, '')`, cliSessID, fmt.Sprintf("stage:%d:complete", runsPlan[0].ID), e.s.nowMS()); err != nil {
 		t.Fatalf("insert stage message for CLI session: %v", err)
 	}
 	news, err := e.s.shipNewsNow(e.ctx, cliSessID, issPlan.ID)

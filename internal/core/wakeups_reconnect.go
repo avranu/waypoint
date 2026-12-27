@@ -374,19 +374,16 @@ func (s *Service) issueWakeTargets(ctx context.Context, issueID, projectID, acto
 // issueWakeTargets (WP-2679 + WP-2737). It reports false on a fault worth retrying.
 func (s *Service) parkStageMessage(ctx context.Context, iss *Issue, stage StructuredStageRun, body, stepKey string) bool {
 	if stage.ID > 0 {
-		var curSess sql.NullInt64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT session_id FROM structured_stage_runs WHERE id = ?`, stage.ID).Scan(&curSess); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return true
-			}
+		_, curState, curRound, hasStageRow, err := reloadStageBinding(ctx, s.db.R, &stage)
+		if err != nil {
 			s.log.WarnContext(ctx, "structured stage: reload stage binding to keep a message", "stage", stage.ID, "err", err)
 			return false
 		}
-		if curSess.Valid && curSess.Int64 > 0 {
-			sid := curSess.Int64
-			stage.SessionID = &sid
-		} else {
-			stage.SessionID = nil
+		if !hasStageRow {
+			return true
+		}
+		if kind, idStr := stepKeySource(stepKey); kind == "stage" && idStr == strconv.FormatInt(stage.ID, 10) && !stageMessageCurrentRow(stepKey, curState, curRound) {
+			return true
 		}
 	}
 	hasBoundSession := stage.SessionID != nil && *stage.SessionID > 0
@@ -457,6 +454,28 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 	moved := false
 	cancelled := false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var stageRunID int64
+		if current && stageIssueID > 0 {
+			if kind, idStr := stepKeySource(key); kind == "stage" {
+				stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
+			}
+			if stageRunID > 0 {
+				var curSess sql.NullInt64
+				var curState string
+				var curRound int
+				err := t.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stageRunID).
+					Scan(&curSess, &curState, &curRound)
+				if errors.Is(err, sql.ErrNoRows) || (err == nil && (!stageMessageCurrentRow(key, curState, curRound) ||
+					(stageStateIsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != from && curSess.Int64 != to))) {
+					// Stage vanished, advanced, or was taken over by another
+					// session while parked on from: cancel rather than waking
+					// the former owner's successor (c12241).
+					current = false
+				} else if err != nil {
+					return err
+				}
+			}
+		}
 		if !current {
 			res, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND session_id = ? AND state = 'queued'`, id, from)
 			if err != nil {
@@ -478,10 +497,6 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 		}
 		if !moved || stageIssueID <= 0 {
 			return nil
-		}
-		var stageRunID int64
-		if kind, idStr := stepKeySource(key); kind == "stage" {
-			stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
 		}
 		_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
 			WHERE (session_id = ? OR (session_id IS NULL AND ? > 0 AND id = ?))

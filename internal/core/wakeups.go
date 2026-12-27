@@ -198,13 +198,14 @@ func (s *Service) releaseDueBatches(ctx context.Context) {
 // takeBatched hands an agent asking after its babysits (wp pr babysit
 // --status) the news batched for its session.
 func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
-	var list []*SessionMessage
+	var delivered []*SessionMessage
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 			WHERE m.session_id = ? AND m.state = 'queued' AND m.batch_until IS NOT NULL ORDER BY m.id`, sessionID)
 		if err != nil {
 			return err
 		}
+		var list []*SessionMessage
 		for rows.Next() {
 			m, err := scanMessage(rows)
 			if err != nil {
@@ -214,18 +215,48 @@ func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
 			list = append(list, m)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 		for _, m := range list {
-			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'pull', delivered_at = ?, batch_until = NULL WHERE id = ?`, s.nowMS(), m.ID); err != nil {
+			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					s.log.WarnContext(ctx, "takeBatched: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+					continue
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if !m.passive && isCurrencyCheckedWakeup(m.stepKey) {
+				stale, err := s.queuedWakeupStale(ctx, t, sessionID, m.stepKey)
+				if err != nil {
+					s.log.WarnContext(ctx, "takeBatched: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+					continue
+				}
+				if stale {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'pull', delivered_at = ?, batch_until = NULL WHERE id = ? AND state = 'queued'`, s.nowMS(), m.ID); err != nil {
 				return err
 			}
+			delivered = append(delivered, m)
 		}
-		return rows.Err()
+		return nil
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "hand over batched news", "session", sessionID, "err", err)
 		return ""
 	}
-	return MessagesText(list)
+	return MessagesText(delivered)
 }
 
 // sessionMessageSource is the runner job that posted one queued session
@@ -527,12 +558,13 @@ func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int
 }
 
 // cancelEndedBatchedNews cancels a session's batched review:/check: news
-// whose round has ended, so a keep-warm pass that releases batched news
-// doesn't count rows postToSession would only cancel (audit 2746.2).
+// whose round has ended and stale batched wakeups, so a keep-warm pass that
+// releases batched news doesn't count rows postToSession would only cancel
+// (audit 2746.2, c12243).
 func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'safety_release:%' OR m.step_key LIKE 'request:%' OR m.step_key LIKE 'stage:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -543,7 +575,8 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 		}
 	}
 	rows.Close()
-	s.cancelEndedRoundMessages(ctx, sessionID, msgs)
+	msgs = s.cancelEndedRoundMessages(ctx, sessionID, msgs)
+	s.cancelStaleWakeupMessages(ctx, sessionID, msgs)
 }
 
 // cancelEndedRoundMessages cancels the review:/check: news in msgs whose round
@@ -576,18 +609,19 @@ func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64,
 	return keep
 }
 
-// cancelStaleWakeupMessages cancels queued safety_release: and versioned
-// request:<id>:decided:<ts> wakeups that became obsolete while queued on
-// sessionID (e.g. task safety-held again or command request reopened; c12237,
-// c12238). Transient read errors hold the message back without cancelling.
+// cancelStaleWakeupMessages cancels queued safety_release:, versioned
+// request:<id>:decided:<ts>, and stage: wakeups that became obsolete while
+// queued on sessionID (e.g. task safety-held again, command request reopened,
+// or stage advanced / taken over; c12237, c12238, c12241, c12243). Transient
+// read errors hold the message back without cancelling.
 func (s *Service) cancelStaleWakeupMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !strings.HasPrefix(m.stepKey, "safety_release:") && !strings.HasPrefix(m.stepKey, "request:") {
+		if !isCurrencyCheckedWakeup(m.stepKey) {
 			keep = append(keep, m)
 			continue
 		}
-		stale, err := s.queuedWakeupStale(ctx, s.db.R, m.stepKey)
+		stale, err := s.queuedWakeupStale(ctx, s.db.R, sessionID, m.stepKey)
 		if err != nil {
 			s.log.WarnContext(ctx, "postToSession: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
 			continue

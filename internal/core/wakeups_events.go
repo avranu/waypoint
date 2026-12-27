@@ -1073,24 +1073,43 @@ func (s *Service) stageMessageCurrent(ctx context.Context, stepKey string) (bool
 		}
 		return false, err
 	}
+	return stageMessageCurrentRow(stepKey, state, round), nil
+}
+
+// stageMessageCurrentRow reports whether stepKey (stage:<id>:...) still matches
+// a structured_stage_runs row with the given state and review_round.
+func stageMessageCurrentRow(stepKey, state string, round int) bool {
+	parts := strings.Split(stepKey, ":")
+	if len(parts) < 3 {
+		return false
+	}
 	switch parts[2] {
 	case "aborted":
 		// A record of what a person did; it says to check the task's state.
-		return true, nil
+		return true
 	case "failed":
-		return state == stages.StateFailed, nil
+		return state == stages.StateFailed
 	case "fallback":
-		return state == stages.StateFallback, nil
+		return state == stages.StateFallback
 	case "infra", "empty":
-		return state == stages.StateRevising, nil
+		return state == stages.StateRevising
 	}
 	// A prompt (stage:<id>:r<round>:<state>) is for that round and state.
 	if len(parts) == 4 {
 		if n, err := strconv.Atoi(strings.TrimPrefix(parts[2], "r")); err == nil {
-			return n == round && parts[3] == state, nil
+			return n == round && parts[3] == state
 		}
 	}
-	return state != stages.StateAborted, nil
+	return state != stages.StateAborted
+}
+
+// isCurrencyCheckedWakeup reports whether a queued session_messages row keyed
+// stepKey must have its underlying resource state rechecked at delivery time
+// (safety_release:, request:, stage:; c12237, c12238, c12241, c12243).
+func isCurrencyCheckedWakeup(stepKey string) bool {
+	return strings.HasPrefix(stepKey, "safety_release:") ||
+		strings.HasPrefix(stepKey, "request:") ||
+		strings.HasPrefix(stepKey, "stage:")
 }
 
 func actorDisplayName(actor *Actor) string {
@@ -1100,13 +1119,14 @@ func actorDisplayName(actor *Actor) string {
 	return cmp(cmp(strings.TrimSpace(actor.User.DisplayName), strings.TrimSpace(actor.User.Username)), "A person")
 }
 
-// queuedWakeupStale reports whether a queued safety_release: or versioned
-// request:<id>:decided:<ts> wakeup has become obsolete while waiting on a
-// session (the issue became safety-blocked again, or the command request was
-// reopened / re-decided with a newer timestamp; c12237, c12238). Missing rows
-// return (false, nil) so synthetic test keys stay deliverable; real DB read
-// errors are returned so delivery readers hold back without cancelling.
-func (s *Service) queuedWakeupStale(ctx context.Context, q queryer, stepKey string) (bool, error) {
+// queuedWakeupStale reports whether a queued safety_release:, versioned
+// request:<id>:decided:<ts>, or stage: wakeup on sessionID has become obsolete
+// while waiting (the issue became safety-blocked again, the command request
+// was reopened / re-decided with a newer timestamp, or the stage moved on /
+// was taken over by another session; c12237, c12238, c12241, c12243). Missing
+// rows return (false, nil) so synthetic test keys stay deliverable; real DB
+// read errors are returned so delivery readers hold back without cancelling.
+func (s *Service) queuedWakeupStale(ctx context.Context, q queryer, sessionID int64, stepKey string) (bool, error) {
 	kind, idStr := stepKeySource(stepKey)
 	switch kind {
 	case "safety_release":
@@ -1150,6 +1170,30 @@ func (s *Service) queuedWakeupStale(ctx context.Context, q queryer, stepKey stri
 			return !decidedAt.Valid || decidedAt.Int64 != wantTS, nil
 		}
 		return decidedAt.Valid, nil
+	case "stage":
+		stageID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || stageID <= 0 {
+			return false, nil
+		}
+		var state string
+		var round int
+		var ownerSess sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT state, review_round, session_id FROM structured_stage_runs WHERE id = ?`, stageID).
+			Scan(&state, &round, &ownerSess); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !stageMessageCurrentRow(stepKey, state, round) {
+			return true, nil
+		}
+		// If an active stage was taken over by another session while this prompt
+		// sat queued on sessionID, cancel it rather than waking the former owner.
+		if stageStateIsActive(state) && sessionID > 0 && ownerSess.Valid && ownerSess.Int64 > 0 && ownerSess.Int64 != sessionID {
+			return true, nil
+		}
+		return false, nil
 	default:
 		return false, nil
 	}

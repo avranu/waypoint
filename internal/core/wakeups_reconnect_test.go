@@ -17,6 +17,7 @@ import (
 func enableStructuredWake(t *testing.T, a *apEnv) {
 	t.Helper()
 	registerAuditRunner(a)
+	a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 	attachTestRepo(t, a.env, a.p, "me/app")
 	cfg := stages.DefaultConfig()
 	cfg.Mode = "structured"

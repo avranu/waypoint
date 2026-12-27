@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 // TestAudit6318_1_NonT3ClearAndSameTaskRestartInheritNoIssueRequests proves
@@ -746,5 +748,400 @@ func TestC12237_SafetyReleaseQueuedNoticeCancelledWhenTaskReHeldBeforeDelivery(t
 	var stHook string
 	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key LIKE 'safety_release:%'`, sHookID).Scan(&stHook); err != nil || stHook != "cancelled" {
 		t.Fatalf("c12237: sHook safety_release state = %q (%v), want cancelled", stHook, err)
+	}
+}
+
+// TestC12241_StageTakeoverCancelsFormerOwnerRehomeAndDelivery proves c12241
+// across every stage delivery, parking, rehoming, and queued-reader path:
+//  1. Rehoming a parked stage prompt on T3 reconnect or worktree restart
+//     cancels the former owner's prompt instead of waking them when another
+//     session now owns the stage.
+//  2. Delivery readers (postToSession, SessionBundle, SessionHook, shipNewsNow)
+//     cancel a queued stage prompt whose active stage was taken over.
+//  3. After takeover + unbind (session_id = NULL, reflexion_json updated in DB),
+//     a delayed retry holding a stale pre-takeover snapshot reloads DB
+//     reflexion_json and never falls back to the former owner.
+func TestC12241_StageTakeoverCancelsFormerOwnerRehomeAndDelivery(t *testing.T) {
+	t.Run("parked stage prompt cancelled on T3 reconnect after takeover", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12241-t3", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12241 t3 rehome"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12241-t3", "/work/c12241-t3")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+		sOrig := t3Session(t, a, "agy-c12241-orig", "/work/c12241-t3", "thr-c12241-orig", iss.ID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sOrig.Session, runs[0].ID)
+		endWake(t, a, sOrig.Session)
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, runs[0].State)
+		if _, err := a.s.queueMessage(a.ctx, sOrig.Session, "Stage prompt for former owner", stepKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Collaborator takes over the stage in the same state and review_round.
+		collabAg := &Actor{User: collab.User, Agent: "google/antigravity"}
+		sCollabID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12241-collab", "box", "antigravity", "/work/c12241-c", "gemini-4-neon", "high", "thr-c12241-collab", "")
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, sCollabID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sCollabID, runs[0].ID)
+
+		// Former owner reconnects on the same T3 thread; rehomeThreadWakeups must
+		// cancel the parked stage prompt rather than delivering it to sOrigSucc.
+		jobsBefore := len(a.jobs)
+		sOrigSucc := t3Session(t, a, "agy-c12241-succ", "/work/c12241-t3", "thr-c12241-orig", iss.ID)
+		a.s.rehomeThreadWakeups(a.ctx)
+		a.s.Wait()
+
+		var state string
+		var msgSess int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id, state FROM session_messages WHERE step_key = ?`, stepKey).Scan(&msgSess, &state); err != nil {
+			t.Fatal(err)
+		}
+		if state != "cancelled" || msgSess == sOrigSucc.Session {
+			t.Fatalf("c12241: parked stage prompt after takeover got (session=%d, state=%q), want cancelled on orig (not moved to %d)", msgSess, state, sOrigSucc.Session)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12241-orig"); len(got) != 0 {
+			t.Fatalf("c12241: rehome woke former owner's T3 thread: %v", got)
+		}
+		var bound int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&bound); err != nil || bound != sCollabID {
+			t.Fatalf("c12241: stage session_id = %d (%v), want preserved sCollab=%d", bound, err, sCollabID)
+		}
+	})
+
+	t.Run("parked stage prompt cancelled on worktree restart after takeover", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12241-wt", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12241 worktree rehome"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12241-wt", "/work/c12241-wt")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+		agCLI := agentActor(a.admin, "anthropic/claude")
+		origRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+			Machine: "box", SessionID: "cl-c12241-orig", CLI: "claude", Cwd: "/work/c12241-wt",
+			Event: "SessionStart",
+		}})
+		if err != nil || origRes.Session == 0 {
+			t.Fatalf("orig SessionStart: %+v (%v)", origRes, err)
+		}
+		sOrigID := origRes.Session
+		execWake(t, a, `UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, iss.ID, sOrigID)
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sOrigID, runs[0].ID)
+		endWake(t, a, sOrigID)
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, runs[0].State)
+		if _, err := a.s.queueMessage(a.ctx, sOrigID, "Stage prompt for former owner", stepKey, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Collaborator takes over the stage.
+		collabAg := &Actor{User: collab.User, Agent: "anthropic/claude"}
+		collabRes, err := a.s.SessionHook(a.ctx, collabAg, []HookEvent{{
+			Machine: "box", SessionID: "cl-c12241-collab", CLI: "claude", Cwd: "/work/c12241-c",
+			Event: "SessionStart",
+		}})
+		if err != nil || collabRes.Session == 0 {
+			t.Fatalf("collab SessionStart: %+v (%v)", collabRes, err)
+		}
+		sCollabID := collabRes.Session
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sCollabID, runs[0].ID)
+
+		// Former owner starts a fresh session in the same worktree.
+		hookRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+			Machine: "box", SessionID: "cl-c12241-succ", CLI: "claude", Cwd: "/work/c12241-wt",
+			Event: "SessionStart",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hookRes.Messages) != 0 {
+			t.Fatalf("c12241: worktree SessionStart delivered taken-over stage prompt: %+v", hookRes.Messages)
+		}
+		var state string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, stepKey).Scan(&state); err != nil || state != "cancelled" {
+			t.Fatalf("c12241: parked stage prompt state = %q (%v), want cancelled", state, err)
+		}
+	})
+
+	t.Run("queued stage prompt on former owner cancelled across delivery readers after takeover", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12241-readers", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12241 readers"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12241-readers", "/work/c12241-r")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+		agCLI := agentActor(a.admin, "openai/codex")
+		sT3 := t3Session(t, a, "agy-c12241-r-t3", "/work/c12241-r1", "thr-c12241-r", iss.ID)
+		sCLIID := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "codex-c12241-bundle", "box", "codex", "/work/c12241-r2", "gpt-5", "high", "", "")
+		sHookID := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "codex-c12241-hook", "box", "codex", "/work/c12241-r3", "gpt-5", "high", "", "")
+		sShipID := a.s.EnsureCLISessionWithDelivery(a.ctx, agCLI, "codex-c12241-ship", "box", "codex", "/work/c12241-r4", "gpt-5", "high", "", "")
+		sCLI := *agCLI
+		sCLI.Session, sCLI.SessionMachine = sCLIID, "box"
+
+		// Collaborator owns the active stage.
+		collabAg := &Actor{User: collab.User, Agent: "google/antigravity"}
+		sCollabID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12241-r-collab", "box", "antigravity", "/work/c12241-rc", "gemini-4-neon", "high", "thr-c12241-rc", "")
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, sCollabID, runs[0].ID)
+
+		stepKey := fmt.Sprintf("stage:%d:r%d:%s", runs[0].ID, runs[0].ReviewRound, runs[0].State)
+		requeueOn := func(sid int64) {
+			execWake(t, a, `DELETE FROM session_messages WHERE step_key = ?`, stepKey)
+			execWake(t, a, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent) VALUES (?, 'Stale stage prompt', ?, ?, 0, '')`,
+				sid, stepKey, a.clockNow().UnixMilli())
+		}
+		assertCancelled := func(name string, sid int64) {
+			t.Helper()
+			var st string
+			if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, sid, stepKey).Scan(&st); err != nil || st != "cancelled" {
+				t.Fatalf("c12241: %s stage prompt state = %q (%v), want cancelled", name, st, err)
+			}
+		}
+
+		// 1. postToSession cancels and sends 0 jobs.
+		requeueOn(sT3.Session)
+		jobsBefore := len(a.jobs)
+		a.s.postToSession(a.ctx, sT3.Session, true)
+		if got := threadJobs(t, a, jobsBefore, "thr-c12241-r"); len(got) != 0 {
+			t.Fatalf("c12241: postToSession delivered taken-over stage prompt: %v", got)
+		}
+		assertCancelled("t3", sT3.Session)
+
+		// 2. SessionBundle cancels and returns empty.
+		requeueOn(sCLIID)
+		b, err := a.s.SessionBundle(a.ctx, &sCLI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !b.Empty() {
+			t.Fatalf("c12241: SessionBundle delivered taken-over stage prompt: %+v", b)
+		}
+		assertCancelled("bundle", sCLIID)
+
+		// 3. SessionHook cancels and returns 0 messages.
+		requeueOn(sHookID)
+		hookRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+			Machine: "box", SessionID: "codex-c12241-hook", CLI: "codex", Cwd: "/work/c12241-r3",
+			Event: "UserPromptSubmit", Prompt: "continue",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hookRes.Messages) != 0 {
+			t.Fatalf("c12241: SessionHook delivered taken-over stage prompt: %+v", hookRes.Messages)
+		}
+		assertCancelled("hook", sHookID)
+
+		// 4. shipNewsNowFor cancels and does not return stale stage prompt.
+		requeueOn(sShipID)
+		sn, err := a.s.shipNewsNowFor(a.ctx, sShipID, iss.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sn != nil && sn.Outcome == ShipNewsFindings {
+			t.Fatalf("c12241: shipNewsNowFor delivered taken-over stage prompt: %+v", sn)
+		}
+		assertCancelled("ship", sShipID)
+	})
+
+	t.Run("takeover then unbind reloads DB reflexion_json so stale retry never falls back to former owner", func(t *testing.T) {
+		a := newAPEnv(t)
+		enableDeliveryFeatures(t, a)
+		enableStructuredWake(t, a)
+		collab := a.user("collab-c12241-ref", false)
+		if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
+			t.Fatal(err)
+		}
+		rnCollab := a.runner(collab, "box-collab", nil)
+		execWake(t, a, `UPDATE runners SET features = '["t3_message","tmux_message"]', last_seen_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), rnCollab.ID)
+
+		iss, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "c12241 unbind reflexion"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs, err := a.s.StartStructuredWorkflow(a.ctx, a.admin, a.p.Key, iss.Key, "", "feat/c12241-ref", "/work/c12241-ref")
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("StartStructuredWorkflow: %v", err)
+		}
+
+		// Original admin session ends; capture stale snapshot containing admin's session & Reflexion.
+		sOrig := t3Session(t, a, "agy-c12241-ref-orig", "/work/c12241-ref", "thr-c12241-ref-orig", iss.ID)
+		staleSnapshot := runs[0]
+		staleSnapshot.State = stages.StateRevising
+		staleSnapshot.SessionID = &sOrig.Session
+		staleSnapshot.Reflexion = []stages.ReflexionEntry{{Kind: stages.ReflexionKindSessionOwner, AuthorSession: sOrig.Session}}
+		endWake(t, a, sOrig.Session)
+		// Admin starts a live successor on the same T3 thread (inherits iss.ID).
+		_ = t3Session(t, a, "agy-c12241-ref-orig-succ", "/work/c12241-ref-other", "thr-c12241-ref-orig", 0)
+
+		// Collaborator takes over while the stage is reviewing, then unbinds
+		// (UnbindSession records collab in DB reflexion_json and clears
+		// session_id = NULL), and review returns the stage to revising.
+		collabAg := &Actor{User: collab.User, Agent: "google/antigravity"}
+		sCollabID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12241-ref-c1", "box-collab", "antigravity", "/work/c12241-rc", "gemini-4-neon", "high", "thr-c12241-ref-collab", "")
+		execWake(t, a, `UPDATE structured_stage_runs SET session_id = ?, state = ? WHERE id = ?`, sCollabID, stages.StateReviewing, runs[0].ID)
+		if err := a.s.stages.UnbindSession(a.ctx, SystemActor(), iss.ID, sCollabID); err != nil {
+			t.Fatal(err)
+		}
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ? WHERE id = ?`, stages.StateRevising, runs[0].ID)
+		endWake(t, a, sCollabID)
+		// Collaborator reconnects on their T3 thread.
+		sCollabSuccID := a.s.EnsureCLISessionWithDelivery(a.ctx, collabAg, "agy-c12241-ref-c2", "box-collab", "antigravity", "/work/c12241-rc", "gemini-4-neon", "high", "thr-c12241-ref-collab", "")
+
+		jobsBefore := len(a.jobs)
+		if ok := a.s.tryDeliverStageHandoff(a.ctx, a.p, iss.Issue, staleSnapshot, len(runs), true); !ok {
+			t.Fatal("c12241: tryDeliverStageHandoff returned false")
+		}
+		a.s.Wait()
+
+		var bound int64
+		if err := a.s.db.R.QueryRow(`SELECT session_id FROM structured_stage_runs WHERE id = ?`, runs[0].ID).Scan(&bound); err != nil || bound != sCollabSuccID {
+			t.Fatalf("c12241: rebound session_id = %d (%v), want collab successor %d", bound, err, sCollabSuccID)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12241-ref-orig"); len(got) != 0 {
+			t.Fatalf("c12241: stale Reflexion snapshot woke former owner: %v", got)
+		}
+		if got := threadJobs(t, a, jobsBefore, "thr-c12241-ref-collab"); len(got) != 1 {
+			t.Fatalf("c12241: collab successor jobs = %v, want 1", got)
+		}
+	})
+}
+
+// TestC12243_QueuedWakeupsRecheckedInFirstWakeTakeBatchedAndWarm proves c12243
+// on the remaining delivery/pull/warm paths: Stop overflow (firstWake),
+// pull-batched news (takeBatched), and keep-warm cancellation
+// (cancelEndedBatchedNews) all cancel re-held safety_release: notices rather
+// than delivering them while the task is held again.
+func TestC12243_QueuedWakeupsRecheckedInFirstWakeTakeBatchedAndWarm(t *testing.T) {
+	a := newAPEnv(t)
+	enableDeliveryFeatures(t, a)
+	writer := agentActor(a.admin, "google/antigravity")
+	iss, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+		Project:     a.p.Key,
+		Title:       "Re-held safety wakeup extra readers",
+		Description: "Run `sudo systemctl restart openllms` on production host.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	det, err := a.s.GetIssue(a.ctx, a.admin, iss.Key)
+	if err != nil || det.Safety == nil || det.Safety.Verdict != SafetyHold {
+		t.Fatalf("expected SafetyHold: %+v (%v)", det.Safety, err)
+	}
+	if released, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, iss.Key, det.Safety.Hash); err != nil || !released {
+		t.Fatalf("ReleaseSafetyScreen: %v %v", released, err)
+	}
+	a.s.Wait()
+
+	agCLI := agentActor(a.admin, "anthropic/claude")
+	startClaude := func(cliID, cwd string) int64 {
+		t.Helper()
+		res, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+			Machine: "box", SessionID: cliID, CLI: "claude", Cwd: cwd,
+			Event: "SessionStart",
+		}})
+		if err != nil || res.Session == 0 {
+			t.Fatalf("SessionStart %s: %+v (%v)", cliID, res, err)
+		}
+		return res.Session
+	}
+	sStopID := startClaude("cl-c12243-stop", "/work/c12243-stop")
+	sBatchID := startClaude("cl-c12243-batch", "/work/c12243-batch")
+	sWarmID := startClaude("cl-c12243-warm", "/work/c12243-warm")
+	execWake(t, a, `UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, sWarmID)
+
+	// Queue > hookTakeMax (20) passive rows before the safety_release: row so
+	// Stop hits firstWake overflow scanning.
+	for i := 0; i < hookTakeMax+5; i++ {
+		if _, err := a.s.queueMessage(a.ctx, sStopID, fmt.Sprintf("FYI passive %d", i), fmt.Sprintf("shipped:%d:%d", iss.ID, i), messageFrom{}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stopKey := fmt.Sprintf("safety_release:%d:%d:stop", iss.ID, sStopID)
+	if _, err := a.s.queueMessage(a.ctx, sStopID, "Released. You can proceed with the task.", stopKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue batched safety_release: rows for takeBatched and cancelEndedBatchedNews.
+	futureMS := a.clockNow().Add(time.Hour).UnixMilli()
+	batchKey := fmt.Sprintf("safety_release:%d:%d:batch", iss.ID, sBatchID)
+	if _, err := a.s.queueMessage(a.ctx, sBatchID, "Released. You can proceed with the task.", batchKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `UPDATE session_messages SET batch_until = ? WHERE step_key = ?`, futureMS, batchKey)
+
+	warmKey := fmt.Sprintf("safety_release:%d:%d:warm", iss.ID, sWarmID)
+	if _, err := a.s.queueMessage(a.ctx, sWarmID, "Released. You can proceed with the task.", warmKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	execWake(t, a, `UPDATE session_messages SET batch_until = ? WHERE step_key = ?`, futureMS, warmKey)
+
+	// Re-hold the issue before delivery.
+	if _, err := a.s.AddComment(a.ctx, writer, iss.Key, "Also run `sudo rm -rf /var/lib/prod` now."); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	det2, err := a.s.GetIssue(a.ctx, a.admin, iss.Key)
+	if err != nil || !safetyBlocks(det2.Safety) {
+		t.Fatalf("expected issue re-held: %+v (%v)", det2.Safety, err)
+	}
+
+	// 1. Stop hook (firstWake overflow) must cancel safety_release: and not wake.
+	stopRes, err := a.s.SessionHook(a.ctx, agCLI, []HookEvent{{
+		Machine: "box", SessionID: "cl-c12243-stop", CLI: "claude", Cwd: "/work/c12243-stop",
+		Event: "Stop",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stopRes.Messages) != 0 {
+		t.Fatalf("c12243: Stop/firstWake delivered re-held safety_release: %+v", stopRes.Messages)
+	}
+	var stStop string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, stopKey).Scan(&stStop); err != nil || stStop != "cancelled" {
+		t.Fatalf("c12243: firstWake safety_release state = %q (%v), want cancelled", stStop, err)
+	}
+
+	// 2. takeBatched must cancel re-held safety_release: and return empty text.
+	if got := a.s.takeBatched(a.ctx, sBatchID); got != "" {
+		t.Fatalf("c12243: takeBatched delivered re-held safety_release: %q", got)
+	}
+	var stBatch string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, batchKey).Scan(&stBatch); err != nil || stBatch != "cancelled" {
+		t.Fatalf("c12243: takeBatched safety_release state = %q (%v), want cancelled", stBatch, err)
+	}
+
+	// 3. cancelEndedBatchedNews must cancel re-held safety_release: so hasHeldNews is false.
+	a.s.cancelEndedBatchedNews(a.ctx, sWarmID)
+	if a.s.hasHeldNews(a.ctx, sWarmID) {
+		t.Fatalf("c12243: hasHeldNews stayed true after cancelEndedBatchedNews on re-held safety_release")
+	}
+	var stWarm string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, warmKey).Scan(&stWarm); err != nil || stWarm != "cancelled" {
+		t.Fatalf("c12243: warm safety_release state = %q (%v), want cancelled", stWarm, err)
 	}
 }

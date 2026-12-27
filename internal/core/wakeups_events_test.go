@@ -408,6 +408,7 @@ func TestStageAbortAndSettleWakeBoundT3Thread(t *testing.T) {
 	now := a.clockNow().UnixMilli()
 
 	// Helper to configure strict structured workflow on project.
+	a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 	attachTestRepo(t, a.env, a.p, "robin/app")
 	cfg := stages.DefaultConfig()
 	cfg.Mode = "structured"
@@ -745,6 +746,7 @@ func TestAudit5839_T3WakeupsSurvive25HoursIdle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	se.s.Wait()
 	det, err := se.s.GetIssue(se.ctx, se.admin, iss.Key)
 	if err != nil || det.Safety == nil || det.Safety.Verdict != SafetyHold {
 		t.Fatalf("expected safety hold, got %+v %v", det.Safety, err)
@@ -844,6 +846,7 @@ func TestAudit5839_StageSettleFallbackOwnerIsolationAndRestart(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	enableDeliveryFeatures(t, a)
+	a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 	attachTestRepo(t, a.env, a.p, "robin/app")
 	now := a.clockNow().UnixMilli()
 
@@ -1447,6 +1450,7 @@ func TestAudit5842_StageAbortAndFallbackIsolation(t *testing.T) {
 	a := newAPEnv(t)
 	enableDeliveryFeatures(t, a)
 	registerAuditRunner(a)
+	a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 	attachTestRepo(t, a.env, a.p, "robin/app")
 	cfg := stages.DefaultConfig()
 	cfg.Mode = "structured"
@@ -2158,6 +2162,7 @@ func TestAudit5923_TransientDBFaultsPreserveWakeupsAndRetry(t *testing.T) {
 		a := newAPEnv(t)
 		registerAuditRunner(a)
 		enableDeliveryFeatures(t, a)
+		a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 		attachTestRepo(t, a.env, a.p, "robin/app")
 		cfg := stages.DefaultConfig()
 		cfg.Mode = "structured"
@@ -2801,6 +2806,7 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		a := newAPEnv(t)
 		registerAuditRunner(a)
 		enableDeliveryFeatures(t, a)
+		a.s.Forges = stageCommitterForge{ForgeClient: a.s.Forges}
 		attachTestRepo(t, a.env, a.p, "robin/app")
 		cfg := stages.DefaultConfig()
 		cfg.Mode = "structured"

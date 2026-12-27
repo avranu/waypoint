@@ -851,8 +851,8 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 					continue
 				}
 			}
-			if !m.passive && (strings.HasPrefix(m.stepKey, "safety_release:") || strings.HasPrefix(m.stepKey, "request:")) {
-				stale, err := s.queuedWakeupStale(ctx, t, m.stepKey)
+			if !m.passive && isCurrencyCheckedWakeup(m.stepKey) {
+				stale, err := s.queuedWakeupStale(ctx, t, x.ID, m.stepKey)
 				if err != nil {
 					s.log.WarnContext(ctx, "takeMessages: check wakeup currency", "session", x.ID, "message", m.ID, "step_key", m.stepKey, "err", err)
 					continue
@@ -971,6 +971,19 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 					return nil, err
 				}
 				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			if isCurrencyCheckedWakeup(m.stepKey) {
+				stale, err := s.queuedWakeupStale(ctx, t, sessionID, m.stepKey)
+				if err != nil {
+					s.log.WarnContext(ctx, "firstWake: check wakeup currency", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+					continue
+				}
+				if stale {
 					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
 						return nil, err
 					}
@@ -1396,6 +1409,34 @@ func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSes
 		}
 		return nil
 	}
+	var stageRunID int64
+	if stageIssueID > 0 {
+		if kind, idStr := stepKeySource(key); kind == "stage" {
+			stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
+		}
+		if stageRunID > 0 {
+			var curSess sql.NullInt64
+			var curState string
+			var curRound int
+			err := t.QueryRowContext(ctx, `SELECT session_id, state, review_round FROM structured_stage_runs WHERE id = ?`, stageRunID).
+				Scan(&curSess, &curState, &curRound)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && (!stageMessageCurrentRow(key, curState, curRound) ||
+				(stageStateIsActive(curState) && curSess.Valid && curSess.Int64 > 0 && curSess.Int64 != fromSessionID && curSess.Int64 != toSessionID))) {
+				// Stage vanished, advanced, or was taken over by another session:
+				// cancel the former owner's queued prompt rather than delivering it (c12241).
+				res, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND session_id = ? AND state = 'queued'`, id, fromSessionID)
+				if cerr != nil {
+					return cerr
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					s.log.InfoContext(ctx, "session wakeup cancelled: stage ownership changed", "message", id, "key", key, "from_session", fromSessionID, "owner_session", curSess.Int64)
+				}
+				return nil
+			} else if err != nil {
+				return err
+			}
+		}
+	}
 	res, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ?, batch_until = NULL WHERE id = ? AND session_id = ? AND state = 'queued'`, toSessionID, id, fromSessionID)
 	if err != nil {
 		return err
@@ -1404,10 +1445,6 @@ func (s *Service) transferQueuedWakeup(ctx context.Context, t *tx, userID, toSes
 		return nil
 	}
 	if rebindStage && stageIssueID > 0 {
-		var stageRunID int64
-		if kind, idStr := stepKeySource(key); kind == "stage" {
-			stageRunID, _ = strconv.ParseInt(idStr, 10, 64)
-		}
 		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
 			WHERE (session_id = ? OR (session_id IS NULL AND ? > 0 AND id = ?))
 			  AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
