@@ -613,7 +613,9 @@ func runRunnerSupervisor(ctx context.Context, cfgPath string) error {
 	defer func() { _ = os.Remove(pidPath) }()
 
 	job, jobErr := newServiceJobFn()
-	defer job.Close()
+	if jobErr == nil && job != nil {
+		defer job.Close()
+	}
 	jobErrLogged := false
 
 	childEnv := mergeServiceEnv(os.Environ(), cfg.Env)
