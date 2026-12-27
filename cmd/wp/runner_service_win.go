@@ -33,9 +33,10 @@ var (
 	windowsGraceBeforeKill = 3 * time.Second
 	serviceRestartDelay    = 10 * time.Second
 	serviceRapidRestartMin = 5 * time.Second
-	pidAliveFn             = processAlive
+	pidStartTimeFn         = processStartTime
 	killPidGroupFn         = killPidGroup
 	windowsUserIDFn        = defaultWindowsUserID
+	newServiceJobFn        = newServiceJob
 )
 
 // windowsServiceConfig is written next to waypoint-runner-task.xml so the
@@ -49,12 +50,15 @@ type windowsServiceConfig struct {
 	Server  string            `json:"server,omitempty"`
 }
 
-// windowsServicePID records the supervisor and active child runner PIDs so
-// status and stop/restart work reliably across all Windows locales and can
-// clean up any process left behind by schtasks /End.
+// windowsServicePID records the supervisor and active child runner PIDs along
+// with their OS creation timestamps so status and stop/restart work reliably
+// across all Windows locales and never mistake a reused PID (or an elevated
+// process) for our runner.
 type windowsServicePID struct {
-	Supervisor int `json:"supervisor,omitempty"`
-	Runner     int `json:"runner,omitempty"`
+	Supervisor        int   `json:"supervisor,omitempty"`
+	SupervisorStarted int64 `json:"supervisor_started,omitempty"`
+	Runner            int   `json:"runner,omitempty"`
+	RunnerStarted     int64 `json:"runner_started,omitempty"`
 }
 
 func windowsTaskXMLPath() (string, error) {
@@ -207,9 +211,17 @@ func writeWindowsServicePID(path string, p windowsServicePID) {
 	_ = os.WriteFile(path, b, 0o600) // #nosec G306 -- pid file in configDir
 }
 
+func windowsPIDEntryAlive(pid int, started int64) bool {
+	if pid <= 0 || started <= 0 {
+		return false
+	}
+	return pidStartTimeFn(pid) == started
+}
+
 func windowsPIDAlive(path string) bool {
 	p := readWindowsServicePID(path)
-	return (p.Supervisor > 0 && pidAliveFn(p.Supervisor)) || (p.Runner > 0 && pidAliveFn(p.Runner))
+	return windowsPIDEntryAlive(p.Supervisor, p.SupervisorStarted) ||
+		windowsPIDEntryAlive(p.Runner, p.RunnerStarted)
 }
 
 // schtasksStatusRunning reports whether `schtasks /Query /FO LIST /V` output
@@ -277,8 +289,10 @@ func stopWindowsTask(pidPath string) error {
 	killed := false
 	for {
 		cur := readWindowsServicePID(pidPath)
-		supAlive := (prev.Supervisor > 0 && pidAliveFn(prev.Supervisor)) || (cur.Supervisor > 0 && pidAliveFn(cur.Supervisor))
-		runAlive := (prev.Runner > 0 && pidAliveFn(prev.Runner)) || (cur.Runner > 0 && pidAliveFn(cur.Runner))
+		supAlive := windowsPIDEntryAlive(prev.Supervisor, prev.SupervisorStarted) ||
+			windowsPIDEntryAlive(cur.Supervisor, cur.SupervisorStarted)
+		runAlive := windowsPIDEntryAlive(prev.Runner, prev.RunnerStarted) ||
+			windowsPIDEntryAlive(cur.Runner, cur.RunnerStarted)
 		out, err := sysRun("schtasks", "/Query", "/TN", windowsTaskName, "/FO", "LIST", "/V")
 		taskRunning := err == nil && schtasksStatusRunning(out)
 		if !supAlive && !runAlive && !taskRunning {
@@ -287,9 +301,22 @@ func stopWindowsTask(pidPath string) error {
 		}
 		if !killed && !time.Now().Before(killAt) {
 			killed = true
-			for _, pid := range []int{cur.Runner, prev.Runner, cur.Supervisor, prev.Supervisor} {
-				if pid > 0 && pidAliveFn(pid) {
-					killPidGroupFn(pid)
+			seen := map[int]bool{}
+			for _, target := range []struct {
+				pid     int
+				started int64
+			}{
+				{cur.Supervisor, cur.SupervisorStarted},
+				{prev.Supervisor, prev.SupervisorStarted},
+				{cur.Runner, cur.RunnerStarted},
+				{prev.Runner, prev.RunnerStarted},
+			} {
+				if target.pid <= 0 || seen[target.pid] {
+					continue
+				}
+				if windowsPIDEntryAlive(target.pid, target.started) {
+					seen[target.pid] = true
+					killPidGroupFn(target.pid)
 				}
 			}
 		}
@@ -353,7 +380,9 @@ func installWindows(c *cli, exe string, o runnerOpts, env map[string]string) err
 		return err
 	}
 	pidPath := windowsServicePIDPath(cfgPath)
-	_ = stopWindowsTask(pidPath)
+	if err := stopWindowsTask(pidPath); err != nil {
+		return fmt.Errorf("stopping existing runner before install: %w", err)
+	}
 
 	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil { // #nosec G306 -- runner config in user dir
 		return err
@@ -436,9 +465,13 @@ func uninstallWindows(c *cli) (bool, error) {
 		return false, nil
 	}
 	pidPath := windowsServicePIDPath(cfgPath)
-	_ = stopWindowsTask(pidPath)
+	if err := stopWindowsTask(pidPath); err != nil {
+		return false, fmt.Errorf("stopping runner before uninstall: %w", err)
+	}
 	if qErr == nil {
-		_, _ = sysRun("schtasks", "/Delete", "/TN", windowsTaskName, "/F")
+		if out, err := sysRun("schtasks", "/Delete", "/TN", windowsTaskName, "/F"); err != nil {
+			return false, fmt.Errorf("schtasks /Delete %s: %v %s", windowsTaskName, err, out)
+		}
 	}
 	for _, p := range []string{xmlPath, cfgPath, pidPath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -575,11 +608,13 @@ func runRunnerSupervisor(ctx context.Context, cfgPath string) error {
 	}
 	pidPath := windowsServicePIDPath(cfgPath)
 	supPID := os.Getpid()
-	writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: supPID})
+	supStarted := pidStartTimeFn(supPID)
+	writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: supPID, SupervisorStarted: supStarted})
 	defer func() { _ = os.Remove(pidPath) }()
 
-	job := newServiceJob()
+	job, jobErr := newServiceJobFn()
 	defer job.Close()
+	jobErrLogged := false
 
 	childEnv := mergeServiceEnv(os.Environ(), cfg.Env)
 
@@ -588,6 +623,10 @@ func runRunnerSupervisor(ctx context.Context, cfgPath string) error {
 		var out io.Writer = os.Stderr
 		if err == nil && logFile != nil {
 			out = logFile
+		}
+		if jobErr != nil && !jobErrLogged {
+			jobErrLogged = true
+			_, _ = fmt.Fprintf(out, "%s supervisor: warning: kill-on-close Job Object unavailable (%v)\n", time.Now().Format("15:04:05"), jobErr)
 		}
 
 		started := time.Now()
@@ -602,10 +641,25 @@ func runRunnerSupervisor(ctx context.Context, cfgPath string) error {
 		if startErr != nil {
 			runErr = startErr
 		} else {
-			job.Assign(cmd.Process.Pid)
-			writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: supPID, Runner: cmd.Process.Pid})
+			// Assign immediately after Start; putting the supervisor itself in a
+			// KILL_ON_JOB_CLOSE job would kill the supervisor on Close(), and the
+			// child (wp runner) does not spawn job processes before Go init and
+			// server registration/polling complete.
+			if err := job.Assign(cmd.Process.Pid); err != nil {
+				_, _ = fmt.Fprintf(out, "%s supervisor: warning: failed to assign runner pid %d to Job Object (%v)\n", time.Now().Format("15:04:05"), cmd.Process.Pid, err)
+			}
+			runPID := cmd.Process.Pid
+			writeWindowsServicePID(pidPath, windowsServicePID{
+				Supervisor:        supPID,
+				SupervisorStarted: supStarted,
+				Runner:            runPID,
+				RunnerStarted:     pidStartTimeFn(runPID),
+			})
 			runErr = cmd.Wait()
-			writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: supPID})
+			writeWindowsServicePID(pidPath, windowsServicePID{
+				Supervisor:        supPID,
+				SupervisorStarted: supStarted,
+			})
 		}
 
 		if ctx.Err() != nil {

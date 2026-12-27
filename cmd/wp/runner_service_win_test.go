@@ -71,10 +71,10 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 	var calls []string
 	taskExists := false
 	taskRunning := false
-	oldRun, oldWait, oldLook, oldUser, oldAlive, oldKill, oldPoll := sysRun, onlineWait, lookPath, windowsUserIDFn, pidAliveFn, killPidGroupFn, windowsStopPoll
+	oldRun, oldWait, oldLook, oldUser, oldStart, oldKill, oldPoll := sysRun, onlineWait, lookPath, windowsUserIDFn, pidStartTimeFn, killPidGroupFn, windowsStopPoll
 	lookPath = func(file string) (string, error) { return `C:\Windows\System32\` + file + `.exe`, nil }
 	windowsUserIDFn = func() string { return "S-1-5-21-1-2-3-1001" }
-	pidAliveFn = func(int) bool { return false }
+	pidStartTimeFn = func(int) int64 { return 0 }
 	killPidGroupFn = func(int) {}
 	onlineWait = 0
 	windowsStopPoll = time.Millisecond
@@ -105,7 +105,7 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 		return "", nil
 	}
 	t.Cleanup(func() {
-		sysRun, onlineWait, lookPath, windowsUserIDFn, pidAliveFn, killPidGroupFn, windowsStopPoll = oldRun, oldWait, oldLook, oldUser, oldAlive, oldKill, oldPoll
+		sysRun, onlineWait, lookPath, windowsUserIDFn, pidStartTimeFn, killPidGroupFn, windowsStopPoll = oldRun, oldWait, oldLook, oldUser, oldStart, oldKill, oldPoll
 	})
 
 	e := newEnv(t)
@@ -114,9 +114,9 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 	c := &cli{dir: e.dir, out: &out, err: &out}
 
 	// First install writes config + UTF-16LE XML and registers/starts the task.
-	opts := runnerOpts{Name: "bes", Allow: []string{`C:\code`}, MaxJobs: 2}
-	env := map[string]string{"PATH": `C:\Users\jmann\.local\bin;C:\Windows\System32`, "WAYPOINT_CONFIG_DIR": cfgDir}
-	if err := installWindows(c, `C:\Users\jmann\.local\bin\wp.exe`, opts, env); err != nil {
+	opts := runnerOpts{Name: "runner1", Allow: []string{`C:\code`}, MaxJobs: 2}
+	env := map[string]string{"PATH": `C:\Users\robin\.local\bin;C:\Windows\System32`, "WAYPOINT_CONFIG_DIR": cfgDir}
+	if err := installWindows(c, `C:\Users\robin\.local\bin\wp.exe`, opts, env); err != nil {
 		t.Fatalf("installWindows: %v\n%s", err, out.String())
 	}
 	if !strings.Contains(out.String(), "Started the runner (Windows scheduled task WaypointRunner)") || !strings.Contains(out.String(), "Get-Content -Wait") {
@@ -131,7 +131,7 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 	if xmlText := decodeUTF16LEWithBOM(t, xmlBytes); !strings.Contains(xmlText, "S-1-5-21-1-2-3-1001") {
 		t.Errorf("task XML missing user SID:\n%s", xmlText)
 	}
-	if prev := installedWindowsService(); prev == nil || prev.Name != "bes" || prev.MaxJobs != 2 || len(prev.Allow) != 1 || prev.Allow[0] != `C:\code` {
+	if prev := installedWindowsService(); prev == nil || prev.Name != "runner1" || prev.MaxJobs != 2 || len(prev.Allow) != 1 || prev.Allow[0] != `C:\code` {
 		t.Errorf("installedWindowsService() = %+v", prev)
 	}
 
@@ -144,7 +144,7 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 	// Second install with identical settings leaves the running task untouched.
 	calls = nil
 	out.Reset()
-	if err := installWindows(c, `C:\Users\jmann\.local\bin\wp.exe`, opts, env); err != nil {
+	if err := installWindows(c, `C:\Users\robin\.local\bin\wp.exe`, opts, env); err != nil {
 		t.Fatalf("second installWindows: %v", err)
 	}
 	if !strings.Contains(out.String(), "installed and running already") {
@@ -157,15 +157,23 @@ func TestInstallAndUninstallWindowsService(t *testing.T) {
 	}
 
 	// Locale-independent status: even if schtasks /Query output is localized
-	// (no English "Running"), a live supervisor/runner PID reports running.
+	// (no English "Running"), a verified live supervisor/runner PID reports running.
 	taskRunning = false
-	writeWindowsServicePID(windowsServicePIDPath(cfgPath), windowsServicePID{Supervisor: 4242, Runner: 4243})
-	pidAliveFn = func(pid int) bool { return pid == 4242 }
+	writeWindowsServicePID(windowsServicePIDPath(cfgPath), windowsServicePID{
+		Supervisor: 4242, SupervisorStarted: 1000,
+		Runner: 4243, RunnerStarted: 1001,
+	})
+	pidStartTimeFn = func(pid int) int64 {
+		if pid == 4242 {
+			return 1000
+		}
+		return 0
+	}
 	inst, running, desc = windowsServiceStatus()
 	if !inst || !running || !strings.Contains(desc, "running") {
 		t.Errorf("locale-independent status = (%v, %v, %q)", inst, running, desc)
 	}
-	pidAliveFn = func(int) bool { return false }
+	pidStartTimeFn = func(int) int64 { return 0 }
 
 	// Uninstall stops and deletes the task and removes XML, config, and PID files.
 	calls = nil
@@ -219,13 +227,13 @@ func TestRunnerRestartWindows(t *testing.T) {
 	var runErr error
 	var runOut string
 
-	oldRun, oldWait, oldLook, oldAlive, oldKill, oldPoll, oldGrace := sysRun, onlineWait, lookPath, pidAliveFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill
+	oldRun, oldWait, oldLook, oldStart, oldKill, oldPoll, oldGrace := sysRun, onlineWait, lookPath, pidStartTimeFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill
 	lookPath = func(file string) (string, error) { return `C:\Windows\System32\` + file + `.exe`, nil }
-	alivePIDs := map[int]bool{}
-	pidAliveFn = func(pid int) bool { return alivePIDs[pid] }
+	aliveStart := map[int]int64{}
+	pidStartTimeFn = func(pid int) int64 { return aliveStart[pid] }
 	killPidGroupFn = func(pid int) {
 		killed = append(killed, pid)
-		delete(alivePIDs, pid)
+		delete(aliveStart, pid)
 	}
 	onlineWait = 0
 	windowsStopPoll = time.Millisecond
@@ -255,7 +263,7 @@ func TestRunnerRestartWindows(t *testing.T) {
 		return "", nil
 	}
 	t.Cleanup(func() {
-		sysRun, onlineWait, lookPath, pidAliveFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill = oldRun, oldWait, oldLook, oldAlive, oldKill, oldPoll, oldGrace
+		sysRun, onlineWait, lookPath, pidStartTimeFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill = oldRun, oldWait, oldLook, oldStart, oldKill, oldPoll, oldGrace
 	})
 
 	// Fails cleanly when not installed.
@@ -311,8 +319,11 @@ func TestRunnerRestartWindows(t *testing.T) {
 	// Stubborn runner PID left after schtasks /End gets killed after grace period,
 	// and an outgoing poll during stop does NOT fool post-stop heartbeat check.
 	pidPath := windowsServicePIDPath(cfgPath)
-	writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: 7001, Runner: 7002})
-	alivePIDs[7002] = true
+	writeWindowsServicePID(pidPath, windowsServicePID{
+		Supervisor: 7001, SupervisorStarted: 5001,
+		Runner: 7002, RunnerStarted: 5002,
+	})
+	aliveStart[7002] = 5002
 	onSysRun = func(cmd string) {
 		if cmd == "schtasks /End /TN WaypointRunner" {
 			time.Sleep(5 * time.Millisecond)
@@ -466,5 +477,175 @@ esac
 		if !strings.Contains(logText, want) {
 			t.Errorf("log missing %q:\n%s", want, logText)
 		}
+	}
+}
+
+func TestWindowsServiceStaleReusedPIDAndStopErrors(t *testing.T) {
+	e := newEnv(t)
+	e.runnerUser("robin")
+
+	var calls []string
+	var killed []int
+	taskRunning := false
+	startTimes := map[int]int64{}
+
+	oldRun, oldWait, oldLook, oldUser, oldStart, oldKill, oldPoll, oldGrace, oldStopWait :=
+		sysRun, onlineWait, lookPath, windowsUserIDFn, pidStartTimeFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill, windowsStopWait
+	lookPath = func(file string) (string, error) { return `C:\Windows\System32\` + file + `.exe`, nil }
+	windowsUserIDFn = func() string { return "S-1-5-21-1-2-3-1001" }
+	pidStartTimeFn = func(pid int) int64 { return startTimes[pid] }
+	killPidGroupFn = func(pid int) { killed = append(killed, pid) }
+	onlineWait = 0
+	windowsStopPoll = time.Millisecond
+	windowsGraceBeforeKill = 3 * time.Millisecond
+	windowsStopWait = 12 * time.Millisecond
+	sysRun = func(name string, args ...string) (string, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if name == "schtasks" && len(args) > 0 && args[0] == "/Query" {
+			if taskRunning {
+				return "TaskName: \\WaypointRunner\r\nStatus: Running\r\n", nil
+			}
+			return "TaskName: \\WaypointRunner\r\nStatus: Ready\r\n", nil
+		}
+		return "", nil
+	}
+	t.Cleanup(func() {
+		sysRun, onlineWait, lookPath, windowsUserIDFn, pidStartTimeFn, killPidGroupFn, windowsStopPoll, windowsGraceBeforeKill, windowsStopWait =
+			oldRun, oldWait, oldLook, oldUser, oldStart, oldKill, oldPoll, oldGrace, oldStopWait
+	})
+
+	xmlPath, _ := windowsTaskXMLPath()
+	cfgPath, _ := windowsServiceConfigPath()
+	pidPath := windowsServicePIDPath(cfgPath)
+	origCfg := []byte(`{"exe":"C:\\wp.exe","args":["runner","--name","runner1"]}` + "\n")
+	origXML := encodeUTF16LEWithBOM(windowsTaskXML(`C:\wp.exe`, cfgPath, "S-1-5-21-1-2-3-1001", "https://waypoint.example.com"))
+	if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(xmlPath, origXML, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reused PID (different creation time) or inaccessible elevated PID (0)
+	// must NOT report running and must NOT be killed by stopWindowsTask.
+	writeWindowsServicePID(pidPath, windowsServicePID{
+		Supervisor: 8001, SupervisorStarted: 1111,
+		Runner: 8002, RunnerStarted: 2222,
+	})
+	startTimes[8001] = 0    // elevated/inaccessible or exited
+	startTimes[8002] = 9999 // PID reused by unrelated process with newer start time
+	if inst, running, desc := windowsServiceStatus(); !inst || running {
+		t.Errorf("reused PID status = (%v, %v, %q), want (true, false)", inst, running, desc)
+	}
+	if err := stopWindowsTask(pidPath); err != nil {
+		t.Fatalf("stopWindowsTask on reused PID: %v", err)
+	}
+	if len(killed) != 0 {
+		t.Errorf("stopWindowsTask killed unrelated reused PIDs: %v", killed)
+	}
+	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale pid file not removed: %v", err)
+	}
+
+	// 2. Unverified legacy PID file (zero start times) must NOT match or be killed.
+	writeWindowsServicePID(pidPath, windowsServicePID{Supervisor: 8003, Runner: 8004})
+	startTimes[8003] = 3333
+	startTimes[8004] = 4444
+	if inst, running, desc := windowsServiceStatus(); !inst || running {
+		t.Errorf("unverified PID status = (%v, %v, %q), want (true, false)", inst, running, desc)
+	}
+	if err := stopWindowsTask(pidPath); err != nil {
+		t.Fatalf("stopWindowsTask on unverified PID: %v", err)
+	}
+	if len(killed) != 0 {
+		t.Errorf("stopWindowsTask killed unverified PIDs: %v", killed)
+	}
+
+	// 3. When a genuine runner refuses to stop past windowsStopWait, installWindows
+	// must fail without overwriting config/XML or calling schtasks /Create or /Run.
+	writeWindowsServicePID(pidPath, windowsServicePID{
+		Supervisor: 9001, SupervisorStarted: 5555,
+		Runner: 9002, RunnerStarted: 6666,
+	})
+	startTimes[9001] = 5555
+	startTimes[9002] = 6666
+	calls = nil
+	killed = nil
+	var out bytes.Buffer
+	c := &cli{dir: e.dir, out: &out, err: &out}
+	err := installWindows(c, `C:\wp.exe`, runnerOpts{Name: "runner1", Allow: []string{`C:\code`}, MaxJobs: 4}, map[string]string{})
+	if err == nil || !strings.Contains(err.Error(), "stopping existing runner before install") {
+		t.Fatalf("installWindows with unkillable runner = %v, want stop error", err)
+	}
+	if gotCfg, _ := os.ReadFile(cfgPath); !bytes.Equal(gotCfg, origCfg) {
+		t.Errorf("installWindows overwrote config despite stop failure")
+	}
+	if gotXML, _ := os.ReadFile(xmlPath); !bytes.Equal(gotXML, origXML) {
+		t.Errorf("installWindows overwrote task XML despite stop failure")
+	}
+	for _, call := range calls {
+		if strings.Contains(call, "/Create") || strings.Contains(call, "/Run") {
+			t.Errorf("installWindows ran %q despite stop failure", call)
+		}
+	}
+	// Supervisor is killed before runner (and each at most once).
+	if len(killed) != 2 || killed[0] != 9001 || killed[1] != 9002 {
+		t.Errorf("killed order = %v, want [9001 9002]", killed)
+	}
+
+	// 4. When stop fails during uninstallWindows, task and state files stay intact.
+	calls = nil
+	out.Reset()
+	removed, err := uninstallWindows(c)
+	if err == nil || removed || !strings.Contains(err.Error(), "stopping runner before uninstall") {
+		t.Fatalf("uninstallWindows with unkillable runner = (%v, %v), want (false, stop error)", removed, err)
+	}
+	for _, call := range calls {
+		if strings.Contains(call, "/Delete") {
+			t.Errorf("uninstallWindows deleted task despite stop failure: %v", calls)
+		}
+	}
+	for _, p := range []string{xmlPath, cfgPath, pidPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("uninstallWindows removed %s despite stop failure: %v", p, err)
+		}
+	}
+}
+
+func TestRunRunnerSupervisorLogsJobObjectError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test helper")
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "runner.log")
+	script := filepath.Join(dir, "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "runner-service.json")
+	cfgBytes, _ := json.Marshal(windowsServiceConfig{
+		Exe:     script,
+		Args:    []string{"runner"},
+		LogPath: logPath,
+	})
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	oldJobFn := newServiceJobFn
+	newServiceJobFn = func() (*serviceJob, error) { return nil, errors.New("access denied") }
+	t.Cleanup(func() { newServiceJobFn = oldJobFn })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runRunnerSupervisor(ctx, cfgPath); err != nil {
+		t.Fatalf("runRunnerSupervisor: %v", err)
+	}
+	logBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	if !strings.Contains(string(logBytes), "kill-on-close Job Object unavailable (access denied)") {
+		t.Errorf("log missing job object warning:\n%s", string(logBytes))
 	}
 }
