@@ -201,15 +201,15 @@ func allDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
+const allowedCheckoutSQL = `SELECT root FROM agent_sessions
+		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
+		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`
+
 // allowedCheckoutQ is the checkout of repo (owner/name) that rn allows, as
 // the latest of ownerID's sessions on rn's machine to record one says: the
 // root git reports for the session's cwd (agent_sessions.root), never a
 // directory picked by its name. ("", nil) when there is none; non-nil error on
 // DB/context failure so callers never confuse transient errors with no checkout.
-const allowedCheckoutSQL = `SELECT root FROM agent_sessions
-		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
-		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`
-
 func (s *Service) allowedCheckoutQ(ctx context.Context, q queryer, ownerID int64, rn *Runner, repo string, work []string) (string, error) {
 	if repo == "" {
 		return "", nil

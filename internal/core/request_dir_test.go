@@ -257,16 +257,27 @@ func TestCmdOKWatchFromRunnerJobUsesCheckout(t *testing.T) {
 	}
 }
 
-// WP-2947: allowedCheckoutQ and escapeMachinePlacesSQL must use covering
-// partial indexes on agent_sessions (zero main-table seeks) both before and
-// after ANALYZE, even with many machines/repos/worktrees for the same user.
+// WP-2947: verify allowedCheckoutQ and escapeMachinePlaces under skewed
+// agent_sessions cardinality and both sparse and dense agent_runs tables:
+// (a) both queries use their covering partial indexes with exact machine/repo
+//
+//	search constraints and zero main-table seeks or scans after ANALYZE;
+//
+// (b) both enforce user, machine (case-insensitive), repo (case-insensitive),
+//
+//	worktree=0, cwd!='', and agent_runs-joined project semantics.
 func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	t.Parallel()
 	r := newReqEnv(t)
+	other := r.bob
+	otherProj := r.project(r.ana, "OTH", "kanban")
+	runIssue := r.issue(r.ana, IssueInput{Project: otherProj.Key, Title: "run-linked"})
 	now := r.s.nowMS()
 
-	// Seed skewed agent_sessions rows across multiple machines, repos, and
-	// worktrees so ANALYZE has realistic cardinality.
+	// Seed a skewed distribution across users, machines, repos, and worktrees:
+	// ~75% on chiron + Jess/waypoint, ~15% on eshu, ~8% on legba, ~2% on heka,
+	// with distinct per-(user, machine, repo) roots/cwds so dropping any filter
+	// changes the returned results.
 	tx, err := r.s.db.W.BeginTx(r.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -278,81 +289,254 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	machines := []string{"eshu", "legba", "chiron", "heka"}
-	repos := []string{"Jess/waypoint", "Jess/openllms", "Homelab/infrastructure", "Assistant/JobHunt"}
-	for i := range 800 {
-		m := machines[i%len(machines)]
-		repo := repos[(i/len(machines))%len(repos)]
-		wt := 0
-		if i%3 == 0 {
-			wt = 1
+	pickMachine := func(i int) string {
+		switch p := i % 100; {
+		case p < 75:
+			return "chiron"
+		case p < 90:
+			return "eshu"
+		case p < 98:
+			return "legba"
+		default:
+			return "heka"
 		}
-		cwd := fmt.Sprintf("/projects/%s/sub-%d", repo, i%5)
-		root := fmt.Sprintf("/projects/%s", repo)
-		at := now - int64(i)*1000
-		if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, fmt.Sprintf("sess-%d", i), m, repo, cwd, root, wt, at-500, at); err != nil {
+	}
+	pickRepo := func(i int) string {
+		switch p := (i * 7) % 100; {
+		case p < 70:
+			return "Jess/waypoint"
+		case p < 85:
+			return "Jess/openllms"
+		case p < 95:
+			return "Homelab/infrastructure"
+		default:
+			return "Assistant/JobHunt"
+		}
+	}
+	var eshuNonWTIDs []int64
+	for i := range 800 {
+		m := pickMachine(i)
+		repo := pickRepo(i)
+		wt := 1
+		if i%5 == 0 {
+			wt = 0
+		}
+		at := now - int64(i+50)*1000
+		cwd := fmt.Sprintf("/projects/ana/%s/%s/wt%d", m, repo, wt)
+		root := fmt.Sprintf("/projects/ana/%s/%s", m, repo)
+		res, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, fmt.Sprintf("sess-%d", i), m, repo, cwd, root, wt, at-500, at)
+		if err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()
 			t.Fatal(err)
 		}
+		if m == "eshu" && wt == 0 {
+			if id, idErr := res.LastInsertId(); idErr == nil {
+				eshuNonWTIDs = append(eshuNonWTIDs, id)
+			}
+		}
+	}
+	// Exact behavioral fixtures with newer timestamps:
+	// 1. Target user+machine+repo checkout (non-worktree, direct project_id).
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "target-direct", "eshu", "Jess/waypoint",
+		"/projects/ana/eshu/direct", "/projects/ana/eshu/target-root", 0, now-20000, now-10000); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	// 2. Target user+machine non-worktree session with project_id IS NULL,
+	//    reachable ONLY via agent_runs -> issues (second UNION ALL branch).
+	resRunSess, err := stmt.ExecContext(r.ctx, r.ana.ID(), nil, "target-run-joined", "eshu", "Jess/openllms",
+		"/projects/ana/eshu/via-run", "", 0, now-19000, now-9000)
+	if err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	runSessID, _ := resRunSess.LastInsertId()
+	// 3. Negative rows that are NEWER than target-direct, so dropping any
+	//    filter (user_id, machine, worktree=0, cwd!='') breaks the assertions.
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-machine", "legba", "Jess/waypoint",
+		"/projects/ana/legba/newer", "/projects/ana/legba/newer-root", 0, now-8000, now-2000); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := stmt.ExecContext(r.ctx, other.ID(), r.p.ID, "neg-other-user", "eshu", "Jess/waypoint",
+		"/projects/bob/eshu/newer", "/projects/bob/eshu/newer-root", 0, now-8000, now-1000); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-worktree", "eshu", "Jess/waypoint",
+		"/projects/ana/eshu/worktree-only", "", 1, now-8000, now-1500); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-empty-cwd", "eshu", "Jess/waypoint",
+		"", "", 0, now-8000, now-1500); err != nil {
+		_ = stmt.Close()
+		_ = tx.Rollback()
+		t.Fatal(err)
 	}
 	_ = stmt.Close()
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 
-	explain := func(name, query string, args ...any) string {
+	assertPlans := func(phase string) {
 		t.Helper()
-		rows, err := r.s.db.R.QueryContext(r.ctx, "EXPLAIN QUERY PLAN "+query, args...)
-		if err != nil {
-			t.Fatalf("%s: EXPLAIN QUERY PLAN failed: %v", name, err)
-		}
-		defer rows.Close()
-		var lines []string
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatalf("%s: scan: %v", name, err)
+		explain := func(name, query string, args ...any) []string {
+			t.Helper()
+			rows, err := r.s.db.R.QueryContext(r.ctx, "EXPLAIN QUERY PLAN "+query, args...)
+			if err != nil {
+				t.Fatalf("%s: EXPLAIN QUERY PLAN failed: %v", name, err)
 			}
-			lines = append(lines, detail)
+			defer rows.Close()
+			var lines []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatalf("%s: scan: %v", name, err)
+				}
+				lines = append(lines, detail)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatalf("%s: rows: %v", name, err)
+			}
+			return lines
 		}
-		if err := rows.Err(); err != nil {
-			t.Fatalf("%s: rows: %v", name, err)
+
+		checkoutLines := explain(phase+"/allowedCheckoutQ", allowedCheckoutSQL, r.ana.ID(), "ESHU", "jess/waypoint")
+		checkoutPlan := strings.Join(checkoutLines, "\n  ")
+		wantCheckout := "SEARCH agent_sessions USING COVERING INDEX agent_sessions_checkout_lookup (user_id=? AND machine=? AND repo=?)"
+		if !strings.Contains(checkoutPlan, wantCheckout) {
+			t.Errorf("%s allowedCheckoutQ missing %q:\n  %s", phase, wantCheckout, checkoutPlan)
 		}
-		return strings.Join(lines, "\n  ")
+		for _, bad := range []string{"SCAN agent_sessions", "USING INDEX agent_sessions_", "USE TEMP B-TREE FOR GROUP BY"} {
+			if strings.Contains(checkoutPlan, bad) {
+				t.Errorf("%s allowedCheckoutQ contains forbidden %q:\n  %s", phase, bad, checkoutPlan)
+			}
+		}
+
+		escapeLines := explain(phase+"/escapeMachinePlaces", escapeMachinePlacesSQL, r.ana.ID(), "ESHU", r.ana.ID(), "ESHU")
+		escapePlan := strings.Join(escapeLines, "\n  ")
+		for _, want := range []string{
+			"SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=? AND project_id>?)",
+			"SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=?)",
+		} {
+			if !strings.Contains(escapePlan, want) {
+				t.Errorf("%s escapeMachinePlacesSQL missing %q:\n  %s", phase, want, escapePlan)
+			}
+		}
+		for _, bad := range []string{"SCAN agent_sessions", "SCAN y", "USING INDEX agent_sessions_", "USING INTEGER PRIMARY KEY"} {
+			// Ignore the expected issues PK lookup; forbid PK lookup on agent_sessions/y.
+			if bad == "USING INTEGER PRIMARY KEY" {
+				for _, line := range escapeLines {
+					if (strings.Contains(line, "SEARCH agent_sessions ") || strings.Contains(line, "SEARCH y ")) && strings.Contains(line, bad) {
+						t.Errorf("%s escapeMachinePlacesSQL fell back to rowid lookup on agent_sessions:\n  %s", phase, escapePlan)
+					}
+				}
+				continue
+			}
+			if strings.Contains(escapePlan, bad) {
+				t.Errorf("%s escapeMachinePlacesSQL contains forbidden %q:\n  %s", phase, bad, escapePlan)
+			}
+		}
 	}
 
-	check := func(phase string) {
-		t.Helper()
-		checkoutPlan := explain(phase+"/allowedCheckoutQ", allowedCheckoutSQL, r.ana.ID(), "ESHU", "jess/waypoint")
-		if !strings.Contains(checkoutPlan, "COVERING INDEX agent_sessions_checkout_lookup") {
-			t.Errorf("%s allowedCheckoutQ did not use covering index agent_sessions_checkout_lookup:\n  %s", phase, checkoutPlan)
+	// 1. Before ANALYZE, then after ANALYZE with sparse agent_runs (5 rows,
+	//    fewer than sessions per machine).
+	assertPlans("before-analyze")
+	for i := range 5 {
+		sid := runSessID
+		if i > 0 && len(eshuNonWTIDs) > 0 {
+			sid = eshuNonWTIDs[i%len(eshuNonWTIDs)]
 		}
-		if strings.Contains(checkoutPlan, "USE TEMP B-TREE FOR GROUP BY") {
-			t.Errorf("%s allowedCheckoutQ used temp B-tree for GROUP BY:\n  %s", phase, checkoutPlan)
-		}
-
-		escapePlan := explain(phase+"/escapeMachinePlaces", escapeMachinePlacesSQL, r.ana.ID(), "ESHU", r.ana.ID(), "ESHU")
-		if got := strings.Count(escapePlan, "COVERING INDEX agent_sessions_nonworktree_machine"); got < 2 {
-			t.Errorf("%s escapeMachinePlacesSQL expected covering index agent_sessions_nonworktree_machine on both UNION ALL branches (got %d):\n  %s", phase, got, escapePlan)
+		if _, err := r.s.db.W.ExecContext(r.ctx,
+			`INSERT INTO agent_runs (issue_id, agent, session_id, started_at) VALUES (?, 'claude', ?, ?)`,
+			runIssue.ID, sid, now-int64(i)*1000); err != nil {
+			t.Fatal(err)
 		}
 	}
-
-	check("before-analyze")
 	if _, err := r.s.db.W.ExecContext(r.ctx, "ANALYZE"); err != nil {
-		t.Fatalf("ANALYZE: %v", err)
+		t.Fatalf("ANALYZE (sparse agent_runs): %v", err)
 	}
-	check("after-analyze")
+	assertPlans("after-analyze-sparse-runs")
 
-	// Behavioral sanity check with mixed-case machine/repo lookup.
+	// 2. After ANALYZE with dense agent_runs (1200 rows, many more than
+	//    sessions per machine) to verify join order still drives from the
+	//    covering partial index on agent_sessions.
+	txRuns, err := r.s.db.W.BeginTx(r.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runStmt, err := txRuns.PrepareContext(r.ctx,
+		`INSERT INTO agent_runs (issue_id, agent, session_id, started_at) VALUES (?, 'claude', ?, ?)`)
+	if err != nil {
+		_ = txRuns.Rollback()
+		t.Fatal(err)
+	}
+	for i := range 1200 {
+		sid := runSessID
+		if len(eshuNonWTIDs) > 0 && i%4 != 0 {
+			sid = eshuNonWTIDs[i%len(eshuNonWTIDs)]
+		}
+		if _, err := runStmt.ExecContext(r.ctx, runIssue.ID, sid, now-int64(i+10)*1000); err != nil {
+			_ = runStmt.Close()
+			_ = txRuns.Rollback()
+			t.Fatal(err)
+		}
+	}
+	_ = runStmt.Close()
+	if err := txRuns.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.ExecContext(r.ctx, "ANALYZE"); err != nil {
+		t.Fatalf("ANALYZE (dense agent_runs): %v", err)
+	}
+	assertPlans("after-analyze-dense-runs")
+
+	// Behavioral checks:
+	// 1. allowedCheckoutQ must honor user_id + machine (NOCASE) + repo (NOCASE)
+	//    and ignore newer rows from other users or machines.
 	rn := r.env.runner(r.ana, "ESHU", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/projects"} })
 	gotRoot, err := r.s.allowedCheckoutQ(r.ctx, r.s.db.R, r.ana.ID(), rn, "jess/waypoint", nil)
-	if err != nil || gotRoot != "/projects/Jess/waypoint" {
-		t.Fatalf("allowedCheckoutQ = (%q, %v), want (/projects/Jess/waypoint, nil)", gotRoot, err)
+	if err != nil || gotRoot != "/projects/ana/eshu/target-root" {
+		t.Fatalf("allowedCheckoutQ = (%q, %v), want (/projects/ana/eshu/target-root, nil)", gotRoot, err)
 	}
+
+	// 2. escapeMachinePlaces must include both the direct non-worktree place
+	//    and the agent_runs-joined place for (ana, eshu), and exclude other
+	//    users, other machines, worktree=1 rows, and empty-cwd rows.
 	places, err := r.s.escapeMachinePlaces(r.ctx, r.ana.ID(), "ESHU")
-	if err != nil || len(places) == 0 {
-		t.Fatalf("escapeMachinePlaces = (%d places, %v), want non-empty", len(places), err)
+	if err != nil {
+		t.Fatalf("escapeMachinePlaces: %v", err)
+	}
+	var sawDirect, sawJoined bool
+	for _, pl := range places {
+		if pl.ProjectID == r.p.ID && pl.Dir == "/projects/ana/eshu/direct" {
+			sawDirect = true
+		}
+		if pl.ProjectID == otherProj.ID && pl.Dir == "/projects/ana/eshu/via-run" {
+			sawJoined = true
+		}
+		if strings.HasPrefix(pl.Dir, "/projects/bob/") {
+			t.Errorf("escapeMachinePlaces leaked another user's dir: %+v", pl)
+		}
+		if strings.HasPrefix(pl.Dir, "/projects/ana/legba/") || strings.HasPrefix(pl.Dir, "/projects/ana/chiron/") || strings.HasPrefix(pl.Dir, "/projects/ana/heka/") {
+			t.Errorf("escapeMachinePlaces leaked another machine's dir: %+v", pl)
+		}
+		if strings.HasSuffix(pl.Dir, "/wt1") || pl.Dir == "/projects/ana/eshu/worktree-only" {
+			t.Errorf("escapeMachinePlaces leaked worktree=1 dir: %+v", pl)
+		}
+		if pl.Dir == "" {
+			t.Errorf("escapeMachinePlaces returned empty dir: %+v", pl)
+		}
+	}
+	if !sawDirect || !sawJoined {
+		t.Errorf("escapeMachinePlaces missing expected places (sawDirect=%v, sawJoined=%v); got %d places", sawDirect, sawJoined, len(places))
 	}
 }
