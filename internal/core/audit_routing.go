@@ -1173,6 +1173,13 @@ const (
 	cursorYieldEndChain
 )
 
+// waivesFamily reports whether a yield under p, and the fallback after its
+// substitute fails, may be let past the author's family exclusion: only when
+// Cursor is too scarce to take the audit instead.
+func (p cursorYieldPolicy) waivesFamily() bool {
+	return p.cursorPace.Kind == PoolPaceExhausted || p.cursorPace.Kind == PoolPaceAhead
+}
+
 type cursorYieldDecision struct {
 	kind       cursorYieldKind
 	targetSlot int
@@ -1361,7 +1368,7 @@ func (s *Service) cursorYieldAction(ctx context.Context, a *CodeAudit, repo *ste
 	// eligible slot follows m in a.chain.
 	{
 		var waiver familyWaiver
-		if p.cursorPace.Kind == PoolPaceExhausted || p.cursorPace.Kind == PoolPaceAhead {
+		if p.waivesFamily() {
 			waiver = auditFamilyWaiver(a, false, gatewayPassedOver)
 			if waiver == "" {
 				waiver = priorGatewayWaiver(a)
@@ -1428,6 +1435,23 @@ func settledBeforeRecall(a *CodeAudit, name string) bool {
 	return i >= 0 && slices.ContainsFunc(a.Attempts[:i], func(x AuditAttempt) bool {
 		return x.Round == a.Retries && strings.EqualFold(x.Model, name) && x.Outcome != "" && x.Outcome != "skipped"
 	})
+}
+
+// passedBeforeRecall reports whether a's chain entry m is one the chain goes
+// past after returning to Cursor, having had its turn already.
+func passedBeforeRecall(a *CodeAudit, m AgentModel) bool {
+	return m.CLI != "cursor" && settledBeforeRecall(a, auditModelName(m))
+}
+
+// nextChainSlot is the first slot after a.Slot still to be asked, len(a.chain)
+// when a.Slot is the last: a substitute trailing a recalled Cursor slot is not
+// one.
+func nextChainSlot(a *CodeAudit) int {
+	i := a.Slot + 1
+	for i < len(a.chain) && passedBeforeRecall(a, a.chain[i]) {
+		i++
+	}
+	return i
 }
 
 // recallableCursorSlot is the index in a.chain of a Cursor model that yielded,
