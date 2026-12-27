@@ -2633,11 +2633,7 @@ func demotedCursorAfterFailedGW(a *CodeAudit) bool {
 			hasCursor = true
 			continue
 		}
-		want := auditModelName(trailing)
-		isYieldSub := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.FellBackTo == want && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
-		})
-		if !isYieldSub {
+		if !isCursorYieldSubstitute(a, auditModelName(trailing)) {
 			return false
 		}
 	}
@@ -2810,6 +2806,14 @@ func (s *Service) recordLocalAuditFallbackNote(ctx context.Context, a *CodeAudit
 	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily, "waiver_reason", why, "purpose", a.Purpose)
 }
 
+// isCursorYieldSubstitute says whether Waypoint put model name ahead of a
+// yielded Cursor slot (insertLocalAuditFallback).
+func isCursorYieldSubstitute(a *CodeAudit, name string) bool {
+	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+		return x.FellBackTo == name && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
+	})
+}
+
 // stripCursorYieldFallbacks removes local substitutes inserted ahead of a
 // yielded Cursor slot before starting a fresh full-chain retry pass, so a new
 // round re-evaluates gateway/audit and current pool pace cleanly (WP-2839).
@@ -2819,11 +2823,7 @@ func stripCursorYieldFallbacks(a *CodeAudit) {
 	}
 	kept := make([]AgentModel, 0, len(a.chain))
 	for _, m := range a.chain {
-		name := auditModelName(m)
-		isYieldSub := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
-			return x.FellBackTo == name && strings.HasPrefix(x.Error, cursorYieldAttemptPrefix)
-		})
-		if !isYieldSub {
+		if !isCursorYieldSubstitute(a, auditModelName(m)) {
 			kept = append(kept, m)
 		}
 	}
@@ -2907,12 +2907,24 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
 		return
 	}
+	// Once Cursor's own job follows a substitute it yielded to, the
+	// substitute's usage limit or unreadable answer doesn't say how the audit
+	// ends (WP-2839).
+	cursorJob := -1
+	for i, x := range a.Attempts {
+		if x.Round == a.Retries && x.Job != 0 && isCursorModel(x.Model) && !refusedEscalation(x) {
+			cursorJob = i
+		}
+	}
 	var busy, spent, unreadable bool
-	for _, x := range a.Attempts {
+	for i, x := range a.Attempts {
 		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
 		busy = busy || x.Outcome == "busy" || x.GatewayError == GatewayStalled
+		if i < cursorJob && isCursorYieldSubstitute(a, x.Model) {
+			continue
+		}
 		spent = spent || x.Outcome == "spent"
 		unreadable = unreadable || x.Outcome == "unreadable"
 	}

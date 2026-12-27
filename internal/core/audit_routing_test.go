@@ -3281,6 +3281,103 @@ func TestYieldedCursorIsAskedWhenSubstituteFails(t *testing.T) {
 	}
 }
 
+// TestYieldedSubstituteDoesNotDecideCursorFailure verifies audit #6926.1: a
+// substitute that hit its limit or answered out of form leaves the audit to
+// end on the yielded Cursor slot's own failure, with no Cursor limit counted.
+func TestYieldedSubstituteDoesNotDecideCursorFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sub  RunnerFinish
+	}{
+		{"spent", RunnerFinish{State: "failed", Error: "You've hit your limit"}},
+		{"unreadable", RunnerFinish{State: "done", Result: json.RawMessage(`{"answer":"not the findings form"}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+				r.Features = []string{FeatureConfine, FeatureAudit}
+			})
+			pr := be.openMine()
+			seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
+
+			a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{PRID: pr.ID, authorModel: "codex-gpt-5"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish := func(cli string, f RunnerFinish) {
+				t.Helper()
+				be.s.Wait()
+				w := be.env.poll(be.admin, box, RunnerPoll{})
+				if w.Job == nil {
+					got, _ := be.s.GetAudit(be.ctx, be.admin, a.ID)
+					t.Fatalf("no %s job: status=%s attempts=%+v", cli, got.Status, got.Attempts)
+				}
+				var j AgentJob
+				if err := json.Unmarshal(w.Job.Input, &j); err != nil {
+					t.Fatal(err)
+				}
+				if j.CLI != cli {
+					t.Fatalf("dispatched %s/%s, want %s", j.CLI, j.Model, cli)
+				}
+				if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, w.Job.ID, f); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+			}
+			finish(claudeCLI, tc.sub)
+			crash := RunnerFinish{State: "failed", Error: "model crashed"}
+			finish("cursor", crash)
+
+			got, err := be.s.GetAudit(be.ctx, be.admin, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A pull request's own audit runs its whole chain once more.
+			if got.Status == AuditQueued {
+				be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+				be.env.poll(be.admin, box, RunnerPoll{Free: new(int), Lanes: []string{}}) // still online
+				be.s.CheckAudits(be.ctx)
+				finish(claudeCLI, tc.sub)
+				finish("cursor", crash)
+				if got, err = be.s.GetAudit(be.ctx, be.admin, a.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got.Status != AuditFailed || !strings.Contains(got.Error, "model crashed") {
+				t.Fatalf("audit = %s error=%q attempts=%+v, want failed on Cursor's crash", got.Status, got.Error, got.Attempts)
+			}
+			events, err := be.s.loadCursorAuditEvents(be.ctx, be.admin.User.ID, 0, be.clockNow().UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.ContainsFunc(events, func(e cursorAuditEvent) bool { return e.spent }) {
+				t.Fatalf("a Cursor crash counted as a usage limit: %+v", events)
+			}
+		})
+	}
+}
+
+// TestLimitedAuditCountsCursorSpentOnlyFromItsAttempts: an audit that ended
+// limited on another model's usage limit says nothing of Cursor's pool when
+// its Cursor attempt failed some other way (audit #6926.1).
+func TestLimitedAuditCountsCursorSpentOnlyFromItsAttempts(t *testing.T) {
+	be := newBabysitEnv(t)
+	uid := be.admin.User.ID
+	at := be.clockNow()
+	insertCursorTestAudit(t, be.shipEnv, uid, AuditLimited, "cursor/grok-4.7-medium", 0, []AuditAttempt{
+		{Model: "gateway/audit", Outcome: "spent", At: at.UnixMilli()},
+		{Model: "cursor/grok-4.7-medium", Outcome: "error", At: at.UnixMilli()},
+	}, at)
+	events, err := be.s.loadCursorAuditEvents(be.ctx, uid, 0, at.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("events = %+v, want none", events)
+	}
+}
+
 // TestConfiguredAntigravityEntryDoesNotChainOn verifies audit #6821.4: only an
 // Antigravity entry Waypoint appended after a spent Claude slot chains on; one
 // an admin's chain names gets no model the chain leaves out.

@@ -470,7 +470,6 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 		if attemptsStr != "" && attemptsStr != "[]" {
 			_ = json.Unmarshal([]byte(attemptsStr), &attempts)
 		}
-		spentRecorded := false
 		sawCursorAttempt := false
 		for _, att := range attempts {
 			if !isCursorModel(att.Model) {
@@ -492,16 +491,17 @@ func (s *Service) loadCursorAuditEvents(ctx context.Context, ownerID, sinceMS, n
 					if att.At < sinceMS || att.At > nowMS {
 						// Outside the history window: not evidence for this
 						// period, and must not read as a fresh reset.
-						spentRecorded = true
 						continue
 					}
 					spentAt = msTime(att.At)
 				}
 				events = append(events, cursorAuditEvent{id: auditID, at: spentAt, spent: true})
-				spentRecorded = true
 			}
 		}
-		if !spentRecorded && status == AuditLimited && (isCursorModel(model) || sawCursorAttempt) {
+		// Cursor's attempts, where recorded, say whether it hit its limit: an
+		// audit can end limited on another model's (WP-2839). Only a row
+		// with none is taken at its model's word.
+		if !sawCursorAttempt && status == AuditLimited && isCursorModel(model) {
 			events = append(events, cursorAuditEvent{id: auditID, at: rowAt, spent: true})
 		}
 	}
