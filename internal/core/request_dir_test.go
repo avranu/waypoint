@@ -276,7 +276,7 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	now := r.s.nowMS()
 
 	// Seed a skewed distribution across users, machines, repos, and worktrees:
-	// ~75% on chiron + Jess/waypoint, ~15% on eshu, ~8% on legba, ~2% on heka.
+	// ~75% on host-a + org/app-a, ~15% on host-b, ~8% on host-c, ~2% on host-d.
 	// Newer negative fixtures below exercise each filter predicate individually.
 	tx, err := r.s.db.W.BeginTx(r.ctx, nil)
 	if err != nil {
@@ -292,28 +292,28 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	pickMachine := func(i int) string {
 		switch p := i % 100; {
 		case p < 75:
-			return "chiron"
+			return "host-a"
 		case p < 90:
-			return "eshu"
+			return "host-b"
 		case p < 98:
-			return "legba"
+			return "host-c"
 		default:
-			return "heka"
+			return "host-d"
 		}
 	}
 	pickRepo := func(i int) string {
 		switch p := (i * 7) % 100; {
 		case p < 70:
-			return "Jess/waypoint"
+			return "Org/app-a"
 		case p < 85:
-			return "Jess/openllms"
+			return "Org/app-b"
 		case p < 95:
-			return "Homelab/infrastructure"
+			return "Org/app-c"
 		default:
-			return "Assistant/JobHunt"
+			return "Org/app-d"
 		}
 	}
-	var eshuNonWTIDs []int64
+	var hostBNonWTIDs []int64
 	for i := range 800 {
 		m := pickMachine(i)
 		repo := pickRepo(i)
@@ -330,24 +330,24 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 			_ = tx.Rollback()
 			t.Fatal(err)
 		}
-		if m == "eshu" && wt == 0 {
+		if m == "host-b" && wt == 0 {
 			if id, idErr := res.LastInsertId(); idErr == nil {
-				eshuNonWTIDs = append(eshuNonWTIDs, id)
+				hostBNonWTIDs = append(hostBNonWTIDs, id)
 			}
 		}
 	}
 	// Exact behavioral fixtures with newer timestamps:
 	// 1. Target user+machine+repo checkout (non-worktree, direct project_id).
-	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "target-direct", "eshu", "Jess/waypoint",
-		"/projects/ana/eshu/direct", "/projects/ana/eshu/target-root", 0, now-20000, now-10000); err != nil {
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "target-direct", "host-b", "Org/app-a",
+		"/projects/ana/host-b/direct", "/projects/ana/host-b/target-root", 0, now-20000, now-10000); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
 	// 2. Target user+machine non-worktree session with project_id IS NULL,
 	//    reachable ONLY via agent_runs -> issues (second UNION ALL branch).
-	resRunSess, err := stmt.ExecContext(r.ctx, r.ana.ID(), nil, "target-run-joined", "eshu", "Jess/openllms",
-		"/projects/ana/eshu/via-run", "", 0, now-19000, now-9000)
+	resRunSess, err := stmt.ExecContext(r.ctx, r.ana.ID(), nil, "target-run-joined", "host-b", "Org/app-b",
+		"/projects/ana/host-b/via-run", "", 0, now-19000, now-9000)
 	if err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
@@ -358,31 +358,31 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	//    filter predicate for allowedCheckoutQ (user_id, machine, repo) and
 	//    both UNION ALL branches of escapeMachinePlaces (user_id, machine,
 	//    worktree=0, cwd!='').
-	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-repo", "eshu", "Jess/openllms",
-		"/projects/ana/eshu/other-repo", "/projects/ana/eshu/other-repo-root", 0, now-8000, now-1500); err != nil {
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-repo", "host-b", "Org/app-b",
+		"/projects/ana/host-b/other-repo", "/projects/ana/host-b/other-repo-root", 0, now-8000, now-1500); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-machine", "legba", "Jess/waypoint",
-		"/projects/ana/legba/newer", "/projects/ana/legba/newer-root", 0, now-8000, now-2000); err != nil {
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-other-machine", "host-c", "Org/app-a",
+		"/projects/ana/host-c/newer", "/projects/ana/host-c/newer-root", 0, now-8000, now-2000); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	if _, err := stmt.ExecContext(r.ctx, other.ID(), r.p.ID, "neg-other-user", "eshu", "Jess/waypoint",
-		"/projects/bob/eshu/newer", "/projects/bob/eshu/newer-root", 0, now-8000, now-1000); err != nil {
+	if _, err := stmt.ExecContext(r.ctx, other.ID(), r.p.ID, "neg-other-user", "host-b", "Org/app-a",
+		"/projects/bob/host-b/newer", "/projects/bob/host-b/newer-root", 0, now-8000, now-1000); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-worktree", "eshu", "Jess/waypoint",
-		"/projects/ana/eshu/worktree-only", "", 1, now-8000, now-1500); err != nil {
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-worktree", "host-b", "Org/app-a",
+		"/projects/ana/host-b/worktree-only", "", 1, now-8000, now-1500); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
 		t.Fatal(err)
 	}
-	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-empty-cwd", "eshu", "Jess/waypoint",
+	if _, err := stmt.ExecContext(r.ctx, r.ana.ID(), r.p.ID, "neg-empty-cwd", "host-b", "Org/app-a",
 		"", "", 0, now-8000, now-1500); err != nil {
 		_ = stmt.Close()
 		_ = tx.Rollback()
@@ -399,12 +399,12 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 		cwd     string
 		wt      int
 	}{
-		{other.ID(), "neg-run-other-user", "eshu", "/projects/bob/eshu/via-run", 0},
-		{r.ana.ID(), "neg-run-other-machine", "legba", "/projects/ana/legba/via-run", 0},
-		{r.ana.ID(), "neg-run-worktree", "eshu", "/projects/ana/eshu/via-run-wt1", 1},
-		{r.ana.ID(), "neg-run-empty-cwd", "eshu", "", 0},
+		{other.ID(), "neg-run-other-user", "host-b", "/projects/bob/host-b/via-run", 0},
+		{r.ana.ID(), "neg-run-other-machine", "host-c", "/projects/ana/host-c/via-run", 0},
+		{r.ana.ID(), "neg-run-worktree", "host-b", "/projects/ana/host-b/via-run-wt1", 1},
+		{r.ana.ID(), "neg-run-empty-cwd", "host-b", "", 0},
 	} {
-		resNeg, err := stmt.ExecContext(r.ctx, neg.uid, nil, neg.cliID, neg.machine, "Jess/openllms",
+		resNeg, err := stmt.ExecContext(r.ctx, neg.uid, nil, neg.cliID, neg.machine, "Org/app-b",
 			neg.cwd, "", neg.wt, now-8000, now-1500)
 		if err != nil {
 			_ = stmt.Close()
@@ -444,7 +444,7 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 			return lines
 		}
 
-		checkoutLines := explain(phase+"/allowedCheckoutQ", allowedCheckoutSQL, r.ana.ID(), "ESHU", "jess/waypoint")
+		checkoutLines := explain(phase+"/allowedCheckoutQ", allowedCheckoutSQL, r.ana.ID(), "HOST-B", "org/app-a")
 		checkoutPlan := strings.Join(checkoutLines, "\n  ")
 		wantCheckout := "SEARCH agent_sessions USING COVERING INDEX agent_sessions_checkout_lookup (user_id=? AND machine=? AND repo=?)"
 		if !strings.Contains(checkoutPlan, wantCheckout) {
@@ -456,7 +456,7 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 			}
 		}
 
-		escapeLines := explain(phase+"/escapeMachinePlaces", escapeMachinePlacesSQL, r.ana.ID(), "ESHU", r.ana.ID(), "ESHU")
+		escapeLines := explain(phase+"/escapeMachinePlaces", escapeMachinePlacesSQL, r.ana.ID(), "HOST-B", r.ana.ID(), "HOST-B")
 		escapePlan := strings.Join(escapeLines, "\n  ")
 		wantDirect := "SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=? AND project_id>?)"
 		wantJoinedY := "SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=?)"
@@ -466,20 +466,20 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 			}
 		}
 		// Verify join order in the second UNION ALL branch: y (agent_sessions)
-		// must be the outer driving step before r (agent_runs).
+		// must be the outer driving step before indexed lookup on r (agent_runs).
 		yIdx, rIdx := -1, -1
 		for idx, line := range escapeLines {
 			if yIdx < 0 && strings.Contains(line, wantJoinedY) {
 				yIdx = idx
 			}
-			if rIdx < 0 && (strings.Contains(line, "SEARCH r ") || strings.Contains(line, "SCAN r ")) {
+			if rIdx < 0 && strings.Contains(line, "SEARCH r ") {
 				rIdx = idx
 			}
 		}
 		if yIdx < 0 || rIdx < 0 || yIdx >= rIdx {
-			t.Errorf("%s escapeMachinePlacesSQL join order must drive from y before r (yIdx=%d, rIdx=%d):\n  %s", phase, yIdx, rIdx, escapePlan)
+			t.Errorf("%s escapeMachinePlacesSQL join order must drive from y before indexed SEARCH r (yIdx=%d, rIdx=%d):\n  %s", phase, yIdx, rIdx, escapePlan)
 		}
-		for _, bad := range []string{"SCAN agent_sessions", "SCAN y", "USING INDEX agent_sessions_", "USING INTEGER PRIMARY KEY"} {
+		for _, bad := range []string{"SCAN agent_sessions", "SCAN y", "SCAN r ", "USING INDEX agent_sessions_", "USING INTEGER PRIMARY KEY"} {
 			// Ignore the expected issues PK lookup; forbid PK lookup on agent_sessions/y.
 			if bad == "USING INTEGER PRIMARY KEY" {
 				for _, line := range escapeLines {
@@ -525,8 +525,8 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	}
 	for i := range 5 {
 		sid := runSessID
-		if i > 0 && len(eshuNonWTIDs) > 0 {
-			sid = eshuNonWTIDs[i%len(eshuNonWTIDs)]
+		if i > 0 && len(hostBNonWTIDs) > 0 {
+			sid = hostBNonWTIDs[i%len(hostBNonWTIDs)]
 		}
 		if _, err := r.s.db.W.ExecContext(r.ctx,
 			`INSERT INTO agent_runs (issue_id, agent, session_id, started_at) VALUES (?, 'claude', ?, ?)`,
@@ -554,8 +554,8 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	}
 	for i := range 1200 {
 		sid := runSessID
-		if len(eshuNonWTIDs) > 0 && i%4 != 0 {
-			sid = eshuNonWTIDs[i%len(eshuNonWTIDs)]
+		if len(hostBNonWTIDs) > 0 && i%4 != 0 {
+			sid = hostBNonWTIDs[i%len(hostBNonWTIDs)]
 		}
 		if _, err := runStmt.ExecContext(r.ctx, runIssue.ID, sid, now-int64(i+10)*1000); err != nil {
 			_ = runStmt.Close()
@@ -575,34 +575,34 @@ func TestAllowedCheckoutAndEscapeMachinePlacesQueryPlans(t *testing.T) {
 	// Behavioral checks:
 	// 1. allowedCheckoutQ must honor user_id + machine (NOCASE) + repo (NOCASE)
 	//    and ignore newer rows from other users or machines.
-	rn := r.env.runner(r.ana, "ESHU", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/projects"} })
-	gotRoot, err := r.s.allowedCheckoutQ(r.ctx, r.s.db.R, r.ana.ID(), rn, "jess/waypoint", nil)
-	if err != nil || gotRoot != "/projects/ana/eshu/target-root" {
-		t.Fatalf("allowedCheckoutQ = (%q, %v), want (/projects/ana/eshu/target-root, nil)", gotRoot, err)
+	rn := r.env.runner(r.ana, "HOST-B", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/projects"} })
+	gotRoot, err := r.s.allowedCheckoutQ(r.ctx, r.s.db.R, r.ana.ID(), rn, "org/app-a", nil)
+	if err != nil || gotRoot != "/projects/ana/host-b/target-root" {
+		t.Fatalf("allowedCheckoutQ = (%q, %v), want (/projects/ana/host-b/target-root, nil)", gotRoot, err)
 	}
 
 	// 2. escapeMachinePlaces must include both the direct non-worktree place
-	//    and the agent_runs-joined place for (ana, eshu), and exclude other
+	//    and the agent_runs-joined place for (ana, host-b), and exclude other
 	//    users, other machines, worktree=1 rows, and empty-cwd rows.
-	places, err := r.s.escapeMachinePlaces(r.ctx, r.ana.ID(), "ESHU")
+	places, err := r.s.escapeMachinePlaces(r.ctx, r.ana.ID(), "HOST-B")
 	if err != nil {
 		t.Fatalf("escapeMachinePlaces: %v", err)
 	}
 	var sawDirect, sawJoined bool
 	for _, pl := range places {
-		if pl.ProjectID == r.p.ID && pl.Dir == "/projects/ana/eshu/direct" {
+		if pl.ProjectID == r.p.ID && pl.Dir == "/projects/ana/host-b/direct" {
 			sawDirect = true
 		}
-		if pl.ProjectID == otherProj.ID && pl.Dir == "/projects/ana/eshu/via-run" {
+		if pl.ProjectID == otherProj.ID && pl.Dir == "/projects/ana/host-b/via-run" {
 			sawJoined = true
 		}
 		if strings.HasPrefix(pl.Dir, "/projects/bob/") {
 			t.Errorf("escapeMachinePlaces leaked another user's dir: %+v", pl)
 		}
-		if strings.HasPrefix(pl.Dir, "/projects/ana/legba/") || strings.HasPrefix(pl.Dir, "/projects/ana/chiron/") || strings.HasPrefix(pl.Dir, "/projects/ana/heka/") {
+		if strings.HasPrefix(pl.Dir, "/projects/ana/host-c/") || strings.HasPrefix(pl.Dir, "/projects/ana/host-a/") || strings.HasPrefix(pl.Dir, "/projects/ana/host-d/") {
 			t.Errorf("escapeMachinePlaces leaked another machine's dir: %+v", pl)
 		}
-		if strings.HasSuffix(pl.Dir, "/wt1") || pl.Dir == "/projects/ana/eshu/worktree-only" || pl.Dir == "/projects/ana/eshu/via-run-wt1" {
+		if strings.HasSuffix(pl.Dir, "/wt1") || pl.Dir == "/projects/ana/host-b/worktree-only" || pl.Dir == "/projects/ana/host-b/via-run-wt1" {
 			t.Errorf("escapeMachinePlaces leaked worktree=1 dir: %+v", pl)
 		}
 		if pl.Dir == "" {
