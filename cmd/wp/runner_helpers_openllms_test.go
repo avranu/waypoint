@@ -522,4 +522,110 @@ func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) 
 	if got := e.claudeFallbackModelFor("opus[1m]"); got != "opus[1m]" {
 		t.Errorf("claudeFallbackModelFor(opus[1m]) = %q, want opus[1m]", got)
 	}
+
+	// Audit 6989.6: splitTokens must split claudeCostUSD proportionally alongside CostUSD.
+	shares := splitTokens(tokenUse{Input: 300, CostUSD: 0.30, claudeCostUSD: 0.30}, 3)
+	for i, sh := range shares {
+		if sh.claudeCostUSD < 0.099 || sh.claudeCostUSD > 0.101 {
+			t.Fatalf("splitTokens share[%d].claudeCostUSD = %v, want 0.10", i, sh.claudeCostUSD)
+		}
+	}
+
+	// Audit 6989.7: openLLMsRouteAndBar must give fable/mythos JudgeWeakest (ElevatedAuditBar), not floor bar.
+	for _, m := range []string{"fable", "mythos", "sonnet", "opus"} {
+		_, bar := e.openLLMsRouteAndBar(m, panelLeadSchema)
+		if bar != core.ElevatedAuditBar {
+			t.Errorf("openLLMsRouteAndBar(%q, panelLeadSchema) bar = %q, want %q", m, bar, core.ElevatedAuditBar)
+		}
+	}
+}
+
+// Audit 6989.8, 6989.15, 6989.18, 6989.26: exercises runHelperModelUntil directly:
+//  1. Sonnet/fable/mythos tier on OpenLLMs-primary helpers tries Claude first;
+//  2. Transient non-limit Claude error on fable/mythos does NOT downgrade to OpenLLMs;
+//  3. Transient non-limit Claude error on haiku rescues on OpenLLMs and logs the rescue;
+//  4. Failed transient OpenLLMs fallback still preserves its token spend in metrics.
+func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
+	t.Run("sonnet_tier_tries_claude_first_on_openllms_primary", func(t *testing.T) {
+		claudeCalls := 0
+		binDir := t.TempDir()
+		claudeLog := filepath.Join(binDir, "claude.log")
+		claudeScript := "#!/bin/sh\necho called >> " + claudeLog + "\n" +
+			`printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.05,"structured_output":{"leads":[]}}\n'` + "\n"
+		if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		p := newTestProc(t)
+		h := &auditHelpers{
+			CLI: "opencode", Model: "openllms/review",
+			FallbackCLI: "claude", FallbackModel: "haiku",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := &helperEnv{
+			run: newRun(time.Minute), h: h, work: t.TempDir(), p: p,
+			bin: filepath.Join(binDir, "claude"),
+		}
+		e.useOpenLLMs.Store(true)
+		res, err := e.runHelperModelUntil(context.Background(), "fable", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err != nil {
+			t.Fatalf("runHelperModelUntil(fable) err = %v", err)
+		}
+		raw, _ := os.ReadFile(claudeLog)
+		claudeCalls = strings.Count(string(raw), "called")
+		if claudeCalls != 1 {
+			t.Fatalf("expected Claude to handle fable first (calls=%d), got res=%+v", claudeCalls, res)
+		}
+		if res.tokens.claudeCostUSD < 0.049 {
+			t.Errorf("expected claudeCostUSD=0.05, got %v", res.tokens.claudeCostUSD)
+		}
+	})
+
+	t.Run("transient_claude_error_does_not_downgrade_fable_but_rescues_haiku_and_logs", func(t *testing.T) {
+		var openLLMsCalls int
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			openLLMsCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+		fakeCLI(t, "claude", "#!/bin/sh\necho 'transient crash' >&2\nexit 1\n")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		h := &auditHelpers{
+			CLI: "claude", Model: "haiku",
+			FallbackCLI: "opencode", FallbackModel: "openllms/review",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := p.newHelpers(run, h, t.TempDir())
+		if e.skip != "" {
+			t.Fatalf("newHelpers skipped: %q", e.skip)
+		}
+
+		// Fable transient error must NOT silently fall back to OpenLLMs.
+		if _, err := e.runHelperModelUntil(context.Background(), "fable", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true); err == nil {
+			t.Fatal("fable transient Claude error unexpectedly succeeded via OpenLLMs downgrade")
+		}
+		if openLLMsCalls != 0 {
+			t.Fatalf("fable transient error hit OpenLLMs %d time(s), want 0", openLLMsCalls)
+		}
+
+		// Haiku transient error rescues via OpenLLMs and logs the rescue without tripping claudeExhausted.
+		res, err := e.runHelperModelUntil(context.Background(), "haiku", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err != nil || len(res.out) == 0 {
+			t.Fatalf("haiku transient rescue failed: res=%+v err=%v", res, err)
+		}
+		if e.claudeExhausted.Load() {
+			t.Error("transient non-limit error must not mark claudeExhausted")
+		}
+		if !strings.Contains(string(run.out.raw), "transient error") {
+			t.Errorf("expected rescue warning logged to run.out, got %q", string(run.out.raw))
+		}
+	})
 }

@@ -135,6 +135,7 @@ type overlapSnapshot struct {
 	baseRef     string
 	lowHeadSHA  string
 	highHeadSHA string
+	preflight   bool
 }
 
 func snapshotOf(row *prOverlapRow) overlapSnapshot {
@@ -2105,7 +2106,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				}
 			}
 		}
-		s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusResolved, parentID, childID, 0, 0, 0, 0, "", outcomeNote, false)
+		s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID, preflight: parsed.Preflight}, jobID, prA, prB, dec, proverlap.StatusResolved, parentID, childID, 0, 0, 0, 0, "", outcomeNote, false)
 
 	case proverlap.ActionEscalate:
 		if owns, oerr := s.stillOwnsReconcileJob(ctx, row.ID, jobID); oerr != nil || !owns {
@@ -2590,7 +2591,7 @@ func (s *Service) finalizeReconciliationCAS(ctx context.Context, f *Forge, proje
 			"overlap_id": snap.id, "low_pr_id": prA.ID, "high_pr_id": prB.ID,
 			"action": dec.Action, "status": status,
 		}
-		if strings.Contains(outcomeNote, "deterministic preflight:") {
+		if snap.preflight {
 			evData["preflight"] = true
 		}
 		t.emit(&Event{

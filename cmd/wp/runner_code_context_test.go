@@ -134,4 +134,18 @@ diff --git "a/sub dir/my file.go" "b/sub dir/my file.go"
 	if !strings.Contains(gotPadded, "ComputeScore") {
 		t.Errorf("non-code files evicted score.go from symbol context:\n%s", gotPadded)
 	}
+
+	// Symlinked .go file pointing outside the checkout must never be read (Audit 6989.9).
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.go")
+	if err := os.WriteFile(outsideFile, []byte("package secret\n\nfunc LeakedSecretFunc() int { return 999 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(dir, "escape.go")); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDiff := "diff --git a/escape.go b/escape.go\n--- a/escape.go\n+++ b/escape.go\n@@ -1,3 +1,3 @@\n+func LeakedSecretFunc() int { return 999 }\n"
+	if gotSym := buildDiffSymbolContext(context.Background(), dir, symlinkDiff); strings.Contains(gotSym, "LeakedSecretFunc") {
+		t.Errorf("buildDiffSymbolContext followed symlink outside checkout:\n%s", gotSym)
+	}
 }

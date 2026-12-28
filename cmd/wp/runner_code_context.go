@@ -195,6 +195,10 @@ func buildDiffSymbolContext(ctx context.Context, work, diffText string) string {
 		lang string
 		abs  string
 	}
+	realWork, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		return ""
+	}
 	var candidates []candidateFile
 	for p := range touched {
 		lang := codeindex.Language(p)
@@ -202,11 +206,19 @@ func buildDiffSymbolContext(ctx context.Context, work, diffText string) string {
 			continue
 		}
 		abs := filepath.Join(work, filepath.FromSlash(p))
-		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() || info.Size() > diffSymbolMaxFileBytes {
+		info, err := os.Lstat(abs)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > diffSymbolMaxFileBytes {
 			continue
 		}
-		candidates = append(candidates, candidateFile{rel: p, lang: lang, abs: abs})
+		realAbs, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			continue
+		}
+		relCheck, err := filepath.Rel(realWork, realAbs)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+			continue
+		}
+		candidates = append(candidates, candidateFile{rel: p, lang: lang, abs: realAbs})
 	}
 	if len(candidates) == 0 {
 		return ""

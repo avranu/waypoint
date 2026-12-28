@@ -273,17 +273,14 @@ func (p *runnerProc) checkJobRefs(ctx context.Context, in agentJob) error {
 		return fmt.Errorf("warm_ttl_secs must be non-negative")
 	}
 	if pf := in.OverlapPreflight; pf != nil {
-		if pf.OtherBranch == "" || strings.HasPrefix(pf.OtherBranch, "-") || strings.ContainsAny(pf.OtherBranch, "*?[\\") ||
-			strings.ContainsFunc(pf.OtherBranch, func(c rune) bool { return c <= ' ' || c == 0x7f }) {
+		if !core.ValidBranch(pf.OtherBranch) {
 			return fmt.Errorf("overlap_preflight other_branch %q isn't a valid git branch name", pf.OtherBranch)
 		}
 		if _, err := p.git(ctx, "", "check-ref-format", "refs/heads/"+pf.OtherBranch); err != nil {
 			return fmt.Errorf("overlap_preflight other_branch %q isn't a valid git branch name", pf.OtherBranch)
 		}
 		for _, sf := range pf.SharedFiles {
-			if sf == "" || strings.HasPrefix(sf, ":") || strings.HasPrefix(sf, "-") || strings.HasPrefix(sf, "/") ||
-				slices.Contains(strings.Split(sf, "/"), "..") ||
-				strings.ContainsFunc(sf, func(c rune) bool { return c < ' ' || c == 0x7f || c == '\\' }) {
+			if !core.ValidRelPath(sf) || strings.HasPrefix(sf, ":") || strings.HasPrefix(sf, "-") {
 				return fmt.Errorf("overlap_preflight shared_file %q isn't a valid repository path", sf)
 			}
 		}

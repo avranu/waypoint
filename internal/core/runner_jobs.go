@@ -68,6 +68,12 @@ func ValidWarmSessionID(s string) bool {
 	return warmSessionRE.MatchString(s)
 }
 
+// ValidBranch reports whether b is a valid git branch name (shared by core and cmd/wp).
+func ValidBranch(b string) bool { return validBranch(b) }
+
+// ValidRelPath reports whether p is a clean relative repository path (shared by core and cmd/wp).
+func ValidRelPath(p string) bool { return relPath(p) }
+
 // validBranch follows git-check-ref-format(1) for a branch name while
 // rejecting names git could mistake for an option (leading "-") or over 255
 // bytes. Safety against shell interpretation rests on passing refs strictly as

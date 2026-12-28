@@ -47,7 +47,7 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 
 	// Start file with 2 leading blank lines + build tag + shared package var + transitive helper
 	// to verify gitRaw line fidelity, directive checks, transitive call graphs, and shared-var checks.
-	baseFile := "\n\n//go:build linux\n\npackage demo\n\nvar sharedState = 0\n\ntype Svc struct{}\n\nfunc Alpha(x int) int {\n\treturn x + 1\n}\n\nfunc Beta(y int) int {\n\treturn y * 2\n}\n\nfunc Caller(z int) int {\n\treturn Alpha(z)\n}\n\nfunc Mid(z int) int {\n\treturn Alpha(z)\n}\n\nfunc TransitiveCaller(z int) int {\n\treturn Mid(z) + 1\n}\n\nfunc UsesVarA() int {\n\treturn sharedState + 1\n}\n\nfunc UsesVarB() int {\n\treturn sharedState + 2\n}\n\nfunc (s *Svc) Foo() int {\n\treturn 1\n}\n\nfunc (s *Svc) Bar() int {\n\treturn 2\n}\n"
+	baseFile := "\n\n//go:build linux\n\npackage demo\n\nvar sharedState = 0\n\ntype Svc struct{}\n\nfunc Alpha(x int) int {\n\treturn x + 1\n}\n\nfunc Beta(y int) int {\n\treturn y * 2\n}\n\nfunc Caller(z int) int {\n\treturn Alpha(z)\n}\n\nfunc Mid(z int) int {\n\treturn Alpha(z)\n}\n\nfunc TransitiveCaller(z int) int {\n\treturn Mid(z) + 1\n}\n\nfunc UsesVarA() int {\n\treturn sharedState + 1\n}\n\nfunc UsesVarB() int {\n\treturn sharedState + 2\n}\n\nfunc Encode(x int) int {\n\treturn x + 1\n}\n\nfunc Decode(x int) int {\n\treturn x - 1\n}\n\nfunc RoundTrip(x int) int {\n\treturn Decode(Encode(x))\n}\n\nfunc (s *Svc) Foo() int {\n\treturn 1\n}\n\nfunc (s *Svc) Bar() int {\n\treturn 2\n}\n"
 	if err := os.WriteFile(filepath.Join(work, "demo.go"), []byte(baseFile), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +119,36 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 	runGit(work, "commit", "-q", "-m", "extglue")
 	runGit(work, "push", "-q", "origin", "feat-r-extglue")
 	headR := runGit(work, "rev-parse", "HEAD")
+
+	// Branches S & T: edit Encode and Decode while unchanged RoundTrip in the SAME
+	// file calls Decode(Encode(x)) (Audit 6989.4 -> fail closed).
+	headS := mkBranch("feat-s-encode", strings.Replace(baseFile, "func Encode(x int) int {\n\treturn x + 1", "func Encode(x int) int {\n\treturn x + 2", 1))
+	headT := mkBranch("feat-t-decode", strings.Replace(baseFile, "func Decode(x int) int {\n\treturn x - 1", "func Decode(x int) int {\n\treturn x - 2", 1))
+
+	// Cross-file package-level var in state.go shared by Put and Get in ops.go (Audit 6989.5 -> fail closed).
+	runGit(work, "checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(work, "state.go"), []byte("package demo\n\nvar extCache = map[string]string{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opsBase := "package demo\n\nfunc Put(k, v string) {\n\textCache[k] = v\n}\n\nfunc Get(k string) string {\n\treturn extCache[k]\n}\n"
+	if err := os.WriteFile(filepath.Join(work, "ops.go"), []byte(opsBase), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", "state.go", "ops.go")
+	runGit(work, "commit", "-q", "-m", "add cross-file pkg state")
+	runGit(work, "push", "-q", "origin", "main")
+	mkOpsBranch := func(name, content string) string {
+		runGit(work, "checkout", "-q", "main")
+		runGit(work, "checkout", "-q", "-b", name)
+		if err := os.WriteFile(filepath.Join(work, "ops.go"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(work, "commit", "-q", "-am", name)
+		runGit(work, "push", "-q", "origin", name)
+		return runGit(work, "rev-parse", "HEAD")
+	}
+	headOpsA := mkOpsBranch("feat-ops-put", strings.Replace(opsBase, "extCache[k] = v", `extCache["v2:"+k] = v`, 1))
+	headOpsB := mkOpsBranch("feat-ops-get", strings.Replace(opsBase, "return extCache[k]", `return extCache["v1:"+k]`, 1))
 
 	// Non-Go shared file (must always fail closed because only exact Go AST is proven).
 	runGit(work, "checkout", "-q", "main")
@@ -192,6 +222,9 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 		{"//go:noinline directive change", headN, "feat-b-disjoint", headB, headN, headB, "demo.go"},
 		{"transitive intra-file caller", headA, "feat-o-transitive", headO, headA, headO, "demo.go"},
 		{"shared package-level var state", headP, "feat-q-var-b", headQ, headP, headQ, "demo.go"},
+		{"same-file 3rd caller uses both (6989.4)", headS, "feat-t-decode", headT, headS, headT, "demo.go"},
+		{"cross-file package-level var state (6989.5)", headOpsA, "feat-ops-get", headOpsB, headOpsA, headOpsB, "ops.go"},
+		{"missing remote OtherBranch fetch fails closed (6989.13)", headA, "does-not-exist-branch", headB, headA, headB, "demo.go"},
 		{"cross-file external glue referencing both", headA, "feat-r-extglue", headR, headA, headR, "demo.go"},
 		{"non-Go file fails closed", headTSA, "feat-ts-b", headTSB, headTSA, headTSB, "app.ts"},
 	}
@@ -201,6 +234,25 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 			ExpectedHeadA: tc.exp1, ExpectedHeadB: tc.exp2, SharedFiles: []string{tc.file},
 		}); ok {
 			t.Errorf("%s: preflight returned keep_separate, must fail closed to LLM", tc.name)
+		}
+	}
+
+	// checkJobRefs rejects invalid OtherBranch (including ".." and "@{" matching core.ValidBranch)
+	// and invalid SharedFiles (Audit 6989.14, 6989.24).
+	for _, badBranch := range []string{"", "-leading", "a..b", "a@{1}", "a*b", "bad branch"} {
+		err := p.checkJobRefs(ctx, agentJob{
+			OverlapPreflight: &core.OverlapPreflight{OtherBranch: badBranch, SharedFiles: []string{"demo.go"}},
+		})
+		if err == nil {
+			t.Errorf("checkJobRefs accepted invalid OtherBranch %q", badBranch)
+		}
+	}
+	for _, badPath := range []string{"", ":exclude", "/abs.go", "../escape.go", "a/../b.go"} {
+		err := p.checkJobRefs(ctx, agentJob{
+			OverlapPreflight: &core.OverlapPreflight{OtherBranch: "feat-ok", SharedFiles: []string{badPath}},
+		})
+		if err == nil {
+			t.Errorf("checkJobRefs accepted invalid SharedFile %q", badPath)
 		}
 	}
 }

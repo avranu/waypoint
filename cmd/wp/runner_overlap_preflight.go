@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,24 +34,33 @@ import (
 //  5. PR A and PR B only modify strictly disjoint function bodies (excluding
 //     init()), with disjoint non-empty receiver types, zero direct OR
 //     transitive intra-file call/initializer reachability between them, zero
-//     shared package-level var references across their closures, and zero
-//     external files referencing both touched function names.
+//     unchanged same-file functions/initializers referencing both touched sets,
+//     zero shared package-level var references across the entire Go package
+//     (including sibling files in the same directory), and zero external files
+//     referencing both touched function names (checked conservatively via git grep).
 //
 // Any non-Go file, parse error, ambiguity, or semantic interaction fails closed
-// (returns false) so the LLM performs the full goal-aware assessment.
+// (returns false and logs the rejecting gate) so the LLM performs the full
+// goal-aware assessment.
 func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoKey, bare string, env []string, headA string, pf *core.OverlapPreflight) (outcome, bool) {
-	if pf == nil || len(pf.SharedFiles) != 1 || pf.OtherBranch == "" || headA == "" || bare == "" {
+	fail := func(why string) (outcome, bool) {
+		if run != nil && run.out != nil && why != "" {
+			fmt.Fprintf(run.out, "deterministic overlap preflight skipped (%s); falling back to LLM\n", why)
+		}
 		return outcome{}, false
+	}
+	if pf == nil || len(pf.SharedFiles) != 1 || pf.OtherBranch == "" || headA == "" || bare == "" {
+		return fail("missing preflight inputs")
 	}
 	if pf.ExpectedHeadA == "" || pf.ExpectedHeadB == "" {
-		return outcome{}, false
+		return fail("missing pinned head SHAs")
 	}
 	if !strings.EqualFold(strings.TrimSpace(headA), strings.TrimSpace(pf.ExpectedHeadA)) {
-		return outcome{}, false
+		return fail("headA SHA moved")
 	}
 	rel := filepath.ToSlash(strings.TrimSpace(pf.SharedFiles[0]))
 	if !strings.HasSuffix(rel, ".go") {
-		return outcome{}, false
+		return fail("non-Go shared file")
 	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -61,25 +71,28 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 	otherRef := "refs/remotes/origin/" + pf.OtherBranch
 	mu := p.repoLock(repoKey)
 	mu.Lock()
-	_, _ = p.gitIn(pctx, bare, nil, env, "fetch", "--no-tags", "origin", "+refs/heads/"+pf.OtherBranch+":"+otherRef)
+	_, fetchErr := p.gitIn(pctx, bare, nil, env, "fetch", "--no-tags", "origin", "+refs/heads/"+pf.OtherBranch+":"+otherRef)
 	mu.Unlock()
 
 	headB, err := p.git(pctx, bare, "rev-parse", "--verify", otherRef+"^{commit}")
 	if err != nil || headB == "" {
-		return outcome{}, false
+		if fetchErr != nil {
+			return fail("fetch OtherBranch failed")
+		}
+		return fail("unable to resolve OtherBranch")
 	}
 	if !strings.EqualFold(strings.TrimSpace(headB), strings.TrimSpace(pf.ExpectedHeadB)) {
-		return outcome{}, false
+		return fail("headB SHA moved")
 	}
 	if strings.EqualFold(headA, headB) {
-		return outcome{}, false
+		return fail("identical heads")
 	}
 
 	// Require a single unique merge-base (reject criss-cross merges where
 	// merge-tree uses a virtual merge base).
 	basesOut, err := p.git(pctx, bare, "merge-base", "--all", headA, headB)
 	if err != nil || basesOut == "" {
-		return outcome{}, false
+		return fail("merge-base lookup failed")
 	}
 	var bases []string
 	for line := range strings.SplitSeq(basesOut, "\n") {
@@ -88,17 +101,17 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 		}
 	}
 	if len(bases) != 1 {
-		return outcome{}, false
+		return fail("multiple merge-bases")
 	}
 	mergeBase := bases[0]
 	// Never resolve unstacked branches where one already contains the other.
 	if strings.EqualFold(mergeBase, headA) || strings.EqualFold(mergeBase, headB) {
-		return outcome{}, false
+		return fail("branch containment")
 	}
 
 	// Prove clean 3-way merge using git merge-tree --write-tree (git >= 2.38).
 	if _, err := p.git(pctx, bare, "merge-tree", "--write-tree", headA, headB); err != nil {
-		return outcome{}, false
+		return fail("3-way merge conflict")
 	}
 
 	// Read exact raw file bytes for mergeBase, headA, and headB.
@@ -106,12 +119,24 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 	srcA, err1 := p.gitRaw(pctx, bare, nil, nil, "show", headA+":"+rel)
 	srcB, err2 := p.gitRaw(pctx, bare, nil, nil, "show", headB+":"+rel)
 	if err0 != nil || err1 != nil || err2 != nil {
-		return outcome{}, false
+		return fail("unable to read shared file across revisions")
 	}
 
-	keysA, keysB, bareA, bareB, ok := goASTDisjointFuncEdits(rel, baseSrc, srcA, srcB)
+	// Parse the shared file first to know its package name, then collect
+	// package-level var names from sibling .go files in the same package
+	// directory across mergeBase, headA, and headB (Audit 6989.5).
+	baseParsed, okBase := parseGoForPreflight(rel, baseSrc)
+	if !okBase {
+		return fail("base Go parse failed")
+	}
+	extraPkgVars, okVars := p.siblingPackageVars(pctx, bare, rel, baseParsed.pkgName, mergeBase, headA, headB)
+	if !okVars {
+		return fail("sibling package-var inspection failed")
+	}
+
+	keysA, keysB, bareA, bareB, reason, ok := goASTDisjointFuncEdits(rel, baseSrc, srcA, srcB, extraPkgVars)
 	if !ok {
-		return outcome{}, false
+		return fail(reason)
 	}
 
 	// Fail closed if any OTHER file in the repository at headA or headB
@@ -119,18 +144,18 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 	// glue / integration coupling).
 	if p.externalFileReferencesBoth(pctx, bare, rel, headA, bareA, bareB) ||
 		p.externalFileReferencesBoth(pctx, bare, rel, headB, bareA, bareB) {
-		return outcome{}, false
+		return fail("external file references both touched functions")
 	}
 
 	dec := proverlap.ReconcileDecision{
 		Action:           proverlap.ActionKeepSeparate,
 		Summary:          fmt.Sprintf("Deterministic preflight: clean 3-way merge in %s touching independent Go function bodies (%s vs %s) with identical declarations, directives, and signatures.", rel, strings.Join(keysA, ", "), strings.Join(keysB, ", ")),
 		GoalAlignment:    "Not LLM-evaluated (deterministic preflight): both pull requests only modify independent, non-interacting Go function bodies in the single shared file with identical signatures, types, imports, directives, and clean 3-way merge.",
-		ArchitecturePlan: fmt.Sprintf("Merge independently without stacking; %s changes (%s) and (%s) have identical signatures and no shared receiver, package state, transitive intra-file calls, or cross-file co-references.", rel, strings.Join(keysA, ", "), strings.Join(keysB, ", ")),
+		ArchitecturePlan: fmt.Sprintf("Merge independently without stacking; %s changes (%s) and (%s) have identical signatures and no shared receiver, package state, transitive/third-party intra-file callers, or cross-file co-references.", rel, strings.Join(keysA, ", "), strings.Join(keysB, ", ")),
 	}
 	structured, err := json.Marshal(dec)
 	if err != nil {
-		return outcome{}, false
+		return fail("marshal preflight decision failed")
 	}
 	if run != nil && run.out != nil {
 		fmt.Fprintf(run.out, "deterministic overlap preflight (go AST): %s merges cleanly and touches independent functions (%s vs %s) -> keep_separate\n",
@@ -147,6 +172,85 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 			"preflight":  true,
 		},
 	}, true
+}
+
+// siblingPackageVars extracts all package-level var identifiers declared in
+// sibling non-test .go files in the same directory and Go package as sharedRel
+// across the given commit revisions. Fails closed (ok=false) on git or parse errors.
+func (p *runnerProc) siblingPackageVars(ctx context.Context, bare, sharedRel, pkgName string, revs ...string) (map[string]bool, bool) {
+	dir := path.Dir(sharedRel)
+	out := map[string]bool{}
+	seenBlob := map[string]bool{}
+	for _, rev := range revs {
+		var treeArg string
+		if dir == "." || dir == "" {
+			treeArg = rev
+		} else {
+			treeArg = rev + ":" + dir
+		}
+		raw, err := p.git(ctx, bare, "ls-tree", treeArg)
+		if err != nil {
+			return nil, false
+		}
+		for line := range strings.SplitSeq(raw, "\n") {
+			meta, name, ok := strings.Cut(line, "\t")
+			if !ok {
+				continue
+			}
+			fields := strings.Fields(meta)
+			if len(fields) < 3 || fields[1] != "blob" {
+				continue
+			}
+			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			sibRel := name
+			if dir != "." && dir != "" {
+				sibRel = dir + "/" + name
+			}
+			if sibRel == sharedRel {
+				continue
+			}
+			blobSHA := fields[2]
+			if seenBlob[blobSHA] {
+				continue
+			}
+			seenBlob[blobSHA] = true
+			src, err := p.gitRaw(ctx, bare, nil, nil, "cat-file", "blob", blobSHA)
+			if err != nil {
+				return nil, false
+			}
+			if !strings.Contains(src, "var") {
+				continue
+			}
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, sibRel, src, 0)
+			if err != nil || f == nil {
+				return nil, false
+			}
+			if f.Name == nil || f.Name.Name != pkgName {
+				continue
+			}
+			for _, d := range f.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range gd.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, nm := range vs.Names {
+						if nm.Name != "" && nm.Name != "_" {
+							out[nm.Name] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return out, true
 }
 
 // externalFileReferencesBoth returns true (or fails closed true on git errors)
@@ -171,8 +275,8 @@ func (p *runnerProc) externalFileReferencesBoth(ctx context.Context, bare, share
 			}
 			for line := range strings.SplitSeq(raw, "\n") {
 				line = strings.TrimSpace(line)
-				if _, path, hasColon := strings.Cut(line, ":"); hasColon && path != "" && path != sharedRel {
-					out[path] = true
+				if _, fpath, hasColon := strings.Cut(line, ":"); hasColon && fpath != "" && fpath != sharedRel {
+					out[fpath] = true
 				}
 			}
 		}
@@ -388,37 +492,42 @@ func outerCommentTexts(f *parsedGoFile, idxSet map[int]bool) []string {
 	return out
 }
 
-// transitiveIdents computes the set of identifiers transitively reachable from
-// seedIndices across the intra-file call graph and package-var initializers of
-// all three parsed file versions (base, fa, fb).
-func transitiveIdents(seedIndices []int, files ...*parsedGoFile) map[string]bool {
-	// Map bare function/method names -> union of all idents in any matching
-	// function across all versions.
-	funcIdentsByName := map[string]map[string]bool{}
-	varInits := map[string]map[string]bool{}
+type intraFileGraph struct {
+	funcIdents map[string]map[string]bool
+	varInits   map[string]map[string]bool
+}
+
+func buildIntraFileGraph(files ...*parsedGoFile) intraFileGraph {
+	g := intraFileGraph{
+		funcIdents: map[string]map[string]bool{},
+		varInits:   map[string]map[string]bool{},
+	}
 	for _, f := range files {
 		for _, fn := range f.funcs {
-			dst := funcIdentsByName[fn.name]
+			dst := g.funcIdents[fn.name]
 			if dst == nil {
 				dst = map[string]bool{}
-				funcIdentsByName[fn.name] = dst
+				g.funcIdents[fn.name] = dst
 			}
 			for id := range fn.idents {
 				dst[id] = true
 			}
 		}
 		for v, ids := range f.pkgVarInits {
-			dst := varInits[v]
+			dst := g.varInits[v]
 			if dst == nil {
 				dst = map[string]bool{}
-				varInits[v] = dst
+				g.varInits[v] = dst
 			}
 			for id := range ids {
 				dst[id] = true
 			}
 		}
 	}
+	return g
+}
 
+func (g intraFileGraph) closureFromIdents(seeds ...map[string]bool) map[string]bool {
 	seen := map[string]bool{}
 	var queue []string
 	enqueue := func(id string) {
@@ -427,22 +536,20 @@ func transitiveIdents(seedIndices []int, files ...*parsedGoFile) map[string]bool
 			queue = append(queue, id)
 		}
 	}
-	for _, idx := range seedIndices {
-		for _, f := range files {
-			for id := range f.funcs[idx].idents {
-				enqueue(id)
-			}
+	for _, s := range seeds {
+		for id := range s {
+			enqueue(id)
 		}
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if nexts, ok := funcIdentsByName[cur]; ok {
+		if nexts, ok := g.funcIdents[cur]; ok {
 			for id := range nexts {
 				enqueue(id)
 			}
 		}
-		if nexts, ok := varInits[cur]; ok {
+		if nexts, ok := g.varInits[cur]; ok {
 			for id := range nexts {
 				enqueue(id)
 			}
@@ -451,26 +558,36 @@ func transitiveIdents(seedIndices []int, files ...*parsedGoFile) map[string]bool
 	return seen
 }
 
-func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string) (keysA, keysB, bareA, bareB []string, ok bool) {
+func (g intraFileGraph) closureForFuncIndices(indices []int, files ...*parsedGoFile) map[string]bool {
+	var seeds []map[string]bool
+	for _, idx := range indices {
+		for _, f := range files {
+			seeds = append(seeds, f.funcs[idx].idents)
+		}
+	}
+	return g.closureFromIdents(seeds...)
+}
+
+func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, extraPkgVars map[string]bool) (keysA, keysB, bareA, bareB []string, reason string, ok bool) {
 	base, ok0 := parseGoForPreflight(filename, baseSrc)
 	fa, ok1 := parseGoForPreflight(filename, srcA)
 	fb, ok2 := parseGoForPreflight(filename, srcB)
 	if !ok0 || !ok1 || !ok2 {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "Go AST parse error", false
 	}
 	// Require exact same package, package doc, imports, and non-func top-level
 	// declarations (types, structs, interfaces, vars, consts) across all 3 versions.
 	if base.pkgName != fa.pkgName || base.pkgName != fb.pkgName ||
 		base.pkgDoc != fa.pkgDoc || base.pkgDoc != fb.pkgDoc {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "package header or doc changed", false
 	}
 	if !slices.Equal(base.nonFuncs, fa.nonFuncs) || !slices.Equal(base.nonFuncs, fb.nonFuncs) {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "non-function declaration changed", false
 	}
 	// Require exact same function declaration list, doc/directives, and
 	// signatures in order (zero renames, additions, deletions, or directive/sig edits).
 	if len(base.funcs) != len(fa.funcs) || len(base.funcs) != len(fb.funcs) {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "function declaration list changed", false
 	}
 	var idxA, idxB []int
 	modSet := map[int]bool{}
@@ -478,66 +595,111 @@ func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string) (keysA, keysB,
 		bf, af, bfn := base.funcs[i], fa.funcs[i], fb.funcs[i]
 		if bf.sigText != af.sigText || bf.sigText != bfn.sigText ||
 			bf.docText != af.docText || bf.docText != bfn.docText {
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, nil, "function signature or doc/directive changed", false
 		}
 		if bf.bodyText != af.bodyText {
 			if bf.name == "init" {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, "init() modified", false
 			}
 			idxA = append(idxA, i)
 			modSet[i] = true
 		}
 		if bf.bodyText != bfn.bodyText {
 			if bf.name == "init" {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, "init() modified", false
 			}
 			idxB = append(idxB, i)
 			modSet[i] = true
 		}
 	}
 	if len(idxA) == 0 || len(idxB) == 0 {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "no function body edits detected", false
 	}
 	// Fail closed on any comment or directive change (//go:build, //go:embed,
 	// //go:noinline, //go:linkname, free comments) outside modified bodies.
 	outerBase := outerCommentTexts(base, modSet)
 	if !slices.Equal(outerBase, outerCommentTexts(fa, modSet)) ||
 		!slices.Equal(outerBase, outerCommentTexts(fb, modSet)) {
-		return nil, nil, nil, nil, false
+		return nil, nil, nil, nil, "comment or compiler directive outside edited bodies changed", false
 	}
 	// Reject overlapping function indices, matching keys, or shared non-empty receivers.
 	for _, ia := range idxA {
 		aBase := base.funcs[ia]
 		for _, ib := range idxB {
 			if ia == ib {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, "same function modified by both PRs", false
 			}
 			bBase := base.funcs[ib]
 			if aBase.key == bBase.key {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, "matching function key modified", false
 			}
 			if aBase.receiver != "" && aBase.receiver == bBase.receiver {
-				return nil, nil, nil, nil, false
+				return nil, nil, nil, nil, "sibling methods on same receiver modified", false
 			}
 		}
 	}
-	// Transitive intra-file call & package-var coupling check across base, A, B.
-	reachA := transitiveIdents(idxA, base, fa, fb)
-	reachB := transitiveIdents(idxB, base, fa, fb)
+
+	// Build intra-file call/initializer graph across base, A, and B.
+	g := buildIntraFileGraph(base, fa, fb)
+	reachA := g.closureForFuncIndices(idxA, base, fa, fb)
+	reachB := g.closureForFuncIndices(idxB, base, fa, fb)
 	for _, ib := range idxB {
 		if reachA[base.funcs[ib].name] {
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, nil, "PR A transitively references PR B function", false
 		}
 	}
 	for _, ia := range idxA {
 		if reachB[base.funcs[ia].name] {
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, nil, "PR B transitively references PR A function", false
 		}
 	}
-	// Shared mutable package-level variable referenced by both closures -> fail closed.
+
+	// Audit 6989.4: fail closed if ANY unchanged function or package-var
+	// initializer in the same file transitively reaches BOTH a touched A
+	// function and a touched B function (e.g. RoundTrip calling Decode(Encode(x))).
+	reachesBoth := func(cl map[string]bool) bool {
+		var hitA, hitB bool
+		for _, ia := range idxA {
+			if cl[base.funcs[ia].name] {
+				hitA = true
+				break
+			}
+		}
+		if !hitA {
+			return false
+		}
+		for _, ib := range idxB {
+			if cl[base.funcs[ib].name] {
+				hitB = true
+				break
+			}
+		}
+		return hitA && hitB
+	}
+	for i := range base.funcs {
+		if modSet[i] {
+			continue
+		}
+		if reachesBoth(g.closureForFuncIndices([]int{i}, base, fa, fb)) {
+			return nil, nil, nil, nil, "same-file caller references both touched functions", false
+		}
+	}
+	for v := range base.pkgVars {
+		if reachesBoth(g.closureFromIdents(base.pkgVarInits[v])) {
+			return nil, nil, nil, nil, "package-var initializer references both touched functions", false
+		}
+	}
+
+	// Shared mutable package-level variable (in this file OR any sibling file
+	// of the same package, Audit 6989.5) referenced by both closures -> fail closed.
 	for v := range base.pkgVars {
 		if reachA[v] && reachB[v] {
-			return nil, nil, nil, nil, false
+			return nil, nil, nil, nil, "shared package-level variable in file", false
+		}
+	}
+	for v := range extraPkgVars {
+		if reachA[v] && reachB[v] {
+			return nil, nil, nil, nil, "shared package-level variable in package", false
 		}
 	}
 
@@ -560,5 +722,5 @@ func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string) (keysA, keysB,
 	slices.Sort(keysB)
 	slices.Sort(bareA)
 	slices.Sort(bareB)
-	return keysA, keysB, bareA, bareB, true
+	return keysA, keysB, bareA, bareB, "", true
 }

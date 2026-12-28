@@ -21,7 +21,7 @@ const (
 	warmAuditDefaultCursorTTL      = 20 * time.Minute
 	warmAuditDefaultClaudeTTL      = 5 * time.Minute
 	warmAuditDefaultAntigravityTTL = 10 * time.Minute
-	warmAuditDefaultOtherTTL       = 15 * time.Minute
+	warmAuditDefaultOtherTTL       = 10 * time.Minute
 	warmAuditMaxTTL                = 2 * time.Hour
 
 	// warmAuditMaxLeases bounds how many retained warm audit worktrees a runner
@@ -71,16 +71,7 @@ func warmAuditTTL(cli string, ttlSecs int) time.Duration {
 		}
 		return d
 	}
-	switch strings.ToLower(strings.TrimSpace(cli)) {
-	case "cursor":
-		return warmAuditDefaultCursorTTL
-	case "claude":
-		return warmAuditDefaultClaudeTTL
-	case "antigravity":
-		return warmAuditDefaultAntigravityTTL
-	default:
-		return warmAuditDefaultOtherTTL
-	}
+	return time.Duration(core.WarmAuditDefaultTTLSecs(cli)) * time.Second
 }
 
 type warmAuditKey struct {

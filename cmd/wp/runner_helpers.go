@@ -813,13 +813,18 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		reused[i].Leads = append(reused[i].Leads, a.Leads...)
 		reused[i].Cut = append(reused[i].Cut, a.Cut...)
 		reused[i].Dropped += len(a.Cut)
+		claudeCost := 0.0
+		if a.ClaudeCostUSD != nil {
+			claudeCost = *a.ClaudeCostUSD
+		}
 		reused[i].addMetrics(tokenUse{
-			Input:        a.InputTokens,
-			Output:       a.OutputTokens,
-			CacheRead:    a.CacheReadTokens,
-			CacheWrite5m: a.CacheWrite5mTokens,
-			CacheWrite1h: a.CacheWrite1hTokens,
-			CostUSD:      a.CostUSD,
+			Input:         a.InputTokens,
+			Output:        a.OutputTokens,
+			CacheRead:     a.CacheReadTokens,
+			CacheWrite5m:  a.CacheWrite5mTokens,
+			CacheWrite1h:  a.CacheWrite1hTokens,
+			CostUSD:       a.CostUSD,
+			claudeCostUSD: claudeCost,
 		}, "", a.LLMCalls)
 		reused[i].DetSkipped += a.DetSkipped
 		for _, sid := range a.Sessions {
@@ -899,15 +904,17 @@ func splitTokens(t tokenUse, n int) []tokenUse {
 		return q
 	}
 	costShare := t.CostUSD / float64(n)
+	claudeCostShare := t.claudeCostUSD / float64(n)
 	for i := range n {
 		out[i] = tokenUse{
-			Input:        share(t.Input, i),
-			Output:       share(t.Output, i),
-			CacheRead:    share(t.CacheRead, i),
-			CacheWrite:   share(t.CacheWrite, i),
-			CacheWrite5m: share(t.CacheWrite5m, i),
-			CacheWrite1h: share(t.CacheWrite1h, i),
-			CostUSD:      costShare,
+			Input:         share(t.Input, i),
+			Output:        share(t.Output, i),
+			CacheRead:     share(t.CacheRead, i),
+			CacheWrite:    share(t.CacheWrite, i),
+			CacheWrite5m:  share(t.CacheWrite5m, i),
+			CacheWrite1h:  share(t.CacheWrite1h, i),
+			CostUSD:       costShare,
+			claudeCostUSD: claudeCostShare,
 		}
 	}
 	return out
@@ -2369,25 +2376,59 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 				fbRes.tokens.add(res.tokens)
 				return fbRes, fbErr
 			}
-		} else if rem := time.Until(deadline); rem > 0 {
-			// Transient non-limit Claude error: retry this single call on the
-			// configured OpenLLMs fallback without marking Claude exhausted.
-			if e.gatewayProxyReady && !e.gatewayUnavailable.Load() && !e.gatewayBudgetHit.Load() {
-				fbRes, fbErr := e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, rem, noTools)
-				fbRes.tokens.add(res.tokens)
-				if fbErr == nil {
-					return fbRes, nil
-				}
-			} else if e.hasLocalOpenLLMs() {
-				fbRes, fbErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, rem, noTools)
-				fbRes.tokens.add(res.tokens)
-				if fbErr == nil {
+		} else if !isSonnetTierHelperCall(model, schema) {
+			if rem := time.Until(deadline); rem > 0 {
+				fbRes, rescued := e.tryTransientOpenLLMsFallback(parent, model, prompt, schema, rem, noTools, err)
+				res.tokens.add(fbRes.tokens)
+				if rescued {
+					fbRes.tokens = res.tokens
 					return fbRes, nil
 				}
 			}
 		}
 	}
 	return res, err
+}
+
+// tryTransientOpenLLMsFallback retries a single non-limit, Haiku-tier Claude
+// helper failure on the configured OpenLLMs fallback without marking Claude
+// exhausted. Always returns the fallback call's result so its token/cost spend
+// is preserved even when the rescue also fails (Audit 6989.8, 6989.18, 6989.26).
+func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, prompt, schema string, rem time.Duration, noTools bool, origErr error) (helperCallResult, bool) {
+	var (
+		backend string
+		fbRes   helperCallResult
+		fbErr   error
+	)
+	if e.canFallbackToGateway() {
+		backend = "gateway/openllms"
+		fbRes, fbErr = e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, rem, noTools)
+		if fbErr == nil {
+			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescued single call via %s\n",
+				excerpt(origErr.Error(), 120), backend))
+			return fbRes, true
+		}
+		if !(errors.Is(fbErr, errGatewayNoGateway) || errors.Is(fbErr, errGatewayCallLimit)) || !e.canFallbackToOpenLLMs() {
+			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescue via %s also failed (%s)\n",
+				excerpt(origErr.Error(), 100), backend, excerpt(fbErr.Error(), 100)))
+			return fbRes, false
+		}
+		// Server reported no gateway or hit proxy call limit: fall through to local opencode/openllms.
+	}
+	if e.canFallbackToOpenLLMs() {
+		backend = "opencode/openllms"
+		localRes, localErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, rem, noTools)
+		localRes.tokens.add(fbRes.tokens)
+		if localErr == nil {
+			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescued single call via %s\n",
+				excerpt(origErr.Error(), 120), backend))
+			return localRes, true
+		}
+		e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescue via %s also failed (%s)\n",
+			excerpt(origErr.Error(), 100), backend, excerpt(localErr.Error(), 100)))
+		return localRes, false
+	}
+	return fbRes, false
 }
 
 func (e *helperEnv) claudeRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
@@ -2474,11 +2515,10 @@ func (e *helperEnv) openLLMsRouteAndBar(model, schema string) (route, bar string
 		}
 	}
 	m := strings.TrimSpace(model)
-	low := strings.ToLower(m)
 	switch {
 	case schema == verifySchema || schema == verifyBatchSchema || schema == readSchema || schema == readBatchSchema:
 		route, bar = opencode.OpenLLMsVerify, weakest
-	case schema == judgeSchema || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):
+	case isSonnetTierHelperCall(model, schema):
 		route, bar = opencode.OpenLLMsReview, judgeWeakest
 	default:
 		route, bar = opencode.OpenLLMsReview, weakest
