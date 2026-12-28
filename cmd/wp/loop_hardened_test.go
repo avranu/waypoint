@@ -310,6 +310,19 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		t.Fatalf("expected clean Stop after PASS, got: %+v", stopDone)
 	}
 
+	// Delegated-task completion notifications must NEVER re-arm a fresh loop after a loop finishes.
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     sid,
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "Delegated task node:delegated-task:abc (Verify) [completed]: PASS",
+	}, false)
+	if _, rearmed := findLoopKey(&c.state, sid, repo, true); rearmed != nil {
+		t.Fatalf("delegated-task completion prompt must not re-arm a fresh loop, got: %+v", rearmed)
+	}
+
 	// Run `wp loop metrics --model muse-ember --json` and verify exact KPIs.
 	out.Reset()
 	if err := cmdLoopMetrics(c, []string{"--model", "muse-ember", "--json"}); err != nil {

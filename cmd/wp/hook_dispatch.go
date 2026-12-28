@@ -901,7 +901,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				// OpenCode's full-access "allow" for explicitly routine safe
 				// scopes (scratch /tmp, workspace /projects or .t3/worktrees,
 				// and T3 Code's own orchestration tools).
-				if !(ev.PermissionEffect == "allow" && isSafeFullAccessOpenCodeScope(ev)) {
+				if ev.PermissionEffect != "allow" || !isSafeFullAccessOpenCodeScope(ev) {
 					rep.Decision = "ask"
 				}
 			} else {

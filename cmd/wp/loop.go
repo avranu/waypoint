@@ -382,6 +382,7 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 	if isPrompt || (in.HookEventName == "SessionStart" && in.Source == "model-sync" && p != "") {
 		if p != "" &&
 			!strings.HasPrefix(p, "<task-notification>") &&
+			!strings.HasPrefix(p, "Delegated task ") &&
 			!isSessionCommand(p) &&
 			!core.IsKeepWarmPing(p) &&
 			p != "/compact" && p != "/exit" &&
@@ -389,7 +390,10 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			if _, _, ok := parseLoopSlashCommand(p); !ok {
 				if _, _, _, isWp := parseWpCommand(p); !isWp {
 					if len(workspaceGitCheckouts(in.Cwd)) > 0 {
-						shouldArm = true
+						// Never re-arm mid-session on model-sync if this session already had a loop.
+						if isPrompt || c.state.Loops[in.SessionID] == nil {
+							shouldArm = true
+						}
 					}
 				}
 			}
@@ -1488,7 +1492,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	hygieneChecked := false
 	var hygieneFindings []diffHygieneFinding
 	if cur.RequireDiffHygiene && !dirty && head != "" && cur.LastHygieneSHA != head &&
-		!(cur.RequireGrounding && cur.GroundedAt.IsZero()) {
+		(!cur.RequireGrounding || !cur.GroundedAt.IsZero()) {
 		hygieneBase := cmpStr(cur.StartHead, discoveredStartHead)
 		hygieneFindings = evalDiffHygiene(cmpStr(top, workDir), hygieneBase, head)
 		hygieneChecked = true
