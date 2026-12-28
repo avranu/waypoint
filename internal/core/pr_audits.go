@@ -1050,17 +1050,27 @@ type prAuditPeerInfo struct {
 	extraExclude   []string // exclude glob when peer served_by isn't in gatewayFamilies (Audit #2850.6)
 }
 
-// unknownModelExcludeGlob returns a gateway exclude glob for a model name whose
-// family is outside gatewayFamilies (e.g. "qwen/qwen3-max" -> "*qwen*").
-func unknownModelExcludeGlob(name string) string {
+// unknownModelExcludeGlobs returns gateway exclude globs for a model name whose
+// family is outside gatewayFamilies. When safetyExtraFamilies recognizes the
+// model leaf (e.g. "nvidia/qwen/qwen4-35b-a3b", "ollama-eshu/.../Qwen4-...",
+// "nvidia/z-ai/glm-5.3-flash", "nvidia/minimaxai/minimax-m3.1-flash",
+// "nvidia/inkling-2-mini"), it returns that model family's globs (e.g. "*qwen*",
+// "*glm*", "*minimax*", "*inkling*") so paired audits exclude the same model
+// family across providers without blocking unrelated families on the same host
+// (WP-2977). For truly unrecognized names, it falls back to the vendor/model
+// glob ("qwen/qwen3-max" -> "*qwen*").
+func unknownModelExcludeGlobs(name string) []string {
+	if globs, ok := safetyCrossFamilyExcludes(name); ok && len(globs) > 0 {
+		return globs
+	}
 	s := strings.ToLower(strings.TrimSpace(name))
 	if s == "" {
-		return ""
+		return nil
 	}
 	if prefix, _, ok := strings.Cut(s, "/"); ok && prefix != "" {
-		return "*" + prefix + "*"
+		return []string{"*" + prefix + "*"}
 	}
-	return "*" + s + "*"
+	return []string{"*" + s + "*"}
 }
 
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so
@@ -1102,17 +1112,18 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) prAuditPee
 				return prAuditPeerInfo{fam: fam}
 			}
 			// Peer was served by a model outside gatewayFamilies (e.g. qwen,
-			// kimi, glm, llama): stop deferring and exclude its vendor/model
-			// glob on untargeted gateway retries (Audit #2850.6).
-			if g := unknownModelExcludeGlob(served); g != "" {
-				return prAuditPeerInfo{extraExclude: []string{g}}
+			// kimi, glm, minimax, mimo, inkling, llama): stop deferring and
+			// exclude its model family globs on untargeted gateway retries
+			// (Audit #2850.6, WP-2977).
+			if globs := unknownModelExcludeGlobs(served); len(globs) > 0 {
+				return prAuditPeerInfo{extraExclude: globs}
 			}
 			return prAuditPeerInfo{}
 		}
 	}
 	if status == AuditDone {
-		if g := unknownModelExcludeGlob(model); g != "" && model != "" && model != gatewayAuditModel && !strings.HasPrefix(model, GatewayCLI+"/") {
-			return prAuditPeerInfo{extraExclude: []string{g}}
+		if globs := unknownModelExcludeGlobs(model); len(globs) > 0 && model != "" && model != gatewayAuditModel && !strings.HasPrefix(model, GatewayCLI+"/") {
+			return prAuditPeerInfo{extraExclude: globs}
 		}
 		return prAuditPeerInfo{}
 	}

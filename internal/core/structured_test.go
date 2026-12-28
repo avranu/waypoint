@@ -3427,7 +3427,7 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 				}
 				rt, _ := g.bodies[0]["routing"].(map[string]any)
 				g.mu.Unlock()
-				if rt["weakest"] != tc.wantBar {
+				if !weakestMatches(rt["weakest"], tc.wantBar) {
 					t.Fatalf("reviewer=%q: gateway routing.weakest = %v, want %q", tc.reviewer, rt["weakest"], tc.wantBar)
 				}
 				runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)

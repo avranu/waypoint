@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // ToolDef describes one read-only function tool exposed to a model in an
@@ -146,8 +148,8 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			if a.priority != "" {
 				routing["priority"] = a.priority
 			}
-			if a.weakest != "" {
-				routing["weakest"] = a.weakest
+			if w := opencode.WeakestJSONValue(a.weakest); w != nil {
+				routing["weakest"] = w
 			}
 			if len(routing) > 0 {
 				body["routing"] = routing

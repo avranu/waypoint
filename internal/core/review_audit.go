@@ -520,7 +520,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	} else {
 		otherChain, _ = gate.chain(s.defaultAuditChain(ctx))
 	}
-	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(otherChain, func(m AgentModel) bool { return !auditAskedModel(a.Models, m) })
+	tried := a.targetFamily == "" && sameAuditBar(a.Weakest, otherBar) && !slices.ContainsFunc(otherChain, func(m AgentModel) bool { return !auditAskedModel(a.Models, m) })
 	tryOffClaude = func(why string, cancel bool) (reviewPlan, bool, error) {
 		if ra.alt != "" || tried || quotaSkipOnly(ctx) || len(otherChain) == 0 {
 			return reviewPlan{}, false, nil
@@ -2337,7 +2337,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		applyCouncilPrimary(b.Repo)
 		if key == reviewAuditKey && !isNamed && b.LoopEscalation != nil && b.LoopEscalation.Tripped && b.LoopEscalation.TargetFamily != "" {
 			weakest := in.weakest
-			if weakest == "" || weakest == reviewFloorBar {
+			if weakest == "" || isReviewFloorBar(weakest) {
 				weakest = elevatedAuditBar
 			}
 			escChain, ok := s.resolveEscalationAuditChain(ctx, st, b.Repo, b.LoopEscalation.TargetFamily, gate)
@@ -2462,8 +2462,12 @@ func roundAsks(reviewText, roundContext string) []string {
 func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionModel, weakest string, asks []string) (int64, error) {
 	held := []string{weakest}
 	named := 0
-	if weakest == reviewFloorBar {
-		held = append(held, elevatedAuditBar, trustedAuditBar)
+	if isReviewFloorBar(weakest) {
+		for _, h := range []string{reviewFloorBar, legacyReviewFloorBar, elevatedAuditBar, trustedAuditBar} {
+			if !slices.Contains(held, h) {
+				held = append(held, h)
+			}
+		}
 		named = 1
 	}
 	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
@@ -2850,7 +2854,7 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 	if s.db.R.QueryRowContext(ctx, `SELECT a.status, coalesce(a.request_key, ''), coalesce(a.weakest, ''), coalesce(a.error, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).
 		Scan(&status, &reqKey, &weakest, &errText, &targetFamily, &primaryJobIn) == nil &&
-		status == AuditFailed && targetFamily == "" && (weakest == "" || weakest == reviewFloorBar) &&
+		status == AuditFailed && targetFamily == "" && (weakest == "" || isReviewFloorBar(weakest)) &&
 		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
 		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
 			var primaryExclude []string

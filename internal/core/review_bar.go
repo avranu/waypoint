@@ -3,12 +3,47 @@ package core
 import (
 	"fmt"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// reviewFloorBar is the minimum of every code-review request that has no
-// higher one (WP-1440). It is a model name the gateway rates, not a route
-// (see the trustedAuditBar comment about routes getting a 400).
-const reviewFloorBar = "deepseek-v4.1-flash"
+// legacyReviewFloorBar is the single-model floor bar stored on historical
+// audits and review_stakes rows before qwen4-35b-a3b joined reviewFloorBar
+// (WP-2977).
+const legacyReviewFloorBar = "deepseek-v4.1-flash"
+
+// qwen4FloorModel is the Qwen4 35B-A3B model included in reviewFloorBar so
+// OpenLLMs can use local ollama-eshu Qwen4 and peer free cloud models
+// (glm-5.3-flash, minimax-m3.1-flash, qwen3.8-flash-next, mimo-v2.6-flash,
+// inkling-2-mini, qwen4-35b-a3b) when higher-bar cloud pools are rate-limited
+// (WP-2977). Using the concrete 35b-a3b model name (rather than bare "qwen4")
+// prevents OpenLLMs's weakest-of-matches rule from dropping the bar to tiny
+// Qwen4 variants while still matching both hosted qwen4-35b-a3b and local
+// Qwen4-abliterated:35b-a3b-UD-IQ3_S.
+const qwen4FloorModel = "qwen4-35b-a3b"
+
+// reviewFloorBar is the minimum of every code-review, audit, and safety-screen
+// request that has no higher one (WP-1440, WP-2977). It is a comma-separated
+// list of concrete model names the gateway rates (serialized to OpenLLMs as a
+// JSON array in routing.weakest), not a route.
+const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
+
+// isReviewFloorBar reports whether weakest is the current reviewFloorBar or
+// its historical single-model predecessor (legacyReviewFloorBar), so existing
+// DB rows keep their floor classification across deploys.
+func isReviewFloorBar(weakest string) bool {
+	w := strings.ToLower(opencode.NormalizeWeakest(weakest))
+	return w == strings.ToLower(reviewFloorBar) || w == strings.ToLower(legacyReviewFloorBar)
+}
+
+// sameAuditBar reports whether two stored or computed audit bars represent the
+// same quality tier, treating legacyReviewFloorBar and reviewFloorBar as equal.
+func sameAuditBar(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return isReviewFloorBar(a) && isReviewFloorBar(b)
+}
 
 // trustedAuditBar is the weakest model a high-stakes change's audit accepts:
 // Grok 4.7 (WP-1752), by the upstream id of Cursor's cursor/grok-4.7-medium,

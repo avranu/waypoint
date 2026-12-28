@@ -316,7 +316,7 @@ func gatewayBarKey(bar, family string) string {
 // parks nothing, since the next round may be answered by one of those (review
 // c10464).
 func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64) {
-	if a.Weakest == "" || a.Weakest == reviewFloorBar {
+	if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 		return
 	}
 	if a.targetFamily == "" {
@@ -346,7 +346,7 @@ func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64)
 // model for only sends the round to the same refusal before it defers
 // (review c10337).
 func (s *Service) gatewayMeetsBar(bar, family string) bool {
-	if bar == "" || bar == reviewFloorBar {
+	if bar == "" || isReviewFloorBar(bar) {
 		return true
 	}
 	for _, key := range []string{gatewayBarKey(bar, ""), gatewayBarKey(bar, family)} {

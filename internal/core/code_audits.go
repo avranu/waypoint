@@ -974,7 +974,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if a.Weakest == "" {
 			a.Weakest = reviewFloorBar
 		}
-	} else if a.Weakest == reviewFloorBar {
+	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
@@ -1479,7 +1479,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			in.GatewayExclude = exclude
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
-			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
+			if !isReviewFloorBar(a.Weakest) || isGatewayRouteModel(m) {
 				in.GatewayWeakest = a.Weakest
 			}
 			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
@@ -2284,13 +2284,28 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 }
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
-// bar: all built-in bars (empty, reviewFloorBar, elevatedAuditBar,
-// trustedAuditBar) and any haiku/sonnet bar, but NOT custom bars explicitly
-// demanding a stronger model (e.g. Opus or o3).
+// bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
+// elevatedAuditBar, trustedAuditBar) and any weakest list containing a model
+// at or below Sonnet (e.g. haiku, sonnet, deepseek-v4.1-flash, qwen4-35b-a3b),
+// but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
+	if isReviewFloorBar(weakest) {
+		return true
+	}
 	w := strings.ToLower(strings.TrimSpace(weakest))
 	switch w {
-	case "", strings.ToLower(reviewFloorBar), strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+	case "", strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+		return true
+	}
+	if models, ok := opencode.ParseWeakest(weakest); ok && len(models) > 1 {
+		for _, m := range models {
+			if sonnetMeetsBar(m) {
+				return true
+			}
+		}
+		return false
+	}
+	if w == strings.ToLower(qwen4FloorModel) {
 		return true
 	}
 	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")

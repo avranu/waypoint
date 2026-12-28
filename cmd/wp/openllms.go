@@ -584,7 +584,7 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) 
 			routingMap["priority"] = pr
 		}
 	} else {
-		if w := strings.TrimSpace(r.Weakest); w != "" {
+		if w := opencode.WeakestJSONValue(r.Weakest); w != nil {
 			routingMap["weakest"] = w
 		}
 		if p := strings.TrimSpace(r.Paid); p != "" {

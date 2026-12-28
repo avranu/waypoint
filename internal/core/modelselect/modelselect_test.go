@@ -824,3 +824,47 @@ func TestNormalizeAndInheritEffortAndGatewayPaid(t *testing.T) {
 		t.Errorf("NormalizePolicy mutated caller's Candidates slice")
 	}
 }
+
+func TestWeakestModelListPolicy(t *testing.T) {
+	p := ms.Policy{
+		Roles: map[string]ms.RoleConfig{
+			"review": {
+				Weakest: " deepseek-v4.1-flash ,  qwen4-35b-a3b ",
+				Candidates: []ms.CandidateSpec{
+					{CLI: "opencode", Model: "openllms/review"},
+					{CLI: "opencode", Model: "openllms/code", GatewayWeakest: "claude-haiku-5-5,qwen4-35b-a3b"},
+				},
+			},
+		},
+	}
+	if err := ms.ValidatePolicy(p); err != nil {
+		t.Fatalf("ValidatePolicy valid list: %v", err)
+	}
+	norm := ms.NormalizePolicy(p)
+	rc := norm.Roles["review"]
+	if rc.Weakest != "deepseek-v4.1-flash, qwen4-35b-a3b" {
+		t.Fatalf("normalized role weakest = %q, want %q", rc.Weakest, "deepseek-v4.1-flash, qwen4-35b-a3b")
+	}
+	if rc.Candidates[1].GatewayWeakest != "claude-haiku-5-5, qwen4-35b-a3b" {
+		t.Fatalf("normalized candidate weakest = %q, want %q", rc.Candidates[1].GatewayWeakest, "claude-haiku-5-5, qwen4-35b-a3b")
+	}
+
+	// Trailing comma or invalid element in a weakest list must be rejected.
+	for name, bad := range map[string]string{
+		"trailing_comma": "deepseek-v4.1-flash,",
+		"empty_item":     "deepseek-v4.1-flash, , qwen4-35b-a3b",
+		"bad_element":    "deepseek-v4.1-flash, ../bad",
+	} {
+		bp := ms.Policy{
+			Roles: map[string]ms.RoleConfig{
+				"review": {
+					Weakest:    bad,
+					Candidates: []ms.CandidateSpec{{CLI: "opencode", Model: "openllms/review"}},
+				},
+			},
+		}
+		if err := ms.ValidatePolicy(bp); !kernel.IsInvalid(err) {
+			t.Errorf("%s (%q): ValidatePolicy = %v, want invalid", name, bad, err)
+		}
+	}
+}

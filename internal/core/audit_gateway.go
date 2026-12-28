@@ -19,6 +19,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -218,8 +219,8 @@ func (r readerCloser) Close() error { return r.close() }
 func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTaskSpec, archive io.Reader, size int64) (*gatewayTask, error) {
 	routing := map[string]any{"paid": cmp(spec.Paid, "fallback")}
 	task := map[string]any{"model": spec.Model, "prompt": spec.Prompt, "profile": "readonly", "timeout_seconds": spec.Timeout, "routing": routing}
-	if spec.Weakest != "" {
-		routing["weakest"] = spec.Weakest
+	if w := opencode.WeakestJSONValue(spec.Weakest); w != nil {
+		routing["weakest"] = w
 	}
 	if spec.Priority != "" {
 		routing["priority"] = spec.Priority

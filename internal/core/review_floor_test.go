@@ -2,12 +2,16 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func floorEnv(t *testing.T, g *fakeGateway) (*env, []ChainModel) {
@@ -33,6 +37,35 @@ func floorEnv(t *testing.T, g *fakeGateway) (*env, []ChainModel) {
 	return e, []ChainModel{{ProviderID: pid, Model: "opencode/muse-spark-*"}, {ProviderID: pid, Model: "free"}, {ProviderID: pid, Model: "opencode/space-bunny-free"}}
 }
 
+// weakestMatches checks that an unmarshaled JSON routing.weakest value matches
+// want's wire encoding: a JSON string for a single model, or a JSON string
+// array for a comma-separated list (matching OpenLLMs llm.Weakest).
+func weakestMatches(got any, want string) bool {
+	models, ok := opencode.ParseWeakest(want)
+	if !ok {
+		return false
+	}
+	switch len(models) {
+	case 0:
+		return got == nil
+	case 1:
+		s, ok := got.(string)
+		return ok && s == models[0]
+	default:
+		arr, ok := got.([]any)
+		if !ok || len(arr) != len(models) {
+			return false
+		}
+		for i, wantModel := range models {
+			s, ok := arr[i].(string)
+			if !ok || s != wantModel {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 func (g *fakeGateway) weakestOf(i int) any {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -41,7 +74,7 @@ func (g *fakeGateway) weakestOf(i int) any {
 }
 
 func TestFloorGoesOnReviewVerifyFixCheckReplyAndHeldRequests(t *testing.T) {
-	g := &fakeGateway{answer: `{"points": 5, "confidence": "medium", "reason": "fine"}`, bar: "weakest=deepseek-v4.1-flash;model=deepseek-v4.1-flash;quality=70;purpose=review;from=request"}
+	g := &fakeGateway{answer: `{"points": 5, "confidence": "medium", "reason": "fine"}`, bar: "weakest=" + reviewFloorBar + ";model=qwen4-35b-a3b;quality=70;purpose=review;from=request"}
 	e, chain := floorEnv(t, g)
 	var out struct {
 		Points int `json:"points"`
@@ -74,8 +107,8 @@ func TestFloorGoesOnReviewVerifyFixCheckReplyAndHeldRequests(t *testing.T) {
 		t.Fatalf("%d requests", n)
 	}
 	for i := range floored {
-		if got := g.weakestOf(i); got != reviewFloorBar {
-			t.Errorf("request %d weakest = %v", i, got)
+		if got := g.weakestOf(i); !weakestMatches(got, reviewFloorBar) {
+			t.Errorf("request %d weakest = %#v, want %q", i, got, reviewFloorBar)
 		}
 	}
 	if !strings.HasPrefix(ids[0], "wp-review-7-") {
@@ -177,7 +210,7 @@ func TestHeldEditFailsClosedAtNoModelAtBar(t *testing.T) {
 		if fmt.Sprint(b["exclude"]) != "[*claude* *anthropic*]" {
 			t.Errorf("request %d didn't leave Claude out: %v", i, b["exclude"])
 		}
-		if rt, _ := b["routing"].(map[string]any); rt["weakest"] != reviewFloorBar {
+		if rt, _ := b["routing"].(map[string]any); !weakestMatches(rt["weakest"], reviewFloorBar) {
 			t.Errorf("request %d had no bar: %v", i, b["routing"])
 		}
 		if !strings.HasPrefix(g.ids[i], "wp-held-9-") {
@@ -473,5 +506,98 @@ func TestGatewayTaskKeepsItsBar(t *testing.T) {
 	var bar string
 	if err := ae.s.db.R.QueryRow(`SELECT bar FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&bar); err != nil || bar != "weakest="+reviewFloorBar+";from=request" {
 		t.Errorf("gateway_tasks.bar = %q (%v)", bar, err)
+	}
+}
+
+// TestReviewFloorBarIncludesQwen4AndLegacyCompatibility verifies WP-2977:
+//   - reviewFloorBar lists both deepseek-v4.1-flash and qwen4-35b-a3b and
+//     serializes on the OpenLLMs wire as a JSON array across chat, tools, and tasks
+//   - legacy single-model "deepseek-v4.1-flash" rows remain classified as floor
+//     bars across isReviewFloorBar, sonnetMeetsBar, parkGatewayBar, and roundStakes
+//   - EnqueueRunnerJob accepts multi-model GatewayWeakest and rejects malformed lists
+//   - paired PR audit peer excludes recognize qwen4/glm/minimax/inkling by model family
+func TestReviewFloorBarIncludesQwen4AndLegacyCompatibility(t *testing.T) {
+	models, ok := opencode.ParseWeakest(reviewFloorBar)
+	if !ok || !slices.Equal(models, []string{"deepseek-v4.1-flash", "qwen4-35b-a3b"}) {
+		t.Fatalf("reviewFloorBar = %q -> (%v, %v), want [deepseek-v4.1-flash qwen4-35b-a3b]", reviewFloorBar, models, ok)
+	}
+	if !isReviewFloorBar(reviewFloorBar) || !isReviewFloorBar(legacyReviewFloorBar) || isReviewFloorBar(elevatedAuditBar) || isReviewFloorBar(trustedAuditBar) {
+		t.Fatalf("isReviewFloorBar mismatch for built-in bars")
+	}
+	for _, b := range []string{reviewFloorBar, legacyReviewFloorBar, qwen4FloorModel, elevatedAuditBar, trustedAuditBar, "claude-opus-5-5, qwen4-35b-a3b"} {
+		if !sonnetMeetsBar(b) {
+			t.Errorf("sonnetMeetsBar(%q) = false, want true", b)
+		}
+	}
+	if sonnetMeetsBar("claude-opus-5-5") {
+		t.Errorf("sonnetMeetsBar(claude-opus-5-5) = true, want false")
+	}
+
+	// Tool-calling completions serialize reviewFloorBar as a JSON array on routing.weakest.
+	g := &fakeGateway{answer: `{"points": 5, "confidence": "medium", "reason": "fine"}`, served: "ollama-eshu/huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ3_S"}
+	e, chain := floorEnv(t, g)
+	var out struct {
+		Points int `json:"points"`
+	}
+	toolCtx := withLLMTools(withGatewayRouting(aiContext(e.ctx, "review"), reviewRouting(19)), &llmToolConfig{
+		tools: []ToolDef{{Name: "ping", Description: "ping", Parameters: map[string]any{"type": "object"}}},
+		exec:  func(_ context.Context, _ string, _ json.RawMessage) string { return "pong" },
+	})
+	if _, _, err := e.s.runChain(toolCtx, chain, estimateSystem, "x", estimateSchema, &out, time.Minute); err != nil {
+		t.Fatalf("tool completion failed: %v", err)
+	}
+	if got := g.weakestOf(0); !weakestMatches(got, reviewFloorBar) {
+		t.Fatalf("tool completion routing.weakest = %#v, want array matching %q", got, reviewFloorBar)
+	}
+
+	// Legacy review_stakes rows stored with "deepseek-v4.1-flash" upgrade to the
+	// current reviewFloorBar (including qwen4-35b-a3b) when read by roundStakes.
+	a, _ := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+	a.finish(first.Key)
+	a.stopWith("Shipped as #7.")
+	id := a.step().reviewID.Int64
+	if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO review_stakes(round_id, tier, why, bar, rule, created_at) VALUES (?, ?, '', ?, ?, ?)`,
+		id, StakesNormal, legacyReviewFloorBar, StakesRule, a.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	if rs, err := a.s.roundStakes(a.ctx, id); err != nil || rs.bar != reviewFloorBar {
+		t.Fatalf("legacy review_stakes read = %q (%v), want %q", rs.bar, err, reviewFloorBar)
+	}
+
+	// EnqueueRunnerJob accepts valid weakest lists and rejects malformed ones.
+	ae := newAgentEnv(t)
+	ae.gatewayBox()
+	validIn, _ := json.Marshal(AgentJob{
+		CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://example.invalid/r.git", Base: "main",
+		GatewayWeakest: " deepseek-v4.1-flash , qwen4-35b-a3b ",
+	})
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobAudit, Input: validIn, Timeout: 60}); err != nil {
+		t.Fatalf("EnqueueRunnerJob valid weakest list: %v", err)
+	}
+	badIn, _ := json.Marshal(AgentJob{
+		CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://example.invalid/r.git", Base: "main",
+		GatewayWeakest: "deepseek-v4.1-flash,",
+	})
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobAudit, Input: badIn, Timeout: 60}); err == nil {
+		t.Fatalf("EnqueueRunnerJob accepted trailing comma in GatewayWeakest")
+	}
+
+	// Paired PR audit peer excludes use model family globs (not host provider globs)
+	// for Qwen4, GLM, MiniMax, and Inkling so multi-family audits stay diverse.
+	for model, wantGlob := range map[string]string{
+		"nvidia/qwen/qwen4-35b-a3b":                                "*qwen*",
+		"ollama-eshu/huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ3_S": "*qwen*",
+		"nvidia/z-ai/glm-5.3-flash":                                "*glm*",
+		"nvidia/minimaxai/minimax-m3.1-flash":                      "*minimax*",
+		"nvidia/inkling-2-mini":                                    "*inkling*",
+	} {
+		globs := unknownModelExcludeGlobs(model)
+		if !slices.Contains(globs, wantGlob) {
+			t.Errorf("unknownModelExcludeGlobs(%q) = %v, missing %q", model, globs, wantGlob)
+		}
+		if slices.Contains(globs, "*nvidia*") || slices.Contains(globs, "*ollama-eshu*") {
+			t.Errorf("unknownModelExcludeGlobs(%q) = %v, must not exclude whole host provider", model, globs)
+		}
 	}
 }

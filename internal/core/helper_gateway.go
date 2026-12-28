@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -387,8 +388,8 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 	}
 	if slices.Contains(exts, GatewayRouting) {
 		routing := map[string]any{"paid": "never"}
-		if bar != "" {
-			routing["weakest"] = bar
+		if w := opencode.WeakestJSONValue(bar); w != nil {
+			routing["weakest"] = w
 		}
 		body["routing"] = routing
 	}
