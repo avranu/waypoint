@@ -962,56 +962,101 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	if isKnownT3CodeOrchestrationAction(act) {
 		return true
 	}
-	if hasSensitivePermissionResource(ev) {
-		return false
-	}
+	home := resolvedUserHome()
 	switch act {
-	case "skill", "todowrite", "todoread", "lsp", "question", "codesearch", "list":
-		return true
-	}
-	if act != "external_directory" || len(ev.PermissionResources) == 0 {
-		return false
-	}
-	home := ""
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		if rh, ok := resolvePathForSafety(h); ok && rh != "" {
-			home = strings.TrimRight(rh, "/")
-		} else {
-			home = strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+	case "skill", "todowrite", "todoread", "question":
+		// Non-path scopes may carry wildcard "*" in PermissionResources; only
+		// verify ev.Cwd and any explicit path/URI fields in tool_input.
+		return !hasSensitiveToolInputPaths(ev, false, home)
+	case "lsp", "codesearch":
+		// PermissionResources for codesearch/lsp can be query strings or "*";
+		// validate all nested ToolInput/RawToolInput paths/URIs against the same
+		// safe-directory boundary as external_directory (and ev.Cwd when absent).
+		paths := collectToolInputPathCandidates(ev)
+		if len(paths) == 0 {
+			return ev.Cwd == "" || isSafeFullAccessPath(ev.Cwd, "", home)
 		}
-	}
-	for _, raw := range ev.PermissionResources {
-		baseRaw, ok := stripSingleTrailingGlob(raw)
-		if !ok || hasGlobMeta(baseRaw) {
-			return false
-		}
-		p, ok := resolvePathForSafetyInDir(baseRaw, ev.Cwd)
-		if !ok || p == "" || hasGlobMeta(p) || isSensitivePath(p) {
-			return false
-		}
-		// Evaluate $HOME rules BEFORE /tmp/ so test/ephemeral homes under /tmp
-		// never allow $HOME itself, $HOME/*, or dotfiles under $HOME.
-		if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
-			if p == home {
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
 				return false
 			}
-			if strings.HasPrefix(p, home+"/.t3/worktrees/") {
-				continue
+		}
+		return true
+	case "list":
+		paths := collectToolInputPathCandidates(ev)
+		for _, r := range ev.PermissionResources {
+			if t := strings.TrimSpace(r); t != "" && t != "*" {
+				paths = append(paths, t)
 			}
-			rest := strings.TrimPrefix(p, home+"/")
-			firstSeg, _, _ := strings.Cut(rest, "/")
-			if firstSeg != "" && !strings.HasPrefix(firstSeg, ".") && !hasGlobMeta(firstSeg) {
-				continue
+		}
+		if len(paths) == 0 {
+			return ev.Cwd == "" || isSafeFullAccessPath(ev.Cwd, "", home)
+		}
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
+				return false
 			}
+		}
+		return true
+	case "external_directory":
+		if len(ev.PermissionResources) == 0 {
 			return false
 		}
-		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
-			strings.HasPrefix(p, "/projects/") {
-			continue
+		for _, raw := range ev.PermissionResources {
+			if !isSafeFullAccessPath(raw, ev.Cwd, home) {
+				return false
+			}
 		}
+		return true
+	default:
 		return false
 	}
-	return true
+}
+
+func resolvedUserHome() string {
+	h, err := os.UserHomeDir()
+	if err != nil || h == "" {
+		return ""
+	}
+	if rh, ok := resolvePathForSafety(h); ok && rh != "" {
+		return strings.TrimRight(rh, "/")
+	}
+	return strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+}
+
+// isSafeFullAccessPath enforces the unified safe-directory boundary for
+// external_directory, list, lsp, and codesearch (Audit 7123.5): allows only
+// /tmp, /projects/*, $HOME/.t3/worktrees/*, or concrete non-hidden subdirs
+// under $HOME (rejecting /, $HOME, $HOME/*, hidden dotfiles, sensitive dirs,
+// glob-obfuscated segments, and symlink/file:// escapes).
+func isSafeFullAccessPath(raw, baseDir, home string) bool {
+	normRaw, ok := normalizePermissionPathCandidate(raw)
+	if !ok {
+		return false
+	}
+	baseRaw, ok := stripSingleTrailingGlob(normRaw)
+	if !ok || hasGlobMeta(baseRaw) {
+		return false
+	}
+	if isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(baseRaw)))) {
+		return false
+	}
+	p, ok := resolvePathForSafetyInDir(baseRaw, baseDir)
+	if !ok || p == "" || hasGlobMeta(p) || isSensitivePath(p) {
+		return false
+	}
+	if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
+		if p == home {
+			return false
+		}
+		if strings.HasPrefix(p, home+"/.t3/worktrees/") {
+			return true
+		}
+		rest := strings.TrimPrefix(p, home+"/")
+		firstSeg, _, _ := strings.Cut(rest, "/")
+		return firstSeg != "" && !strings.HasPrefix(firstSeg, ".") && !hasGlobMeta(firstSeg)
+	}
+	return strings.HasPrefix(p, "/tmp/") || p == "/tmp" || strings.HasPrefix(p, "/projects/")
 }
 
 func hasGlobMeta(s string) bool {
@@ -1035,30 +1080,38 @@ func stripSingleTrailingGlob(raw string) (string, bool) {
 	return slash, true
 }
 
+// isKnownT3CodeOrchestrationAction enforces a CLOSED allowlist of known safe,
+// non-destructive T3 Code built-in MCP tools (no open prefix wildcards so
+// destructive/config-mutating tools like t3_mcp_server_delete,
+// t3_environment_unlink, pull_request_merge, or device_exec always fail safe
+// to "ask"; Audit 7123.3).
 func isKnownT3CodeOrchestrationAction(act string) bool {
 	suffix, ok := stripT3CodeServerPrefix(act)
 	if !ok || suffix == "" {
 		return false
 	}
 	switch suffix {
-	case "t3_mcp_server_update", "t3_environment_link", "delete_scheduled_task", "request_secret":
-		return false
 	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
 		"tool_search", "tool_call", "create_threads",
+		"t3_thread_read", "t3_thread_list", "t3_thread_launch", "t3_thread_send",
+		"t3_thread_wait", "t3_thread_interrupt", "t3_thread_organize", "t3_thread_handoff",
+		"t3_project_list", "t3_project_read",
+		"t3_worktree_status", "t3_worktree_handoff",
+		"t3_environment_links", "t3_mcp_servers_read", "t3_workflow_stop",
 		"read_issue", "link_issue", "unlink_issue", "search_issues", "list_issues",
 		"list_thread_issues", "list_thread_pull_requests", "list_pull_requests", "get_pull_request",
 		"link_pull_request", "link_pull_requests",
 		"unlink_pull_request", "unlink_pull_requests",
 		"watch_pull_request", "unwatch_pull_request",
-		"list_scheduled_tasks", "schedule_task",
-		"html_preview", "html_render":
+		"pull_request_read", "pull_request_list", "pull_request_status",
+		"pull_request_diff", "pull_request_checks", "pull_request_comments", "pull_request_reviews",
+		"ci_logs", "ci_status", "ci_rerun",
+		"list_scheduled_tasks",
+		"html_preview", "html_render",
+		"preview_status", "preview_open", "preview_snapshot", "preview_screenshot", "preview_console":
 		return true
 	}
-	return strings.HasPrefix(suffix, "t3_") ||
-		strings.HasPrefix(suffix, "pull_request_") ||
-		strings.HasPrefix(suffix, "ci_") ||
-		strings.HasPrefix(suffix, "preview_") ||
-		strings.HasPrefix(suffix, "device_")
+	return false
 }
 
 // stripT3CodeServerPrefix strips T3 Code's MCP server name prefixes, including
@@ -1251,7 +1304,7 @@ func isSensitivePath(slashPath string) bool {
 	return false
 }
 
-func hasSensitivePermissionResource(ev harness.Event) bool {
+func hasSensitiveToolInputPaths(ev harness.Event, includeResources bool, home string) bool {
 	if cwd := strings.TrimSpace(ev.Cwd); cwd != "" {
 		if isSensitivePath(filepath.ToSlash(filepath.Clean(cwd))) {
 			return true
@@ -1260,48 +1313,74 @@ func hasSensitivePermissionResource(ev harness.Event) bool {
 			return true
 		}
 	}
-	candidates := make([]string, 0, len(ev.PermissionResources)+4)
-	candidates = append(candidates, ev.PermissionResources...)
-	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
-		if len(rawJSON) == 0 {
-			continue
-		}
-		var m map[string]any
-		if json.Unmarshal(rawJSON, &m) == nil {
-			for k, v := range m {
-				switch strings.ToLower(k) {
-				case "path", "file_path", "filepath", "file", "dir", "directory", "root", "cwd", "target", "uri":
-					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-						candidates = append(candidates, s)
-					}
-				}
-			}
-		}
+	candidates := collectToolInputPathCandidates(ev)
+	if includeResources {
+		candidates = append(candidates, ev.PermissionResources...)
 	}
 	for _, raw := range candidates {
-		normRaw, ok := normalizePermissionPathCandidate(raw)
-		if !ok {
-			return true
-		}
-		base, ok := stripSingleTrailingGlob(normRaw)
-		if !ok {
-			continue
-		}
-		if hasGlobMeta(base) || isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(base)))) {
-			return true
-		}
-		resolved, rok := resolvePathForSafetyInDir(base, ev.Cwd)
-		if !rok || hasGlobMeta(resolved) || isSensitivePath(resolved) {
+		if !isSafeFullAccessPath(raw, ev.Cwd, home) {
 			return true
 		}
 	}
 	return false
 }
 
+// collectToolInputPathCandidates recursively extracts filesystem paths and
+// file:// URIs from nested ToolInput / RawToolInput payloads (e.g. LSP
+// {"textDocument":{"uri":"file:///etc/passwd"}}, fileUri, rootUri, paths).
+func collectToolInputPathCandidates(ev harness.Event) []string {
+	var out []string
+	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
+		if len(rawJSON) == 0 {
+			continue
+		}
+		var v any
+		if json.Unmarshal(rawJSON, &v) == nil {
+			extractPathValues(v, "", 0, &out)
+		}
+	}
+	return out
+}
+
+func isPathLikeInputKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "path", "paths", "file_path", "filepath", "file", "files",
+		"dir", "dirs", "directory", "directories", "root", "cwd", "target",
+		"uri", "uris", "fileuri", "file_uri", "documenturi", "document_uri",
+		"rooturi", "root_uri", "workspaceuri", "workspace_uri":
+		return true
+	}
+	return false
+}
+
+func extractPathValues(v any, key string, depth int, out *[]string) {
+	if depth > 8 || v == nil {
+		return
+	}
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return
+		}
+		if isPathLikeInputKey(key) || strings.HasPrefix(strings.ToLower(s), "file:") {
+			*out = append(*out, s)
+		}
+	case []any:
+		for _, elem := range x {
+			extractPathValues(elem, key, depth+1, out)
+		}
+	case map[string]any:
+		for k, val := range x {
+			extractPathValues(val, k, depth+1, out)
+		}
+	}
+}
+
 // normalizePermissionPathCandidate unwraps file:// URIs (e.g. LSP tool_input
-// {"uri":"file:///etc/passwd"}) and percent-decodes them so sensitive paths and
-// symlinks cannot hide behind URI syntax (Audit 7118.2). Malformed or remote
-// file:// URIs fail closed (ok == false).
+// {"uri":"file:///etc/passwd"}) without double-unescaping u.Path (url.Parse
+// already percent-decodes u.Path; Audit 7123.6). Malformed or remote file://
+// URIs fail closed (ok == false).
 func normalizePermissionPathCandidate(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1317,16 +1396,10 @@ func normalizePermissionPathCandidate(raw string) (string, bool) {
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		return "", false
 	}
-	p := u.Path
-	if p == "" {
+	if u.Path == "" {
 		return "", false
 	}
-	if dec, derr := url.PathUnescape(p); derr == nil {
-		p = dec
-	} else {
-		return "", false
-	}
-	return p, true
+	return u.Path, true
 }
 
 func preToolWatched(name string) bool {

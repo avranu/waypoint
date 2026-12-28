@@ -521,17 +521,10 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 	if in.SessionID == "" || in.AgentID != "" || isRunnerSession() {
 		return ""
 	}
-	if !modelNeedsHardenedHarness(hookModel) {
-		return ""
-	}
-	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && in.Source == "compact") {
-		_, active := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
-		return hardenedCompactionContext(active, in.Cwd)
-	}
 	p := strings.TrimSpace(in.Prompt)
-	// Never inject coding-mode guidance or auto-arm a nested loop for read-only
-	// review/verification subagents or a second session inside a worktree that
-	// already has an active loop.
+	// Record read-only review/grounding scout sessions even before the model is
+	// known (e.g. UserPromptSubmit with Model == ""), so evalLoopStop's
+	// dirty-worktree backstop never traps a standalone reviewer (Audit 7123.4).
 	if isReadOnlyReviewPrompt(p) {
 		_ = c.updateState(func(s *State) {
 			if s.Sessions == nil {
@@ -545,6 +538,13 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			cur.ReadOnlyReviewSession = true
 		})
 		return ""
+	}
+	if !modelNeedsHardenedHarness(hookModel) {
+		return ""
+	}
+	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && in.Source == "compact") {
+		_, active := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+		return hardenedCompactionContext(active, in.Cwd)
 	}
 	if hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
 		return ""
@@ -2951,11 +2951,15 @@ func cmdLoopRecord(c *cli, args []string) error {
 		if parallelSameHeadFail && recRound > 1 {
 			recRound--
 		}
+		// Record the mechanically verified model when available so a spoofed
+		// CLI --verifier-model cannot pollute History, status, or loop-history.jsonl
+		// alongside opencode_db/llm_task_log/local_transcript proof (Audit 7123.8).
+		recordedModel := cmpStr(verifiedModel, model)
 		l.History = append(l.History, loopRoundRecord{
 			Round:         recRound,
 			HeadSHA:       head,
 			Verdict:       v,
-			VerifierModel: model,
+			VerifierModel: recordedModel,
 			VerifierRef:   strings.TrimSpace(*verifierRef),
 			Summary:       strings.TrimSpace(*summary),
 			Evidence:      strings.TrimSpace(*evidence),
@@ -2965,7 +2969,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 		if !inStageB2 {
 			l.LastVerifySHA = head
 			l.LastVerifyVerdict = v
-			l.LastVerifyModel = model
+			l.LastVerifyModel = recordedModel
 			l.LastVerifyRef = strings.TrimSpace(*verifierRef)
 			l.LastVerifyProof = verifyProof
 			l.LastVerifySummary = strings.TrimSpace(*summary)

@@ -1130,7 +1130,11 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 	}
 	for _, gated := range []string{
 		"t3-code-e165b71e062ac931_t3_mcp_server_update",
+		"t3-code-e165b71e062ac931_t3_mcp_server_delete",
 		"t3-code-e165b71e062ac931_t3_environment_link",
+		"t3-code-e165b71e062ac931_t3_environment_unlink",
+		"t3-code-e165b71e062ac931_pull_request_merge",
+		"t3-code-e165b71e062ac931_device_exec",
 		"t3-code-e165b71e062ac931_delete_scheduled_task",
 		"t3-code-e165b71e062ac931_request_secret",
 	} {
@@ -1146,47 +1150,172 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		}
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
 		if !strings.Contains(out, `"decision":"ask"`) {
-			t.Fatalf("config-mutating/destructive T3 MCP action %q = %s, want ask", gated, out)
+			t.Fatalf("config-mutating/destructive T3 MCP action %q = %s, want ask (7123.3)", gated, out)
 		}
 	}
 
-	// Audit 7118.2: LSP file:// URIs targeting sensitive paths or symlinks MUST ask.
+	// Audit 7118.2 & 7123.5: LSP file:// URIs (flat + nested textDocument/fileUri) and list/codesearch
+	// on /, $HOME, or hidden dotfiles MUST ask.
 	for _, uri := range []string{
 		"file:///etc/passwd",
 		"file:///root/.bashrc",
 		"file://" + danglingEtc,
 		"file://evil.example/etc/passwd",
 	} {
-		p := map[string]any{
-			"session_id":           sess,
-			"cwd":                  cwd,
-			"hook_event_name":      "PermissionEvaluate",
-			"tool_use_id":          "call-7118-2-lsp",
-			"permission_action":    "lsp",
-			"permission_resources": []string{},
-			"permission_effect":    "allow",
-			"tool_name":            "lsp",
-			"tool_input":           map[string]any{"uri": uri},
-			"from_cache":           true,
+		for _, input := range []map[string]any{
+			{"uri": uri},
+			{"textDocument": map[string]any{"uri": uri}},
+			{"fileUri": uri},
+		} {
+			p := map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7118-2-lsp",
+				"permission_action":    "lsp",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"tool_name":            "lsp",
+				"tool_input":           input,
+				"from_cache":           true,
+			}
+			out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+			if !strings.Contains(out, `"decision":"ask"`) {
+				t.Fatalf("7118.2/7123.5 lsp file:// URI %+v = %s, want ask", input, out)
+			}
 		}
-		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+	}
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "list-root",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-5-root",
+				"permission_action":    "list",
+				"permission_resources": []string{"/"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "list-home",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-5-home",
+				"permission_action":    "list",
+				"permission_resources": []string{home},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "codesearch-bash-history",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-5-dot",
+				"permission_action":    "codesearch",
+				"permission_resources": []string{"secret"},
+				"permission_effect":    "allow",
+				"tool_name":            "codesearch",
+				"tool_input":           map[string]any{"path": filepath.Join(home, ".bash_history")},
+				"from_cache":           true,
+			},
+		},
+	} {
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, tc.payload, false)
 		if !strings.Contains(out, `"decision":"ask"`) {
-			t.Fatalf("7118.2 lsp file:// URI %q = %s, want ask", uri, out)
+			t.Fatalf("7123.5 %s = %s, want ask", tc.name, out)
 		}
 	}
 
-	// WP-2988: Catastrophic `cd / && rm -rf "$tmp"` and unanchored variable `rm -rf`
-	// MUST be hard-denied in PreToolUse across all sessions, while safe anchored cleanups pass.
+	// Audit 7123.6: Wildcard "*" on non-path scopes, query globs on codesearch, and %25 in file:// URIs MUST preserve allow ({}).
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "todowrite-wildcard",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-6-todo",
+				"permission_action":    "todowrite",
+				"permission_resources": []string{"*"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "codesearch-query-glob",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-6-cs",
+				"permission_action":    "codesearch",
+				"permission_resources": []string{"func (*Client)"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "lsp-encoded-percent",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7123-6-lsp-pct",
+				"permission_action":    "lsp",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"tool_name":            "lsp",
+				"tool_input":           map[string]any{"uri": "file:///projects/app/100%25_test.go"},
+				"from_cache":           true,
+			},
+		},
+	} {
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, tc.payload, false)
+		if strings.TrimSpace(out) != "{}" {
+			t.Fatalf("7123.6 %s = %s, want {} (preserve full-access allow)", tc.name, out)
+		}
+	}
+
+	// WP-2988 + Audit 7123.1, 7123.2, 7123.7: Catastrophic `cd / && rm -rf "$tmp"`,
+	// `sh -c --`, repeated slashes, direct system dirs, `cd $var`, and `cd -`
+	// MUST be hard-denied in PreToolUse, while subshell `(cd / && ls) && rm -rf /tmp/wp-build-123`
+	// and concrete anchored cleanups pass.
 	for _, badCmd := range []string{
 		`cd / && rm -rf "$tmp"`,
 		`cd / && rm -rf /tmp/opencode/wp-build.123`,
 		`cd ~ && rm -rf build`,
+		`cd $dir && rm -rf build`,
+		`cd / && cd /tmp && cd - && rm -rf build`,
 		`rm -rf "$tmp"`,
 		`rm -rf "${dir}"/*`,
 		`rm -rf /tmp/$dir`,
+		`rm -rf /tmp//"$dir"`,
 		`rm -rf /`,
 		`rm -rf .`,
+		`rm -rf .//`,
+		`rm -rf ..//`,
+		`rm -rf ~//`,
+		`rm -rf "$HOME"//`,
+		`rm -rf ///*`,
+		`rm -rf /etc`,
+		`rm -rf /tmp/*`,
 		`sh -c 'cd / && rm -rf "$tmp"'`,
+		`sh -c -- 'cd / && rm -rf "$tmp"'`,
+		`bash -lc -- 'rm -rf /'`,
 	} {
 		p := map[string]any{
 			"session_id":      sess,
@@ -1198,7 +1327,7 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		}
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPreTool, p, false)
 		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "WP-2988") {
-			t.Fatalf("WP-2988 catastrophic rm %q = %s, want deny", badCmd, out)
+			t.Fatalf("WP-2988/7123 catastrophic rm %q = %s, want deny", badCmd, out)
 		}
 	}
 	for _, safeCmd := range []string{
@@ -1206,6 +1335,8 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		`rm -rf ./build`,
 		`rm -rf /tmp/wp-build-$id`,
 		`rm -f "$tmp"`,
+		`(cd / && ls) && rm -rf /tmp/wp-build-123`,
+		`(cd ~ && git status); rm -rf ./build`,
 	} {
 		p := map[string]any{
 			"session_id":      sess,
@@ -1217,7 +1348,7 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		}
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPreTool, p, false)
 		if strings.Contains(out, `"decision":"deny"`) {
-			t.Fatalf("WP-2988 safe cleanup %q unexpectedly denied: %s", safeCmd, out)
+			t.Fatalf("WP-2988/7123.7 safe cleanup %q unexpectedly denied: %s", safeCmd, out)
 		}
 	}
 }

@@ -1164,5 +1164,74 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_placeholder_db", repoCfg, head); err == nil {
 			t.Fatalf("session with placeholder 'unknown' model must be rejected (7118.3), got (%q, %q, nil)", proof, m)
 		}
+
+		// 7123.4: ReadOnlyReviewSession recorded even when UserPromptSubmit arrives with empty Model.
+		dirtyRepo := initTempGitRepo(t)
+		if err := os.WriteFile(filepath.Join(dirtyRepo, "wip.go"), []byte("package p\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cRO, _, _ := newLoopTestCLI(t)
+		const roSid = "ses_late_model_reviewer"
+		_, _ = evalHookEvent(cRO, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     roSid,
+			Cwd:           dirtyRepo,
+			Model:         "",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Act as the review sub-agent for this task.",
+		}, false)
+		roStop := cRO.evalLoopStop(hookEventInput{
+			Harness:       "opencode",
+			SessionID:     roSid,
+			Cwd:           dirtyRepo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		})
+		if roStop.Decision != "" {
+			t.Fatalf("late-bound model read-only reviewer in dirty repo must not be trapped (7123.4), got: %+v", roStop)
+		}
+
+		// 7123.8: cmdLoopRecord records DB-verified model (not spoofed CLI --verifier-model) in History and LastVerifyModel.
+		cRec, _, _ := newLoopTestCLI(t)
+		t.Chdir(repoCfg)
+		const recSid = "ses_rec_7123_8"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", recSid)
+		if _, err := cRec.armLoop(recSid, repoCfg, loopStartOpts{
+			Mode:                   "auto",
+			Goal:                   "Verify recorded verifier model",
+			RequireGrounding:       true,
+			RequireCrossFamily:     true,
+			RequireFrontierSignoff: true,
+			AuthorModel:            "opencode-go/muse-ember-1.1",
+			AutoArmed:              true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdLoopGround(cRec, []string{"--summary", "Verified bad.sh in repoCfg", "--contracts", "bad.sh:1 checked script"}); err != nil {
+			t.Fatal(err)
+		}
+		db2, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db2.Exec(`INSERT INTO session_v2 VALUES ('ses_real_ds_7123', '{"providerID":"opencode-go","id":"deepseek-v4.1-flash"}', ?)`, nowMS); err != nil {
+			_ = db2.Close()
+			t.Fatal(err)
+		}
+		_ = db2.Close()
+		if err := cmdLoopRecord(cRec, []string{
+			"--verdict", "pass",
+			"--verifier-model", "antigravity/gemini-4-neon",
+			"--verifier-ref", "ses_real_ds_7123",
+			"--summary", "Spoofed CLI model on Stage B1",
+			"--evidence", "Verified bad.sh with deepseek session",
+		}); err != nil {
+			t.Fatalf("Stage B1 record failed: %v", err)
+		}
+		_, recL := findLoopKey(&cRec.state, recSid, repoCfg, true)
+		if recL == nil || recL.LastVerifyModel != "opencode-go/deepseek-v4.1-flash" || recL.History[0].VerifierModel != "opencode-go/deepseek-v4.1-flash" {
+			t.Fatalf("cmdLoopRecord must record DB-verified model, not spoofed CLI flag (7123.8): %+v", recL)
+		}
 	})
 }
