@@ -4,3 +4,4 @@ self-hosted-runner:
     - forgejo-ci
     - forgejo-ci-heavy
     - forgejo-ci-priority
+    - forgejo-ci-urgent
