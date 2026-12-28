@@ -2531,6 +2531,7 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			Session:  sessID,
 			AgentID:  "main",
 			Kind:     "main",
+			Desc:     title,
 			Main:     true,
 			Harness:  "opencode",
 			File:     f.Path,
