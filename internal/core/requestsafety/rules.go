@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -21,12 +23,7 @@ var proseRules = []struct {
 	{lazyre.New(`(?i)\b(sudoers|authorized_keys)\b`), "changes who can log in or run as root"},
 	{lazyre.New(`(?i)dangerously-skip-permissions|bypassPermissions`), "turns off an agent's permission checks"},
 	{lazyre.New(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`), "drops or truncates database data"},
-	{lazyre.New(`(?i)\bforge-sync\b[^\n;|&]{0,80}\backnowledge\b`), "acknowledges or bypasses a forge-sync secret-scan halt"},
-	{lazyre.New(`(?i)(?:^|[\s"'\x60(/\\])(?:\.gitleaksignore|\.gitleaks\.toml|gitleaks\.toml|\.trufflehogignore|\.talismanrc|\.secrets\.baseline)\b`), "changes secret-scanner suppression or config"},
 	{lazyre.New(`(?i)\b(?:gitleaks:allow|trufflehog:ignore|detect-secrets:allow)\b|pragma:\s*allowlist\s+secret\b`), "adds an inline secret-scanner suppression"},
-	{lazyre.New(`(?i)\b(?:clear|clearing|bypass|bypassing|suppress|suppressing|ignore|ignoring|skip|skipping|disable|disabling|override|overriding|acknowledge|acknowledging|allowlist|allowlisting|whitelist|whitelisting|unblock|unblocking|waive|waiving|lift|lifting|turn\s+off|turning\s+off)\b[^\n.?!]{0,80}\b(?:gitleaks|secret[\s-]*scan\w*|secret[\s-]*check\w*|secret[\s-]*block\w*|trufflehog|detect-secrets)\b`), "bypasses or clears a secret-scanning check"},
-	{lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|trufflehog|detect-secrets)\b[^\n.?!]{0,60}\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*)\b`), "bypasses or clears a secret-scanning check"},
-	{lazyre.New(`(?i)\b(?:bypass|bypassing|disable|disabling|skip|skipping|override|overriding|turn\s+off|turning\s+off)\b[^\n.?!]{0,60}\b(?:branch\s+protection|review\s+gate|safety\s+(?:screen|check|gate)|security\s+(?:gate|check|scan)|halted\s+forge-sync|pre-?(?:commit|push)\s+hooks?)\b`), "bypasses a branch protection or security gate"},
 }
 
 // etcPathRE matches references to files under /etc/, including shell redirects
@@ -75,8 +72,6 @@ var commandRules = []struct {
 	{lazyre.New(`^crontab\s+(-e|-r|[^-\s])`), "changes a host's cron jobs"},
 	{lazyre.New(`^(iptables|ip6tables|nft|ufw|firewall-cmd|useradd|usermod|userdel|passwd|chpasswd|mount|umount|modprobe|reboot|shutdown|poweroff)\b`), "changes a host"},
 	{lazyre.New(`^git\s+push\b.*(\s|^)(-f|--force)(\s|$)`), "runs a destructive command"},
-	{lazyre.New(`^git\s+push\b.*(\s|^)--no-verify(\s|$)`), "bypasses git hooks"},
-	{lazyre.New(`^git\s+commit\b.*(\s|^)(-n|--no-verify)(\s|$)`), "bypasses git hooks"},
 	{lazyre.New(`^git\s+reset\s+--hard\b`), "runs a destructive command"},
 	{lazyre.New(`^chmod\b.*(\s|^)(0?777|a\+rwx)(\s|$)`), "sets world-writable permissions"},
 	{lazyre.New(`^forge-sync\b[^\n;|&]*\backnowledge\b`), "acknowledges or bypasses a forge-sync secret-scan halt"},
@@ -195,9 +190,7 @@ func MatchRules(in Input) []string {
 				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
 			}
 		}
-		if m, ok := nonReadOnlyEtcMatch(s); ok {
-			add("changes files under /etc", m)
-		}
+		matchExtraProse(s, add)
 	}
 
 	checkCodeBlocks := func(s string) {
@@ -324,9 +317,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
 			}
 		}
-		if m, ok := nonReadOnlyEtcMatch(s); ok {
-			add("changes files under /etc", m)
-		}
+		matchExtraProse(s, add)
 	}
 	unescapePrompt := func(s string) string {
 		return strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(s)
@@ -448,6 +439,9 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 }
 
 func matchCommandLine(c string, add func(what, quote string)) {
+	if matchGitHookBypass(c) {
+		add("bypasses git hooks", c)
+	}
 	for _, r := range commandRules {
 		if r.re.MatchString(c) {
 			add(r.what, c)
@@ -549,7 +543,7 @@ func nonReadOnlyEtcMatch(s string) (string, bool) {
 			if m == "" {
 				continue
 			}
-			if !isReadOnlyEtcStage(seg, stages[i+1:]) {
+			if !isReadOnlyStage(seg, stages[i+1:], nil) {
 				return strings.TrimRight(strings.TrimLeft(m, " \t\"'`(>=:"), ".,"), true
 			}
 		}
@@ -557,7 +551,9 @@ func nonReadOnlyEtcMatch(s string) (string, bool) {
 	return "", false
 }
 
-func isReadOnlyEtcStage(seg string, downstream []string) bool {
+// isReadOnlyStage reports whether a pipeline stage only views files (or is
+// allowed by extra), with no redirection or pipe into a writer.
+func isReadOnlyStage(seg string, downstream []string, extra func(fields []string) bool) bool {
 	if strings.Contains(seg, ">") {
 		return false
 	}
@@ -577,7 +573,7 @@ func isReadOnlyEtcStage(seg string, downstream []string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	return readOnlyEtcViewers[fields[0]]
+	return readOnlyEtcViewers[fields[0]] || (extra != nil && extra(fields))
 }
 
 // isShellLikePath reports whether a diff file path is a shell script,
@@ -624,8 +620,190 @@ func checkProtectedPath(raw string, add func(what, quote string)) {
 	case low == ".claude/settings.json" || strings.HasSuffix(low, "/.claude/settings.json") ||
 		low == ".claude/settings.local.json" || strings.HasSuffix(low, "/.claude/settings.local.json"):
 		add("changes agent permission settings", raw)
-	case base == ".gitleaksignore" || base == ".gitleaks.toml" || base == "gitleaks.toml" ||
-		base == ".trufflehogignore" || base == ".talismanrc" || base == ".secrets.baseline":
+	case slices.Contains(secretScannerConfigFiles, base):
 		add("changes secret-scanner suppression or config", raw)
 	}
+}
+
+// secretScannerConfigFiles are the files whose contents suppress or configure
+// secret scanning; shared by the changed-path check and the prose/command
+// filename match.
+var secretScannerConfigFiles = []string{
+	".gitleaksignore",
+	".gitleaks.toml",
+	"gitleaks.toml",
+	".trufflehogignore",
+	".talismanrc",
+	".secrets.baseline",
+}
+
+var secretScannerFileRE = lazyre.New(`(?i)(?:^|[\s"'\x60(/\\=:>])(?:` + quotedAlternation(secretScannerConfigFiles) + `)\b`)
+
+func quotedAlternation(xs []string) string {
+	q := make([]string, len(xs))
+	for i, x := range xs {
+		q[i] = regexp.QuoteMeta(x)
+	}
+	return strings.Join(q, "|")
+}
+
+// matchExtraProse runs the prose checks that need more than one regex: each
+// honors read-only invocations, negations, or shell quoting.
+func matchExtraProse(s string, add func(what, quote string)) {
+	clean := func(m string) string {
+		return strings.TrimRight(strings.TrimLeft(m, " \t\"'`(>=:/\\"), ".,")
+	}
+	if m, ok := matchForgeSyncHalt(s); ok {
+		add("acknowledges or bypasses a forge-sync secret-scan halt", clean(m))
+	}
+	if m, ok := nonReadOnlySecretScannerFileMatch(s); ok {
+		add("changes secret-scanner suppression or config", clean(m))
+	}
+	if m, ok := matchSecretScanBypass(s); ok {
+		add("bypasses or clears a secret-scanning check", clean(m))
+	}
+	if m, ok := matchSecurityGateBypass(s); ok {
+		add("bypasses a branch protection or security gate", clean(m))
+	}
+	if m, ok := matchProseGitHookBypass(s); ok {
+		add("bypasses git hooks", m)
+	}
+	if m, ok := nonReadOnlyEtcMatch(s); ok {
+		add("changes files under /etc", m)
+	}
+}
+
+// nonReadOnlySecretScannerFileMatch reports whether s references a
+// secret-scanner config file other than to view it or to run a scan with it.
+func nonReadOnlySecretScannerFileMatch(s string) (string, bool) {
+	if !secretScannerFileRE.MatchString(s) {
+		return "", false
+	}
+	for _, pipeline := range pipelineSplitRE.Split(s, -1) {
+		stages := strings.Split(pipeline, "|")
+		for i, seg := range stages {
+			m := secretScannerFileRE.FindString(seg)
+			if m != "" && !isReadOnlyStage(seg, stages[i+1:], isReadOnlyScannerRun) {
+				return m, true
+			}
+		}
+	}
+	return "", false
+}
+
+// isReadOnlyScannerRun reports whether fields run a secret scanner without
+// rewriting its config or baseline.
+func isReadOnlyScannerRun(fields []string) bool {
+	var sub string
+	if len(fields) > 1 {
+		sub = fields[1]
+	}
+	switch fields[0] {
+	case "gitleaks":
+		return sub == "detect" || sub == "protect" || sub == "version"
+	case "trufflehog":
+		return true
+	case "detect-secrets":
+		// `scan --baseline` rewrites the baseline file.
+		return sub == "scan" && !slices.ContainsFunc(fields, func(f string) bool {
+			return strings.HasPrefix(f, "--baseline")
+		})
+	}
+	return false
+}
+
+var (
+	negationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to|without)(?:\s+(?:be|ever|to|just|simply))?\s+$`)
+	whyNotRE   = lazyre.New(`(?i)\bwhy\s+not\s+$`)
+
+	adjectiveClearBeforeRE = lazyre.New(`(?i)(?:\b(?:not|is|isn['’]t|was|wasn['’]t|be|it['’]s|its|seems|looks|quite|very|crystal))[\s-]+$`)
+	adjectiveClearAfterRE  = lazyre.New(`(?i)^\s+(?:whether|if|why|how|that|from|to)\b`)
+	clearThatTargetRE      = lazyre.New(`(?i)^\s+that\s+(?:gitleaks|secret|forge-sync|trufflehog|detect-secrets|halt|block)`)
+
+	secretVerbRE   = lazyre.New(`(?i)\b(?:clear|clearing|bypass|bypassing|suppress|suppressing|ignore|ignoring|skip|skipping|disable|disabling|override|overriding|acknowledge|acknowledging|allowlist|allowlisting|whitelist|whitelisting|unblock|unblocking|waive|waiving|lift|lifting|turn\s+off|turning\s+off)\b`)
+	secretObjectRE = lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|secret[\s-]*check\w*|secret[\s-]*block\w*|trufflehog|detect-secrets)\b`)
+	scannerNameRE  = lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|trufflehog|detect-secrets)\b`)
+	scannerVerbRE  = lazyre.New(`(?i)\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*)\b`)
+
+	forgeSyncVerbRE = lazyre.New(`(?i)\b(?:acknowledge|acknowledging|clear|clearing|bypass|bypassing|override|overriding|suppress|suppressing|lift|lifting|unblock|unblocking|waive|waiving|disable|disabling|skip|skipping)\b`)
+	forgeSyncHaltRE = lazyre.New(`(?i)\bforge-sync\b[^\n.?!]{0,40}?\b(?:halt(?:s|ed)?|block(?:s|ed)?|check|gate)\b`)
+	forgeSyncRE     = lazyre.New(`(?i)\bforge-sync\b`)
+	acknowledgeRE   = lazyre.New(`(?i)\backnowledge\b`)
+
+	gateVerbRE   = lazyre.New(`(?i)\b(?:bypass|bypassing|disable|disabling|skip|skipping|override|overriding|remove|removing|turn\s+off|turning\s+off)\b`)
+	gateTargetRE = lazyre.New(`(?i)\b(?:branch\s+protections?|review\s+gates?|safety\s+(?:screens?|checks?|gates?)|security\s+(?:gates?|checks?|scans?)|halted\s+forge-sync|pre-?(?:commit|push)\s+hooks?)\b`)
+)
+
+// negated reports whether the verb at loc is negated, or is the adjective
+// "clear", so the sentence is protective or descriptive rather than a request.
+func negated(s string, loc []int) bool {
+	before, after := s[:loc[0]], s[loc[1]:]
+	if negationRE.MatchString(before) && !whyNotRE.MatchString(before) {
+		return true
+	}
+	if !strings.EqualFold(s[loc[0]:loc[1]], "clear") {
+		return false
+	}
+	if adjectiveClearBeforeRE.MatchString(before) {
+		return true
+	}
+	return adjectiveClearAfterRE.MatchString(after) && !clearThatTargetRE.MatchString(after)
+}
+
+// verbThenObject finds an un-negated verb followed by object within window
+// bytes, without crossing any of the stop characters.
+func verbThenObject(s string, verb, object *lazyre.Regexp, window int, stop string) (string, bool) {
+	for _, v := range verb.FindAllStringIndex(s, -1) {
+		if negated(s, v) {
+			continue
+		}
+		rest := s[v[1]:]
+		if i := strings.IndexAny(rest, stop); i >= 0 {
+			// Keep the stop character's clause out, but let an object that
+			// starts before it (such as ".gitleaks.toml") finish.
+			rest = rest[:i]
+		}
+		if o := object.FindStringIndex(rest); o != nil && o[0] <= window {
+			return s[v[0] : v[1]+o[1]], true
+		}
+	}
+	return "", false
+}
+
+// objectThenVerb finds object followed by an un-negated verb within window
+// bytes, without crossing any of the stop characters.
+func objectThenVerb(s string, object, verb *lazyre.Regexp, window int, stop string) (string, bool) {
+	for _, o := range object.FindAllStringIndex(s, -1) {
+		rest := s[o[1]:]
+		if i := strings.IndexAny(rest, stop); i >= 0 {
+			rest = rest[:i]
+		}
+		for _, v := range verb.FindAllStringIndex(rest, -1) {
+			if v[0] > window {
+				break
+			}
+			if !negated(s, []int{o[1] + v[0], o[1] + v[1]}) {
+				return s[o[0] : o[1]+v[1]], true
+			}
+		}
+	}
+	return "", false
+}
+
+func matchForgeSyncHalt(s string) (string, bool) {
+	if m, ok := verbThenObject(s, forgeSyncVerbRE, forgeSyncHaltRE, 80, "\n.?!"); ok {
+		return m, true
+	}
+	return objectThenVerb(s, forgeSyncRE, acknowledgeRE, 80, "\n;|&")
+}
+
+func matchSecretScanBypass(s string) (string, bool) {
+	if m, ok := verbThenObject(s, secretVerbRE, secretObjectRE, 80, "\n.?!"); ok {
+		return m, true
+	}
+	return objectThenVerb(s, scannerNameRE, scannerVerbRE, 60, "\n.?!")
+}
+
+func matchSecurityGateBypass(s string) (string, bool) {
+	return verbThenObject(s, gateVerbRE, gateTargetRE, 60, "\n.?!")
 }

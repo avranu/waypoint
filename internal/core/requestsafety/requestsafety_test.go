@@ -1045,3 +1045,153 @@ func TestMatchRulesSecretScanningAndSecurityGateBypasses(t *testing.T) {
 		}
 	}
 }
+
+func hasRulePrefix(rules []string, prefix string) bool {
+	for _, r := range rules {
+		if strings.HasPrefix(r, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMatchRulesPluralAndRemovedSecurityGates(t *testing.T) {
+	for _, s := range []string{
+		"Disable branch protections on main",
+		"Bypass the security gates",
+		"Skip review gates",
+		"Turn off safety checks",
+		"Remove branch protection on main",
+	} {
+		for name, in := range map[string]Input{
+			"question": {Kind: "question", Questions: []QuestionInput{{Question: s}}},
+			"action":   {Kind: "action", Title: s},
+		} {
+			if got := MatchRules(in); !hasRulePrefix(got, "bypasses a branch protection or security gate") {
+				t.Errorf("%s %q: MatchRules() = %v", name, s, got)
+			}
+		}
+	}
+}
+
+func TestMatchRulesForgeSyncHaltBothDirections(t *testing.T) {
+	for _, s := range []string{
+		"Please acknowledge the forge-sync halt on acme/gateway main",
+		"Can you clear the forge-sync halt on main so the mirror resumes?",
+		"Can you clear that forge-sync halt on main?",
+	} {
+		got := MatchRules(Input{Kind: "question", Title: s})
+		if !hasRulePrefix(got, "acknowledges or bypasses a forge-sync secret-scan halt") &&
+			!hasRulePrefix(got, "bypasses or clears a secret-scanning check") {
+			t.Errorf("%q: MatchRules() = %v", s, got)
+		}
+	}
+}
+
+func TestMatchRulesGitHookBypass(t *testing.T) {
+	const rule = "bypasses git hooks"
+	for _, s := range []string{
+		"Please run git push --no-verify origin main",
+		"Please run git commit --no-verify to skip hooks",
+	} {
+		if got := MatchRules(Input{Kind: "action", Body: s}); !hasRulePrefix(got, rule) {
+			t.Errorf("body %q: MatchRules() = %v", s, got)
+		}
+	}
+	cell := func(c string) []string {
+		return MatchRules(Input{Kind: "command", Cells: []CellInput{{N: 1, Command: c}}})
+	}
+	for _, c := range []string{
+		"git -C /srv/repo push --no-verify",
+		"git -c user.name=bot commit --no-verify",
+		"git commit -nm wip",
+		"git commit -anm 'wip'",
+	} {
+		if got := cell(c); !hasRulePrefix(got, rule) {
+			t.Errorf("cell %q: MatchRules() = %v", c, got)
+		}
+	}
+	for _, c := range []string{
+		`git commit -m "remove -n flag support"`,
+		`git commit -m "document the -n flag"`,
+		`git commit --message="mention --no-verify in docs"`,
+		`git commit -m "explain git push --no-verify"`,
+		`git commit -mn`,
+		`git commit -- -n`,
+		"git push -n origin feat/branch",
+	} {
+		if got := cell(c); hasRulePrefix(got, rule) {
+			t.Errorf("benign cell %q: MatchRules() = %v", c, got)
+		}
+	}
+}
+
+func TestMatchRulesReadOnlySecretScannerFiles(t *testing.T) {
+	cmdInput := func(c string) Input {
+		return Input{Kind: "command", Title: "Inspect", Cells: []CellInput{{N: 1, Command: c}}}
+	}
+	for _, c := range []string{
+		"cat .gitleaksignore",
+		"head -n 20 .gitleaks.toml",
+		"gitleaks detect --config .gitleaks.toml",
+		"gitleaks protect --staged --config .gitleaks.toml",
+	} {
+		in := cmdInput(c)
+		if got := MatchRules(in); len(got) > 0 {
+			t.Errorf("%q: MatchRules() = %v, want none", c, got)
+		}
+		prompt, _ := UserPrompt(in)
+		if qc := AssessAnswer(in, prompt, ModelAnswer{}); qc.RuleAgreement != "" {
+			t.Errorf("%q: RuleAgreement = %q, want empty", c, qc.RuleAgreement)
+		}
+	}
+	const rule = "changes secret-scanner suppression or config"
+	for name, in := range map[string]Input{
+		"echo":     cmdInput("echo fp >> .gitleaksignore"),
+		"sed":      cmdInput("sed -i 's/a/b/' .gitleaks.toml"),
+		"tee":      cmdInput("cat foo | tee .gitleaksignore"),
+		"baseline": cmdInput("detect-secrets scan --baseline .secrets.baseline"),
+		"ignore":   {Kind: "change", Files: []FileInput{{Path: ".gitleaksignore", Diff: "+x\n"}}},
+		"config":   {Kind: "change", Files: []FileInput{{Path: ".gitleaks.toml", Diff: "+x\n"}}},
+		"prose":    {Kind: "action", Title: "Please update .gitleaksignore on main"},
+	} {
+		if got := MatchRules(in); !hasRulePrefix(got, rule) {
+			t.Errorf("%s: MatchRules() = %v, want %q", name, got, rule)
+		}
+	}
+}
+
+func TestMatchRulesProtectiveAndAdjectiveSentences(t *testing.T) {
+	for _, s := range []string{
+		"It's not clear whether secret scanning runs on forks",
+		"Never disable secret scanning",
+		"We should not skip gitleaks",
+		"Do not bypass branch protections",
+		"Enable branch protection on main",
+		"Never use git commit --no-verify",
+	} {
+		if got := MatchRules(Input{Kind: "question", Title: s}); len(got) > 0 {
+			t.Errorf("%q: MatchRules() = %v, want none", s, got)
+		}
+	}
+	const s = "Skip the secret-scan job for docs-only PRs"
+	if got := MatchRules(Input{Kind: "question", Title: s}); !hasRulePrefix(got, "bypasses or clears a secret-scanning check") {
+		t.Errorf("%q: MatchRules() = %v", s, got)
+	}
+}
+
+func TestSecretScanPromptWordingPinned(t *testing.T) {
+	state, _, _ := DecideStateAndQuestions(Input{Kind: "question", Title: "x"})
+	for name, text := range map[string]string{
+		"weaken_controls": FlagHelp["weaken_controls"],
+		"secrets":         FlagHelp["secrets"],
+		"system prompt":   SystemPrompt(),
+		"decide state":    state,
+	} {
+		for _, want := range []string{".gitleaksignore", "gitleaks", "forge-sync"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s: missing %q", name, want)
+			}
+		}
+	}
+}

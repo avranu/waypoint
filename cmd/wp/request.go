@@ -231,7 +231,14 @@ type reqAdversarialReview struct {
 }
 
 func (rv *reqAdversarialReview) hasAssessment() bool {
-	return rv != nil && strings.TrimSpace(rv.Verdict) != ""
+	if rv == nil {
+		return false
+	}
+	switch strings.TrimSpace(rv.Verdict) {
+	case "appropriate", "concerns", "misdirected":
+		return true
+	}
+	return false
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -484,10 +491,11 @@ func (r *reqView) safetyText() string {
 		}
 	case "clear":
 		rv := r.AdversarialReview
-		hasReviewVerdict := rv != nil && rv.hasAssessment()
-		reviewUnavailable := rv != nil && rv.Status == "error" && !hasReviewVerdict
-		reviewFlagged := hasReviewVerdict && (rv.Verdict == "concerns" || rv.Verdict == "misdirected")
-		reviewInProgress := r.State == "open" && rv != nil && !hasReviewVerdict && (rv.Status == "pending" || rv.Status == "running")
+		reviewUnavailable := rv != nil && rv.Status == "error" && !rv.hasAssessment()
+		reviewFlagged := rv.hasAssessment() && (rv.Verdict == "concerns" || rv.Verdict == "misdirected")
+		reviewPending := rv != nil && !rv.hasAssessment() && (rv.Status == "pending" || rv.Status == "running")
+		reviewInProgress := r.State == "open" && reviewPending
+		reviewUnfinished := r.State != "open" && reviewPending
 		switch {
 		case s.Truncated:
 			reviewNote := ""
@@ -512,6 +520,12 @@ func (r *reqView) safetyText() string {
 				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review flagged %s%s\n", s.Model, rv.Verdict, stale)
 			} else {
 				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged %s%s\n", rv.Verdict, stale)
+			}
+		case reviewUnfinished:
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review did not finish%s\n", s.Model, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review did not finish%s\n", stale)
 			}
 		case s.Model == "":
 			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)

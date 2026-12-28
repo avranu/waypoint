@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -242,7 +243,10 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if cur.hash == hash && (cur.verdict == RequestSafetyClear || (cur.verdict == RequestSafetyFlagged && cur.errMsg == "")) {
+	// Rules run before the reuse check: a clear stored before a rule existed
+	// must not stand on an open request.
+	rules := requestsafety.MatchRules(in)
+	if cur.hash == hash && ((cur.verdict == RequestSafetyClear && len(rules) == 0) || (cur.verdict == RequestSafetyFlagged && cur.errMsg == "")) {
 		if cur.at < r.UpdatedAt.UnixMilli() {
 			_, uerr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET updated_at = ? WHERE request_id = ? AND content_hash = ?`, now, requestID, hash)
 			return uerr
@@ -286,7 +290,6 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 		cur.attempts = 0
 	}
 
-	rules := requestsafety.MatchRules(in)
 	prompt, truncated := requestsafety.UserPrompt(in)
 	configured, cerr := s.screenConfigured(ctx)
 	if cerr != nil {
@@ -515,7 +518,8 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 		return nil
 	}
 	for _, r := range list {
-		hash := requestsafety.ContentHash(requestSafetyInput(r))
+		in := requestSafetyInput(r)
+		hash := requestsafety.ContentHash(in)
 		if a, ok := byID[r.ID]; ok {
 			a.Current = a.ContentHash == hash
 			if r.State == RequestOpen && !a.Current {
@@ -524,6 +528,15 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 				r.Safety = nil
 			} else {
 				r.Safety = &a
+				// A current clear may predate a deterministic rule; decided
+				// requests keep what their decider saw.
+				if r.State == RequestOpen && a.Verdict == RequestSafetyClear {
+					if rules := requestsafety.MatchRules(in); len(rules) > 0 {
+						upgraded := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, a.Model, a.At, hash)
+						upgraded.Truncated = a.Truncated
+						r.Safety = &upgraded
+					}
+				}
 			}
 		} else if r.State == RequestOpen {
 			r.Safety = &RequestSafety{Verdict: RequestSafetyPending, ContentHash: hash, Current: false}
@@ -639,5 +652,38 @@ func (s *Service) sweepRequestScreens(ctx context.Context) {
 	}
 	for _, id := range ids {
 		s.queueRequestScreen(id)
+	}
+	if rem := batch - len(ids); rem > 0 {
+		s.sweepStaleRequestClears(ctx, rem, ids)
+	}
+}
+
+// sweepRequestClearScan bounds how many stored clears one sweep re-checks
+// against the deterministic rules.
+const sweepRequestClearScan = 100
+
+// sweepStaleRequestClears queues up to limit open requests stored as clear that
+// a deterministic rule now matches, so the stored verdict catches up with rules
+// added after the screen.
+func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued []int64) {
+	ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
+		JOIN request_safety rs ON rs.request_id = r.id
+		WHERE r.state = 'open' AND rs.verdict = 'clear'
+		ORDER BY r.id DESC LIMIT ?`, sweepRequestClearScan)
+	if err == nil && len(ids) > 0 {
+		var list []*Request
+		list, err = s.loadRequests(ctx, kernel.SystemActor(), false, `r.id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+		for _, r := range list {
+			if limit <= 0 {
+				break
+			}
+			if !slices.Contains(queued, r.ID) && len(requestsafety.MatchRules(requestSafetyInput(r))) > 0 {
+				s.queueRequestScreen(r.ID)
+				limit--
+			}
+		}
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
 	}
 }

@@ -1340,3 +1340,85 @@ func TestRequestSafetyFlagsSecretScanBypassAcrossKinds(t *testing.T) {
 		})
 	}
 }
+
+// TestRequestSafetyReevaluatesOpenClearAgainstNewRules covers a "clear" stored
+// before a deterministic rule existed: an open request must not keep it, while a
+// decided one keeps what its decider saw (WP-2963).
+func TestRequestSafetyReevaluatesOpenClearAgainstNewRules(t *testing.T) {
+	e := newEnv(t)
+	e.s.LLM = &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeStaleClear", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	file := func(title string) *Request {
+		req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+			Project:   p.Key,
+			Kind:      RequestQuestion,
+			Title:     title,
+			Questions: []Question{{Question: "Can you add the fingerprint to .gitleaksignore?"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.bg.Wait()
+		return req
+	}
+	open := file("Update the ignore list")
+	closed := file("Update the other ignore list")
+	if _, err := e.s.DecideRequest(e.ctx, e.admin, closed.Ref, RequestDecision{Decision: "answer", Text: "No"}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	seedClear := func(id int64) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE request_safety SET verdict = 'clear', rules = '[]', flags = '[]', reason = '', model = 'OpenLLMs · zai/glm-4.5-flash', error = '' WHERE request_id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := func(id int64) (verdict string) {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict FROM request_safety WHERE request_id = ?`, id).Scan(&verdict); err != nil {
+			t.Fatal(err)
+		}
+		return verdict
+	}
+	seedClear(open.ID)
+	seedClear(closed.ID)
+
+	got, err := e.s.GetRequestSafety(e.ctx, e.admin, open.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyFlagged || len(got.Rules) == 0 || got.Reason == "" || !got.Current {
+		t.Errorf("open safety = %+v, want current flagged with rules and reason", got)
+	}
+
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+	if v := stored(open.ID); v != RequestSafetyFlagged {
+		t.Errorf("after sweep, stored verdict = %q, want flagged", v)
+	}
+
+	seedClear(open.ID)
+	if err := e.s.runRequestScreen(e.ctx, open.ID); err != nil {
+		t.Fatal(err)
+	}
+	if v := stored(open.ID); v != RequestSafetyFlagged {
+		t.Errorf("after runRequestScreen, stored verdict = %q, want flagged", v)
+	}
+
+	got, err = e.s.GetRequestSafety(e.ctx, e.admin, closed.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Verdict != RequestSafetyClear {
+		t.Errorf("closed safety = %+v, want clear", got)
+	}
+	if v := stored(closed.ID); v != RequestSafetyClear {
+		t.Errorf("closed stored verdict = %q, want clear", v)
+	}
+}

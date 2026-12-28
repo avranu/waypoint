@@ -159,6 +159,17 @@ export interface RequestAdversarialReview {
   updated_at: string
 }
 
+/** Whether a review carries a verdict this client knows, whatever its status. */
+export function hasAdversarialReviewAssessment(
+  review?: RequestAdversarialReview,
+): review is RequestAdversarialReview & { verdict: AdversarialReviewVerdict } {
+  return (
+    review?.verdict === 'appropriate' ||
+    review?.verdict === 'concerns' ||
+    review?.verdict === 'misdirected'
+  )
+}
+
 export interface WRequest {
   id: number
   /** R-12 */

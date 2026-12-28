@@ -1,6 +1,7 @@
 import { RefreshCw, Shield, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { dateTime, relativeTime } from '@/lib/format'
 import {
+  hasAdversarialReviewAssessment,
   useRescreenRequestSafety,
   type RequestAdversarialReview,
   type RequestSafety,
@@ -144,14 +145,15 @@ export function RequestSafetyNotice({
 
   if (safety.verdict === 'clear') {
     const modelName = safety.model?.trim() ?? ''
-    const hasReviewVerdict = Boolean(adversarialReview?.verdict)
+    const hasReviewVerdict = hasAdversarialReviewAssessment(adversarialReview)
     const reviewUnavailable = adversarialReview?.status === 'error' && !hasReviewVerdict
     const reviewFlagged =
       adversarialReview?.verdict === 'concerns' || adversarialReview?.verdict === 'misdirected'
-    const reviewInProgress =
-      open &&
+    const reviewPending =
       !hasReviewVerdict &&
       (adversarialReview?.status === 'pending' || adversarialReview?.status === 'running')
+    const reviewInProgress = open && reviewPending
+    const reviewUnfinished = !open && reviewPending
 
     if (safety.truncated) {
       const reviewSuffix = reviewUnavailable
@@ -233,6 +235,36 @@ export function RequestSafetyNotice({
               {modelName ? 'Advisory' : 'Rules only'} · adversarial review raised{' '}
               {adversarialReview?.verdict === 'misdirected' ? 'misdirected objections' : 'concerns'}{' '}
               below
+            </span>
+            <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
+              <span>{modelName || 'rules only'}</span>
+              {safety.at && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span title={dateTime(safety.at)}>{relativeTime(safety.at)}</span>
+                </>
+              )}
+            </span>
+          </div>
+          {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
+        </aside>
+      )
+    }
+
+    if (reviewUnfinished) {
+      return (
+        <aside
+          aria-label="Safety check"
+          data-testid="request-safety-clear"
+          className="rounded-xl border border-line bg-panel px-3.5 py-2 text-[13px]"
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <Shield className="size-4 shrink-0 text-muted" aria-hidden />
+            <span className="font-medium text-fg">
+              {modelName ? 'Safety screen clear' : 'No safety rules tripped'}
+            </span>
+            <span className="text-xs text-muted">
+              {modelName ? 'Advisory' : 'Rules only'} · adversarial review did not finish
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
               <span>{modelName || 'rules only'}</span>

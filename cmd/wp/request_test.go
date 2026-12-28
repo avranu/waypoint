@@ -1385,4 +1385,32 @@ func TestRequestSafetyCLIQualifiesDegradedAdversarialReview(t *testing.T) {
 	if !strings.Contains(clearWithAppropriate, "Safety: clear (OpenLLMs · zai/glm-4.5-flash)\n") {
 		t.Errorf("clear with appropriate review output wrong:\n%s", clearWithAppropriate)
 	}
+
+	const model = "OpenLLMs · zai/glm-4.5-flash"
+	for _, tc := range []struct {
+		name, state, model string
+		truncated          bool
+		review             reqAdversarialReview
+		want, not          string
+	}{
+		{name: "closed pending", state: "done", model: model, review: reqAdversarialReview{Status: "pending"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "closed running", state: "done", model: model, review: reqAdversarialReview{Status: "running"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "error keeps appropriate", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "appropriate"},
+			want: "Safety: clear (" + model + ")\n", not: "incomplete"},
+		{name: "error keeps concerns", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "concerns"},
+			want: "Safety: screen clear (" + model + ") — adversarial review flagged concerns\n", not: "incomplete"},
+		{name: "unknown verdict", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "unknown_bogus"},
+			want: "Safety: incomplete ", not: "Safety: clear ("},
+		{name: "rules only concerns", state: "open", review: reqAdversarialReview{Status: "done", Verdict: "concerns"},
+			want: "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged concerns\n", not: "Safety: clear ("},
+		{name: "truncated concerns", state: "open", model: model, truncated: true, review: reqAdversarialReview{Status: "done", Verdict: "concerns"},
+			want: "; adversarial review flagged concerns", not: "Safety: clear ("},
+	} {
+		out := render(tc.state, &reqSafety{Verdict: "clear", Model: tc.model, Truncated: tc.truncated, Current: true}, &tc.review)
+		if !strings.Contains(out, tc.want) || strings.Contains(out, tc.not) {
+			t.Errorf("%s: want %q and not %q in:\n%s", tc.name, tc.want, tc.not, out)
+		}
+	}
 }
