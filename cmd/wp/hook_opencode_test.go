@@ -198,6 +198,13 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 		t.Fatalf("wp ask with approving classifier = %s, want ask", out)
 	}
 
+	// 8. Explicit classifier "ask" ALWAYS asks, even in OpenCode full-access (permission_effect=allow) (7098.1).
+	writeFakeClassifier(t, "ask")
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"permission_effect": "allow"}), false)
+	if !strings.Contains(out, `"decision":"ask"`) {
+		t.Fatalf("explicit classifier ask in full-access = %s, want ask", out)
+	}
+
 	// 8. Waypoint's cached deny always blocks without consulting the classifier.
 	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"wp_decision": "deny"}), false)
 	if !strings.Contains(out, `"decision":"deny"`) {
@@ -499,12 +506,14 @@ func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
 		t.Fatalf("multi-target deny = (%q, %q, %v), want (deny, dangerous rm, false)", dec, reason, failed)
 	}
 
-	// 2. If one target returns pass-through "allow" and another "auto_approve", whole request asks.
+	// 2. If one target returns pass-through "allow" and another "auto_approve",
+	// evalPermissionClassifier returns "allow" (never "auto_approve"); if any
+	// target returns explicit "ask", the whole request returns "ask".
 	classifierExecFn = func(ctx context.Context, _ string, payload []byte) (classifierReply, bool) {
 		var p classifierPayload
 		_ = json.Unmarshal(payload, &p)
 		if p.ToolCall.Args["Path"] == "/etc/shadow" {
-			return classifierReply{Decision: "allow"}, true // Antigravity pass-through -> ask
+			return classifierReply{Decision: "allow"}, true // Antigravity pass-through -> allow (defers to harness default)
 		}
 		return classifierReply{Decision: "auto_approve"}, true
 	}
@@ -520,8 +529,20 @@ func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
 		t.Fatalf("expected 2 read calls, got %d", len(callsRead))
 	}
 	dec, _, failed = evalPermissionClassifier(context.Background(), "/fake.py", "ses-multi-r", "/work", "c2", callsRead)
+	if dec != "allow" || failed {
+		t.Fatalf("mixed auto_approve + pass-through allow = (%q, failed=%v), want (allow, false)", dec, failed)
+	}
+	classifierExecFn = func(ctx context.Context, _ string, payload []byte) (classifierReply, bool) {
+		var p classifierPayload
+		_ = json.Unmarshal(payload, &p)
+		if p.ToolCall.Args["Path"] == "/etc/shadow" {
+			return classifierReply{Decision: "ask"}, true
+		}
+		return classifierReply{Decision: "auto_approve"}, true
+	}
+	dec, _, failed = evalPermissionClassifier(context.Background(), "/fake.py", "ses-multi-r", "/work", "c3", callsRead)
 	if dec != "ask" || failed {
-		t.Fatalf("mixed auto_approve + pass-through = (%q, failed=%v), want (ask, false)", dec, failed)
+		t.Fatalf("mixed auto_approve + explicit ask = (%q, failed=%v), want (ask, false)", dec, failed)
 	}
 }
 

@@ -915,10 +915,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					return
 				case "auto_approve":
 					rep.Decision = "allow"
-				default:
-					// Fail safe to "ask" on any classifier failure, or when
-					// OpenCode itself asked. In full-access sessions where a
-					// healthy classifier did not deny, preserve OpenCode's allow.
+				case "allow":
+					// Explicit classifier pass-through "allow" (e.g. safe dev bash
+					// commands in pre_tool_guard.py): preserve OpenCode's full-access
+					// allow, while still asking when OpenCode itself asked.
 					if failed {
 						rep.Decision = "ask"
 					} else if ev.PermissionEffect == "allow" {
@@ -928,6 +928,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					} else {
 						rep.Decision = "ask"
 					}
+				default:
+					// Explicit classifier "ask", empty decision, or failure ALWAYS
+					// fails safe to "ask", even in full-access sessions (Audit 7098.1).
+					rep.Decision = "ask"
 				}
 			}
 		} else if wpDecision == "allow" {

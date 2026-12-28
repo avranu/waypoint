@@ -498,8 +498,9 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 // overall deadline). It returns (decision, reason, failed):
 //   - ("deny", reason, false): any target denied (cancels remaining workers immediately)
 //   - ("auto_approve", "", false): every target explicitly auto_approved
+//   - ("allow", "", false): every target returned auto_approve or pass-through "allow"
 //   - ("ask", "", true): transport failure, timeout, invalid output, empty calls, or empty scriptPath
-//   - ("ask", "", false): classifier ran cleanly on all targets and returned pass-through/ask
+//   - ("ask", "", false): any target returned explicit "ask" or empty decision
 func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, cwd, callID string, calls []classifierToolCall) (decision, reason string, failed bool) {
 	if strings.TrimSpace(scriptPath) == "" || len(calls) == 0 {
 		return "ask", "", true
@@ -541,8 +542,11 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 			return "deny", rsn, false
 		case "auto_approve":
 			return "auto_approve", "", false
-		case "allow", "ask", "":
-			// Antigravity top-level "allow" means pass-through / defer to user.
+		case "allow":
+			// Antigravity top-level "allow" means pass-through / defer to harness default.
+			return "allow", "", false
+		case "ask", "":
+			// Explicit "ask" or empty decision must never silently become allow.
 			return "ask", "", false
 		default:
 			return "ask", "", true
@@ -582,6 +586,7 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 	wg.Wait()
 
 	allApproved := true
+	allAllowed := true
 	anyFailed := false
 	for _, r := range results {
 		if r.decision == "deny" {
@@ -590,12 +595,18 @@ func evalPermissionClassifier(ctx context.Context, scriptPath, conversationID, c
 		if r.decision != "auto_approve" {
 			allApproved = false
 		}
+		if r.decision != "auto_approve" && r.decision != "allow" {
+			allAllowed = false
+		}
 		if r.failed {
 			anyFailed = true
 		}
 	}
 	if allApproved {
 		return "auto_approve", "", false
+	}
+	if allAllowed && !anyFailed {
+		return "allow", "", false
 	}
 	return "ask", "", anyFailed
 }
