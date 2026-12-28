@@ -214,12 +214,30 @@ func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
 			list = append(list, m)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		var delivered []*SessionMessage
 		for _, m := range list {
+			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled', batch_until = NULL WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'pull', delivered_at = ?, batch_until = NULL WHERE id = ?`, s.nowMS(), m.ID); err != nil {
 				return err
 			}
+			delivered = append(delivered, m)
 		}
-		return rows.Err()
+		list = delivered
+		return nil
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "hand over batched news", "session", sessionID, "err", err)
@@ -493,7 +511,7 @@ func messageFromPerson(m *SessionMessage) bool {
 func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -513,7 +531,7 @@ func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int
 func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -534,7 +552,7 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") && !strings.HasPrefix(m.stepKey, "reqrev:") {
 			keep = append(keep, m)
 			continue
 		}
@@ -701,7 +719,7 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 			OR (x.cli != '' AND x.cli != 'claude' AND x.t3_thread_id = '' AND x.tmux_pane != '' AND x.cli_id != '' AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL) OR x.last_seen_at <= ?))
 		)
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%' OR m.step_key LIKE 'reqrev:%')
 		AND m.session_id > ?
 		GROUP BY m.session_id
 		ORDER BY m.session_id ASC LIMIT ?`,
@@ -736,4 +754,56 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 			posted++
 		}
 	}
+}
+
+// bounceFlaggedRequest returns an adversarial review's concerns/misdirected
+// findings to the asking session so the agent can address them, withdraw, or
+// revise before troubling a person (WP-2857). Lives in wakeups (above both
+// requests and followups in internal/coremap/groups.txt) so queueing a session
+// message adds no upward coremap edge. Returns true iff a bounce was stored
+// for a live, deliverable asking session.
+func (s *Service) bounceFlaggedRequest(ctx context.Context, r *Request, rev *RequestAdversarialReview) bool {
+	if r == nil || r.Session == nil || r.Session.ID <= 0 || rev == nil {
+		return false
+	}
+	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
+		return false
+	}
+	sessionID := r.Session.ID
+	var storedState string
+	var lastSeen int64
+	var endedAt, leftAloneAt sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&storedState, &lastSeen, &endedAt, &leftAloneAt); err != nil {
+		return false
+	}
+	if endedAt.Valid || sessionState(storedState, lastSeen, s.nowMS()) == SessionEnded {
+		s.log.InfoContext(ctx, "request review bounce skipped: asking session ended", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
+		return false
+	}
+	if leftAloneAt.Valid {
+		s.log.InfoContext(ctx, "request review bounce skipped: asking session stopped by person", "request", r.ID, "session", sessionID, "verdict", rev.Verdict)
+		return false
+	}
+	body := formatFlaggedRequestBounce(r, rev)
+	key := requestReviewBounceKey(r.ID, rev.Attempts)
+	passive := r.Followup == "never"
+	m, err := s.storeMessage(ctx, sessionID, body, key, messageFrom{}, passive)
+	if err != nil {
+		s.log.WarnContext(ctx, "request review: queue bounce message", "request", r.ID, "session", sessionID, "err", err)
+		return false
+	}
+	// Close the race window where the request settled between Complete and
+	// storeMessage (after onRequestReviewEvent's cancel already ran).
+	if st, err := s.requestState(ctx, r.ID); err != nil || st != RequestOpen {
+		s.cancelRequestReviewBounce(ctx, r.ID)
+		return false
+	}
+	if m.State == MessageQueued && !passive {
+		s.stopWaits.wake(sessionID)
+		s.batchOrTell(ctx, sessionID, 0, r.Blocking, func(until int64) error {
+			_, err := s.writeRows(ctx, `UPDATE session_messages SET batch_until = ?, blocking = ? WHERE id = ? AND state = 'queued'`, until, r.Blocking, m.ID)
+			return err
+		})
+	}
+	return true
 }

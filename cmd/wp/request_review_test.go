@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -109,5 +112,31 @@ func TestReqViewTextRendersAdversarialReview(t *testing.T) {
 				t.Errorf("status=%s preserved verdict missing %q:\n%s", tc.status, want, got)
 			}
 		}
+	}
+}
+
+func TestRequestLsShowsReviewFlagAndPassesReviewFilter(t *testing.T) {
+	var gotQuery string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/requests" {
+			gotQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"requests":[{"ref":"WP:R-716","state":"open","kind":"change","title":"Relax hook guard","adversarial_review":{"status":"done","verdict":"concerns"}}],"total":1}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	var out bytes.Buffer
+	c := &cli{cfg: Config{Server: ts.URL, Token: "tok"}, out: &out, err: &bytes.Buffer{}}
+	if err := requestLs(c, []string{"-A", "--review", "flagged"}); err != nil {
+		t.Fatalf("requestLs: %v", err)
+	}
+	if !strings.Contains(gotQuery, "review=flagged") {
+		t.Errorf("query = %q, want review=flagged", gotQuery)
+	}
+	if !strings.Contains(out.String(), "[review: concerns]") {
+		t.Errorf("requestLs output missing [review: concerns]:\n%s", out.String())
 	}
 }
