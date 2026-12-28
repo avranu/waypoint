@@ -406,4 +406,40 @@ func TestEmptyPromptModelSyncArmsAndUpgradesGoal(t *testing.T) {
 	if stopA0.Decision != "continue" || !strings.Contains(stopA0.Reason, "wp loop ground") {
 		t.Fatalf("expected Stop after empty-prompt model-sync + commit to enforce Stage-A0 grounding, got: %+v", stopA0)
 	}
+
+	// A child verifier session spawned in the SAME worktree (different session ID)
+	// MUST NOT auto-arm a nested loop or receive coding-mode guidance.
+	const childSid = "ses_child_verifier_1"
+	childStart, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     childSid,
+		Cwd:           ws,
+		Source:        "model-sync",
+		Model:         "opencode-go/muse-ember-1.1",
+		Prompt:        "",
+		HookEventName: harness.EventSessionStart,
+	}, false)
+	if childStart.Context != "" {
+		t.Fatalf("child verifier in active-loop workspace must not get coding guidance, got: %q", childStart.Context)
+	}
+	if _, nested := findLoopKey(&c.state, childSid, ws, true); nested != nil && nested.SessionID == childSid {
+		t.Fatalf("child verifier must not auto-arm recursive loop, got: %+v", nested)
+	}
+
+	// Even in a clean repo with NO active loop, a read-only verification prompt must NOT auto-arm.
+	repo2 := initTempGitRepo(t)
+	revRep, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     "ses_standalone_reviewer",
+		Cwd:           repo2,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "Act as the review sub-agent for this task. You are strictly read-only.",
+	}, false)
+	if revRep.Context != "" {
+		t.Fatalf("read-only review prompt must not get coding guidance, got: %q", revRep.Context)
+	}
+	if _, revLoop := findLoopKey(&c.state, "ses_standalone_reviewer", repo2, true); revLoop != nil {
+		t.Fatalf("read-only review prompt must not auto-arm a loop, got: %+v", revLoop)
+	}
 }

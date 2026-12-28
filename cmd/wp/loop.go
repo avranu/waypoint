@@ -362,6 +362,43 @@ func hardenedCompactionContext(l *sessionLoop, cwd string) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// isReadOnlyReviewPrompt detects read-only verification/review subagent prompts
+// (including our own `wp loop verify-prompt` output and T3 review delegates) so
+// a read-only verifier running on muse-ember never auto-arms a coding loop.
+func isReadOnlyReviewPrompt(prompt string) bool {
+	low := strings.ToLower(prompt)
+	return strings.Contains(low, "# independent verification assignment") ||
+		strings.Contains(low, "act as the review sub-agent") ||
+		strings.Contains(low, "strictly read-only") ||
+		strings.Contains(low, "strictly **read-only**")
+}
+
+// hasOtherActiveLoopInWorkspace reports whether another session already owns an
+// active verification loop on the same checkout or workspace directory, so a
+// read-only child verifier spawned inside the author's worktree cannot
+// recursively auto-arm a nested loop.
+func hasOtherActiveLoopInWorkspace(s *State, sessionID, dir string) bool {
+	if s == nil || len(s.Loops) == 0 || dir == "" {
+		return false
+	}
+	top := checkoutOf(dir)
+	for _, l := range s.Loops {
+		if l == nil || l.Status != "active" {
+			continue
+		}
+		if sessionID != "" && l.SessionID == sessionID {
+			continue
+		}
+		if samePath(l.Cwd, dir) ||
+			(top != "" && l.Top != "" && samePath(l.Top, top)) ||
+			(l.Top != "" && samePath(l.Top, dir)) ||
+			(top != "" && samePath(l.Cwd, top)) {
+			return true
+		}
+	}
+	return false
+}
+
 // maybeArmHardenedSession automatically injects concise coding-mode guidance
 // (once per session, plus compaction re-grounding) and arms a lazy
 // mutation-gated hardened loop for primary non-runner sessions on models where
@@ -379,6 +416,12 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 		return hardenedCompactionContext(active, in.Cwd)
 	}
 	p := strings.TrimSpace(in.Prompt)
+	// Never inject coding-mode guidance or auto-arm a nested loop for read-only
+	// review/verification subagents or a second session inside a worktree that
+	// already has an active loop.
+	if isReadOnlyReviewPrompt(p) || hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
+		return ""
+	}
 	shouldArm := false
 	armGoal := p
 	if isPrompt {

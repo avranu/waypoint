@@ -952,12 +952,34 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 // they continue to fail safe to "ask".
 func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
-	if strings.HasPrefix(act, "t3-code-") {
+	if strings.HasPrefix(act, "t3-code-") ||
+		strings.HasPrefix(act, "t3-code_") ||
+		strings.HasPrefix(act, "t3-code:") ||
+		strings.HasPrefix(act, "mcp_t3-code_") ||
+		strings.HasPrefix(act, "mcp__t3-code__") {
 		return true
 	}
+	hasSensitiveResource := func() bool {
+		for _, raw := range ev.PermissionResources {
+			p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+			if strings.Contains(p, "/..") ||
+				strings.Contains(p, "/.ssh") ||
+				strings.Contains(p, "/.gnupg") ||
+				strings.Contains(p, "/.aws") ||
+				strings.Contains(p, "/.kube") ||
+				strings.Contains(p, "/.env") ||
+				strings.Contains(p, "/.config/") ||
+				p == "/etc" || strings.HasPrefix(p, "/etc/") {
+				return true
+			}
+		}
+		return false
+	}
 	switch act {
-	case "skill", "todowrite", "todoread", "lsp", "execute":
+	case "skill", "todowrite", "todoread", "lsp", "execute", "question", "codesearch":
 		return true
+	case "list", "glob", "grep", "webfetch", "websearch":
+		return !hasSensitiveResource()
 	}
 	if act != "external_directory" || len(ev.PermissionResources) == 0 {
 		return false

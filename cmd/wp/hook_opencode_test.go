@@ -395,6 +395,40 @@ func TestOpenCodePermissionCacheMissGuardAndFailSafe(t *testing.T) {
 	if !strings.Contains(out, `"decision":"allow"`) {
 		t.Fatalf("webfetch permission = %s, want allow via read_url_content", out)
 	}
+
+	// 8. Full-access preserves allow for t3-code_* / mcp_t3-code_* and cache-miss
+	// read-only glob/grep/list, while still asking for sensitive paths.
+	t.Setenv("FAKE_CLASSIFIER_EXPECT_TOOL", "")
+	for _, action := range []string{"t3-code_delegate_task", "t3-code-task_status", "mcp_t3-code_tool_call", "list", "glob", "grep", "codesearch"} {
+		safePerm := map[string]any{
+			"session_id":           "ses-oc-safe-" + action,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-safe-" + action,
+			"permission_action":    action,
+			"permission_resources": []string{"/projects/management/anansi"},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, safePerm, false)
+		if strings.Contains(out, `"decision":"ask"`) || strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("full-access routine scope %s downgraded to %s", action, out)
+		}
+	}
+	sensList := map[string]any{
+		"session_id":           "ses-oc-sens-list",
+		"cwd":                  cwd,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "call-sens-list",
+		"permission_action":    "list",
+		"permission_resources": []string{"/home/user/.ssh"},
+		"permission_effect":    "allow",
+		"from_cache":           false,
+	}
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, sensList, false)
+	if !strings.Contains(out, `"decision":"ask"`) {
+		t.Fatalf("list on ~/.ssh must fail safe to ask, got: %s", out)
+	}
 }
 
 func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
