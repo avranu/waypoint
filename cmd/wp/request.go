@@ -241,6 +241,12 @@ func (rv *reqAdversarialReview) hasAssessment() bool {
 	return false
 }
 
+// isIneligibleSkip reports a review skipped because the request never
+// warranted one, so its absence says nothing about the request.
+func (rv *reqAdversarialReview) isIneligibleSkip() bool {
+	return rv.Error == "brief question without technical proposal" || rv.Error == "unsupported request kind"
+}
+
 // followupPhrase says in a sentence when a decision reaches the agent.
 func followupPhrase(mode string, blocking bool) string {
 	switch {
@@ -496,6 +502,15 @@ func (r *reqView) safetyText() string {
 		reviewPending := rv != nil && !rv.hasAssessment() && (rv.Status == "pending" || rv.Status == "running")
 		reviewInProgress := r.State == "open" && reviewPending
 		reviewUnfinished := r.State != "open" && reviewPending
+		reviewNotRun := false
+		// A review that was wanted but skipped never looked at the request.
+		if rv != nil && !rv.hasAssessment() && rv.Status == "skipped" && !rv.isIneligibleSkip() {
+			if r.State != "open" || strings.HasPrefix(rv.Error, "request already ") {
+				reviewUnfinished = true
+			} else {
+				reviewNotRun = true
+			}
+		}
 		switch {
 		case s.Truncated:
 			reviewNote := ""
@@ -521,16 +536,20 @@ func (r *reqView) safetyText() string {
 			} else {
 				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged %s%s\n", rv.Verdict, stale)
 			}
-		case reviewUnfinished:
+		case reviewUnfinished, reviewNotRun, reviewInProgress:
+			note := "did not finish"
+			if reviewNotRun {
+				note = "did not run"
+			} else if reviewInProgress {
+				note = rv.Status
+			}
 			if s.Model != "" {
-				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review did not finish%s\n", s.Model, stale)
+				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review %s%s\n", s.Model, note, stale)
 			} else {
-				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review did not finish%s\n", stale)
+				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review %s%s\n", note, stale)
 			}
 		case s.Model == "":
 			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
-		case reviewInProgress:
-			fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review %s%s\n", s.Model, rv.Status, stale)
 		default:
 			fmt.Fprintf(&b, "Safety: clear (%s)%s\n", s.Model, stale)
 		}

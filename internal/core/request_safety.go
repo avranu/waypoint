@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 
@@ -210,6 +211,10 @@ func (s *Service) decideRequestClear(ctx context.Context, in requestsafety.Input
 	return model
 }
 
+// whileRequestOpen keeps a screen that finishes after the decision from
+// replacing what the decider saw.
+const whileRequestOpen = ` AND EXISTS (SELECT 1 FROM requests WHERE id = request_safety.request_id AND state = 'open')`
+
 // runRequestScreen evaluates an open request's current content asynchronously
 // and persists the advisory assessment to request_safety.
 func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
@@ -372,28 +377,29 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	a := requestsafety.Decide(rules, ans, model, nowTime, hash)
 	a.Truncated = truncated
 	res, err := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, llm_request_id = ?, error = '', truncated = ?, attempts = 0, updated_at = ?
-		WHERE request_id = ? AND content_hash = ?`,
+		WHERE request_id = ? AND content_hash = ?`+whileRequestOpen,
 		a.Verdict, marshalStringSlice(a.Flags), marshalStringSlice(a.Rules), a.Reason, a.Model, llmRequestID, boolInt(truncated), nowMS, requestID, hash)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
-			SubjectType: "request",
-			SubjectID:   requestID,
-			SubjectRef:  r.Ref,
-			ContentHash: hash,
-			RequestID:   llmRequestID,
-			Model:       a.Model,
-			Verdict:     a.Verdict,
-			Flags:       a.Flags,
-			Rules:       a.Rules,
-			Reason:      a.Reason,
-			CreatedAt:   nowMS,
-		})
-		if llmRequestID != "" {
-			s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
-		}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+		SubjectType: "request",
+		SubjectID:   requestID,
+		SubjectRef:  r.Ref,
+		ContentHash: hash,
+		RequestID:   llmRequestID,
+		Model:       a.Model,
+		Verdict:     a.Verdict,
+		Flags:       a.Flags,
+		Rules:       a.Rules,
+		Reason:      a.Reason,
+		CreatedAt:   nowMS,
+	})
+	if llmRequestID != "" {
+		s.queueDeterministicSafetyFeedback(ctx, "request", llmRequestID, histID, nowMS, qc)
 	}
 	s.publishRequestSafety(ctx, r, a.Verdict)
 	if a.Verdict == RequestSafetyFlagged {
@@ -411,13 +417,16 @@ func (s *Service) recordRequestSafetyWait(ctx context.Context, r *Request, hash 
 	errMsg := kernel.TruncateBytes(wait.Error(), 500)
 	a := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, "", nowTime, hash)
 	a.Truncated = truncated
-	_, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = 0, updated_at = ?
-		WHERE request_id = ? AND content_hash = ?`,
+	res, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = 0, updated_at = ?
+		WHERE request_id = ? AND content_hash = ?`+whileRequestOpen,
 		a.Verdict, marshalStringSlice(a.Rules), a.Reason, errMsg, boolInt(truncated), nowMS, r.ID, hash)
-	if werr == nil {
+	if werr != nil {
+		return werr
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
 		s.publishRequestSafety(ctx, r, a.Verdict)
 	}
-	return werr
+	return nil
 }
 
 // recordRequestSafetyError saves a model/lookup failure. When deterministic
@@ -435,23 +444,27 @@ func (s *Service) recordRequestSafetyError(ctx context.Context, r *Request, hash
 		a := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, "", nowTime, hash)
 		a.Truncated = truncated
 		res, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, flags = '[]', rules = ?, reason = ?, model = '', llm_request_id = '', error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
-			WHERE request_id = ? AND content_hash = ?`,
+			WHERE request_id = ? AND content_hash = ?`+whileRequestOpen,
 			a.Verdict, marshalStringSlice(a.Rules), a.Reason, errMsg, boolInt(truncated), nowMS, r.ID, hash)
 		if werr != nil {
 			return false, werr
 		}
-		s.publishRequestSafety(ctx, r, a.Verdict)
 		n, _ := res.RowsAffected()
+		if n > 0 {
+			s.publishRequestSafety(ctx, r, a.Verdict)
+		}
 		return n > 0, nil
 	}
 	res, werr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET verdict = ?, error = ?, truncated = ?, attempts = attempts + 1, updated_at = ?
-		WHERE request_id = ? AND content_hash = ?`,
+		WHERE request_id = ? AND content_hash = ?`+whileRequestOpen,
 		RequestSafetyError, errMsg, boolInt(truncated), nowMS, r.ID, hash)
 	if werr != nil {
 		return false, werr
 	}
-	s.publishRequestSafety(ctx, r, RequestSafetyError)
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.publishRequestSafety(ctx, r, RequestSafetyError)
+	}
 	return n > 0, nil
 }
 
@@ -653,26 +666,39 @@ func (s *Service) sweepRequestScreens(ctx context.Context) {
 	for _, id := range ids {
 		s.queueRequestScreen(id)
 	}
-	if rem := batch - len(ids); rem > 0 {
-		s.sweepStaleRequestClears(ctx, rem, ids)
-	}
+	// Stale clears get at least one slot, so a steady full batch of unscreened
+	// requests cannot starve them.
+	s.sweepStaleRequestClears(ctx, max(batch-len(ids), 1), ids)
 }
 
-// sweepRequestClearScan bounds how many stored clears one sweep re-checks
-// against the deterministic rules.
-const sweepRequestClearScan = 100
+// sweepRequestClearScan is how many stored clears the sweep loads at a time
+// while re-checking them against the deterministic rules.
+var sweepRequestClearScan = 100
 
 // sweepStaleRequestClears queues up to limit open requests stored as clear that
 // a deterministic rule now matches, so the stored verdict catches up with rules
-// added after the screen.
+// added after the screen. It pages through every open clear, newest first.
 func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued []int64) {
-	ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
-		JOIN request_safety rs ON rs.request_id = r.id
-		WHERE r.state = 'open' AND rs.verdict = 'clear'
-		ORDER BY r.id DESC LIMIT ?`, sweepRequestClearScan)
-	if err == nil && len(ids) > 0 {
+	before := int64(math.MaxInt64)
+	for limit > 0 {
+		ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
+			JOIN request_safety rs ON rs.request_id = r.id
+			WHERE r.state = 'open' AND rs.verdict = 'clear' AND r.id < ?
+			ORDER BY r.id DESC LIMIT ?`, before, sweepRequestClearScan)
 		var list []*Request
-		list, err = s.loadRequests(ctx, kernel.SystemActor(), false, `r.id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+		if err == nil && len(ids) > 0 {
+			before = ids[len(ids)-1]
+			list, err = s.loadRequests(ctx, kernel.SystemActor(), false, `r.id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+		}
+		if err != nil {
+			s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
+			return
+		}
+		if len(ids) == 0 {
+			return
+		}
+		// loadRequests orders for display; spend the limit newest first.
+		slices.SortFunc(list, func(a, b *Request) int { return int(b.ID - a.ID) })
 		for _, r := range list {
 			if limit <= 0 {
 				break
@@ -682,8 +708,5 @@ func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued
 				limit--
 			}
 		}
-	}
-	if err != nil {
-		s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
 	}
 }

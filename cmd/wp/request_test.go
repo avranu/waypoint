@@ -1407,6 +1407,17 @@ func TestRequestSafetyCLIQualifiesDegradedAdversarialReview(t *testing.T) {
 			want: "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged concerns\n", not: "Safety: clear ("},
 		{name: "truncated concerns", state: "open", model: model, truncated: true, review: reqAdversarialReview{Status: "done", Verdict: "concerns"},
 			want: "; adversarial review flagged concerns", not: "Safety: clear ("},
+		// A review skipped by settlement or missing setup never happened (7049.5).
+		{name: "closed settled skip", state: "done", model: model, review: reqAdversarialReview{Status: "skipped", Error: "request already done"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "unconfigured skip", state: "open", model: model, review: reqAdversarialReview{Status: "skipped", Error: "no OpenLLMs review model configured"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not run\n", not: "Safety: clear ("},
+		{name: "ineligible skip", state: "open", model: model, review: reqAdversarialReview{Status: "skipped", Error: "brief question without technical proposal"},
+			want: "Safety: clear (" + model + ")\n", not: "did not"},
+		{name: "rules only running", state: "open", review: reqAdversarialReview{Status: "running"},
+			want: "Safety: no rules tripped (rules only — no safety model configured) — adversarial review running\n", not: "Safety: clear ("},
+		{name: "closed error", state: "done", model: model, review: reqAdversarialReview{Status: "error", Error: "gateway down"},
+			want: "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (" + model + ")\n", not: "Safety: clear ("},
 	} {
 		out := render(tc.state, &reqSafety{Verdict: "clear", Model: tc.model, Truncated: tc.truncated, Current: true}, &tc.review)
 		if !strings.Contains(out, tc.want) || strings.Contains(out, tc.not) {

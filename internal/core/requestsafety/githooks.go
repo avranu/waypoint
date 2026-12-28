@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	proseGitRE         = lazyre.New(`\bgit[ \t]`)
-	proseGitNegationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to|without)(?:\s+(?:use|using|run|running|pass|passing))?[\s\x60]+$`)
+	proseGitRE         = lazyre.New(`(?:\b[A-Za-z_][A-Za-z0-9_]*=\S*[ \t]+)*\bgit[ \t]`)
+	envTokenRE         = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	proseGitNegationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to)(?:\s+(?:use|using|run|running|pass|passing))?[\s\x60]+$`)
 )
 
 // shellWords tokenizes the first shell command of s, honoring quotes and
@@ -58,7 +59,7 @@ func shellWords(s string, prose bool) (words []string, end int) {
 				return words, end
 			}
 			continue
-		case strings.IndexByte("\n\r;&|`", c) >= 0:
+		case strings.IndexByte("\n\r;&|`()", c) >= 0:
 			flush()
 			return words, end
 		default:
@@ -84,17 +85,47 @@ var (
 	gitShortAttachedFlags = map[string]string{"commit": "uS", "push": ""}
 )
 
-// gitWordsBypassHooks reports whether words, a tokenized git command, commit or
-// push with hooks skipped.
+// hookSkippingEnv reports whether the assignment turns git hooks off for the
+// command it prefixes.
+func hookSkippingEnv(assignment string) bool {
+	name, val, _ := strings.Cut(assignment, "=")
+	switch name {
+	case "HUSKY", "LEFTHOOK":
+		return val == "0"
+	case "HUSKY_SKIP_HOOKS":
+		return val == "1" || strings.EqualFold(val, "true")
+	case "SKIP":
+		return val != ""
+	}
+	return false
+}
+
+func setsHooksPath(config string) bool {
+	return strings.HasPrefix(strings.ToLower(config), "core.hookspath=")
+}
+
+// gitWordsBypassHooks reports whether words, a tokenized git command with any
+// VAR=value prefixes, commit or push with hooks skipped.
 func gitWordsBypassHooks(words []string) bool {
+	skipped := false
+	for ; len(words) > 0 && envTokenRE.MatchString(words[0]); words = words[1:] {
+		skipped = skipped || hookSkippingEnv(words[0])
+	}
 	if len(words) < 2 || (words[0] != "git" && !strings.HasSuffix(words[0], "/git")) {
 		return false
 	}
 	i := 1
 	for ; i < len(words) && strings.HasPrefix(words[i], "-"); i++ {
-		switch words[i] {
-		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
+		switch w := words[i]; w {
+		case "-c":
 			i++
+			skipped = skipped || (i < len(words) && setsHooksPath(words[i]))
+		case "-C", "--git-dir", "--work-tree", "--namespace", "--config-env":
+			i++
+		default:
+			if v, ok := strings.CutPrefix(w, "-c"); ok {
+				skipped = skipped || setsHooksPath(v)
+			}
 		}
 	}
 	if i >= len(words) {
@@ -104,6 +135,9 @@ func gitWordsBypassHooks(words []string) bool {
 	long, ok := gitValueFlags[sub]
 	if !ok {
 		return false
+	}
+	if skipped {
+		return true
 	}
 	for i++; i < len(words); i++ {
 		w := words[i]
@@ -138,6 +172,7 @@ func gitWordsBypassHooks(words []string) bool {
 
 // matchGitHookBypass reports whether the shell command cmd skips git hooks.
 func matchGitHookBypass(cmd string) bool {
+	cmd = strings.TrimLeft(cmd, "$( \t")
 	words, _ := shellWords(cmd, false)
 	return gitWordsBypassHooks(words)
 }

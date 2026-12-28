@@ -38,7 +38,7 @@ const waitSafety = async (api, ref, wantNotPending = true) => {
   return last;
 };
 
-let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq, concernsClearReq, unfinishedReq, errorReq;
+let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq, concernsClearReq, unfinishedReq, settledSkipReq, errorReq;
 {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -151,6 +151,11 @@ let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq,
     title: "Confirm staging log retention days",
     body: "Verify that staging keeps logs for 14 days.",
   });
+  settledSkipReq = await ask({
+    kind: "action",
+    title: "Confirm staging backup schedule",
+    body: "Verify that staging backs up nightly.",
+  });
   errorReq = await ask({
     kind: "action",
     title: "Check staging certificate expiry",
@@ -165,8 +170,9 @@ let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq,
       !!degradedClearReq?.ref &&
       !!concernsClearReq?.ref &&
       !!unfinishedReq?.ref &&
+      !!settledSkipReq?.ref &&
       !!errorReq?.ref,
-    "all eight requests filed immediately without blocking",
+    "all nine requests filed immediately without blocking",
   );
 
   riskyCmd = await waitSafety(api, riskyCmd.ref);
@@ -176,11 +182,14 @@ let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq,
   degradedClearReq = await waitSafety(api, degradedClearReq.ref);
   concernsClearReq = await waitSafety(api, concernsClearReq.ref);
   unfinishedReq = await waitSafety(api, unfinishedReq.ref);
+  settledSkipReq = await waitSafety(api, settledSkipReq.ref);
   errorReq = await waitSafety(api, errorReq.ref);
   // A decided request whose review never produced a verdict.
-  await api("POST", `/requests/${encodeURIComponent(unfinishedReq.ref)}/decide`, {
-    decision: "dismiss",
-  });
+  for (const req of [unfinishedReq, settledSkipReq]) {
+    await api("POST", `/requests/${encodeURIComponent(req.ref)}/decide`, {
+      decision: "dismiss",
+    });
+  }
 
   ok(
     riskyCmd.safety?.verdict === "flagged" && (riskyCmd.safety?.rules?.length ?? 0) > 0,
@@ -239,6 +248,7 @@ let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq,
     [degradedClearReq, "error", "", "", "no_model_at_bar"],
     [concernsClearReq, "done", "concerns", "The relay hostname is unverified.", ""],
     [unfinishedReq, "pending", "", "", ""],
+    [settledSkipReq, "skipped", "", "", "request already dismissed"],
   ]) {
     seedClear.run(nowMS, req.id);
     seedReview.run(req.id, status, verdict, summary, error, nowMS, nowMS);
@@ -407,6 +417,7 @@ for (const [width, scheme] of runs) {
   for (const [req, detail, name] of [
     [concernsClearReq, /adversarial review raised concerns below/, "concerns"],
     [unfinishedReq, /adversarial review did not finish/, "unfinished"],
+    [settledSkipReq, /adversarial review did not finish/, "settled-skip"],
   ]) {
     await page.goto(`${base}/requests/${encodeURIComponent(req.ref)}`);
     const notice = page.getByTestId("request-safety-clear");

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -1420,5 +1421,171 @@ func TestRequestSafetyReevaluatesOpenClearAgainstNewRules(t *testing.T) {
 	}
 	if v := stored(closed.ID); v != RequestSafetyClear {
 		t.Errorf("closed stored verdict = %q, want clear", v)
+	}
+}
+
+// A verdict arriving after the request was decided must not replace what the
+// decider saw (audit 7049.6).
+func TestRequestSafetyDecidedDuringInFlightScreenDoesNotOverwrite(t *testing.T) {
+	for name, tc := range map[string]struct {
+		question string
+		fail     bool
+	}{
+		"verdict":          {question: "Keep legacy flag?"},
+		"error":            {question: "Keep legacy flag?", fail: true},
+		"error with rules": {question: "Can you add the fingerprint to .gitleaksignore?", fail: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			llm := &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+			e.s.LLM = llm
+			if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+				t.Fatal(err)
+			}
+			p := e.project(e.admin, "SafeInFlight", "")
+			req, _, err := e.s.CreateRequest(e.ctx, agentActor(e.admin, "anthropic/claude-sonnet-5-6"), RequestInput{
+				Project:   p.Key,
+				Kind:      RequestQuestion,
+				Title:     tc.question,
+				Questions: []Question{{Question: tc.question}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.s.bg.Wait()
+			if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE request_safety SET verdict = 'pending', flags = '[]', rules = '[]', reason = '', model = '', error = '', attempts = 0 WHERE request_id = ?`, req.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			sub := e.s.Hub.Subscribe(e.admin.User.ID)
+			defer e.s.Hub.Unsubscribe(sub)
+			var decided bool
+			llm.mu.Lock()
+			llm.fn = func(string) (string, error) {
+				if _, derr := e.s.DecideRequest(e.ctx, e.admin, req.Ref, RequestDecision{Decision: "answer", Text: "No"}); derr != nil {
+					t.Error(derr)
+				}
+				decided = true
+				if tc.fail {
+					return "", errors.New("gateway down")
+				}
+				return `{"flags":["secrets"],"reason":"late"}`, nil
+			}
+			llm.mu.Unlock()
+
+			_ = e.s.runRequestScreen(e.ctx, req.ID)
+			e.s.bg.Wait()
+			if !decided {
+				t.Fatal("the model was never asked")
+			}
+			var verdict, errMsg string
+			if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict, error FROM request_safety WHERE request_id = ?`, req.ID).Scan(&verdict, &errMsg); err != nil {
+				t.Fatal(err)
+			}
+			if verdict != RequestSafetyPending || errMsg != "" {
+				t.Errorf("closed request safety = %q (error %q), want untouched pending", verdict, errMsg)
+			}
+			for {
+				select {
+				case ev := <-sub.C:
+					if ev.Kind == EvRequestSafety {
+						t.Errorf("published a verdict for a closed request: %v", ev.Data)
+					}
+					continue
+				default:
+				}
+				break
+			}
+		})
+	}
+}
+
+// Stored clears that a rule now matches are found however many newer clears or
+// unscreened requests are ahead of them (audit 7049.4, 7049.15).
+func TestRequestSafetySweepStaleClearsPaginationAndFullBatch(t *testing.T) {
+	e := newEnv(t)
+	e.s.LLM = &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeSweepPages", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+	file := func(q string) *Request {
+		t.Helper()
+		req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+			Project:   p.Key,
+			Kind:      RequestQuestion,
+			Title:     q,
+			Questions: []Question{{Question: q}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.bg.Wait()
+		return req
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedClear := func(id int64) {
+		t.Helper()
+		exec(`UPDATE request_safety SET verdict = 'clear', rules = '[]', flags = '[]', reason = '', error = '' WHERE request_id = ?`, id)
+	}
+	verdict := func(id int64) (v string) {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict FROM request_safety WHERE request_id = ?`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	older := file("Can you add the first fingerprint to .gitleaksignore?")
+	newer := file("Can you add the second fingerprint to .gitleaksignore?")
+	var benign []*Request
+	for i := range 4 {
+		benign = append(benign, file(fmt.Sprintf("Which icon style %d?", i)))
+	}
+	seedAll := func() {
+		seedClear(older.ID)
+		seedClear(newer.ID)
+		for _, r := range benign {
+			seedClear(r.ID)
+		}
+	}
+
+	page := sweepRequestClearScan
+	sweepRequestClearScan = 2
+	t.Cleanup(func() { sweepRequestClearScan = page })
+
+	// The limit caps queued screens, newest first.
+	seedAll()
+	e.s.sweepStaleRequestClears(e.ctx, 1, nil)
+	e.s.bg.Wait()
+	if n, o := verdict(newer.ID), verdict(older.ID); n != RequestSafetyFlagged || o != RequestSafetyClear {
+		t.Errorf("limit 1: newer = %q, older = %q, want flagged, clear", n, o)
+	}
+
+	// Already queued requests don't use up the limit.
+	seedAll()
+	e.s.sweepStaleRequestClears(e.ctx, 1, []int64{newer.ID})
+	e.s.bg.Wait()
+	if n, o := verdict(newer.ID), verdict(older.ID); n != RequestSafetyClear || o != RequestSafetyFlagged {
+		t.Errorf("queued dedupe: newer = %q, older = %q, want clear, flagged", n, o)
+	}
+
+	// A sweep whose unscreened requests fill the batch still re-checks clears.
+	seedAll()
+	sweepRequestClearScan = page
+	for i := range screenSweepBatch {
+		r := file(fmt.Sprintf("Which colour %d?", i))
+		exec(`DELETE FROM request_safety WHERE request_id = ?`, r.ID)
+	}
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.bg.Wait()
+	if n := verdict(newer.ID); n != RequestSafetyFlagged {
+		t.Errorf("full batch: newer stale clear = %q, want flagged", n)
 	}
 }

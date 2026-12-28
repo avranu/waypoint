@@ -2,6 +2,7 @@ import clsx from 'clsx'
 import { AlertTriangle, CheckCircle2, Lightbulb, OctagonAlert, RotateCw, Scale } from 'lucide-react'
 import {
   hasAdversarialReviewAssessment,
+  isIneligibleAdversarialReviewSkip,
   useRetryRequestReview,
   type AdversarialReviewVerdict,
   type RequestAdversarialFinding,
@@ -59,12 +60,6 @@ const categoryLabel: Record<RequestAdversarialFinding['category'], string> = {
   risk: 'Risk',
   alternative: 'Alternative',
   completeness: 'Completeness',
-}
-
-function isIneligibleSkip(review?: RequestAdversarialReview): boolean {
-  if (!review || review.status !== 'skipped' || hasAdversarialReviewAssessment(review)) return false
-  const err = review.error ?? ''
-  return err === 'brief question without technical proposal' || err === 'unsupported request kind'
 }
 
 /**
@@ -141,7 +136,7 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
   // setup or reopened after a prior settlement skip), offer a compact trigger
   // for people who can decide. Ineligible skips (brief questions) stay quiet.
   if (!rv || (rv.status === 'skipped' && !hasAssessment)) {
-    if (!open || !r.can_decide || isIneligibleSkip(rv)) return null
+    if (!open || !r.can_decide || isIneligibleAdversarialReviewSkip(rv)) return null
     return (
       <section
         aria-label="Adversarial review"

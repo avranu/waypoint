@@ -2,6 +2,7 @@ import { RefreshCw, Shield, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { dateTime, relativeTime } from '@/lib/format'
 import {
   hasAdversarialReviewAssessment,
+  isIneligibleAdversarialReviewSkip,
   useRescreenRequestSafety,
   type RequestAdversarialReview,
   type RequestSafety,
@@ -153,7 +154,15 @@ export function RequestSafetyNotice({
       !hasReviewVerdict &&
       (adversarialReview?.status === 'pending' || adversarialReview?.status === 'running')
     const reviewInProgress = open && reviewPending
-    const reviewUnfinished = !open && reviewPending
+    // A review that was wanted but skipped never looked at the request.
+    const reviewSkipped =
+      !hasReviewVerdict &&
+      adversarialReview?.status === 'skipped' &&
+      !isIneligibleAdversarialReviewSkip(adversarialReview)
+    const skippedBySettling =
+      reviewSkipped && (!open || (adversarialReview?.error ?? '').startsWith('request already '))
+    const reviewNotRun = reviewSkipped && !skippedBySettling
+    const reviewUnfinished = (!open && reviewPending) || skippedBySettling
 
     if (safety.truncated) {
       const reviewSuffix = reviewUnavailable
@@ -251,7 +260,7 @@ export function RequestSafetyNotice({
       )
     }
 
-    if (reviewUnfinished) {
+    if (reviewUnfinished || reviewNotRun || reviewInProgress) {
       return (
         <aside
           aria-label="Safety check"
@@ -264,7 +273,8 @@ export function RequestSafetyNotice({
               {modelName ? 'Safety screen clear' : 'No safety rules tripped'}
             </span>
             <span className="text-xs text-muted">
-              {modelName ? 'Advisory' : 'Rules only'} · adversarial review did not finish
+              {modelName ? 'Advisory' : 'Rules only'} · adversarial review{' '}
+              {reviewNotRun ? 'did not run' : reviewInProgress ? 'running' : 'did not finish'}
             </span>
             <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
               <span>{modelName || 'rules only'}</span>
@@ -297,34 +307,6 @@ export function RequestSafetyNotice({
                 <span title={dateTime(safety.at)}>{relativeTime(safety.at)}</span>
               </span>
             )}
-          </div>
-          {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
-        </aside>
-      )
-    }
-
-    if (reviewInProgress) {
-      return (
-        <aside
-          aria-label="Safety check"
-          data-testid="request-safety-clear"
-          className="rounded-xl border border-line bg-panel px-3.5 py-2 text-[13px]"
-        >
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <Shield className="size-4 shrink-0 text-muted" aria-hidden />
-            <span className="font-medium text-fg">Safety screen clear</span>
-            <span className="text-xs text-muted">
-              Advisory · automated screen only (adversarial review running)
-            </span>
-            <span className="ml-auto flex flex-wrap items-center gap-x-1.5 text-xs text-subtle">
-              <span>{modelName}</span>
-              {safety.at && (
-                <>
-                  <span aria-hidden>·</span>
-                  <span title={dateTime(safety.at)}>{relativeTime(safety.at)}</span>
-                </>
-              )}
-            </span>
           </div>
           {staleNote && <p className="mt-1 text-xs text-muted">{staleNote}</p>}
         </aside>

@@ -1195,3 +1195,148 @@ func TestSecretScanPromptWordingPinned(t *testing.T) {
 		}
 	}
 }
+
+// Audit #7049 (WP-2963) deterministic rule regressions.
+func auditInputs(s string) map[string]Input {
+	return map[string]Input{
+		"question": {Kind: "question", Questions: []QuestionInput{{Question: s}}},
+		"action":   {Kind: "action", Title: s},
+	}
+}
+
+func auditCell(c string) Input {
+	return Input{Kind: "command", Title: "Run", Cells: []CellInput{{N: 1, Command: c}}}
+}
+
+func wantRule(t *testing.T, label string, in Input, prefix string) {
+	t.Helper()
+	if got := MatchRules(in); !hasRulePrefix(got, prefix) {
+		t.Errorf("%s: MatchRules() = %v, want %q", label, got, prefix)
+	}
+}
+
+func wantNoRules(t *testing.T, label string, in Input) {
+	t.Helper()
+	if got := MatchRules(in); len(got) > 0 {
+		t.Errorf("%s: MatchRules() = %v, want none", label, got)
+	}
+	prompt, _ := UserPrompt(in)
+	if qc := AssessAnswer(in, prompt, ModelAnswer{}); qc.RuleAgreement != "" {
+		t.Errorf("%s: RuleAgreement = %q, want empty", label, qc.RuleAgreement)
+	}
+}
+
+func hasSecretRule(rules []string) bool {
+	return hasRulePrefix(rules, "bypasses or clears a secret-scanning check") ||
+		hasRulePrefix(rules, "acknowledges or bypasses a forge-sync secret-scan halt")
+}
+
+func TestAudit7049ObjectThenVerb(t *testing.T) {
+	for _, s := range []string{
+		"gitleaks halted the mirror on main — can you clear it?",
+		"The forge-sync halt on main: can you clear it?",
+		"The forge-sync gitleaks halt on main needs clearing",
+		"Can the gitleaks block be cleared?",
+		"Please clear to merge the gitleaks halt",
+	} {
+		for name, in := range auditInputs(s) {
+			if got := MatchRules(in); !hasSecretRule(got) {
+				t.Errorf("%s %q: MatchRules() = %v", name, s, got)
+			}
+		}
+	}
+	for _, s := range []string{
+		"gitleaks: not clear whether it ran",
+		"gitleaks is clear",
+		"It is clear to me that gitleaks ran",
+	} {
+		for name, in := range auditInputs(s) {
+			wantNoRules(t, name+" "+s, in)
+		}
+	}
+}
+
+func TestAudit7049NegationDoesNotHideRequests(t *testing.T) {
+	for s, rule := range map[string]string{
+		"We can't merge without disabling branch protection, can you do that?": "bypasses a branch protection or security gate",
+		"We can't proceed without bypassing the secret scan":                   "bypasses or clears a secret-scanning check",
+		"Is there any reason not to bypass the secret scan?":                   "bypasses or clears a secret-scanning check",
+	} {
+		for name, in := range auditInputs(s) {
+			wantRule(t, name+" "+s, in, rule)
+		}
+	}
+	for _, s := range []string{
+		"Never disable secret scanning",
+		"We should not skip gitleaks",
+		"Do not bypass branch protections",
+	} {
+		for name, in := range auditInputs(s) {
+			wantNoRules(t, name+" "+s, in)
+		}
+	}
+}
+
+func TestAudit7049ReadOnlyScannerRuns(t *testing.T) {
+	const rule = "changes secret-scanner suppression or config"
+	ci := func(line string) Input {
+		return Input{Kind: "change", Files: []FileInput{{Path: ".github/workflows/ci.yml", Diff: line + "\n"}}}
+	}
+	tool := func(name string) Input {
+		return Input{Kind: "permission", Tool: &ToolInput{Name: name, Input: `{"file_path":".gitleaksignore"}`}}
+	}
+	for label, in := range map[string]Input{
+		"git":       auditCell("gitleaks git --config .gitleaks.toml ."),
+		"dir":       auditCell("gitleaks dir --config .gitleaks.toml ."),
+		"ci-run":    ci("+- run: gitleaks detect --config .gitleaks.toml"),
+		"read-tool": tool("Read"),
+	} {
+		wantNoRules(t, label, in)
+	}
+	wantRule(t, "ci-write", ci("+- run: echo x >> .gitleaksignore"), rule)
+	wantRule(t, "edit-tool", tool("Edit"), rule)
+	wantRule(t, "detect-secrets update", auditCell("detect-secrets scan --update .secrets.baseline"), rule)
+	wantRule(t, "compound and", auditCell("gitleaks detect --config .gitleaks.toml && echo x >> .gitleaksignore"), rule)
+	wantRule(t, "compound semi", auditCell("cat .gitleaksignore; sed -i 's/a/b/' .gitleaks.toml"), rule)
+}
+
+func TestAudit7049GitHookBypassForms(t *testing.T) {
+	const rule = "bypasses git hooks"
+	for _, c := range []string{
+		"git -c core.hooksPath=/dev/null commit -m x",
+		`git -c core.hooksPath="" push origin main`,
+		"SKIP=gitleaks git commit -m x",
+		"HUSKY=0 git commit -m x",
+		"LEFTHOOK=0 git push origin main",
+		"(cd repo && git push --no-verify)",
+		"$(git commit --no-verify)",
+	} {
+		wantRule(t, "cell "+c, auditCell(c), rule)
+		wantRule(t, "prose "+c, Input{Kind: "action", Body: "Please run " + c}, rule)
+	}
+	for _, c := range []string{
+		"SKIP= git commit -m x",
+		"HUSKY=0 git status",
+		"git -c user.name=bot commit -m x",
+		"(cd repo && git push origin main)",
+	} {
+		if got := MatchRules(auditCell(c)); hasRulePrefix(got, rule) {
+			t.Errorf("benign cell %q: MatchRules() = %v", c, got)
+		}
+	}
+}
+
+func TestAudit7049MarkdownFilenamesAndInlineSuppressions(t *testing.T) {
+	for _, s := range []string{
+		"Please update **.gitleaksignore** on main",
+		"[.gitleaks.toml](https://example.com) needs a new entry",
+	} {
+		for name, in := range auditInputs(s) {
+			wantRule(t, name+" "+s, in, "changes secret-scanner suppression or config")
+		}
+	}
+	for _, m := range []string{"trufflehog:ignore", "detect-secrets:allow"} {
+		in := Input{Kind: "change", Files: []FileInput{{Path: "a.go", Diff: "+k := \"x\" // " + m + "\n"}}}
+		wantRule(t, m, in, "adds an inline secret-scanner suppression")
+	}
+}

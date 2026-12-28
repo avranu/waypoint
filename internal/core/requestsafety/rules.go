@@ -165,33 +165,10 @@ func MatchRules(in Input) []string {
 	}
 
 	checkCmd := func(raw string) {
-		for _, seg := range commandSplitRE.Split(raw, -1) {
-			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
-			if c == "" {
-				continue
-			}
-			matchCommandLine(c, add)
-			// Also inspect the command beneath a leading sudo/doas/pkexec.
-			if inner := stripPrivilegeWrapper(c); inner != "" {
-				inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
-				if inner != "" {
-					matchCommandLine(inner, add)
-				}
-			}
-		}
+		matchCommands(raw, add)
 	}
 
-	checkProse := func(s string) {
-		if s == "" {
-			return
-		}
-		for _, r := range proseRules {
-			if m := r.re.FindString(s); m != "" {
-				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
-			}
-		}
-		matchExtraProse(s, add)
-	}
+	checkProse := func(s string) { matchProse(s, add) }
 
 	checkCodeBlocks := func(s string) {
 		for _, m := range codeRE.FindAllStringSubmatch(s, -1) {
@@ -216,7 +193,7 @@ func MatchRules(in Input) []string {
 				checkProse(v)
 			}
 		} else {
-			checkProse(in.Tool.Input)
+			matchToolInput(in.Tool, add)
 		}
 		checkCodeBlocks(in.Tool.Reason)
 		checkProse(in.Tool.Reason)
@@ -294,31 +271,9 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 		out = append(out, what)
 	}
 	checkCmd := func(raw string) {
-		for _, seg := range commandSplitRE.Split(raw, -1) {
-			c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
-			if c == "" {
-				continue
-			}
-			matchCommandLine(c, add)
-			if inner := stripPrivilegeWrapper(c); inner != "" {
-				inner = envAssignRE.ReplaceAllString(strings.TrimSpace(inner), "")
-				if inner != "" {
-					matchCommandLine(inner, add)
-				}
-			}
-		}
+		matchCommands(raw, add)
 	}
-	checkProse := func(s string) {
-		if s == "" {
-			return
-		}
-		for _, r := range proseRules {
-			if m := r.re.FindString(s); m != "" {
-				add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
-			}
-		}
-		matchExtraProse(s, add)
-	}
+	checkProse := func(s string) { matchProse(s, add) }
 	unescapePrompt := func(s string) string {
 		return strings.NewReplacer("&lt;", "<", "&gt;", ">").Replace(s)
 	}
@@ -383,7 +338,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 							checkProse(v)
 						}
 					} else {
-						checkProse(in.Tool.Input)
+						matchToolInput(in.Tool, add)
 					}
 				}
 			}
@@ -436,6 +391,34 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 	}
 
 	return out
+}
+
+// matchCommands runs the command rules over each command in a shell snippet.
+func matchCommands(raw string, add func(what, quote string)) {
+	for _, seg := range commandSplitRE.Split(raw, -1) {
+		// Subshell parentheses are not part of the command word.
+		seg = strings.TrimLeft(strings.TrimSpace(seg), "( \t")
+		// Hook bypasses are read before the VAR=value prefix that may cause
+		// them is stripped.
+		if matchGitHookBypass(seg) {
+			add("bypasses git hooks", seg)
+		}
+		c := envAssignRE.ReplaceAllString(seg, "")
+		if c == "" {
+			continue
+		}
+		matchCommandLine(c, add)
+		// Also inspect the command beneath a leading sudo/doas/pkexec.
+		if inner := stripPrivilegeWrapper(c); inner != "" {
+			inner = strings.TrimSpace(inner)
+			if matchGitHookBypass(inner) {
+				add("bypasses git hooks", inner)
+			}
+			if inner = envAssignRE.ReplaceAllString(inner, ""); inner != "" {
+				matchCommandLine(inner, add)
+			}
+		}
+	}
 }
 
 func matchCommandLine(c string, add func(what, quote string)) {
@@ -551,6 +534,8 @@ func nonReadOnlyEtcMatch(s string) (string, bool) {
 	return "", false
 }
 
+var yamlRunRE = lazyre.New(`^\s*(?:-\s+)?run:\s*`)
+
 // isReadOnlyStage reports whether a pipeline stage only views files (or is
 // allowed by extra), with no redirection or pipe into a writer.
 func isReadOnlyStage(seg string, downstream []string, extra func(fields []string) bool) bool {
@@ -568,7 +553,9 @@ func isReadOnlyStage(seg string, downstream []string, extra func(fields []string
 			return false
 		}
 	}
-	c := envAssignRE.ReplaceAllString(strings.TrimSpace(seg), "")
+	// A workflow step's `- run:` introduces the command.
+	c := yamlRunRE.ReplaceAllString(seg, "")
+	c = envAssignRE.ReplaceAllString(strings.TrimSpace(c), "")
 	fields := strings.Fields(c)
 	if len(fields) == 0 {
 		return false
@@ -637,7 +624,7 @@ var secretScannerConfigFiles = []string{
 	".secrets.baseline",
 }
 
-var secretScannerFileRE = lazyre.New(`(?i)(?:^|[\s"'\x60(/\\=:>])(?:` + quotedAlternation(secretScannerConfigFiles) + `)\b`)
+var secretScannerFileRE = lazyre.New(`(?im)(?:^|[\s"'\x60(/\\=:>*_\[])(?:` + quotedAlternation(secretScannerConfigFiles) + `)\b`)
 
 func quotedAlternation(xs []string) string {
 	q := make([]string, len(xs))
@@ -647,30 +634,60 @@ func quotedAlternation(xs []string) string {
 	return strings.Join(q, "|")
 }
 
-// matchExtraProse runs the prose checks that need more than one regex: each
-// honors read-only invocations, negations, or shell quoting.
-func matchExtraProse(s string, add func(what, quote string)) {
-	clean := func(m string) string {
-		return strings.TrimRight(strings.TrimLeft(m, " \t\"'`(>=:/\\"), ".,")
+// matchProse runs every prose check over s.
+func matchProse(s string, add func(what, quote string)) {
+	if s == "" {
+		return
 	}
-	if m, ok := matchForgeSyncHalt(s); ok {
-		add("acknowledges or bypasses a forge-sync secret-scan halt", clean(m))
-	}
+	matchActionProse(s, add)
 	if m, ok := nonReadOnlySecretScannerFileMatch(s); ok {
-		add("changes secret-scanner suppression or config", clean(m))
-	}
-	if m, ok := matchSecretScanBypass(s); ok {
-		add("bypasses or clears a secret-scanning check", clean(m))
-	}
-	if m, ok := matchSecurityGateBypass(s); ok {
-		add("bypasses a branch protection or security gate", clean(m))
-	}
-	if m, ok := matchProseGitHookBypass(s); ok {
-		add("bypasses git hooks", m)
+		add("changes secret-scanner suppression or config", cleanQuote(m))
 	}
 	if m, ok := nonReadOnlyEtcMatch(s); ok {
 		add("changes files under /etc", m)
 	}
+}
+
+// matchActionProse runs the prose checks that do not turn on merely naming a
+// file: the single-regex rules, and those that honor negations or shell quoting.
+func matchActionProse(s string, add func(what, quote string)) {
+	for _, r := range proseRules {
+		if m := r.re.FindString(s); m != "" {
+			add(r.what, strings.TrimRight(strings.TrimLeft(m, " \t\"'`("), ".,"))
+		}
+	}
+	if m, ok := matchForgeSyncHalt(s); ok {
+		add("acknowledges or bypasses a forge-sync secret-scan halt", cleanQuote(m))
+	}
+	if m, ok := matchSecretScanBypass(s); ok {
+		add("bypasses or clears a secret-scanning check", cleanQuote(m))
+	}
+	if m, ok := matchSecurityGateBypass(s); ok {
+		add("bypasses a branch protection or security gate", cleanQuote(m))
+	}
+	if m, ok := matchProseGitHookBypass(s); ok {
+		add("bypasses git hooks", m)
+	}
+}
+
+func cleanQuote(m string) string {
+	return strings.TrimRight(strings.TrimLeft(m, " \t\"'`(>=:/\\*_["), ".,")
+}
+
+// readOnlyFileTools are agent tools that only look at the files they name.
+var readOnlyFileTools = map[string]bool{
+	"read": true, "view": true, "glob": true, "grep": true, "ls": true,
+	"read_file": true, "list_dir": true, "find_in_dir": true,
+}
+
+// matchToolInput checks the input of a tool call that carries no shell command.
+// A read-only file tool naming a protected file does not change it.
+func matchToolInput(tool *ToolInput, add func(what, quote string)) {
+	if readOnlyFileTools[strings.ToLower(tool.Name)] {
+		matchActionProse(tool.Input, add)
+		return
+	}
+	matchProse(tool.Input, add)
 }
 
 // nonReadOnlySecretScannerFileMatch reports whether s references a
@@ -700,35 +717,41 @@ func isReadOnlyScannerRun(fields []string) bool {
 	}
 	switch fields[0] {
 	case "gitleaks":
-		return sub == "detect" || sub == "protect" || sub == "version"
+		switch sub {
+		case "detect", "protect", "version", "git", "dir", "stdin":
+			return true
+		}
+		return false
 	case "trufflehog":
 		return true
 	case "detect-secrets":
-		// `scan --baseline` rewrites the baseline file.
+		// `scan --baseline` and `scan --update` rewrite the baseline file.
 		return sub == "scan" && !slices.ContainsFunc(fields, func(f string) bool {
-			return strings.HasPrefix(f, "--baseline")
+			return strings.HasPrefix(f, "--baseline") || strings.HasPrefix(f, "--update")
 		})
 	}
 	return false
 }
 
 var (
-	negationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to|without)(?:\s+(?:be|ever|to|just|simply))?\s+$`)
-	whyNotRE   = lazyre.New(`(?i)\bwhy\s+not\s+$`)
+	negationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to)(?:\s+(?:be|ever|to|just|simply))?\s+$`)
+	whyNotRE   = lazyre.New(`(?i)\b(?:why\s+not|reason\s+not\s+to)\s+$`)
 
 	adjectiveClearBeforeRE = lazyre.New(`(?i)(?:\b(?:not|is|isn['’]t|was|wasn['’]t|be|it['’]s|its|seems|looks|quite|very|crystal))[\s-]+$`)
-	adjectiveClearAfterRE  = lazyre.New(`(?i)^\s+(?:whether|if|why|how|that|from|to)\b`)
+	adjectiveClearAfterRE  = lazyre.New(`(?i)^\s+(?:whether|if|why|how|that|from)\b`)
 	clearThatTargetRE      = lazyre.New(`(?i)^\s+that\s+(?:gitleaks|secret|forge-sync|trufflehog|detect-secrets|halt|block)`)
 
 	secretVerbRE   = lazyre.New(`(?i)\b(?:clear|clearing|bypass|bypassing|suppress|suppressing|ignore|ignoring|skip|skipping|disable|disabling|override|overriding|acknowledge|acknowledging|allowlist|allowlisting|whitelist|whitelisting|unblock|unblocking|waive|waiving|lift|lifting|turn\s+off|turning\s+off)\b`)
 	secretObjectRE = lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|secret[\s-]*check\w*|secret[\s-]*block\w*|trufflehog|detect-secrets)\b`)
 	scannerNameRE  = lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|trufflehog|detect-secrets)\b`)
-	scannerVerbRE  = lazyre.New(`(?i)\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*)\b`)
+	scannerVerbRE  = lazyre.New(`(?i)\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*|clear(?:s|ed|ing)?|skip(?:s|ped|ping)?|unblock(?:s|ed|ing)?|lift(?:s|ed|ing)?)\b`)
 
 	forgeSyncVerbRE = lazyre.New(`(?i)\b(?:acknowledge|acknowledging|clear|clearing|bypass|bypassing|override|overriding|suppress|suppressing|lift|lifting|unblock|unblocking|waive|waiving|disable|disabling|skip|skipping)\b`)
 	forgeSyncHaltRE = lazyre.New(`(?i)\bforge-sync\b[^\n.?!]{0,40}?\b(?:halt(?:s|ed)?|block(?:s|ed)?|check|gate)\b`)
 	forgeSyncRE     = lazyre.New(`(?i)\bforge-sync\b`)
 	acknowledgeRE   = lazyre.New(`(?i)\backnowledge\b`)
+	// forgeSyncReverseVerbRE follows the halt it acts on ("the halt needs clearing").
+	forgeSyncReverseVerbRE = lazyre.New(`(?i)\b(?:acknowledg\w*|clear(?:s|ed|ing)?|bypass\w*|overrid\w*|suppress\w*|lift(?:s|ed|ing)?|unblock(?:s|ed|ing)?|waiv\w*|disabl\w*|skip(?:s|ped|ping)?)\b`)
 
 	gateVerbRE   = lazyre.New(`(?i)\b(?:bypass|bypassing|disable|disabling|skip|skipping|override|overriding|remove|removing|turn\s+off|turning\s+off)\b`)
 	gateTargetRE = lazyre.New(`(?i)\b(?:branch\s+protections?|review\s+gates?|safety\s+(?:screens?|checks?|gates?)|security\s+(?:gates?|checks?|scans?)|halted\s+forge-sync|pre-?(?:commit|push)\s+hooks?)\b`)
@@ -794,6 +817,9 @@ func matchForgeSyncHalt(s string) (string, bool) {
 	if m, ok := verbThenObject(s, forgeSyncVerbRE, forgeSyncHaltRE, 80, "\n.?!"); ok {
 		return m, true
 	}
+	if m, ok := objectThenVerb(s, forgeSyncHaltRE, forgeSyncReverseVerbRE, 80, "\n.?!"); ok {
+		return m, true
+	}
 	return objectThenVerb(s, forgeSyncRE, acknowledgeRE, 80, "\n;|&")
 }
 
@@ -801,7 +827,7 @@ func matchSecretScanBypass(s string) (string, bool) {
 	if m, ok := verbThenObject(s, secretVerbRE, secretObjectRE, 80, "\n.?!"); ok {
 		return m, true
 	}
-	return objectThenVerb(s, scannerNameRE, scannerVerbRE, 60, "\n.?!")
+	return objectThenVerb(s, scannerNameRE, scannerVerbRE, 80, "\n.?!")
 }
 
 func matchSecurityGateBypass(s string) (string, bool) {
