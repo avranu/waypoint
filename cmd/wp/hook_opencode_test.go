@@ -813,6 +813,50 @@ process.env.FAKE_WP_MODE = "noop";
 await hooks["session.prompt"]({ sessionID: "s1", prompt: { text: "SUPER_SECRET_USER_PROMPT" } });
 await hooks["tool.execute.before"]({ sessionID: "s1", id: "c-priv", tool: "bash", input: { command: "echo ok" } });
 
+// 8. Non-delegate tool outputs mentioning node:delegated-task must NOT register background_tasks (Audit 7105.4).
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-fake-bg", tool: "bash", status: "completed",
+  result: { output: '{"status":"running","id":"node:delegated-task:fake1"}' },
+});
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-fake-read", tool: "read", status: "completed",
+  result: { output: '{"workState":"working","taskId":"node:delegated-task:fake2"}' },
+});
+await hooks["session.experimental.idle"]({ sessionID: "s1" });
+
+// 9. Real delegate_task registers background_tasks; task_cancel and terminal task_status clear it (Audit 7105.4).
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-del-1", tool: "t3-code_delegate_task", status: "completed",
+  result: { output: '{"taskId":"node:delegated-task:real1","status":"running"}' },
+});
+await hooks["session.experimental.idle"]({ sessionID: "s1" });
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-cancel-1", tool: "t3-code_task_cancel", status: "completed",
+  input: { taskId: "node:delegated-task:real1" },
+  result: { output: '{"status":"cancelled"}' },
+});
+await hooks["session.experimental.idle"]({ sessionID: "s1" });
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-del-2", tool: "delegate_task", status: "completed",
+  result: { output: '{"taskId":"node:delegated-task:real2","workState":"working"}' },
+});
+await hooks["tool.execute.after"]({
+  sessionID: "s1", id: "c-stat-2", tool: "task_status", status: "completed",
+  input: { taskId: "node:delegated-task:real2" },
+  result: { output: '{"taskId":"node:delegated-task:real2","workState":"result_available"}' },
+});
+await hooks["session.experimental.idle"]({ sessionID: "s1" });
+
+// 10. shell.create.before exports OPENCODE=1 and OPENCODE_SESSION_ID when available (Audit 7105.7).
+const shellEnv = {};
+await hooks["shell.create.before"]({ sessionID: "s1", env: shellEnv });
+assert.equal(shellEnv.OPENCODE, "1");
+assert.equal(shellEnv.OPENCODE_SESSION_ID, "s1");
+
+// 11. formatOpenCodeModel rejects provider-prefixed placeholder models (Audit 7105.15).
+await hooks["session.context"]({ sessionID: "s-placeholder", system: [], model: { providerID: "opencode-go", id: "auto" } });
+await hooks["session.context"]({ sessionID: "s-placeholder", system: [], model: "opencode-go/<synthetic>" });
+
 await dispose();
 console.log("OK");
 `
@@ -832,7 +876,8 @@ console.log("OK");
 		t.Fatalf("node plugin driver output = %s", out)
 	}
 
-	// Verify logged payloads: from_cache true on hit, false on miss, and no secret prompt leak on pre-tool.
+	// Verify logged payloads: from_cache true on hit, false on miss, no secret prompt leak,
+	// strict delegate_task background tracking, and placeholder model filtering.
 	rawLog, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatal(err)
@@ -841,10 +886,192 @@ console.log("OK");
 	if !strings.Contains(logStr, `"from_cache":true`) || !strings.Contains(logStr, `"from_cache":false`) {
 		t.Fatalf("expected both from_cache true and false in plugin payloads:\n%s", logStr)
 	}
+	var stopBodies []string
 	for _, line := range strings.Split(strings.TrimSpace(logStr), "\n") {
 		kind, body, _ := strings.Cut(line, "\t")
 		if kind == "pre-tool" && strings.Contains(body, "SUPER_SECRET_USER_PROMPT") {
 			t.Fatalf("raw user prompt leaked into pre-tool payload: %s", body)
+		}
+		if kind == "stop" {
+			stopBodies = append(stopBodies, body)
+		}
+		if strings.Contains(body, `"opencode-go/auto"`) || strings.Contains(body, `"opencode-go/\u003csynthetic\u003e"`) || strings.Contains(body, `"opencode-go/<synthetic>"`) {
+			t.Fatalf("provider-prefixed placeholder model leaked into hook payload: %s", body)
+		}
+	}
+	if len(stopBodies) != 4 {
+		t.Fatalf("expected 4 stop payloads, got %d:\n%s", len(stopBodies), strings.Join(stopBodies, "\n"))
+	}
+	if strings.Contains(stopBodies[0], "fake1") || strings.Contains(stopBodies[0], "fake2") || strings.Contains(stopBodies[0], "background_tasks") {
+		t.Fatalf("bash/read output polluted Stop background_tasks (7105.4): %s", stopBodies[0])
+	}
+	if !strings.Contains(stopBodies[1], "node:delegated-task:real1") {
+		t.Fatalf("real delegate_task missing from Stop background_tasks: %s", stopBodies[1])
+	}
+	if strings.Contains(stopBodies[2], "real1") || strings.Contains(stopBodies[2], "background_tasks") {
+		t.Fatalf("task_cancel did not clear Stop background_tasks (7105.4): %s", stopBodies[2])
+	}
+	if strings.Contains(stopBodies[3], "real2") || strings.Contains(stopBodies[3], "background_tasks") {
+		t.Fatalf("terminal task_status did not clear Stop background_tasks (7105.4): %s", stopBodies[3])
+	}
+}
+
+func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
+	interactiveSession(t)
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	cwd := t.TempDir()
+	const sess = "ses-oc-7105-safety"
+	writeFakeClassifier(t, "allow")
+
+	// 7105.1: $HOME/*, $HOME, and glob-obfuscated dotfiles MUST ask, never preserve allow.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, res := range []string{
+			home,
+			filepath.Join(home, "*"),
+			filepath.Join(home, "[.]ssh", "*"),
+			filepath.Join(home, "?ssh", "*"),
+			filepath.Join(home, "[.]config", "*"),
+		} {
+			p := map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7105-1",
+				"permission_action":    "external_directory",
+				"permission_resources": []string{res},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			}
+			out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+			if !strings.Contains(out, `"decision":"ask"`) {
+				t.Fatalf("7105.1 external_directory %q = %s, want ask", res, out)
+			}
+		}
+	}
+
+	// 7105.2: Dangling symlinks targeting sensitive paths & symlink loops MUST ask.
+	tmpRoot := t.TempDir()
+	danglingSSH := filepath.Join(tmpRoot, "escape-ssh")
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		if err := os.Symlink(filepath.Join(home, ".ssh", "nonexistent_authorized_keys"), danglingSSH); err != nil {
+			t.Fatal(err)
+		}
+	}
+	danglingEtc := filepath.Join(tmpRoot, "escape-etc")
+	if err := os.Symlink("/etc/cron.d/nonexistent_job", danglingEtc); err != nil {
+		t.Fatal(err)
+	}
+	loopA := filepath.Join(tmpRoot, "loop-a")
+	loopB := filepath.Join(tmpRoot, "loop-b")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		action string
+		res    string
+	}{
+		{"dangling-ssh-extdir", "external_directory", danglingSSH},
+		{"dangling-ssh-list", "list", danglingSSH},
+		{"dangling-etc-extdir", "external_directory", danglingEtc},
+		{"symlink-loop-extdir", "external_directory", loopA},
+	} {
+		if tc.res == "" {
+			continue
+		}
+		p := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-7105-2-" + tc.name,
+			"permission_action":    tc.action,
+			"permission_resources": []string{tc.res},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("7105.2 %s (%q) = %s, want ask", tc.name, tc.res, out)
+		}
+	}
+
+	// 7105.3: "execute" and malformed grep/glob targeting sensitive paths MUST ask.
+	for _, tc := range []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "execute-unmapped",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7105-3-exec",
+				"permission_action":    "execute",
+				"permission_resources": []string{"rm -rf /"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "malformed-grep-etc",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7105-3-grep",
+				"permission_action":    "grep",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"tool_name":            "grep",
+				"tool_input":           map[string]any{"path": "/etc", "pattern": ""},
+				"from_cache":           true,
+			},
+		},
+		{
+			name: "malformed-glob-etc",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7105-3-glob",
+				"permission_action":    "glob",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"tool_name":            "glob",
+				"tool_input":           map[string]any{"path": "/etc", "pattern": ""},
+				"from_cache":           true,
+			},
+		},
+		{
+			name: "codesearch-tool-input-etc",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7105-3-codesearch",
+				"permission_action":    "codesearch",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"tool_name":            "codesearch",
+				"tool_input":           map[string]any{"path": "/etc"},
+				"from_cache":           true,
+			},
+		},
+	} {
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, tc.payload, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("7105.3 %s = %s, want ask", tc.name, out)
 		}
 	}
 }

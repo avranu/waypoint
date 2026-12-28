@@ -227,6 +227,7 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 			ev.WPDecision = ""
 		}
 		ev.RawToolName = w.PermissionAction
+		ev.RawToolInput = w.ToolInput
 		ev.ToolName, ev.ToolInput = permTool, permInput
 		return ev, nil
 	}
@@ -376,20 +377,90 @@ const sessionLastPrompt = new Map();
 const pendingAsyncTasks = new Map();
 const subagentStopped = new Set();
 
-function recordPendingAsyncTasks(sessionID, toolResp) {
-  if (!sessionID || toolResp === undefined || toolResp === null) return;
-  const text = typeof toolResp === "string" ? toolResp : (() => { try { return JSON.stringify(toolResp); } catch (_) { return ""; } })();
-  if (!text || text.indexOf("node:delegated-task:") === -1) return;
-  if (!/"workState"\s*:\s*"working"|"status"\s*:\s*"(?:running|starting)"/.test(text)) return;
-  const matches = text.match(/node:delegated-task:[^\s"'\\,}]+/g);
-  if (!matches || matches.length === 0) return;
-  let tasks = pendingAsyncTasks.get(sessionID);
-  if (!tasks) {
-    tasks = new Map();
-    pendingAsyncTasks.set(sessionID, tasks);
+function t3ToolSuffix(toolName) {
+  const low = String(toolName || "").trim().toLowerCase();
+  for (const prefix of ["mcp__t3-code__", "mcp_t3-code_", "t3-code-", "t3-code_", "t3-code:"]) {
+    if (low.startsWith(prefix)) return low.slice(prefix.length);
   }
-  const now = Date.now();
-  for (const id of matches) tasks.set(id, now);
+  return low;
+}
+
+function parseToolJSONPayload(toolResp) {
+  if (!toolResp) return null;
+  if (typeof toolResp === "object" && !Array.isArray(toolResp)) return toolResp;
+  if (Array.isArray(toolResp)) {
+    for (const part of toolResp) {
+      if (part && typeof part.text === "string") {
+        const parsed = parseToolJSONPayload(part.text);
+        if (parsed) return parsed;
+      }
+    }
+    return null;
+  }
+  if (typeof toolResp === "string") {
+    const trimmed = toolResp.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function extractDelegatedTaskId(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  for (const k of ["taskId", "task_id", "id"]) {
+    const v = obj[k];
+    if (typeof v === "string" && v.startsWith("node:delegated-task:")) return v;
+  }
+  return "";
+}
+
+function recordPendingAsyncTasks(sessionID, toolName, toolInput, toolResp) {
+  if (!sessionID) return;
+  const suffix = t3ToolSuffix(toolName);
+  if (suffix === "delegate_task") {
+    const obj = parseToolJSONPayload(toolResp);
+    const id = extractDelegatedTaskId(obj);
+    if (!id) return;
+    const status = String(obj?.status || "").toLowerCase();
+    const workState = String(obj?.workState || "").toLowerCase();
+    if (status !== "running" && status !== "starting" && workState !== "working") return;
+    let tasks = pendingAsyncTasks.get(sessionID);
+    if (!tasks) {
+      tasks = new Map();
+      pendingAsyncTasks.set(sessionID, tasks);
+    }
+    tasks.set(id, Date.now());
+    return;
+  }
+  if (suffix === "task_cancel") {
+    const tasks = pendingAsyncTasks.get(sessionID);
+    if (!tasks || tasks.size === 0) return;
+    const obj = parseToolJSONPayload(toolResp);
+    for (const cand of [extractDelegatedTaskId(toolInput), extractDelegatedTaskId(obj)]) {
+      if (cand) tasks.delete(cand);
+    }
+    if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
+    return;
+  }
+  if (suffix === "task_status") {
+    const tasks = pendingAsyncTasks.get(sessionID);
+    if (!tasks || tasks.size === 0) return;
+    const obj = parseToolJSONPayload(toolResp);
+    if (!obj) return;
+    const status = String(obj?.status || "").toLowerCase();
+    const workState = String(obj?.workState || "").toLowerCase();
+    const terminal = workState === "result_available" ||
+      status === "completed" || status === "failed" || status === "cancelled" ||
+      status === "canceled" || status === "interrupted" || status === "error" || status === "done";
+    if (!terminal) return;
+    for (const cand of [extractDelegatedTaskId(obj), extractDelegatedTaskId(toolInput)]) {
+      if (cand) tasks.delete(cand);
+    }
+    if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
+  }
 }
 
 function clearPendingAsyncTasksForPrompt(sessionID, prompt) {
@@ -434,6 +505,11 @@ function extractPromptText(ev) {
   return "";
 }
 
+function isPlaceholderModelSegment(seg) {
+  const s = String(seg || "").trim().toLowerCase();
+  return !s || s === "auto" || s === "inherit" || s === "default" || s === "none" || s === "unknown" || s.startsWith("<");
+}
+
 function formatOpenCodeModel(m) {
   if (!m) return "";
   let out = "";
@@ -445,8 +521,10 @@ function formatOpenCodeModel(m) {
     const providerID = typeof m.providerID === "string" ? m.providerID.trim() : "";
     out = (providerID && !id.startsWith(providerID + "/")) ? (providerID + "/" + id) : id;
   }
-  const low = out.toLowerCase();
-  if (!out || low === "auto" || low === "inherit" || low.startsWith("<")) return "";
+  if (!out) return "";
+  for (const seg of out.split("/")) {
+    if (isPlaceholderModelSegment(seg)) return "";
+  }
   return out;
 }
 
@@ -723,7 +801,11 @@ export default {
     if (typeof ctx?.shell?.hook === "function") {
       try {
         track(await ctx.shell.hook("create.before", async (ev) => {
-          if (ev && ev.env) ev.env.OPENCODE = "1";
+          if (ev && ev.env) {
+            ev.env.OPENCODE = "1";
+            const sid = String(ev?.sessionID || ev?.session?.id || "");
+            if (sid) ev.env.OPENCODE_SESSION_ID = sid;
+          }
         }));
       } catch (e) { console.error("waypoint: shell hook registration failed: " + e); }
     }
@@ -848,15 +930,18 @@ export default {
           const toolResp = ev?.status === "completed"
             ? (ev?.result?.output ?? ev?.result?.content ?? "")
             : (ev?.error ? String(ev.error?.message || ev.error) : "");
-          if (!(cached && cached.isChild) && !id.isChild) {
-            recordPendingAsyncTasks((cached && cached.rootSessionID) || id.rootSessionID || sessionID, toolResp);
+          const toolName = String(ev?.tool || (cached && cached.tool) || "");
+          const toolInput = ev?.input ?? (cached && cached.input) ?? {};
+          const rootSID = (cached && cached.rootSessionID) || id.rootSessionID || sessionID;
+          if (!(cached && cached.isChild) && !id.isChild && ev?.status === "completed") {
+            recordPendingAsyncTasks(rootSID, toolName, toolInput, toolResp);
           }
           const rep = await runWaypointHook("post-tool", {
-            session_id: (cached && cached.rootSessionID) || id.rootSessionID || sessionID,
+            session_id: rootSID,
             cwd: (cached && cached.cwd) || resolveCwd(ctx, "", sessionID, id.rootSessionID),
             hook_event_name: "PostToolUse",
-            tool_name: String(ev?.tool || (cached && cached.tool) || ""),
-            tool_input: ev?.input ?? (cached && cached.input) ?? {},
+            tool_name: toolName,
+            tool_input: toolInput,
             tool_use_id: callID,
             tool_response: toolResp,
             ...(cached && cached.isChild ? { agent_id: cached.agentID, agent_type: cached.agentType || "subagent" } : agentFields(id, sessionID)),

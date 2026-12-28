@@ -1068,7 +1068,8 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 		t.Fatalf("expected same-family PASS to be rejected, got: %v", err)
 	}
 
-	// Dual-reviewer pass containing at least one cross-family model (DeepSeek + fresh Muse Ember) succeeds!
+	// Dual-reviewer pass containing at least one cross-family model (DeepSeek + fresh Muse Ember) clears Stage B1,
+	// then Stop escalates to Stage B2 (Final Frontier Sign-Off), and a frontier-tier PASS clears Stop!
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
@@ -1077,6 +1078,19 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 		"--evidence", "Both DeepSeek 1214 and fresh Muse Ember ran prefix/scaling repros on clean HEAD with 0 blocking findings",
 	}); err != nil {
 		t.Fatalf("expected dual cross-family PASS to succeed, got: %v", err)
+	}
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Final frontier sign-off gate") {
+		t.Fatalf("expected Stage B2 frontier sign-off escalation on Stop, got: %+v", stopRep)
+	}
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "antigravity/gemini-4-neon",
+		"--verifier-ref", "thread:verify-frontier-1",
+		"--summary", "Frontier sign-off passed cleanly",
+		"--evidence", "Verified all requirement clauses and parser invariants on clean HEAD",
+	}); err != nil {
+		t.Fatalf("expected frontier PASS to succeed, got: %v", err)
 	}
 
 	// Final Stop releases cleanly.

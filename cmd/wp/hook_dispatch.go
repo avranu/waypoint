@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -952,19 +953,19 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 // permission action is a routine safe scope that may preserve OpenCode's own
 // full-access "allow" (scratch /tmp, workspace /projects or .t3/worktrees, or
 // T3 Code's own orchestration MCP tools). Sensitive paths (/etc, /root, /proc,
-// .ssh, .config, .docker, .env, etc., including through symlinks), doom_loop,
-// unseen-content writes, webfetch/websearch, and arbitrary MCP tools return
-// false so they continue to fail safe to "ask".
+// .ssh, .config, .docker, .env, etc., including through symlinks or globs),
+// doom_loop, execute, malformed grep/glob, unseen-content writes, webfetch,
+// and arbitrary MCP tools return false so they fail safe to "ask".
 func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
 	if isKnownT3CodeOrchestrationAction(act) {
 		return true
 	}
-	if hasSensitivePermissionResource(ev.PermissionResources) {
+	if hasSensitivePermissionResource(ev) {
 		return false
 	}
 	switch act {
-	case "skill", "todowrite", "todoread", "lsp", "execute", "question", "codesearch", "list", "glob", "grep":
+	case "skill", "todowrite", "todoread", "lsp", "question", "codesearch", "list":
 		return true
 	}
 	if act != "external_directory" || len(ev.PermissionResources) == 0 {
@@ -972,11 +973,35 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	}
 	home := ""
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		home = strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+		if rh, ok := resolvePathForSafety(h); ok && rh != "" {
+			home = strings.TrimRight(rh, "/")
+		} else {
+			home = strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+		}
 	}
 	for _, raw := range ev.PermissionResources {
-		p := resolvePathForSafety(raw)
-		if isSensitivePath(p) {
+		baseRaw, ok := stripSingleTrailingGlob(raw)
+		if !ok || hasGlobMeta(baseRaw) {
+			return false
+		}
+		p, ok := resolvePathForSafety(baseRaw)
+		if !ok || p == "" || hasGlobMeta(p) || isSensitivePath(p) {
+			return false
+		}
+		// Evaluate $HOME rules BEFORE /tmp/ so test/ephemeral homes under /tmp
+		// never allow $HOME itself, $HOME/*, or dotfiles under $HOME.
+		if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
+			if p == home {
+				return false
+			}
+			rest := strings.TrimPrefix(p, home+"/")
+			if strings.Contains(p, "/.t3/worktrees/") {
+				continue
+			}
+			firstSeg, _, _ := strings.Cut(rest, "/")
+			if firstSeg != "" && !strings.HasPrefix(firstSeg, ".") && !hasGlobMeta(firstSeg) {
+				continue
+			}
 			return false
 		}
 		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
@@ -984,18 +1009,30 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 			strings.Contains(p, "/.t3/worktrees/") {
 			continue
 		}
-		// Non-hidden directories directly under the user's home directory
-		// (e.g. ~/UrbanLens/*) are routine repo/project workspaces, unlike
-		// dotfiles (~/.ssh, ~/.config) or system directories (/etc, /root).
-		if home != "" && strings.HasPrefix(p, home+"/") {
-			rest := strings.TrimPrefix(p, home+"/")
-			if rest != "" && !strings.HasPrefix(rest, ".") {
-				continue
-			}
-		}
 		return false
 	}
 	return true
+}
+
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[]")
+}
+
+// stripSingleTrailingGlob trims whitespace and removes at most one trailing
+// "/*" directory wildcard emitted by OpenCode external_directory permissions.
+func stripSingleTrailingGlob(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	slash := filepath.ToSlash(trimmed)
+	if strings.HasSuffix(slash, "/*") {
+		slash = strings.TrimSuffix(slash, "/*")
+		if slash == "" {
+			return "/", true
+		}
+	}
+	return slash, true
 }
 
 func isKnownT3CodeOrchestrationAction(act string) bool {
@@ -1023,33 +1060,111 @@ func isKnownT3CodeOrchestrationAction(act string) bool {
 	return strings.HasPrefix(suffix, "t3_") || strings.HasPrefix(suffix, "pull_request_") || strings.HasPrefix(suffix, "ci_")
 }
 
-// resolvePathForSafety cleans raw and resolves symlinks on the deepest
-// existing ancestor so symlinked scratch paths (e.g. /tmp/link/* -> ~/.ssh/*)
-// are evaluated against their real target.
-func resolvePathForSafety(raw string) string {
+// resolvePathForSafety resolves symlinks component-by-component using os.Lstat
+// and os.Readlink so dangling symlinks (e.g. /tmp/escape -> ~/.ssh/new_key)
+// expand to their real target path and unreadable targets or symlink loops
+// fail closed (ok == false).
+func resolvePathForSafety(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return ""
+		return "", false
 	}
-	// Strip glob suffix (e.g. /tmp/link/*) before symlink resolution, then re-append.
-	clean := filepath.Clean(trimmed)
-	cur := clean
-	var tail []string
-	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
+	const maxSymlinkHops = 40
+	slash := filepath.ToSlash(trimmed)
+	var cur string
+	var parts []string
+	if strings.HasPrefix(slash, "/") {
+		cur = "/"
+		parts = splitNonEmptySlash(slash[1:])
+	} else {
+		cur = "."
+		parts = splitNonEmptySlash(slash)
+	}
+	hops := 0
+	nonDir := false
+	for len(parts) > 0 {
+		seg := parts[0]
+		parts = parts[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			nonDir = false
+			switch {
+			case cur == "/":
+				// stay at root
+			case cur == "." || cur == ".." || strings.HasPrefix(cur, "../"):
+				if cur == "." {
+					cur = ".."
+				} else {
+					cur = cur + "/.."
+				}
+			default:
+				cur = filepath.ToSlash(filepath.Dir(filepath.FromSlash(cur)))
 			}
-			return filepath.ToSlash(filepath.Clean(resolved))
+			continue
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
+		var next string
+		switch cur {
+		case "/":
+			next = "/" + seg
+		case ".":
+			next = seg
+		default:
+			next = cur + "/" + seg
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+		if nonDir {
+			cur = next
+			continue
+		}
+		fi, err := os.Lstat(filepath.FromSlash(next))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Non-existent path component: cannot be a symlink, advance and
+				// keep walking remaining parts so dangling targets preserve full path.
+				cur = next
+				nonDir = true
+				continue
+			}
+			// EACCES, EPERM, ELOOP, ENAMETOOLONG, etc. — fail closed.
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", false
+			}
+			target, rerr := os.Readlink(filepath.FromSlash(next))
+			if rerr != nil {
+				return "", false
+			}
+			tSlash := filepath.ToSlash(target)
+			var tParts []string
+			if strings.HasPrefix(tSlash, "/") {
+				cur = "/"
+				tParts = splitNonEmptySlash(tSlash[1:])
+			} else {
+				tParts = splitNonEmptySlash(tSlash)
+			}
+			parts = append(tParts, parts...)
+			continue
+		}
+		cur = next
+		if !fi.IsDir() {
+			nonDir = true
+		}
 	}
-	return filepath.ToSlash(clean)
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(cur))), true
+}
+
+func splitNonEmptySlash(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, "/") {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func isSensitivePath(slashPath string) bool {
@@ -1075,10 +1190,35 @@ func isSensitivePath(slashPath string) bool {
 	return false
 }
 
-func hasSensitivePermissionResource(resources []string) bool {
-	for _, raw := range resources {
-		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-		if isSensitivePath(clean) || isSensitivePath(resolvePathForSafety(raw)) {
+func hasSensitivePermissionResource(ev harness.Event) bool {
+	candidates := make([]string, 0, len(ev.PermissionResources)+4)
+	candidates = append(candidates, ev.PermissionResources...)
+	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
+		if len(rawJSON) == 0 {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(rawJSON, &m) == nil {
+			for k, v := range m {
+				switch strings.ToLower(k) {
+				case "path", "file_path", "filepath", "file", "dir", "directory", "root", "cwd", "target", "uri":
+					if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+						candidates = append(candidates, s)
+					}
+				}
+			}
+		}
+	}
+	for _, raw := range candidates {
+		base, ok := stripSingleTrailingGlob(raw)
+		if !ok {
+			continue
+		}
+		if hasGlobMeta(base) || isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(base)))) {
+			return true
+		}
+		resolved, rok := resolvePathForSafety(base)
+		if !rok || hasGlobMeta(resolved) || isSensitivePath(resolved) {
 			return true
 		}
 	}

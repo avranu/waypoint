@@ -43,9 +43,11 @@ var (
 	reDockerLogsNoStdEr = regexp.MustCompile(`\bdocker\s+logs\b[^\n#]*2>/dev/null`)
 	reGrepChangedSubstr = regexp.MustCompile(`\bgrep\s+-[a-zA-Z]*q[a-zA-Z]*\s+['"]?CHANGED['"]?(?:\s|$|;|&&|\|\|)`)
 	reDoneEchoMask      = regexp.MustCompile(`\bdone\s*;\s*echo\b`)
+	reShellSetE         = regexp.MustCompile(`\bset\s+-[a-zA-Z]*e`)
 	reJSONLSplitlines   = regexp.MustCompile(`\.decode\([^)]*\)\.splitlines\(\)`)
-	reContractCitation  = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `,'";])((?:(?:/[A-Za-z0-9._/@-]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)\.(?:go|py|sh|bash|zsh|js|ts|tsx|jsx|mjs|cjs|yaml|yml|json|toml|sql|md|txt|conf|nft|cfg|ini|css|html|rs|c|h|cpp|hpp|java|rb|php|tf|hcl|env|service|timer|xml|proto)|(?:/[A-Za-z0-9._/@-]+/|[A-Za-z0-9._-]+/)*(?:Dockerfile(?:\.[A-Za-z0-9._-]+)?|Makefile|Caddyfile)):([0-9]+))`)
+	reContractCitation  = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `,'";])((?:/[A-Za-z0-9._@-][A-Za-z0-9._/@-]*|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+\.[A-Za-z0-9_-]+|(?:Dockerfile(?:\.[A-Za-z0-9._-]+)?|Makefile|Caddyfile)):([0-9]+))`)
 	rePrefixedCitation  = regexp.MustCompile(`(?i)\b(?:(?:origin/main|upstream):[A-Za-z0-9._/@-]+:[0-9]+|(?:live-probe|cli|probe):\s*\S+\s+\S+)`)
+	reIPv4Addr          = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`)
 )
 
 // evalDiffHygiene runs fast, zero-false-positive deterministic checks across
@@ -153,11 +155,13 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) ([]diffHygieneFinding, er
 					`grep -q CHANGED matches "UNCHANGED" as a substring; match exact line/value (e.g. grep -qx CHANGED or [[ $out == CHANGED ]])`)
 			}
 			if (base == "Dockerfile" || strings.HasPrefix(base, "Dockerfile.")) && reDoneEchoMask.MatchString(added) {
-				addFinding("dockerfile-done-echo-mask", curFile, lineNo,
-					`"done; echo" masks failures from commands inside the loop; use "set -e" and "done && echo"`)
+				if loc := reDoneEchoMask.FindStringIndex(added); loc != nil && !reShellSetE.MatchString(added[:loc[0]]) {
+					addFinding("dockerfile-done-echo-mask", curFile, lineNo,
+						`"done; echo" masks failures from commands inside the loop; use "set -e" or "done && echo"`)
+				}
 			}
 		}
-		if ext == ".py" && reJSONLSplitlines.MatchString(added) {
+		if ext == ".py" && reJSONLSplitlines.MatchString(added) && isJSONLHygieneContext(curFile, added) {
 			addFinding("py-jsonl-splitlines", curFile, lineNo,
 				`str.splitlines() splits on U+2028/U+2029/U+0085 inside JSON strings; split raw bytes on b"\n" before decoding per line`)
 		}
@@ -255,6 +259,20 @@ func shellSyntaxChecker(path string) string {
 	}
 }
 
+func isJSONLHygieneContext(curFile, added string) bool {
+	lowLine := strings.ToLower(added)
+	if strings.Contains(lowLine, "subprocess") || strings.Contains(lowLine, "check_output") {
+		return false
+	}
+	lowFile := strings.ToLower(filepath.ToSlash(curFile))
+	for _, kw := range []string{"json", "jsonl", "transcript", "archive", "export"} {
+		if strings.Contains(lowFile, kw) || strings.Contains(lowLine, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isHygieneTestOrDocFile(rel string) bool {
 	low := strings.ToLower(filepath.ToSlash(rel))
 	ext := filepath.Ext(low)
@@ -286,9 +304,10 @@ func firstNonEmptyLine(s, fallback string) string {
 // `origin/main:` / `upstream:` / `live-probe:` / `cli:` citation, and rejects
 // any cited local file that does not exist or whose line number exceeds EOF.
 func verifyGroundingContracts(contracts string, searchDirs ...string) (verified int, err error) {
-	matches := reContractCitation.FindAllStringSubmatch(contracts, -1)
-	if len(matches) == 0 {
-		if rePrefixedCitation.MatchString(contracts) {
+	hasPrefixed := rePrefixedCitation.MatchString(contracts)
+	matchIdxs := reContractCitation.FindAllStringSubmatchIndex(contracts, -1)
+	if len(matchIdxs) == 0 {
+		if hasPrefixed {
 			return 0, nil
 		}
 		return 0, errors.New("--contracts must include concrete `path:line` citations verified in source (or explicit `origin/main:` / `live-probe:` / `cli:` citations)")
@@ -320,15 +339,25 @@ func verifyGroundingContracts(contracts string, searchDirs ...string) (verified 
 		}
 		addRoot(filepath.Dir(cleanWD))
 	}
-	for _, m := range matches {
-		rawPath := m[1]
+	for _, idx := range matchIdxs {
+		rawStart, rawEnd := idx[2], idx[3]
+		rawPath := contracts[rawStart:rawEnd]
 		pathPart, lineStr, ok := strings.Cut(rawPath, ":")
 		if !ok {
 			continue
 		}
 		// Skip URLs or prefixed upstream refs like origin/main:foo.go:10 where
 		// the regex matched the tail after a colon.
-		if strings.HasPrefix(pathPart, "//") || strings.Contains(contracts, "origin/main:"+rawPath) || strings.Contains(contracts, "upstream:"+rawPath) {
+		prefix := contracts[:rawStart]
+		if strings.HasSuffix(prefix, "://") ||
+			strings.HasSuffix(strings.ToLower(prefix), "origin/main:") ||
+			strings.HasSuffix(strings.ToLower(prefix), "upstream:") {
+			continue
+		}
+		// Ignore bare host:port or single-segment HTTP route tokens
+		// (e.g. 127.0.0.1:8080, api.example.com:443, /health:200) that don't
+		// correspond to an existing local file.
+		if isLikelyNonFileToken(pathPart) && resolveCitationPath(pathPart, roots) == "" {
 			continue
 		}
 		lineNo, convErr := strconv.Atoi(lineStr)
@@ -348,7 +377,29 @@ func verifyGroundingContracts(contracts string, searchDirs ...string) (verified 
 		}
 		verified++
 	}
+	if verified == 0 && !hasPrefixed {
+		return 0, errors.New("--contracts must include concrete `path:line` citations verified in source (or explicit `origin/main:` / `live-probe:` / `cli:` citations)")
+	}
 	return verified, nil
+}
+
+func isLikelyNonFileToken(pathPart string) bool {
+	if strings.HasPrefix(pathPart, "/") {
+		// Single-segment extensionless root path like /health:200 (HTTP status).
+		return strings.Count(pathPart, "/") == 1 && !strings.Contains(pathPart, ".")
+	}
+	if strings.Contains(pathPart, "/") {
+		return false
+	}
+	if reIPv4Addr.MatchString(pathPart) {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(pathPart))
+	switch ext {
+	case ".com", ".org", ".net", ".io", ".me", ".dev", ".local", ".internal", ".lan", ".arpa", ".gov", ".edu":
+		return true
+	}
+	return false
 }
 
 func resolveCitationPath(pathPart string, roots []string) string {
@@ -394,14 +445,16 @@ func countFileLines(path string) (int, error) {
 }
 
 // verifyCrossFamilyRef mechanically cross-checks one or more comma-separated
-// `--verifier-ref` tokens against local OpenCode DB (`opencode.db`) or
-// `llm-task` call logs when applicable, preventing honor-system model spoofing
-// or stale pre-commit verifier reuse. Returns proof source ("opencode_db",
-// "llm_task_log", or "declared").
-func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, headSHA string) (string, error) {
+// `--verifier-ref` tokens against local OpenCode DB (`opencode.db`), local
+// harness transcripts (Antigravity/Claude/Codex when present), or `llm-task`
+// call logs, preventing honor-system model spoofing or stale pre-commit
+// verifier reuse. Returns (proofSource, verifiedModel, err) where proofSource
+// is "opencode_db", "llm_task_log", "local_transcript", or "declared" and
+// verifiedModel is the mechanically verified model when available.
+func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, headSHA string) (string, string, error) {
 	raw := strings.TrimSpace(verifierRef)
 	if raw == "" {
-		return "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
+		return "", "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
 	}
 	headTime := gitCommitTime(repoDir, headSHA)
 	af := modelFamily(authorModel)
@@ -413,29 +466,39 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		}
 	}
 	if len(refs) == 0 {
-		return "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
+		return "", "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
 	}
 
 	hasOCDB := openCodeDBExists()
 	dbFound := 0
 	dbCrossFamily := false
+	var dbVerifiedModels []string
 	llmTaskMatched := false
+	var llmTaskModel string
 	var llmTaskErr error
+	var transcriptModel string
 	var dbMissing []string
 	var dbSameFamily []string
+	var dbUnverified []string
 	for _, ref := range refs {
 		// Case 1: OpenCode session ID (ses_...) — check opencode.db when present.
 		if strings.HasPrefix(ref, "ses_") && reSafeID.MatchString(ref) {
 			model, updatedAt, found := opencodeSessionModelAndTime(ref)
 			if found {
 				dbFound++
-				if !headTime.IsZero() && !updatedAt.IsZero() && updatedAt.Add(5*time.Second).Before(headTime) {
-					return "", fmt.Errorf("verifier session %s last updated at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, updatedAt.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
+				if !headTime.IsZero() && updatedAt.IsZero() {
+					return "", "", fmt.Errorf("verifier session %s has no recorded timestamp in opencode.db; cannot verify it ran after HEAD %s", ref, short7(headSHA))
 				}
-				if model != "" && af != "" && modelFamily(model) == af {
+				if !headTime.IsZero() && !updatedAt.IsZero() && updatedAt.Add(5*time.Second).Before(headTime) {
+					return "", "", fmt.Errorf("verifier session %s last updated at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, updatedAt.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
+				}
+				if model == "" {
+					dbUnverified = append(dbUnverified, fmt.Sprintf("%s (empty model in opencode.db)", ref))
+				} else if af != "" && modelFamily(model) == af {
 					dbSameFamily = append(dbSameFamily, fmt.Sprintf("%s (%s)", ref, model))
-				} else if model != "" {
+				} else {
 					dbCrossFamily = true
+					dbVerifiedModels = append(dbVerifiedModels, model)
 				}
 			} else if hasOCDB {
 				dbMissing = append(dbMissing, ref)
@@ -444,30 +507,75 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		}
 		// Case 2: llm-task log check when ref indicates llm-task.
 		if strings.EqualFold(ref, "llm-task") || strings.HasPrefix(strings.ToLower(ref), "llm-task:") {
-			ok, err := verifyLLMTaskLogAfter(headTime, authorModel)
+			ok, matchedModel, err := verifyLLMTaskLogAfter(headTime, authorModel)
 			if ok {
 				llmTaskMatched = true
+				llmTaskModel = matchedModel
 			} else if err != nil {
 				llmTaskErr = err
+			}
+			continue
+		}
+		// Case 3: Local Antigravity/Claude/Codex transcript cross-check when ref
+		// matches an existing local session ID on disk.
+		if reSafeID.MatchString(ref) {
+			if m, mtime, ok := localHarnessVerifierTranscript(ref); ok {
+				if !headTime.IsZero() && !mtime.IsZero() && mtime.Add(5*time.Second).Before(headTime) {
+					return "", "", fmt.Errorf("verifier transcript %s last modified at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, mtime.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
+				}
+				if m != "" && af != "" && modelFamily(m) == af {
+					return "", "", fmt.Errorf("verifier transcript %s actually ran on same family %s as author %q; run a cross-family verifier", ref, af, authorModel)
+				}
+				if m != "" {
+					transcriptModel = m
+				}
 			}
 		}
 	}
 	if dbCrossFamily {
-		return "opencode_db", nil
+		return "opencode_db", strings.Join(dbVerifiedModels, ","), nil
 	}
 	if llmTaskMatched {
-		return "llm_task_log", nil
+		return "llm_task_log", llmTaskModel, nil
+	}
+	if transcriptModel != "" {
+		return "local_transcript", transcriptModel, nil
 	}
 	if llmTaskErr != nil {
-		return "", llmTaskErr
+		return "", "", llmTaskErr
 	}
 	if len(dbMissing) > 0 && dbFound == 0 {
-		return "", fmt.Errorf("verifier session(s) %s not found in local opencode.db; pass the real OpenCode verifier session ID", strings.Join(dbMissing, ", "))
+		return "", "", fmt.Errorf("verifier session(s) %s not found in local opencode.db; pass the real OpenCode verifier session ID", strings.Join(dbMissing, ", "))
 	}
 	if dbFound > 0 && len(dbSameFamily) > 0 {
-		return "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(dbSameFamily, ", "), af, authorModel)
+		return "", "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(dbSameFamily, ", "), af, authorModel)
 	}
-	return "declared", nil
+	if dbFound > 0 && len(dbUnverified) > 0 {
+		return "", "", fmt.Errorf("verifier session(s) %s have no verified model recorded in opencode.db; wait for the verifier turn to complete or pass a valid cross-family session ID", strings.Join(dbUnverified, ", "))
+	}
+	return "declared", "", nil
+}
+
+func localHarnessVerifierTranscript(id string) (model string, modTime time.Time, found bool) {
+	for _, h := range []struct {
+		name string
+		path string
+	}{
+		{"antigravity", antigravityTranscriptOfSession(id)},
+		{"claude", claudeTranscriptOfSession(id)},
+		{"codex", codexTranscriptOfSession(id)},
+	} {
+		if h.path == "" {
+			continue
+		}
+		fi, err := os.Stat(h.path)
+		if err != nil {
+			continue
+		}
+		m, _ := harnessSessionModel(h.name, id, h.path)
+		return m, fi.ModTime(), true
+	}
+	return "", time.Time{}, false
 }
 
 func openCodeDBExists() bool {
@@ -515,10 +623,10 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session_v2 WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
 		m, _ := parseOpenCodeStoredModel(raw)
 		if m == "" {
-			var msgModel string
+			var msgData string
 			var msgTS int64
-			if merr := db.QueryRow(`SELECT coalesce(json_extract(data, '$.model'), ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1`, sessionID).Scan(&msgModel, &msgTS); merr == nil {
-				m, _ = parseOpenCodeStoredModel(msgModel)
+			if merr := db.QueryRow(`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1`, sessionID).Scan(&msgData, &msgTS); merr == nil {
+				m, _ = parseOpenCodeMessageData(msgData, false)
 				if msgTS > ts {
 					ts = msgTS
 				}
@@ -526,9 +634,27 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 		}
 		return m, unixAutoTime(ts), true
 	}
-	// Fallback for OpenCode v1 `session` table.
+	// Fallback for OpenCode v1 `session` + `message` tables.
 	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
 		m, _ := parseOpenCodeStoredModel(raw)
+		if m == "" {
+			if rows, merr := db.Query(`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 200`, sessionID); merr == nil {
+				defer func() { _ = rows.Close() }()
+				for rows.Next() {
+					var d string
+					var msgTS int64
+					if rows.Scan(&d, &msgTS) == nil {
+						if mm, _ := parseOpenCodeMessageData(d, true); mm != "" {
+							m = mm
+							if msgTS > ts {
+								ts = msgTS
+							}
+							break
+						}
+					}
+				}
+			}
+		}
 		return m, unixAutoTime(ts), true
 	}
 	return "", time.Time{}, false
@@ -559,14 +685,14 @@ func llmTaskCallsLogPath() string {
 	return filepath.Join(home, ".local", "state", "urbanlens-llm", "calls.jsonl")
 }
 
-func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, error) {
+func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string, error) {
 	p := llmTaskCallsLogPath()
 	if p == "" {
-		return false, nil
+		return false, "", errors.New("cannot locate llm-task calls.jsonl log; run llm-task on current HEAD or pass a real verifier session ID")
 	}
 	b, err := os.ReadFile(p) // #nosec G304 -- local llm-task audit log
 	if err != nil {
-		return false, nil
+		return false, "", fmt.Errorf("cannot verify --verifier-ref llm-task: failed to read %s (%w); run llm-task on current HEAD first", p, err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	start := max(0, len(lines)-50)
@@ -599,9 +725,9 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, error)
 				continue
 			}
 		}
-		return true, nil
+		return true, strings.TrimSpace(row.Model), nil
 	}
-	return false, errors.New("no matching cross-family llm-task call found in calls.jsonl after HEAD commit; run llm-task on current HEAD first")
+	return false, "", errors.New("no matching cross-family llm-task call found in calls.jsonl after HEAD commit; run llm-task on current HEAD first")
 }
 
 // loopLedgerEntry is one durable, append-only audit record written whenever a
@@ -626,6 +752,8 @@ type loopLedgerEntry struct {
 	CheckPassed                bool      `json:"check_passed,omitempty"`
 	VerifierModels             []string  `json:"verifier_models,omitempty"`
 	CrossFamilyProof           string    `json:"cross_family_proof,omitempty"`
+	FrontierSignedOff          bool      `json:"frontier_signed_off,omitempty"`
+	FrontierModel              string    `json:"frontier_model,omitempty"`
 	ChurnFiles                 []string  `json:"churn_files,omitempty"`
 	FirstPass                  bool      `json:"first_pass,omitempty"`
 	DurationSeconds            int64     `json:"duration_s,omitempty"`
@@ -702,6 +830,8 @@ func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) {
 		CheckPassed:                l.LastCheckPassed,
 		VerifierModels:             verifierModels,
 		CrossFamilyProof:           l.LastVerifyProof,
+		FrontierSignedOff:          l.LastFrontierSHA != "",
+		FrontierModel:              l.LastFrontierModel,
 		ChurnFiles:                 loopHotChurnFiles(l),
 		FirstPass:                  outcome == "passed" && failRounds == 0 && len(l.History) > 0,
 		DurationSeconds:            dur,
