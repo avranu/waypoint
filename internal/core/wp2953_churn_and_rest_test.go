@@ -296,14 +296,19 @@ func TestChurnHoldAutoDispatchesForRestingPRAndRespectsStoppedBabysit(t *testing
 	})
 }
 
-// WP-2953 (6955.2, 6955.3, 6955.6, 6955.7, 6955.9): First-class babysit round
-// guarantees for one-shot CHURN HOLD diagnosis:
-//   - StopBabysit, disarm, and do-not-merge cancel an active/queued diagnosis job
-//   - Protected-file held_patch results are preserved as HeldEdit (not discarded)
+// WP-2953 (6955.2, 6955.3, 6955.6, 6955.7, 6955.9, 7012.1-7012.3, 7012.6, 7012.9):
+// First-class babysit round guarantees for one-shot CHURN HOLD diagnosis:
+//   - StopBabysit, disarm, and do-not-merge cancel queued AND running diagnosis
+//     jobs, taking back the round so re-arming/unholding still gets 1 attempt
+//   - Protected-file held_patch results are preserved as HeldEdit, and once
+//     settled (applied/declined/failed) without a verdict, escalation fires
 //   - Auto-merge stays blocked while the diagnosis round is still running even
 //     after RecordPRDiagnosis is called mid-run
-//   - Infra/usage-limit failures uncount the round so the single attempt is not
-//     permanently burned
+//   - Infra/usage-limit/held-expiry/runner-fault failures uncount the round so
+//     the single attempt is not permanently burned
+//   - Session-handed ChurnHold assessor rounds do not burn automatic diagnosis,
+//     and exhausting ordinary ChurnHold assessor rounds escalates to a person
+//   - Pushed-waiting and agent-asked Question branches preserve normal flow
 //   - Live-session and Stage-2 overlap push gating apply automatically
 func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testing.T) {
 	setupDiagnoseRound := func(t *testing.T) (*bsEnv, *PullRequest, int64) {
@@ -313,6 +318,7 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		pr := be.open()
 		be.start(pr)
 		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		be.push(pr.HeadSHA)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -371,7 +377,61 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		}
 	})
 
-	t.Run("protectedFileHeldPatchPreserved", func(t *testing.T) {
+	t.Run("disarmCancelsRunningDiagnosisJobAndAllowsRetryOnRearm", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.disarm(pr.Number)
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected disarm to cancel running diagnosis job #%d, got state=%q", jobID, st)
+		}
+		// Re-arming after the cancelled running job must NOT have burned the
+		// single automatic diagnosis attempt (7012.2).
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`UPDATE pull_requests SET armed_at = ?, armed_by = ?, arm_declined = 0 WHERE id = ?`,
+			be.clockNow().UnixMilli(), be.admin.User.ID, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.runnerOnline()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 2 {
+			b := be.babysit()
+			t.Fatalf("expected re-arm after cancelling running diagnosis job to dispatch a fresh diagnosis job (7012.2), got %d jobs (state=%q wait=%q rounds=%d)",
+				got, b.State, b.Wait, len(b.Rounds))
+		}
+	})
+
+	t.Run("doNotMergeLabelCancelsRunningDiagnosisJobAndAllowsRetryOnUnlabel", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if st := runnerJobState(t, be, jobID); st != "cancelled" {
+			t.Fatalf("expected do-not-merge label to cancel running diagnosis job #%d, got state=%q", jobID, st)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '[]' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.runnerOnline()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 2 {
+			b := be.babysit()
+			t.Fatalf("expected removing do-not-merge after cancelling running diagnosis job to dispatch a fresh diagnosis job (7012.2), got %d jobs (state=%q wait=%q)",
+				got, b.State, b.Wait)
+		}
+	})
+
+	t.Run("protectedFileHeldPatchPreservedAndEscalatesAfterSettled", func(t *testing.T) {
 		be, _, jobID := setupDiagnoseRound(t)
 		resRaw, _ := json.Marshal(map[string]any{
 			"answer":     "Fixed CI workflow",
@@ -385,9 +445,29 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		}
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
-		r := lastRound(be.babysit())
+		b := be.babysit()
+		r := lastRound(b)
 		if r == nil || r.Held == nil || len(r.Held.Files) != 1 || r.Held.Files[0] != ".forgejo/workflows/ci.yml" {
 			t.Fatalf("expected protected-file held_patch preserved in HeldEdit (6955.3), got round=%+v", r)
+		}
+		// While HeldEdit is active (judging), escalation must not fire prematurely.
+		if b.State == BabysitNeedsPerson && strings.Contains(b.Wait, "wp pr diagnose") {
+			t.Fatalf("expected active HeldEdit to pause escalation until settled, got state=%q wait=%q", b.State, b.Wait)
+		}
+		// Once HeldEdit settles (e.g. declined) with CHURN HOLD still active
+		// and no verdict, escalateUnresolvedChurnDiagnosis MUST escalate (7012.3).
+		r.Held.State = heldDeclined
+		r.Held.Why = "person declined protected edit"
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		b = be.babysit()
+		if b.State != BabysitNeedsPerson || openParkQuestions(t, be) != 1 {
+			t.Fatalf("expected settled HeldEdit with unresolved CHURN HOLD to escalate to BabysitNeedsPerson with 1 open request (7012.3), got state=%q wait=%q reqs=%d",
+				b.State, b.Wait, openParkQuestions(t, be))
 		}
 	})
 
@@ -428,6 +508,178 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		}
 	})
 
+	t.Run("heldJobExpiryUncountsAndAllowsRetry", func(t *testing.T) {
+		be, _, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'expired', error = ?, finished_at = ? WHERE id = ?`,
+			jobHeldTooLongError, be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 2 {
+			b := be.babysit()
+			t.Fatalf("expected held-expired diagnosis round to be uncounted and retried (7012.6), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
+	})
+
+	t.Run("runnerFaultUncountsAndAllowsRetry", func(t *testing.T) {
+		be, _, jobID := setupDiagnoseRound(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'failed', error = ?, finished_at = ? WHERE id = ?`,
+			"can't get the repository: remote hung up unexpectedly", be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		be.setClock(be.clockNow().Add(20 * time.Minute))
+		be.runnerOnline()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 2 {
+			b := be.babysit()
+			t.Fatalf("expected runner-faulted diagnosis round to be uncounted and retried (7012.6), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
+	})
+
+	t.Run("sessionHandedChurnAssessorDoesNotBurnDiagnosis", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		be.push(pr.HeadSHA)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		// A ChurnHold Assessor round that was handed to a session (To: "session")
+		// had no runner do any work and must NOT count as an attempted automatic
+		// diagnosis (7012.1).
+		b.Rounds = []BabysitRound{{
+			N:         1,
+			SHA:       pr.HeadSHA,
+			At:        now.Add(-30 * time.Minute),
+			To:        "session",
+			Assessor:  true,
+			ChurnHold: true,
+			Parked:    "session handover didn't settle it",
+			ParkSHA:   pr.HeadSHA,
+			RestedAt:  now.Add(-10 * time.Minute),
+			RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 1 {
+			b = be.babysit()
+			t.Fatalf("expected session-handed ChurnHold assessor round not to burn automatic diagnosis (7012.1), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
+		if r := lastRound(be.babysit()); r == nil || !r.ChurnDiagnose {
+			t.Fatalf("expected ChurnDiagnose round dispatched after session-handed round, got %+v", r)
+		}
+	})
+
+	t.Run("exhaustedOrdinaryChurnAssessorsEscalateToPerson", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		start := be.clockNow().Add(-4 * time.Hour)
+		seedJobHunt376Churn(t, be, pr, 4, start)
+
+		// Seed babysitMaxAssessors-1 (2) ordinary runner-executed ChurnHold
+		// Assessor rounds that already rested and woke without clearing churn,
+		// then let the 3rd ordinary ChurnHold Assessor round dispatch and
+		// finish without recording a verdict: it must escalate to
+		// BabysitNeedsPerson instead of resting and looping forever (7012.1).
+		var rounds []BabysitRound
+		for i := 1; i < babysitMaxAssessors; i++ {
+			at := start.Add(time.Duration(i*30) * time.Minute)
+			rounds = append(rounds, BabysitRound{
+				N:           i,
+				SHA:         pr.HeadSHA,
+				At:          at,
+				EndedAt:     at.Add(10 * time.Minute),
+				To:          "runner",
+				Assessor:    true,
+				ChurnHold:   true,
+				Outcome:     "done, nothing pushed",
+				Parked:      "assessor didn't settle it",
+				ParkSHA:     pr.HeadSHA,
+				ParkedChurn: true,
+				Reply:       "Rest ended.",
+			})
+		}
+		raw, _ := json.Marshal(rounds)
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`UPDATE babysits SET round = ?, round_sha = ?, head_sha = ?, rounds = ? WHERE pr_id = ? AND ended_at IS NULL`,
+			len(rounds), pr.HeadSHA, pr.HeadSHA, string(raw), pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.push(pr.HeadSHA)
+		be.ci(pr.HeadSHA, CheckSuccess)
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		jobs := be.jobs()
+		if len(jobs) != 1 {
+			b := be.babysit()
+			t.Fatalf("expected 3rd ChurnHold Assessor round dispatched, got %d jobs (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+		}
+		be.finish(jobs[0], false)
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || openParkQuestions(t, be) != 1 {
+			t.Fatalf("expected exhausted ordinary ChurnHold assessors to escalate to BabysitNeedsPerson with 1 open request (7012.1), got state=%q wait=%q reqs=%d",
+				b.State, b.Wait, openParkQuestions(t, be))
+		}
+	})
+
+	t.Run("pushedWaitingAndAgentQuestionBranches", func(t *testing.T) {
+		// 1. Pushed waiting branch: ChurnDiagnose pushed PushSHA while pr.HeadSHA
+		// is still r.SHA -> must wait for push instead of escalating (7012.9).
+		be, pr, jobID := setupDiagnoseRound(t)
+		resRaw, _ := json.Marshal(map[string]any{
+			"pushed":  true,
+			"commits": []string{"pushedsha999"},
+			"commit":  "pushedsha999",
+			"answer":  "Pushed architectural simplification",
+		})
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`,
+			string(resRaw), be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		b := be.babysit()
+		if b.State != BabysitWatching || !strings.Contains(b.Wait, "waiting for round") {
+			t.Fatalf("expected pushed ChurnDiagnose round to wait for push to arrive (7012.9), got state=%q wait=%q", b.State, b.Wait)
+		}
+
+		// 2. Agent-asked Question branch: ChurnDiagnose ends with Question:/Because:
+		// -> normal closingLines path preserves agent's own question (7012.9).
+		be2, _, jobID2 := setupDiagnoseRound(t)
+		resRaw2, _ := json.Marshal(map[string]any{
+			"answer": "Question: Should we drop legacy v1 parsing altogether?\nBecause: Keeping v1 forces the regex fallback that caused churn.",
+		})
+		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`,
+			string(resRaw2), be2.clockNow().UnixMilli(), jobID2); err != nil {
+			t.Fatal(err)
+		}
+		be2.s.CheckBabysits(be2.ctx)
+		be2.s.Wait()
+		b2 := be2.babysit()
+		if b2.State != BabysitNeedsPerson || !strings.Contains(b2.Wait, "Should we drop legacy v1 parsing altogether?") {
+			t.Fatalf("expected agent's own Question: to be preserved (7012.9), got state=%q wait=%q", b2.State, b2.Wait)
+		}
+		_ = pr
+	})
+
 	t.Run("liveSessionDefersQueuedDiagnosisJobClaim", func(t *testing.T) {
 		be, pr, jobID := setupDiagnoseRound(t)
 		var src string
@@ -451,17 +703,47 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 	})
 }
 
-// WP-2953: Automatic CHURN HOLD diagnosis must never bypass outside/fork trust
-// boundaries, human holds (asksPerson, do-not-merge label, [hold]/[do-not-merge]
-// title markers, unarmed PR), or active live sessions.
+// WP-2953 (7012.8, 7012.10): Automatic CHURN HOLD diagnosis must never bypass
+// outside/fork trust boundaries, human holds (asksPerson, do-not-merge label,
+// [hold]/[do-not-merge] title markers, unarmed PR, superseded/closed PR,
+// invalid refs, WaitsOn, active overlap apply, human NeedsPerson verdict), or
+// active live sessions — tested with an active resting babysit so each guard
+// itself is exercised rather than short-circuiting on missing babysits.
 func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *testing.T) {
-	t.Run("outsidePR", func(t *testing.T) {
+	setupRestingChurnBabysit := func(t *testing.T) (*bsEnv, *PullRequest) {
+		t.Helper()
 		be := newBabysitEnv(t)
 		be.runnerOnline()
 		pr := be.open()
+		be.start(pr)
 		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-20 * time.Minute),
+			Assessor: true, Parked: "pre-churn", ParkSHA: pr.HeadSHA,
+			RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		return be, pr
+	}
+
+	t.Run("outsidePR", func(t *testing.T) {
+		be, pr := setupRestingChurnBabysit(t)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 1 WHERE id = ?`, pr.ID); err != nil {
 			t.Fatal(err)
+		}
+		pr = be.pr(pr.Number)
+		if _, ok := be.s.maybeDispatchChurnDiagnosisHeld(be.ctx, be.babysit(), pr); ok {
+			t.Fatalf("outside PR must be blocked directly by churnDiagnosisBlockedByHumanOrHold (7012.8)")
 		}
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
@@ -471,10 +753,7 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 
 	t.Run("forkPR", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
-		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+		be, pr := setupRestingChurnBabysit(t)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_repo = 'stranger/app' WHERE id = ?`, pr.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -489,21 +768,10 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 
 	t.Run("doNotMergeLabel", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
-		be.start(pr)
-		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]', ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+		be, pr := setupRestingChurnBabysit(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
 			t.Fatal(err)
 		}
-		b := be.babysit()
-		now := be.clockNow()
-		b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, At: now.Add(-20 * time.Minute), Assessor: true, Parked: "pre-churn", ParkSHA: pr.HeadSHA, RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour)}}
-		b.Round, b.RoundSHA = 1, pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
-		_ = be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)})
-		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 		if got := len(allAgentJobs(t, be)); got != 0 {
@@ -512,21 +780,10 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 
 	t.Run("holdTitleMarker", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
-		be.start(pr)
-		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET title = '[hold] Add export', ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+		be, pr := setupRestingChurnBabysit(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET title = '[hold] Add export' WHERE id = ?`, pr.ID); err != nil {
 			t.Fatal(err)
 		}
-		b := be.babysit()
-		now := be.clockNow()
-		b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, At: now.Add(-20 * time.Minute), Assessor: true, Parked: "pre-churn", ParkSHA: pr.HeadSHA, RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour)}}
-		b.Round, b.RoundSHA = 1, pr.HeadSHA
-		raw, _ := json.Marshal(b.Rounds)
-		_ = be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)})
-		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 		if got := len(allAgentJobs(t, be)); got != 0 {
@@ -535,33 +792,15 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 
 	t.Run("humanQuestionPark", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
-		be.start(pr)
-		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
-			t.Fatal(err)
-		}
-
+		be, pr := setupRestingChurnBabysit(t)
 		b := be.babysit()
-		now := be.clockNow()
-		b.Rounds = []BabysitRound{{
-			N:        1,
-			SHA:      pr.HeadSHA,
-			At:       now.Add(-20 * time.Minute),
-			Assessor: true,
-			Question: "Should we change the public API?",
-			Because:  "Product decision for a person.",
-			Parked:   "the assessor says a person has to settle it",
-			ParkSHA:  pr.HeadSHA,
-		}}
-		b.Round = 1
-		b.RoundSHA = pr.HeadSHA
+		b.Rounds[0].Question = "Should we change the public API?"
+		b.Rounds[0].Because = "Product decision for a person."
+		b.Rounds[0].Parked = "the assessor says a person has to settle it"
+		b.Rounds[0].RestedAt = time.Time{}
+		b.Rounds[0].RestUntil = time.Time{}
 		raw, _ := json.Marshal(b.Rounds)
-		if err := be.s.setBabysit(be.ctx, b, map[string]any{
-			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
-		}); err != nil {
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
 			t.Fatal(err)
 		}
 		be.s.setNeedsPerson(be.ctx, b, pr, parkWait+"Should we change the public API?", "", "")
@@ -574,16 +813,99 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 
 	t.Run("unarmedPR", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
+		be, pr := setupRestingChurnBabysit(t)
 		be.disarm(pr.Number)
-		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
-
+		pr = be.pr(pr.Number)
+		if _, ok := be.s.maybeDispatchChurnDiagnosisHeld(be.ctx, be.babysit(), pr); ok {
+			t.Fatalf("unarmed PR must be blocked directly by churnDiagnosisBlockedByHumanOrHold (7012.8)")
+		}
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 		if got := len(allAgentJobs(t, be)); got != 0 {
 			t.Fatalf("unarmed PR must never auto-dispatch diagnosis, got %d jobs", got)
+		}
+	})
+
+	t.Run("supersededClosedInvalidRefsWaitsOnOverlapAndHumanVerdict", func(t *testing.T) {
+		// Superseded PR
+		be, pr := setupRestingChurnBabysit(t)
+		sup := be.clockNow()
+		pr = be.pr(pr.Number)
+		pr.SupersededAt = &sup
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, be.babysit(), pr) {
+			t.Fatalf("expected superseded PR to block churn diagnosis (7012.10)")
+		}
+		// Closed PR
+		pr.SupersededAt = nil
+		pr.State = "closed"
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, be.babysit(), pr) {
+			t.Fatalf("expected closed PR to block churn diagnosis (7012.10)")
+		}
+		// Invalid git ref
+		pr.State = "open"
+		pr.HeadRef = "bad ref..name"
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, be.babysit(), pr) {
+			t.Fatalf("expected invalid PR ref to block churn diagnosis (7012.10)")
+		}
+		// WaitsOn request
+		pr = be.pr(pr.Number)
+		b := be.babysit()
+		b.Rounds[0].WaitsOn = []ParkRequest{{ID: 42}}
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, b, pr) {
+			t.Fatalf("expected WaitsOn park to block churn diagnosis (7012.10)")
+		}
+		b.Rounds[0].WaitsOn = nil
+		// Active overlap apply job
+		otherRes, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, base_ref, head_sha, author, url, created_at, updated_at)
+			 VALUES (?,?,8,'Sibling PR','open','feat-8','main','8888888','me','https://git.example.com/me/app/pulls/8',?,?)`,
+			pr.ForgeID, pr.Repo, be.clockNow().UnixMilli(), be.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := otherRes.LastInsertId()
+		jobRes, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO runner_jobs(kind, state, owner_id, source, source_id, input, timeout, created_at)
+			 VALUES (?,?,?,?,?,'{}',600,?)`,
+			JobAgent, "running", be.admin.User.ID, prReconcileSource, pr.ID, be.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlapJobID, _ := jobRes.LastInsertId()
+		lowID, highID := pr.ID, otherID
+		if lowID > highID {
+			lowID, highID = highID, lowID
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO pr_overlaps(forge_id, repo, base_ref, low_pr_id, high_pr_id, low_head_sha, high_head_sha, status, stage, action, target_pr_id, runner_job_id, created_at, updated_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ForgeID, pr.Repo, "main", lowID, highID, pr.HeadSHA, "8888888", "applying", "apply", "consolidate", pr.ID, overlapJobID, be.clockNow().UnixMilli(), be.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, b, pr) {
+			t.Fatalf("expected active PR overlap apply to block churn diagnosis (7012.10)")
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM pr_overlaps`); err != nil {
+			t.Fatal(err)
+		}
+		// Person-authored NeedsPerson review comment verdict via public API
+		be.sg.setNotes(PRNote{
+			ID:     "human-np-1",
+			Kind:   "comment",
+			Author: "alice",
+			Body:   "Needs product sign-off",
+			At:     be.clockNow(),
+		})
+		if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+			t.Fatal(err)
+		}
+		ref := be.comment("human-np-1").Ref
+		if _, err := be.s.AckReviewComments(be.ctx, be.admin, AckInput{IDs: []string{ref}, Verdict: "needs-person", Note: "A product call."}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if !be.s.churnDiagnosisBlockedByHumanOrHold(be.ctx, b, pr) {
+			t.Fatalf("expected person-authored VerdictNeedsPerson comment to block churn diagnosis (7012.10)")
 		}
 	})
 }
@@ -794,7 +1116,19 @@ func TestMainAdvanceWaitsWhileNewBaseTipStillPendingThenWakesWhenMainTurnsGreen(
 				t.Fatalf("expected no premature sync while new main tip CI is still pending (6955.16), got updates=%d", be.sg.updated())
 			}
 
-			// Now newMain's CI passes and settles: refreshHead wakes the resting PR and syncs it!
+			// If newMain settles CIFailed, refreshHead must NOT wake the resting PR (7012.7).
+			be.sg.setChecks(newMain,
+				CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed},
+			)
+			if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, newMain); err != nil {
+				t.Fatal(err)
+			}
+			within(t, "failed main CI does not wake resting PR", be.s.Wait)
+			if be.sg.updated() != 0 || be.babysit().State != BabysitResting {
+				t.Fatalf("expected failed main refreshHead not to wake resting PR (7012.7), updates=%d state=%q", be.sg.updated(), be.babysit().State)
+			}
+
+			// Now newMain's CI passes and settles: refreshHead -> wakeRestingPRsForBaseTip wakes the resting PR and syncs it!
 			be.sg.setChecks(newMain,
 				CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess},
 			)
@@ -933,6 +1267,73 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 
 		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
 			t.Fatalf("PR with ordinary own-branch push failure and no queue_stacks candidate must stay resting (6955.10/6955.13), got state=%q updates=%d wait=%q", b.State, be.sg.updated(), b.Wait)
+		}
+	})
+
+	t.Run("ownPushFailureWithStaleQueueCandidate", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+
+		now := be.clockNow()
+		const oldMain = "03da0c0stl1"
+		const newMain = "wp2919stl22"
+
+		// Even when a stale failed queue_stacks candidate exists for this head
+		// at oldMain, a real failure of the PR's OWN (push) workflow (ordinary
+		// description, NOT candFailDescPrefix) must NOT be mistaken for an
+		// obsolete merge-queue candidate failure (7012.4).
+		headsJSON, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA}})
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ForgeID, pr.Repo, "main", pr.ID, oldMain, string(headsJSON), 0,
+			"waypoint/stack/main/7-stale", "candsha4444", stackFailed, "ci / backend shard 1 (push) failed",
+			now.Add(-90*time.Minute).UnixMilli(), now.Add(-80*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: "TestPushEnv failed"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N:            1,
+			SHA:          pr.HeadSHA,
+			At:           now.Add(-time.Hour),
+			Assessor:     true,
+			Checks:       []string{"ci / backend shard 1 (push)"},
+			Parked:       "the assessor's round 1 didn't settle it",
+			ParkSHA:      pr.HeadSHA,
+			ParkedChecks: []string{"ci / backend shard 1 (push)"},
+			Class:        RoundNothingPushed,
+			WorkClass:    RoundCIConflict,
+			RestedAt:     now.Add(-30 * time.Minute),
+			RestUntil:    now.Add(12 * time.Hour),
+		}}
+		b.Round = 1
+		b.RoundSHA = pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		within(t, "main push with own PR push failure + stale candidate", be.s.Wait)
+
+		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
+			t.Fatalf("PR with own-branch push failure and stale queue_stacks row must stay resting (7012.4), got state=%q updates=%d wait=%q", b.State, be.sg.updated(), b.Wait)
 		}
 	})
 

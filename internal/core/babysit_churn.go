@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,10 +52,12 @@ func churnEscalationEpoch(st *PRChurnStatus) int64 {
 }
 
 // churnDiagnosisAttempted reports whether an automatic architectural diagnosis
-// has already been completed or dispatched for pr's current churn escalation
-// epoch, using b.Rounds as the single source of truth. Infrastructure failures
-// (usage limits, runner faults, held-job expiry) are uncounted from b.Rounds
-// by recordRoundOutcome so they never permanently burn the single attempt.
+// has already been completed or dispatched on a runner for pr's current churn
+// escalation epoch, using b.Rounds as the single source of truth. Session
+// handoffs (r.To != "runner") do not count as an automatic diagnosis attempt,
+// and infrastructure failures (usage limits, runner faults, held-job expiry)
+// are uncounted from b.Rounds by recordRoundOutcome so they never permanently
+// burn the single attempt (WP-2953, audit 7012.1).
 func churnDiagnosisAttempted(b *Babysit, st *PRChurnStatus) bool {
 	if b == nil || st == nil {
 		return true
@@ -68,11 +71,45 @@ func churnDiagnosisAttempted(b *Babysit, st *PRChurnStatus) bool {
 		if r.ChurnDiagnose && r.ChurnEpoch == epoch {
 			return true
 		}
-		if r.Assessor && r.ChurnHold && (since.IsZero() || r.At.After(since)) {
+		if r.Assessor && r.ChurnHold && r.To == "runner" && (since.IsZero() || r.At.After(since)) {
 			return true
 		}
 	}
 	return false
+}
+
+// churnEpochRunnerAssessors counts finished runner-executed Assessor rounds
+// that ran under CHURN HOLD during the current churn escalation epoch.
+func churnEpochRunnerAssessors(b *Babysit, st *PRChurnStatus) int {
+	if b == nil || st == nil {
+		return 0
+	}
+	var since time.Time
+	if st.LatestDiagnosis != nil {
+		since = st.LatestDiagnosis.CreatedAt
+	}
+	n := 0
+	for _, r := range b.Rounds {
+		if r.Assessor && r.ChurnHold && r.To == "runner" && r.Outcome != "" && (since.IsZero() || r.At.After(since)) {
+			n++
+		}
+	}
+	return n
+}
+
+// heldEditActive reports whether h is still being judged, asked about, or
+// applied by heldWait. Terminal states (applied, declined, failed) are settled
+// and no longer block escalation (audit 7012.3).
+func heldEditActive(h *HeldEdit) bool {
+	if h == nil {
+		return false
+	}
+	switch h.State {
+	case heldJudging, heldApplying, heldVerified, heldAsked, heldUnasked:
+		return true
+	default:
+		return false
+	}
 }
 
 // prHasChurnHumanHold reports whether pr carries a label or title marker
@@ -113,7 +150,9 @@ func isChurnDiagnoseRound(b *Babysit, jobID int64) bool {
 
 // cancelHeldChurnDiagnosisJob withdraws or cancels an active ChurnDiagnose
 // round job if the PR was disarmed or marked with an explicit human hold
-// (do-not-merge / [hold]) after the round was queued (WP-2953, audit 6955.2).
+// (do-not-merge / [hold]) after the round was queued or started, taking back
+// the uncompleted round so re-arming or removing the hold still gets its
+// clean attempt (WP-2953, audits 6955.2, 7012.2).
 func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, pr *PullRequest, job *RunnerJob) bool {
 	if b == nil || pr == nil || job == nil || !isChurnDiagnoseRound(b, b.JobID) {
 		return false
@@ -127,15 +166,36 @@ func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, p
 	default:
 		return false
 	}
-	if job.State == "queued" {
-		if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: "+why, babysitRoundsWithdrawn) {
-			s.setState(ctx, b, pr, BabysitWatching, why)
-			return true
-		}
+	jobID := b.JobID
+	if s.withdrawRound(ctx, b, pr, jobID, "Withdrawn: "+why, babysitRoundsWithdrawn, true) {
+		s.setState(ctx, b, pr, BabysitWatching, why)
+		return true
 	}
-	s.cancelStepJob(context.WithoutCancel(ctx), b.JobID, why)
-	if err := s.setBabysit(ctx, b, map[string]any{"job_id": nil}); err != nil && readFault(err) {
-		s.log.WarnContext(ctx, "clear cancelled churn diagnosis job", "pr", pr.ID, "job", b.JobID, "err", err)
+	// If the job already reached a terminal state before withdrawal ran, let
+	// babysitStepHeld record its outcome normally.
+	if fresh, err := lookupRunnerJob(ctx, s, jobID); err == nil && fresh != nil && fresh.State != "queued" && fresh.State != "running" {
+		return false
+	}
+	// Otherwise (for example, a running job that already acted on a comment),
+	// still cancel immediately for the explicit disarm/hold and take back the
+	// uncompleted ChurnDiagnose round so it does not burn the epoch.
+	s.cancelStepJob(context.WithoutCancel(ctx), jobID, why)
+	nb := &Babysit{Rounds: slices.Clone(b.Rounds), Round: b.Round, RoundSHA: b.RoundSHA, streaks: maps.Clone(b.streaks), prevStreaks: b.prevStreaks}
+	if i := slices.IndexFunc(nb.Rounds, func(r BabysitRound) bool { return r.Job == jobID }); i >= 0 {
+		takeBackRound(nb, i)
+	}
+	roundsRaw, _ := json.Marshal(nb.Rounds)
+	streaksRaw, _ := json.Marshal(nb.streaks)
+	if err := s.setBabysit(ctx, b, map[string]any{
+		"job_id":    nil,
+		"round":     nb.Round,
+		"round_sha": nb.RoundSHA,
+		"rounds":    string(roundsRaw),
+		"streaks":   string(streaksRaw),
+	}); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "clear cancelled churn diagnosis job", "pr", pr.ID, "job", jobID, "err", err)
+	} else {
+		b.Rounds, b.Round, b.RoundSHA, b.streaks = nb.Rounds, nb.Round, nb.RoundSHA, nb.streaks
 	}
 	b.JobID = 0
 	s.setState(ctx, b, pr, BabysitWatching, why)
@@ -370,29 +430,40 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	return job.ID, true
 }
 
-// escalateUnresolvedChurnDiagnosis runs right after a ChurnDiagnose round
-// finishes without recording a `wp pr diagnose` verdict. Rather than silently
-// resting (or looping), it escalates once to the PR's owner in
-// BabysitNeedsPerson with a park request, notification, and audit event, while
-// setting ParkedChurn so recording a diagnosis later still unparks cleanly and
-// withdraws the request (WP-2953, audit 6955.8, 6955.35).
+// escalateUnresolvedChurnDiagnosis runs right after a ChurnDiagnose round (or
+// an ordinary runner-executed ChurnHold Assessor round that exhausted the
+// assessor budget for this churn epoch) finishes without recording a
+// `wp pr diagnose` verdict. Rather than silently resting or looping, it
+// escalates once to the PR's owner in BabysitNeedsPerson with a park request,
+// notification, and audit event, while setting ParkedChurn so recording a
+// diagnosis later still unparks cleanly and withdraws the request (WP-2953,
+// audits 6955.8, 6955.35, 7012.1, 7012.3).
 func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	r := lastRound(b)
-	if r == nil || !r.ChurnDiagnose || r.Outcome == "" || r.Parked != "" || r.Reply != "" || r.Held != nil {
+	if r == nil || r.Outcome == "" || r.Parked != "" || r.Reply != "" || heldEditActive(r.Held) {
 		return false
 	}
-	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
-		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", r.N))
-		return true
+	if !r.ChurnDiagnose && (!r.Assessor || !r.ChurnHold || r.To != "runner") {
+		return false
 	}
 	if r.Question != "" && r.Because != "" {
 		// The diagnosis agent itself asked a person a concrete question; let
 		// the normal closingLines -> parkBabysit path handle it.
 		return false
 	}
-	held, err := s.churnHeld(ctx, pr)
-	if err != nil || !held {
+	st := s.prChurnStatus(ctx, pr)
+	if st == nil || !st.HoldActive || !st.Report.Tripped {
 		return false
+	}
+	// Ordinary WP-2289 ChurnHold Assessor rounds rest normally on rounds 1 and
+	// 2, then escalate once babysitMaxAssessors (or b.MaxRounds) runner
+	// attempts fail to clear the same churn epoch (audit 7012.1).
+	if !r.ChurnDiagnose && churnEpochRunnerAssessors(b, st) < babysitMaxAssessors && (b.MaxRounds <= 0 || b.Round < b.MaxRounds) {
+		return false
+	}
+	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
+		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", r.N))
+		return true
 	}
 
 	why := fmt.Sprintf("automatic one-shot CHURN HOLD diagnosis (round %d, %s) finished without recording a verdict", r.N, cmp(r.Outcome, "no outcome"))

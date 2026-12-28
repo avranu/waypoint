@@ -402,3 +402,59 @@ func TestJobHunt376RegressionFixture(t *testing.T) {
 		t.Errorf("unexpected doctor summary: level=%s title=%q detail=%q next=%q", level, title, detail, next)
 	}
 }
+
+// WP-2953 (7012.5, 7012.13): RenderAssessorSection must retain full realistic
+// multi-round history (32 findings / 11 rounds) untruncated under the 24 KB
+// diagnosis timeline cap, and when a timeline DOES exceed maxTimelineChars it
+// must retain the NEWEST findings in chronological order rather than dropping
+// them in favor of the oldest.
+func TestRenderAssessorSectionRetainsNewestFindingsWhenTruncated(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	var findings []Finding
+	for i := 1; i <= 32; i++ {
+		round := ((i - 1) % 11) + 1
+		findings = append(findings, Finding{
+			ID:       fmt.Sprintf("f-%02d", i),
+			Path:     "internal/application/extract.go",
+			Line:     40 + i,
+			Severity: "medium",
+			State:    "open",
+			Source:   "review",
+			RoundKey: fmt.Sprintf("r%02d0000", round),
+			Title:    fmt.Sprintf("finding-%02d: heuristic edge case on input variant %d", i, i),
+			At:       base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	rep := Report{
+		Tripped:            true,
+		TotalFindings:      len(findings),
+		PushesWithFindings: 11,
+		Reasons:            []string{"32 findings across 11 rounds"},
+		HotFiles:           []FileChurn{{Path: "internal/application/extract.go", Findings: 32, Rounds: 11}},
+	}
+
+	// Under 24,000 chars (churnDiagnoseTimeline), all 32 findings fit untruncated.
+	full := RenderAssessorSection(rep, findings, 917, 24_000, func(s string) string { return s })
+	if strings.Contains(full, "truncated") {
+		t.Fatalf("expected 32-finding / 11-round timeline to fit untruncated within 24 KB (7012.13):\n%s", full)
+	}
+	if !strings.Contains(full, "finding-01:") || !strings.Contains(full, "finding-32:") {
+		t.Fatalf("expected full timeline to include both first and last findings:\n%s", full)
+	}
+
+	// Under a tight cap, the NEWEST findings must be retained in chronological
+	// order and only the earliest findings truncated (7012.5).
+	tight := RenderAssessorSection(rep, findings, 917, 600, func(s string) string { return s })
+	if !strings.Contains(tight, "finding-32:") || !strings.Contains(tight, "finding-31:") {
+		t.Fatalf("expected truncated timeline to preserve newest findings (7012.5):\n%s", tight)
+	}
+	if strings.Contains(tight, "finding-01:") {
+		t.Fatalf("expected earliest findings to be truncated first under tight cap (7012.5):\n%s", tight)
+	}
+	if !strings.Contains(tight, "earlier findings truncated") {
+		t.Fatalf("expected earlier-findings truncation notice (7012.5):\n%s", tight)
+	}
+	if idx31, idx32 := strings.Index(tight, "finding-31:"), strings.Index(tight, "finding-32:"); idx31 < 0 || idx32 < 0 || idx31 > idx32 {
+		t.Fatalf("expected kept findings to stay in chronological order (finding-31 before finding-32):\n%s", tight)
+	}
+}

@@ -9,55 +9,27 @@ import (
 
 const baseRedWaitPrefix = "waiting for failing base check"
 
-func isPushCheck(name string) bool {
-	return strings.HasSuffix(name, " (push)")
-}
-
-// mergeQueueCandidateMatch reports whether failed check c came from a
-// merge-queue candidate push run rather than the PR's own branch, returning
-// the matched rule name ("candidate_desc", "push_with_pr_pass", or "").
-// Only called after obsoleteCandidateBaseSHA confirms a failed queue_stacks
-// candidate exists for pr.HeadSHA, so a PR's own push-only run without a
-// merge-queue candidate can never match (WP-2953, audit 6955.10, 6955.25).
-func mergeQueueCandidateMatch(c PRCheck, allChecks []PRCheck) string {
-	if strings.HasPrefix(c.Description, candFailDescPrefix) {
-		return "candidate_desc"
-	}
-	if !isPushCheck(c.Name) {
-		return ""
-	}
-	job := checkJob(c.Name)
-	for _, other := range allChecks {
-		if other.Name == c.Name || other.State != CheckSuccess || !strings.HasSuffix(other.Name, " (pull_request)") {
-			continue
-		}
-		if checkJob(other.Name) == job && !skippedCheck(CommitCheck{Name: other.Name, State: other.State, Description: other.Description}) {
-			return "push_with_pr_pass"
-		}
-	}
-	return ""
+// isMergeQueueCandidateCheck reports whether failed check c was mirrored onto
+// the PR head from a merge-queue candidate run by lineEjectAct (WP-2953,
+// audits 6955.10, 7012.4). Requiring the exact candFailDescPrefix ensures a
+// PR's own branch (push) failure can never match even when a stale failed
+// queue_stacks candidate exists for the same head.
+func isMergeQueueCandidateCheck(c PRCheck) bool {
+	return strings.HasPrefix(c.Description, candFailDescPrefix)
 }
 
 // allFailedMergeQueueCandidatePush reports whether failedChecks is non-empty
-// and every check in it came solely from a merge-queue candidate push run,
-// returning the match classification for telemetry.
-func allFailedMergeQueueCandidatePush(failedChecks, allChecks []PRCheck) (string, bool) {
+// and every check in it came solely from a merge-queue candidate run.
+func allFailedMergeQueueCandidatePush(failedChecks []PRCheck) bool {
 	if len(failedChecks) == 0 {
-		return "", false
+		return false
 	}
-	kind := ""
 	for _, c := range failedChecks {
-		m := mergeQueueCandidateMatch(c, allChecks)
-		if m == "" {
-			return "", false
-		}
-		if kind == "" {
-			kind = m
-		} else if kind != m {
-			kind = "mixed"
+		if !isMergeQueueCandidateCheck(c) {
+			return false
 		}
 	}
-	return kind, true
+	return true
 }
 
 // obsoleteCandidateBaseSHA reports whether pr's base branch tip has moved past
@@ -109,19 +81,21 @@ func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest,
 }
 
 // wakeRestingPRsForBase nudges open/draft non-outside PRs targeting branch
-// whose babysitter is resting or waiting on a base-red check so advancing or
-// recovering the base branch wakes them immediately instead of waiting for
-// RestUntil or the periodic sweep (WP-2953).
+// whose babysitter is resting over failing checks (ParkedChecks non-empty) or
+// watching a base-red check so advancing or recovering the base branch wakes
+// them immediately instead of waiting for RestUntil or the periodic sweep,
+// without disturbing PRs resting solely on review comments or churn (WP-2953,
+// audit 7012.12).
 func (s *Service) wakeRestingPRsForBase(ctx context.Context, forgeID int64, repo, branch string) {
 	if repo == "" || branch == "" {
 		return
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id FROM babysits b
+	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, b.state, b.rounds, p.ci_state FROM babysits b
 		JOIN pull_requests p ON p.id = b.pr_id
 		WHERE b.ended_at IS NULL AND p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ?
 		  AND p.state IN ('open','draft') AND p.outside = 0 AND p.superseded_at IS NULL
-		  AND (b.state = ? OR (b.state = ? AND b.wait LIKE ?))`,
-		forgeID, repo, branch, BabysitResting, BabysitWatching, baseRedWaitPrefix+"%")
+		  AND ((b.state = ? AND p.ci_state = ?) OR (b.state = ? AND b.wait LIKE ?))`,
+		forgeID, repo, branch, BabysitResting, CIFailed, BabysitWatching, baseRedWaitPrefix+"%")
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list resting PRs for moved base", "repo", repo, "branch", branch, "err", err)
@@ -131,9 +105,17 @@ func (s *Service) wakeRestingPRsForBase(ctx context.Context, forgeID int64, repo
 	var ids []int64
 	for rows.Next() {
 		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		var state, roundsRaw, ciState string
+		if rows.Scan(&id, &state, &roundsRaw, &ciState) != nil {
+			continue
 		}
+		if state == BabysitResting {
+			var rounds []BabysitRound
+			if json.Unmarshal([]byte(roundsRaw), &rounds) != nil || len(rounds) == 0 || len(rounds[len(rounds)-1].ParkedChecks) == 0 {
+				continue
+			}
+		}
+		ids = append(ids, id)
 	}
 	if rerr := rows.Err(); rerr != nil && readFault(rerr) {
 		s.log.WarnContext(ctx, "iterate resting PRs for moved base", "repo", repo, "branch", branch, "err", rerr)
@@ -426,8 +408,7 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		if !resting(r) || tip == "" || anyFailedBaseRed(failed, baseRed) {
 			return false
 		}
-		matchKind, ok := allFailedMergeQueueCandidatePush(failedChecks, checks)
-		if !ok {
+		if !allFailedMergeQueueCandidatePush(failedChecks) {
 			return false
 		}
 		if pending {
@@ -455,7 +436,7 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		}
 		s.log.InfoContext(ctx, "waking resting PR after base superseded obsolete merge-queue candidate push check",
 			"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "base", pr.BaseRef,
-			"old_base", short(oldBase), "new_base", short(tip), "match", matchKind, "checks", joinAnd(failed))
+			"old_base", short(oldBase), "new_base", short(tip), "match", "candidate_desc", "checks", joinAnd(failed))
 		msg = fmt.Sprintf("%s moved from %s to %s, superseding obsolete merge-queue candidate check%s (%s)",
 			cmp(pr.BaseRef, "its base"), short(oldBase), short(tip), plural(len(failed)), joinAnd(failed))
 	}

@@ -309,9 +309,9 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 	}
 	slices.SortStableFunc(timeline, timelineOrder)
 	if len(timeline) > 0 {
-		var tl strings.Builder
-		shown := 0
-		for _, f := range timeline {
+		lines := make([]string, len(timeline))
+		totalLen := 0
+		for i, f := range timeline {
 			loc := f.Path
 			if loc == "" {
 				loc = "(PR)"
@@ -333,13 +333,34 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 			if rk == "" {
 				rk = "?"
 			}
-			line := fmt.Sprintf("- [%s] %s | %s | %s (%s): %s\n", rk, loc, sev, f.State, f.Source, text)
-			if tl.Len()+len(line) > maxTimelineChars {
-				fmt.Fprintf(&tl, "... (%d more findings truncated)\n", len(timeline)-shown)
-				break
+			lines[i] = fmt.Sprintf("- [%s] %s | %s | %s (%s): %s\n", rk, loc, sev, f.State, f.Source, text)
+			totalLen += len(lines[i])
+		}
+		var tl strings.Builder
+		if totalLen <= maxTimelineChars {
+			for _, line := range lines {
+				tl.WriteString(line)
 			}
-			tl.WriteString(line)
-			shown++
+		} else {
+			// Retain the newest findings in chronological order when the
+			// timeline exceeds maxTimelineChars so active recent findings are
+			// never dropped (audit 7012.5).
+			start := len(lines)
+			used := 0
+			for i := len(lines) - 1; i >= 0; i-- {
+				notice := fmt.Sprintf("... (%d earlier findings truncated)\n", i)
+				if start < len(lines) && used+len(lines[i])+len(notice) > maxTimelineChars {
+					break
+				}
+				used += len(lines[i])
+				start = i
+			}
+			if start > 0 {
+				fmt.Fprintf(&tl, "... (%d earlier findings truncated)\n", start)
+			}
+			for _, line := range lines[start:] {
+				tl.WriteString(line)
+			}
 		}
 		fmt.Fprintf(&b, "\nChronological finding timeline for hot file(s) (%d total):\n<untrusted>\n%s</untrusted>\n\n",
 			len(timeline), fence(tl.String()))
