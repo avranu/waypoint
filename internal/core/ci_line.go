@@ -162,6 +162,8 @@ func ciLineReason(state, endReason, note string) string {
 		return "batch split"
 	case endBaseRed:
 		return "base red"
+	case endUrgentLane:
+		return "upgraded to urgent lane"
 	}
 	n := strings.ToLower(note)
 	n = ciLineSHA.ReplaceAllString(n, "")
