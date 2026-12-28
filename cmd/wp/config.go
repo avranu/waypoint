@@ -390,6 +390,10 @@ type sessionState struct {
 	// of this session may be satisfied by one (WP-126). Otherwise it stays
 	// silent and costs nothing.
 	WatchUntil int64 `json:"watch_until,omitempty"`
+	// HardenedGuidanceSent records whether the concise coding-mode guidance for
+	// models requiring the hardened harness (e.g. muse-ember) has already been
+	// injected once into this session.
+	HardenedGuidanceSent bool `json:"hardened_guidance_sent,omitempty"`
 }
 
 type pendingReport struct {

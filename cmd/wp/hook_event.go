@@ -728,6 +728,47 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && (in.Source == "compact" || in.Source == "clear")) {
 		c.clearSessionTold(in.SessionID, hookCountWait(eventHookTimeout(in.HookEventName)))
 	}
+	hookModel := in.Model
+	hookEffort := in.effortLevel()
+	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "PostCompact" || in.HookEventName == "Stop" {
+		if hookModel == "" {
+			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
+				hookModel = m
+				if hookEffort == "" && eff != "" {
+					hookEffort = eff
+				}
+			}
+		}
+		if hookEffort == "" && hookModel != "" {
+			hookEffort = strength.Parse(hookModel, "").Effort
+		}
+		if in.Model == "" && hookModel != "" {
+			in.Model = hookModel
+		}
+	}
+	hardenedCtx := ""
+	switch in.HookEventName {
+	case "SessionStart":
+		hardenedCtx = c.maybeArmHardenedSession(in, hookModel, false)
+		if in.Source == "model-sync" {
+			// Synthetic late-bound model sync (e.g. OpenCode session.context):
+			// only emit model-gated guidance without re-sending SessionStart.
+			if hardenedCtx != "" {
+				return harness.Reply{
+					Event:    harness.EventSessionStart,
+					RawEvent: in.RawEvent,
+					Context:  c.cutHookContext(in.HookEventName, hardenedCtx),
+				}, nil
+			}
+			return harness.Reply{}, nil
+		}
+	case "UserPromptSubmit":
+		if slash == "" {
+			hardenedCtx = c.maybeArmHardenedSession(in, hookModel, true)
+		}
+	case "PostCompact":
+		hardenedCtx = c.maybeArmHardenedSession(in, hookModel, false)
+	}
 	if c.server() == "" || c.token() == "" {
 		if slash != "" {
 			return harness.Reply{
@@ -735,6 +776,13 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				RawEvent:   in.RawEvent,
 				StopTurn:   true,
 				StopReason: "Waypoint: this machine isn't logged in (`wp login`), so /wp " + slash + " did nothing.",
+			}, nil
+		}
+		if hardenedCtx != "" {
+			return harness.Reply{
+				Event:    in.HookEventName,
+				RawEvent: in.RawEvent,
+				Context:  c.cutHookContext(in.HookEventName, hardenedCtx),
 			}, nil
 		}
 		if in.HookEventName == "Stop" {
@@ -753,21 +801,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
 	}
-	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
-	hookModel := in.Model
-	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" {
-		if hookModel == "" {
-			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
-				hookModel = m
-				if ev.Effort == "" && eff != "" {
-					ev.Effort = eff
-				}
-			}
-		}
-		if ev.Effort == "" && hookModel != "" {
-			ev.Effort = strength.Parse(hookModel, "").Effort
-		}
-	}
+	ev.PermissionMode, ev.Effort = in.PermissionMode, hookEffort
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
@@ -946,10 +980,17 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
-			return c.sessionStartReply(in, nil, kit, runnerSession), nil
+			rep := c.sessionStartReply(in, nil, kit, runnerSession)
+			if hardenedCtx != "" {
+				rep.Context = c.cutHookContext(in.HookEventName, joinParts(hardenedCtx, rep.Context))
+			}
+			return rep, nil
 		}
-		if shipText != "" {
-			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: shipText}, nil
+		if in.HookEventName == "PostCompact" && hardenedCtx != "" {
+			return harness.Reply{Event: harness.EventPostCompact, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, hardenedCtx)}, nil
+		}
+		if text := joinParts(shipText, hardenedCtx); text != "" {
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
 		}
 		if in.HookEventName == "Stop" {
 			if loopRep := c.evalLoopStop(in); loopRep.Decision == "continue" {
@@ -971,7 +1012,15 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
-		return c.sessionStartReply(in, res, kit, runnerSession), nil
+		rep := c.sessionStartReply(in, res, kit, runnerSession)
+		if hardenedCtx != "" {
+			rep.Context = c.cutHookContext(in.HookEventName, joinParts(hardenedCtx, rep.Context))
+		}
+		return rep, nil
+	case "PostCompact":
+		if hardenedCtx != "" {
+			return harness.Reply{Event: harness.EventPostCompact, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, hardenedCtx)}, nil
+		}
 	case "SubagentStart":
 		if res.Instructions != "" {
 			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
@@ -981,7 +1030,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if res.Block != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: res.Block}, nil
 		}
-		if text := joinParts(shipText, res.Text); text != "" {
+		if text := joinParts(shipText, joinParts(hardenedCtx, res.Text)); text != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
 		}
 	case "Stop":

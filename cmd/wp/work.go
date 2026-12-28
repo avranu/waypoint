@@ -191,6 +191,7 @@ func take(c *cli, which string, args []string) error {
 		}
 		c.takenKeys = keys
 		c.rememberClaim(keys...)
+		c.bindClaimedTaskToLoop(taken)
 		c.fetchArms(taken, "next")
 	}
 	return c.printTask(raw, taken, fetched, !*noBrief)

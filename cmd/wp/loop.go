@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -51,12 +52,15 @@ type loopRoundRecord struct {
 }
 
 // sessionLoop tracks a progressive-disclosure self-driving verification loop
-// (/ralph, /do, or wp loop start) for one session/checkout (WP-2537).
+// (/ralph, /do, wp loop start, or auto-armed hardened session) for one
+// session/checkout (WP-2537).
 type sessionLoop struct {
 	ID                 string            `json:"id"`
 	SessionID          string            `json:"session_id,omitempty"`
 	HumanArmed         bool              `json:"human_armed,omitempty"`
-	Mode               string            `json:"mode"` // "ralph" | "do"
+	AutoArmed          bool              `json:"auto_armed,omitempty"`
+	AutoOnMutation     bool              `json:"auto_on_mutation,omitempty"`
+	Mode               string            `json:"mode"` // "ralph" | "do" | "auto"
 	TaskKey            string            `json:"task_key,omitempty"`
 	TaskFetched        bool              `json:"task_fetched,omitempty"`
 	TaskExtra          string            `json:"task_extra,omitempty"`
@@ -192,7 +196,8 @@ func init() {
 	loopCmd.run = cmdLoopStatus
 }
 
-// loopStartOpts holds parsed options for /ralph, /do, or wp loop start.
+// loopStartOpts holds parsed options for /ralph, /do, wp loop start, or
+// model-gated automatic hardened loop activation.
 type loopStartOpts struct {
 	Mode               string
 	TaskKey            string
@@ -208,6 +213,188 @@ type loopStartOpts struct {
 	RequireCrossFamily bool
 	AuthorModel        string
 	HumanArmed         bool
+	AutoArmed          bool
+	AutoOnMutation     bool
+}
+
+const museEmberCodingGuidance = `[Waypoint Hardened Coding Mode]
+1. Stage 0 Grounding first: before editing, verify git freshness (` + "`git rev-list --count HEAD..origin/main`" + `) on every local or sibling repo you inspect (when behind, inspect ` + "`origin/main`" + ` via ` + "`git show`" + `/` + "`git grep`" + ` — never declare a feature absent from a stale checkout). Verify external libraries, APIs, config keys, and binaries in real source (` + "`file:line`" + `) or live local probes (never guess and never trigger interactive web search). Record findings with ` + "`wp loop ground --summary \"...\" --contracts \"...\"`" + `.
+2. Literal scope, zero bait-and-switch: satisfy every obligation in the task unless a person approves descoping via ` + "`wp ask`" + `. Trace real caller entrypoints, production config cardinality, sibling invocation/protocol conventions (e.g. stdin piping, proxy codes), and all lifecycle transitions (fresh install, existing-host update, recreate, crash recovery).
+3. Canonical architecture & systems bounds: unify parsers/guards instead of stacking patches; keep storage/memory O(delta) across 100+ runs; use iterative directory walks with depth caps (no recursive ` + "`def rec()`" + `); isolate untrusted-input errors per item; capture both ` + "`stdout`" + ` and ` + "`stderr`" + ` in log snapshots; never mask shell/Dockerfile failures with ` + "`done; echo`" + ` or ` + "`|| true`" + `.
+4. Real verification: write behavioral tests against real local producers/binaries/schemas (no toy fixtures or string-grep tests), cover pairwise state transitions (` + "`create→append→unchanged→rewrite→delete`" + `), and run targeted tests cleanly + full relevant suite once before committing. Any code edit or commit will be verified on Stop via fresh cross-family review before finishing.`
+
+// modelNeedsHardenedHarness reports whether model should automatically receive
+// Waypoint's hardened coding harness (coding-mode guidance + mutation-gated
+// Stage-0 grounding and fresh cross-family verification). By default this
+// targets ONLY the muse-ember family so frontier models (Gemini Neon, Claude
+// Opus/Sonnet, GPT, DeepSeek, etc.) are completely unaffected.
+// Override via WP_HARDENED_MODELS (comma-separated family/substring tokens, or
+// "off"/"none"/"0"/"false" to disable).
+func modelNeedsHardenedHarness(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	if env, set := os.LookupEnv("WP_HARDENED_MODELS"); set {
+		trimmed := strings.ToLower(strings.TrimSpace(env))
+		switch trimmed {
+		case "", "off", "none", "0", "false":
+			return false
+		}
+		mf := modelFamily(m)
+		for _, rawTok := range strings.Split(trimmed, ",") {
+			tok := strings.TrimSpace(rawTok)
+			if tok == "" {
+				continue
+			}
+			if mf == tok || strings.Contains(m, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	return modelFamily(m) == "muse-ember"
+}
+
+func hardenedCompactionContext(l *sessionLoop, cwd string) string {
+	var b strings.Builder
+	b.WriteString("[Waypoint Compaction Re-Grounding]\n")
+	b.WriteString("Context compacted: re-read any modified files from disk before editing or concluding; never rely on compacted memory.\n")
+	if l != nil {
+		if l.TaskKey != "" {
+			fmt.Fprintf(&b, "- Active task: `%s`\n", l.TaskKey)
+		}
+		goal := strings.Join(strings.Fields(l.OriginalGoal), " ")
+		if runes := []rune(goal); len(runes) > 320 {
+			goal = string(runes[:320]) + "…"
+		}
+		if goal != "" {
+			fmt.Fprintf(&b, "- Literal goal: %s\n", goal)
+		}
+		if l.RequireGrounding {
+			if l.GroundedAt.IsZero() {
+				b.WriteString("- Grounding: pending (`wp loop ground`)\n")
+			} else {
+				fmt.Fprintf(&b, "- Grounding: recorded (%s)\n", l.GroundingSummary)
+			}
+		}
+		if head := gitCurrentHead(cmpStr(l.Top, cmpStr(l.Cwd, cwd))); head != "" {
+			fmt.Fprintf(&b, "- Current HEAD: `%s` (round %d/%d)\n", short7(head), l.Round, l.MaxRounds)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// maybeArmHardenedSession automatically injects concise coding-mode guidance
+// (once per session, plus compaction re-grounding) and arms a lazy
+// mutation-gated hardened loop for primary non-runner sessions on models where
+// modelNeedsHardenedHarness(hookModel) is true (default: muse-ember only).
+// Frontier models short-circuit immediately with zero side effects.
+func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPrompt bool) string {
+	if in.SessionID == "" || in.AgentID != "" || isRunnerSession() {
+		return ""
+	}
+	if !modelNeedsHardenedHarness(hookModel) {
+		return ""
+	}
+	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && in.Source == "compact") {
+		_, active := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+		return hardenedCompactionContext(active, in.Cwd)
+	}
+	p := strings.TrimSpace(in.Prompt)
+	shouldArm := false
+	if isPrompt || (in.HookEventName == "SessionStart" && in.Source == "model-sync" && p != "") {
+		if p != "" &&
+			!strings.HasPrefix(p, "<task-notification>") &&
+			!isSessionCommand(p) &&
+			!core.IsKeepWarmPing(p) &&
+			p != "/compact" && p != "/exit" &&
+			!strings.EqualFold(p, "/keep") {
+			if _, _, ok := parseLoopSlashCommand(p); !ok {
+				if _, _, _, isWp := parseWpCommand(p); !isWp {
+					if checkoutOf(in.Cwd) != "" {
+						shouldArm = true
+					}
+				}
+			}
+		}
+	}
+	if shouldArm {
+		_, existing := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+		if existing == nil {
+			_, _ = c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
+				Mode:               "auto",
+				Goal:               p,
+				MaxRounds:          defaultLoopMaxRounds,
+				RequireGrounding:   true,
+				RequireCrossFamily: true,
+				AuthorModel:        hookModel,
+				AutoArmed:          true,
+				AutoOnMutation:     true,
+			})
+		} else if existing.AuthorModel == "" && hookModel != "" {
+			_ = c.updateState(func(s *State) {
+				if k, cur := findLoopKey(s, in.SessionID, in.Cwd, true); cur != nil && cur.AuthorModel == "" {
+					cur.AuthorModel = hookModel
+					cur.UpdatedAt = time.Now()
+					s.Loops[k] = cur
+				}
+			})
+		}
+	}
+	// Inject concise Coding-Mode guidance at most once per session (re-grounding
+	// on compaction is handled above).
+	alreadySent := false
+	if sess := c.state.Sessions[in.SessionID]; sess != nil && sess.HardenedGuidanceSent {
+		alreadySent = true
+	}
+	if alreadySent {
+		return ""
+	}
+	_ = c.updateState(func(s *State) {
+		if s.Sessions == nil {
+			s.Sessions = map[string]*sessionState{}
+		}
+		cur := s.Sessions[in.SessionID]
+		if cur == nil {
+			cur = &sessionState{}
+			s.Sessions[in.SessionID] = cur
+		}
+		cur.HardenedGuidanceSent = true
+	})
+	return museEmberCodingGuidance
+}
+
+// bindClaimedTaskToLoop upgrades an active auto-armed loop's goal to the
+// verbatim Waypoint issue spec when the agent claims a task with `wp next`.
+func (c *cli) bindClaimedTaskToLoop(taskKey string) {
+	taskKey = strings.ToUpper(strings.TrimSpace(taskKey))
+	if taskKey == "" {
+		return
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, cur := findLoopKeyForCLI(&c.state, sid, wd, true)
+	if cur == nil || !cur.AutoArmed {
+		return
+	}
+	if cur.TaskKey != "" && (!strings.EqualFold(cur.TaskKey, taskKey) || cur.TaskFetched) {
+		return
+	}
+	goal, fetched := c.fetchTaskGoal(taskKey, "", 2*time.Second)
+	_ = c.updateState(func(s *State) {
+		k, l := findLoopKeyForCLI(s, sid, wd, true)
+		if l == nil || !l.AutoArmed {
+			return
+		}
+		l.TaskKey = taskKey
+		if fetched && goal != "" {
+			l.OriginalGoal = goal
+			l.TaskFetched = true
+		}
+		l.UpdatedAt = time.Now()
+		s.Loops[k] = l
+	})
 }
 
 func pruneLoops(s *State, now time.Time) {
@@ -428,7 +615,7 @@ func verifierSatisfiesCrossFamily(authorModel, verifierModel string) bool {
 }
 
 func explicitEnvSessionID() string {
-	for _, k := range []string{"WAYPOINT_SESSION", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID"} {
+	for _, k := range []string{"WAYPOINT_SESSION", "OPENCODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID"} {
 		if s := strings.TrimSpace(os.Getenv(k)); s != "" {
 			return s
 		}
@@ -619,6 +806,8 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 			ID:                 fmt.Sprintf("loop-%d", now.UnixMilli()),
 			SessionID:          sessionID,
 			HumanArmed:         opts.HumanArmed,
+			AutoArmed:          opts.AutoArmed,
+			AutoOnMutation:     opts.AutoOnMutation,
 			Mode:               mode,
 			TaskKey:            strings.ToUpper(strings.TrimSpace(opts.TaskKey)),
 			TaskFetched:        opts.TaskFetched,
@@ -927,8 +1116,16 @@ func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Repl
 		}
 	}
 	opts.HumanArmed = true
-	if opts.AuthorModel == "" && strings.TrimSpace(in.Model) != "" {
-		opts.AuthorModel = strings.TrimSpace(in.Model)
+	effModel := strings.TrimSpace(in.Model)
+	if effModel == "" && in.SessionID != "" {
+		effModel, _ = harnessSessionModel(cmpStr(in.Harness, "claude"), in.SessionID, in.TranscriptPath)
+	}
+	if opts.AuthorModel == "" && effModel != "" {
+		opts.AuthorModel = effModel
+	}
+	if modelNeedsHardenedHarness(opts.AuthorModel) {
+		opts.RequireGrounding = true
+		opts.RequireCrossFamily = true
 	}
 	if opts.TaskKey != "" {
 		opts.Goal, opts.TaskFetched = c.fetchTaskGoal(opts.TaskKey, opts.TaskExtra, 2*time.Second)
@@ -1089,13 +1286,61 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		return harness.Reply{}
 	}
 	_, cur := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+	effModel := strings.TrimSpace(in.Model)
+	if effModel == "" && in.SessionID != "" {
+		effModel, _ = harnessSessionModel(cmpStr(in.Harness, "claude"), in.SessionID, in.TranscriptPath)
+	}
 	if cur == nil {
-		return harness.Reply{}
+		// Fail-safe backstop: if a primary non-runner session on a hardened-mode
+		// model mutated the checkout without having armed on UserPromptSubmit
+		// (e.g. model was not reported until first assistant turn), arm now.
+		if !isRunnerSession() && modelNeedsHardenedHarness(effModel) {
+			if fallbackTop := checkoutOf(in.Cwd); fallbackTop != "" && gitDirty(fallbackTop) {
+				goal := "Complete the current code changes cleanly and verify all literal requirements and upstream contracts."
+				taskKey := ""
+				fetched := false
+				if claims := c.state.sessionClaims(in.SessionID); len(claims) > 0 {
+					taskKey = claims[0]
+					goal, fetched = c.fetchTaskGoal(taskKey, "", 2*time.Second)
+				}
+				if armed, err := c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
+					Mode:               "auto",
+					TaskKey:            taskKey,
+					TaskFetched:        fetched,
+					Goal:               goal,
+					MaxRounds:          defaultLoopMaxRounds,
+					RequireGrounding:   true,
+					RequireCrossFamily: true,
+					AuthorModel:        effModel,
+					AutoArmed:          true,
+					AutoOnMutation:     true,
+				}); err == nil {
+					cur = armed
+				}
+			}
+		}
+		if cur == nil {
+			return harness.Reply{}
+		}
 	}
 	workDir := cmpStr(cur.Top, cmpStr(cur.Cwd, in.Cwd))
 	top := checkoutOf(workDir)
 	head := gitCurrentHead(cmpStr(top, workDir))
 	dirty := top != "" && gitDirty(top)
+
+	// Zero-friction pure Q&A release: an auto-armed mutation-gated loop disarms
+	// silently when the turn made no file edits, no commits, and claimed no task.
+	if cur.AutoOnMutation && !dirty && (head == "" || head == cur.StartHead) && cur.TaskKey == "" {
+		_ = c.updateState(func(s *State) {
+			if k, l := findLoopKey(s, in.SessionID, in.Cwd, true); l != nil && l.AutoOnMutation {
+				l.Status = "passed"
+				l.Phase = "done"
+				l.UpdatedAt = time.Now()
+				s.Loops[k] = l
+			}
+		})
+		return harness.Reply{}
+	}
 
 	// Probe DeployURL BEFORE taking state.lock so network I/O never blocks
 	// other concurrent wp hook invocations.
@@ -1119,8 +1364,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			delete(s.Loops, k)
 			k = in.SessionID
 		}
-		if l.AuthorModel == "" && strings.TrimSpace(in.Model) != "" {
-			l.AuthorModel = strings.TrimSpace(in.Model)
+		if l.AuthorModel == "" && effModel != "" {
+			l.AuthorModel = effModel
 		}
 		now := time.Now()
 		l.UpdatedAt = now
@@ -1243,18 +1488,21 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				fmt.Fprintf(&msg, "Architectural churn detected across rounds in: %s. Stop applying whack-a-mole regex/band-aid patches across commits — step back, unify duplicated parsers/guards into one canonical design, and add property/scaling/call-site integration tests before re-verifying.\n\n", strings.Join(hot, ", "))
 			}
 			fmt.Fprintf(&msg, "Verification gate (round %d/%d, HEAD `%s`): do not conclude until a fresh-context, read-only Independent Verifier evaluates this work against the verbatim original goal.\n", l.Round, l.MaxRounds, short7(head))
-			msg.WriteString("1. Run `wp loop verify-prompt` to get the blind, original-goal-grounded evaluation prompt.\n")
 			if l.RequireCrossFamily {
 				authorHint := ""
 				if l.AuthorModel != "" {
 					authorHint = fmt.Sprintf(" (must include a family other than `%s`)", modelFamily(l.AuthorModel))
 				}
-				fmt.Fprintf(&msg, "2. Spawn a fresh read-only cross-family verifier subagent/delegate%s with that exact prompt.\n", authorHint)
+				msg.WriteString("1. Run `wp loop verify-prompt --focus exploit` for the systems/upstream/exploit prompt and `wp loop verify-prompt --focus spec` for the requirements/wiring/lifecycle prompt.\n")
+				fmt.Fprintf(&msg, "2. Spawn fresh read-only cross-family verification%s:\n", authorHint)
+				msg.WriteString("   - If `delegate_task` is available: run a read-only `opencode-go/deepseek-v4.1-flash` (`driverKind: \"opencode\"`) delegate with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` delegate with `--focus spec`.\n")
+				msg.WriteString("   - Otherwise: run `wp loop verify-prompt --focus exploit | llm-task adversarial --repo .` (and/or `wp scout`) for cross-family adversarial review.\n")
 			} else {
+				msg.WriteString("1. Run `wp loop verify-prompt` to get the blind, original-goal-grounded evaluation prompt.\n")
 				msg.WriteString("2. Spawn a fresh read-only verifier subagent/delegate (prefer a different model family when available) with that exact prompt.\n")
 			}
 			msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <model> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
-			msg.WriteString("If it returns `fail`, fix every real gap via TDD, commit, and loop again.")
+			msg.WriteString("If it returns `fail`, fix every real gap via TDD, commit, and loop again (the new HEAD will automatically require delta re-verification).")
 			rep = harness.Reply{
 				Event:    harness.EventStop,
 				RawEvent: in.RawEvent,
@@ -1413,8 +1661,8 @@ func cmdLoopStart(c *cli, args []string) error {
 	sid := c.loopSessionID(wd)
 	isAgent := inAgentShell(c)
 	if isAgent {
-		if _, existing := findLoopKeyForCLI(&c.state, sid, wd, true); existing != nil && existing.HumanArmed {
-			return errors.New("an active user-started loop is already running; complete it instead of replacing or weakening it from an agent shell")
+		if _, existing := findLoopKeyForCLI(&c.state, sid, wd, true); existing != nil && (existing.HumanArmed || existing.AutoArmed) {
+			return errors.New("an active verification loop is already running; complete it instead of replacing or weakening it from an agent shell")
 		}
 		if *noVerifier {
 			return errors.New("--no-verifier may only be set by a human (/ralph --no-verifier or a human terminal)")
@@ -1693,8 +1941,8 @@ func cmdLoopCheck(c *cli, args []string) error {
 	if l == nil {
 		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
 	}
-	if *cmdFlag != "" && l.HumanArmed && inAgentShell(c) {
-		return errors.New("cannot override --cmd on a user-armed loop from an agent shell")
+	if *cmdFlag != "" && (l.HumanArmed || l.AutoArmed) && inAgentShell(c) {
+		return errors.New("cannot override --cmd on a protected loop from an agent shell")
 	}
 	checkCmd := strings.TrimSpace(*cmdFlag)
 	if checkCmd == "" {
@@ -1966,8 +2214,8 @@ func cmdLoopRecord(c *cli, args []string) error {
 
 	// Anti-gaming checks on PASS.
 	if v == "pass" {
-		if *selfVerify && cur.HumanArmed && inAgentShell(c) {
-			return errors.New("cannot use --self-verify on a user-armed loop from an agent shell; run a fresh independent verifier")
+		if *selfVerify && (cur.HumanArmed || cur.AutoArmed) && inAgentShell(c) {
+			return errors.New("cannot use --self-verify on a protected loop from an agent shell; run a fresh independent verifier")
 		}
 		if cur.RequireGrounding && cur.GroundedAt.IsZero() {
 			return errors.New("cannot record PASS before Stage-0 grounding is recorded (run `wp loop ground --summary ... --contracts ...` first)")
@@ -2093,8 +2341,8 @@ func cmdLoopStop(c *cli, args []string) error {
 	wd, _ := os.Getwd()
 	sid := c.loopSessionID(wd)
 	if inAgentShell(c) {
-		if _, active := findLoopKeyForCLI(&c.state, sid, wd, true); active != nil && active.HumanArmed {
-			return errors.New("cannot stop a user-armed loop from an agent shell; ask the user to type `/ralph stop` or run `wp loop stop` directly")
+		if _, active := findLoopKeyForCLI(&c.state, sid, wd, true); active != nil && (active.HumanArmed || active.AutoArmed) {
+			return errors.New("cannot stop a protected loop from an agent shell; ask the user to type `/ralph stop` or run `wp loop stop` directly")
 		}
 	}
 	stopped := c.stopLoop(sid, wd, false)
