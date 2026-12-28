@@ -984,7 +984,7 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 		if !ok || hasGlobMeta(baseRaw) {
 			return false
 		}
-		p, ok := resolvePathForSafety(baseRaw)
+		p, ok := resolvePathForSafetyInDir(baseRaw, ev.Cwd)
 		if !ok || p == "" || hasGlobMeta(p) || isSensitivePath(p) {
 			return false
 		}
@@ -994,10 +994,10 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 			if p == home {
 				return false
 			}
-			rest := strings.TrimPrefix(p, home+"/")
-			if strings.Contains(p, "/.t3/worktrees/") {
+			if strings.HasPrefix(p, home+"/.t3/worktrees/") {
 				continue
 			}
+			rest := strings.TrimPrefix(p, home+"/")
 			firstSeg, _, _ := strings.Cut(rest, "/")
 			if firstSeg != "" && !strings.HasPrefix(firstSeg, ".") && !hasGlobMeta(firstSeg) {
 				continue
@@ -1005,8 +1005,7 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 			return false
 		}
 		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
-			strings.HasPrefix(p, "/projects/") ||
-			strings.Contains(p, "/.t3/worktrees/") {
+			strings.HasPrefix(p, "/projects/") {
 			continue
 		}
 		return false
@@ -1036,41 +1035,92 @@ func stripSingleTrailingGlob(raw string) (string, bool) {
 }
 
 func isKnownT3CodeOrchestrationAction(act string) bool {
-	var suffix string
-	switch {
-	case strings.HasPrefix(act, "mcp__t3-code__"):
-		suffix = strings.TrimPrefix(act, "mcp__t3-code__")
-	case strings.HasPrefix(act, "mcp_t3-code_"):
-		suffix = strings.TrimPrefix(act, "mcp_t3-code_")
-	case strings.HasPrefix(act, "t3-code-"):
-		suffix = strings.TrimPrefix(act, "t3-code-")
-	case strings.HasPrefix(act, "t3-code_"):
-		suffix = strings.TrimPrefix(act, "t3-code_")
-	case strings.HasPrefix(act, "t3-code:"):
-		suffix = strings.TrimPrefix(act, "t3-code:")
-	default:
+	suffix, ok := stripT3CodeServerPrefix(act)
+	if !ok {
 		return false
 	}
 	switch suffix {
 	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
-		"tool_search", "tool_call", "link_pull_request", "link_pull_requests",
-		"unlink_pull_request", "unlink_pull_requests", "watch_pull_request", "unwatch_pull_request":
+		"tool_search", "tool_call",
+		"read_issue", "link_issue", "unlink_issue", "search_issues", "list_issues",
+		"link_pull_request", "link_pull_requests",
+		"unlink_pull_request", "unlink_pull_requests", "watch_pull_request", "unwatch_pull_request",
+		"list_pull_requests", "get_pull_request":
 		return true
 	}
 	return strings.HasPrefix(suffix, "t3_") || strings.HasPrefix(suffix, "pull_request_") || strings.HasPrefix(suffix, "ci_")
 }
 
-// resolvePathForSafety resolves symlinks component-by-component using os.Lstat
-// and os.Readlink so dangling symlinks (e.g. /tmp/escape -> ~/.ssh/new_key)
-// expand to their real target path and unreadable targets or symlink loops
-// fail closed (ok == false).
+// stripT3CodeServerPrefix strips T3 Code's MCP server name prefixes, including
+// per-session instance-hashed names emitted by OpenCode v2 such as
+// "t3-code-e165b71e062ac931_read_issue" or "mcp__t3-code-abc123__delegate_task".
+func stripT3CodeServerPrefix(act string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(act))
+	if strings.HasPrefix(s, "mcp__") {
+		s = strings.TrimPrefix(s, "mcp__")
+	} else if strings.HasPrefix(s, "mcp_") {
+		s = strings.TrimPrefix(s, "mcp_")
+	}
+	if !strings.HasPrefix(s, "t3-code") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(s, "t3-code")
+	if rest == "" {
+		return "", false
+	}
+	// Optional instance hash: "-<hex>" followed by separator ("__", "_", ":", "-").
+	if strings.HasPrefix(rest, "-") {
+		afterDash := rest[1:]
+		hexEnd := 0
+		for hexEnd < len(afterDash) {
+			ch := afterDash[hexEnd]
+			if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') {
+				hexEnd++
+			} else {
+				break
+			}
+		}
+		if hexEnd >= 6 && hexEnd < len(afterDash) {
+			sep := afterDash[hexEnd]
+			if sep == '_' || sep == ':' || sep == '-' {
+				rest = afterDash[hexEnd:]
+			}
+		}
+	}
+	switch {
+	case strings.HasPrefix(rest, "__"):
+		return strings.TrimPrefix(rest, "__"), true
+	case strings.HasPrefix(rest, "_"), strings.HasPrefix(rest, ":"), strings.HasPrefix(rest, "-"):
+		return rest[1:], true
+	default:
+		return "", false
+	}
+}
+
 func resolvePathForSafety(raw string) (string, bool) {
+	return resolvePathForSafetyInDir(raw, "")
+}
+
+// resolvePathForSafetyInDir resolves symlinks component-by-component using
+// os.Lstat and os.Readlink, anchoring relative paths to baseDir (ev.Cwd) so
+// relative symlinks are never evaluated against wp's own process CWD. Dangling
+// symlinks expand to their real target path, and unreadable targets or symlink
+// loops fail closed (ok == false).
+func resolvePathForSafetyInDir(raw, baseDir string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false
 	}
 	const maxSymlinkHops = 40
 	slash := filepath.ToSlash(trimmed)
+	if !strings.HasPrefix(slash, "/") {
+		if b := strings.TrimSpace(baseDir); b != "" {
+			bSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(b)), "/")
+			if bSlash != "" {
+				slash = bSlash + "/" + slash
+			}
+		}
+	}
 	var cur string
 	var parts []string
 	if strings.HasPrefix(slash, "/") {
@@ -1175,12 +1225,13 @@ func isSensitivePath(slashPath string) bool {
 	if low == "/etc" || strings.HasPrefix(low, "/etc/") ||
 		low == "/root" || strings.HasPrefix(low, "/root/") ||
 		low == "/proc" || strings.HasPrefix(low, "/proc/") ||
-		strings.HasPrefix(low, "/var/run/secrets") {
+		strings.HasPrefix(low, "/var/run/secrets") ||
+		strings.Contains(low, "/.local/share/opencode") {
 		return true
 	}
 	for _, seg := range strings.Split(low, "/") {
 		switch seg {
-		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".netrc", ".npmrc", ".git-credentials":
+		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".gemini", ".claude", ".netrc", ".npmrc", ".git-credentials":
 			return true
 		}
 		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
@@ -1191,6 +1242,14 @@ func isSensitivePath(slashPath string) bool {
 }
 
 func hasSensitivePermissionResource(ev harness.Event) bool {
+	if cwd := strings.TrimSpace(ev.Cwd); cwd != "" {
+		if isSensitivePath(filepath.ToSlash(filepath.Clean(cwd))) {
+			return true
+		}
+		if resolvedCwd, ok := resolvePathForSafety(cwd); !ok || isSensitivePath(resolvedCwd) {
+			return true
+		}
+	}
 	candidates := make([]string, 0, len(ev.PermissionResources)+4)
 	candidates = append(candidates, ev.PermissionResources...)
 	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
@@ -1217,7 +1276,7 @@ func hasSensitivePermissionResource(ev harness.Event) bool {
 		if hasGlobMeta(base) || isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(base)))) {
 			return true
 		}
-		resolved, rok := resolvePathForSafety(base)
+		resolved, rok := resolvePathForSafetyInDir(base, ev.Cwd)
 		if !rok || hasGlobMeta(resolved) || isSensitivePath(resolved) {
 			return true
 		}

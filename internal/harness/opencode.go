@@ -379,10 +379,8 @@ const subagentStopped = new Set();
 
 function t3ToolSuffix(toolName) {
   const low = String(toolName || "").trim().toLowerCase();
-  for (const prefix of ["mcp__t3-code__", "mcp_t3-code_", "t3-code-", "t3-code_", "t3-code:"]) {
-    if (low.startsWith(prefix)) return low.slice(prefix.length);
-  }
-  return low;
+  const stripped = low.replace(/^(?:mcp__?|)?t3-code(?:-[0-9a-f]{6,})?(?:__|_|:|-)/, "");
+  return stripped;
 }
 
 function parseToolJSONPayload(toolResp) {

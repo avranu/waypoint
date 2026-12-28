@@ -1068,10 +1068,60 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 				"from_cache":           true,
 			},
 		},
+		{
+			name: "list-sensitive-cwd-7111-3",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  "/etc",
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7111-3-cwd",
+				"permission_action":    "list",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "list-relative-symlink-in-cwd-7111-3",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  tmpRoot,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7111-3-relsym",
+				"permission_action":    "list",
+				"permission_resources": []string{"escape-etc"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
 	} {
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, tc.payload, false)
 		if !strings.Contains(out, `"decision":"ask"`) {
-			t.Fatalf("7105.3 %s = %s, want ask", tc.name, out)
+			t.Fatalf("7105.3/7111.3 %s = %s, want ask", tc.name, out)
+		}
+	}
+
+	// Instance-hashed T3 Code MCP server names (e.g. t3-code-e165b71e062ac931_read_issue)
+	// preserve full-access allow so routine T3 read/delegation calls never pop blanket '*' prompts.
+	for _, act := range []string{
+		"t3-code-e165b71e062ac931_read_issue",
+		"t3-code-e165b71e062ac931_t3_thread_read",
+		"t3-code-e165b71e062ac931_delegate_task",
+		"mcp__t3-code-deadbeef0123__link_issue",
+	} {
+		p := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-t3-hashed-" + act,
+			"permission_action":    act,
+			"permission_resources": []string{"*"},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		if strings.TrimSpace(out) != "{}" {
+			t.Fatalf("hashed T3 MCP action %q = %s, want {} (preserve full-access allow)", act, out)
 		}
 	}
 }

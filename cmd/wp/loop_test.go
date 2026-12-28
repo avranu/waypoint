@@ -1423,6 +1423,25 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("cross-family PASS failed: %v", err)
 		}
+		stopFrontier, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopFrontier.Decision != "continue" || !strings.Contains(stopFrontier.Reason, "Final frontier sign-off gate") {
+			t.Fatalf("expected Stage B2 frontier sign-off gate after fast-tier PASS, got: %+v", stopFrontier)
+		}
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "antigravity/gemini-4-neon",
+			"--verifier-ref", "thread:verify-frontier-1",
+			"--summary", "Frontier sign-off clean",
+			"--evidence", "Verified all requirement clauses and loader.go error handling on clean HEAD",
+		}); err != nil {
+			t.Fatalf("frontier PASS failed: %v", err)
+		}
 		stopDone, _ := evalHookEvent(c, hookEventInput{
 			Harness:       "opencode",
 			SessionID:     sid,
@@ -1431,7 +1450,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 			HookEventName: harness.EventStop,
 		}, false)
 		if stopDone.Decision != "" {
-			t.Fatalf("expected clean Stop after cross-family PASS, got: %+v", stopDone)
+			t.Fatalf("expected clean Stop after frontier PASS, got: %+v", stopDone)
 		}
 	})
 

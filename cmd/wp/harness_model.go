@@ -535,10 +535,15 @@ func opencodeSessionModel(sessionID string, latest bool) (model, effort string) 
 				}
 			}
 		}
-		var msgData string
-		if err := db.QueryRow(`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1`, sessionID).Scan(&msgData); err == nil {
-			if m, e := parseOpenCodeMessageData(msgData, false); m != "" {
-				return m, e
+		if rows, err := db.Query(`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 200`, sessionID); err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil {
+					if m, e := parseOpenCodeMessageData(d, false); m != "" {
+						return m, e
+					}
+				}
 			}
 		}
 		if rows, err := db.Query(`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 200`, sessionID); err == nil {
@@ -577,26 +582,27 @@ func opencodeSessionModel(sessionID string, latest bool) (model, effort string) 
 			}
 		}
 	}
-	if rows, err := db.Query(`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created ASC LIMIT 2000`, sessionID); err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var d string
-			if rows.Scan(&d) == nil {
-				if m, e := parseOpenCodeMessageData(d, false); m != "" {
-					consider(m, e)
+	// Scan both head and tail (1000 rows each) so long sessions >2000 messages
+	// cannot hide a mid-session or late downgrade (WP-2228 / Audit 7111.10).
+	for _, q := range []struct {
+		sql               string
+		requireAssistRole bool
+	}{
+		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created ASC LIMIT 1000`, false},
+		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1000`, false},
+		{`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 1000`, true},
+		{`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 1000`, true},
+	} {
+		if rows, err := db.Query(q.sql, sessionID); err == nil {
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil {
+					if m, e := parseOpenCodeMessageData(d, q.requireAssistRole); m != "" {
+						consider(m, e)
+					}
 				}
 			}
-		}
-	}
-	if rows, err := db.Query(`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 2000`, sessionID); err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var d string
-			if rows.Scan(&d) == nil {
-				if m, e := parseOpenCodeMessageData(d, true); m != "" {
-					consider(m, e)
-				}
-			}
+			_ = rows.Close()
 		}
 	}
 	return weakModel, weakEffort

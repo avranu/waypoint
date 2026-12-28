@@ -109,6 +109,7 @@ type sessionLoop struct {
 	LastVerifyProof        string            `json:"last_verify_proof,omitempty"`
 	LastVerifySummary      string            `json:"last_verify_summary,omitempty"`
 	LastFrontierSHA        string            `json:"last_frontier_sha,omitempty"`
+	LastFrontierPassed     bool              `json:"last_frontier_passed,omitempty"`
 	LastFrontierModel      string            `json:"last_frontier_model,omitempty"`
 	LastFrontierRef        string            `json:"last_frontier_ref,omitempty"`
 	LastFrontierProof      string            `json:"last_frontier_proof,omitempty"`
@@ -437,12 +438,39 @@ func resolveLoopRepo(l *sessionLoop, wd string) (runDir, top, startHead string) 
 	return baseDir, "", l.StartHead
 }
 
+// bindLoopRepo pins l.Top (and StartHead) to top and lazily auto-discovers
+// the repo's .waypoint/verify reality probe when l.CheckCmd is empty (Audit 7111.4).
+func bindLoopRepo(l *sessionLoop, top, startHead string) {
+	if l == nil || top == "" || l.Top != "" {
+		return
+	}
+	cleanTop := filepath.Clean(top)
+	l.Top = cleanTop
+	if l.StartHead == "" {
+		if sh := l.StartHeads[cleanTop]; sh != "" {
+			l.StartHead = sh
+		} else if startHead != "" {
+			l.StartHead = startHead
+		} else {
+			l.StartHead = gitCurrentHead(cleanTop)
+		}
+	}
+	if l.CheckCmd == "" {
+		if cmd, rel, digest := discoverVerifyProbe(cleanTop); cmd != "" {
+			l.CheckCmd = cmd
+			l.CheckFileRel = rel
+			l.CheckFileSHA256 = digest
+		}
+	}
+}
+
 // hasOtherActiveLoopInWorkspace reports whether another session is currently
-// in a live verification phase on the same checkout or workspace directory
-// (updated within the last 20 minutes), so a read-only child verifier spawned
-// inside the author's worktree (or a child repo under a multi-repo parent)
-// cannot recursively auto-arm a nested loop while abandoned/crashed sessions
-// never lock out future sessions.
+// active in the same checkout or workspace directory (updated within the last
+// 20 minutes), across any active phase (work, verify, frontier_verify, ship),
+// so a read-only Stage-0 scout or child verifier spawned inside the author's
+// worktree (or a child repo under a multi-repo parent) cannot recursively
+// auto-arm a nested loop while abandoned/crashed sessions (>20m) never lock
+// out future sessions (Audit 7111.5).
 func hasOtherActiveLoopInWorkspace(s *State, sessionID, dir string) bool {
 	if s == nil || len(s.Loops) == 0 || dir == "" {
 		return false
@@ -451,7 +479,7 @@ func hasOtherActiveLoopInWorkspace(s *State, sessionID, dir string) bool {
 	now := time.Now()
 	top := checkoutOf(dir)
 	for _, l := range s.Loops {
-		if l == nil || l.Status != "active" || (l.Phase != "verify" && l.Phase != "frontier_verify") {
+		if l == nil || l.Status != "active" {
 			continue
 		}
 		if sessionID != "" && l.SessionID == sessionID {
@@ -655,13 +683,7 @@ func (c *cli) bindClaimedTaskToLoop(taskKey string) {
 			return
 		}
 		if top != "" && l.Top == "" {
-			cleanTop := filepath.Clean(top)
-			l.Top = cleanTop
-			if sh := l.StartHeads[cleanTop]; sh != "" && l.StartHead == "" {
-				l.StartHead = sh
-			} else if l.StartHead == "" {
-				l.StartHead = gitCurrentHead(cleanTop)
-			}
+			bindLoopRepo(l, top, "")
 		}
 		if needGoal {
 			l.TaskKey = taskKey
@@ -830,12 +852,30 @@ func loopHotChurnFiles(l *sessionLoop) []string {
 // family so cross-family verification can reject same-family self-signoff
 // (e.g., opencode-go/muse-ember-1.1 vs opencode/muse-ember-1.1-free).
 func modelFamily(raw string) string {
+	if hasPlaceholderModel(raw) {
+		return ""
+	}
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		return ""
 	}
 	if i := strings.LastIndex(s, "/"); i >= 0 {
 		s = s[i+1:]
+	}
+	switch s {
+	case "", "auto", "inherit", "default", "none", "unknown":
+		return ""
+	}
+	hasAlphaNum := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			hasAlphaNum = true
+			break
+		}
+	}
+	if !hasAlphaNum {
+		return ""
 	}
 	switch {
 	case strings.Contains(s, "muse-ember") || strings.Contains(s, "ember"):
@@ -1537,7 +1577,6 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	head := gitCurrentHead(cmpStr(checkoutOf(dir), dir))
 	var toRecord *sessionLoop
 	now := time.Now()
 	_ = c.updateState(func(s *State) {
@@ -1550,6 +1589,8 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 			delete(s.Loops, k)
 			k = sessionID
 		}
+		runDir, _, _ := resolveLoopRepo(l, dir)
+		head := gitCurrentHead(runDir)
 		if head != "" {
 			l.ShippedHead = head
 		}
@@ -1586,7 +1627,8 @@ func (c *cli) activeLoopHasUnmetGates(sessionID, dir string) bool {
 	if l == nil {
 		return false
 	}
-	head := gitCurrentHead(cmpStr(checkoutOf(dir), dir))
+	runDir, _, _ := resolveLoopRepo(l, dir)
+	head := gitCurrentHead(runDir)
 	if loopHasUnmetGates(l, head) {
 		return true
 	}
@@ -1609,7 +1651,7 @@ func loopHasUnmetGates(l *sessionLoop, head string) bool {
 	if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
 		return true
 	}
-	if !l.NoVerifier && l.RequireFrontierSignoff && (head == "" || l.LastFrontierSHA != head) {
+	if !l.NoVerifier && l.RequireFrontierSignoff && (!l.LastFrontierPassed || (head != "" && l.LastFrontierSHA != head)) {
 		return true
 	}
 	if l.DeployURL != "" && (head == "" || l.VerifiedDeploySHA != head) {
@@ -1758,10 +1800,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				l.AuthorModel = effModel
 			}
 			if l.Top == "" && discoveredTop != "" {
-				l.Top = discoveredTop
-				if l.StartHead == "" && discoveredStartHead != "" {
-					l.StartHead = discoveredStartHead
-				}
+				bindLoopRepo(l, discoveredTop, discoveredStartHead)
 			}
 			l.UpdatedAt = now
 			s.Loops[k] = l
@@ -1794,7 +1833,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			}
 
 			maxTotalNudges := max(l.MaxRounds*4, 8)
-			alreadyVerifiedHead := !dirty && (l.NoVerifier || (l.LastVerifyVerdict == "pass" && (head == "" || l.LastVerifySHA == head) && (!l.RequireFrontierSignoff || head == "" || l.LastFrontierSHA == head)))
+			alreadyVerifiedHead := !dirty && (l.NoVerifier || (l.LastVerifyVerdict == "pass" && (head == "" || l.LastVerifySHA == head) && (!l.RequireFrontierSignoff || (l.LastFrontierPassed && (head == "" || l.LastFrontierSHA == head)))))
 			if l.Round > l.MaxRounds && !alreadyVerifiedHead {
 				failClosed(fmt.Sprintf("reached max rounds %d/%d", l.MaxRounds, l.MaxRounds))
 				return
@@ -1953,7 +1992,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			// escalate ONCE to a frontier-tier verifier (TierMid+, e.g. gemini-4-neon,
 			// claude-sonnet, grok-4.7, gpt-5.3-codex) to verify literal user-intent
 			// alignment and eliminate remaining subtle Critical/High defects.
-			if !l.NoVerifier && l.RequireFrontierSignoff && (head == "" || l.LastFrontierSHA != head) {
+			if !l.NoVerifier && l.RequireFrontierSignoff && (!l.LastFrontierPassed || (head != "" && l.LastFrontierSHA != head)) {
 				l.Phase = "frontier_verify"
 				if !trackNudge("frontier") {
 					return
@@ -2077,7 +2116,7 @@ func loopHasPreDeployUnmet(l *sessionLoop, head string) bool {
 	if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
 		return true
 	}
-	if !l.NoVerifier && l.RequireFrontierSignoff && (head == "" || l.LastFrontierSHA != head) {
+	if !l.NoVerifier && l.RequireFrontierSignoff && (!l.LastFrontierPassed || (head != "" && l.LastFrontierSHA != head)) {
 		return true
 	}
 	if l.RequireShip && (head == "" || l.ShippedHead != head) {
@@ -2293,7 +2332,7 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 		fmt.Fprintf(&b, "Independent verifier: %s\n", vState)
 		if l.RequireFrontierSignoff {
 			fState := "pending on HEAD"
-			if head != "" && l.LastFrontierSHA == head {
+			if l.LastFrontierPassed && (head == "" || l.LastFrontierSHA == head) {
 				fState = "PASS on HEAD"
 				if l.LastFrontierModel != "" {
 					fState += " (" + l.LastFrontierModel + ")"
@@ -2479,17 +2518,11 @@ func cmdLoopCheck(c *cli, args []string) error {
 	dirty := top != "" && gitDirty(top)
 	head := gitCurrentHead(cmpStr(top, runDir))
 	if checkCmd == "" && top != "" && l.Top == "" {
-		if discoveredCmd, discoveredRel, discoveredDigest := discoverVerifyProbe(top); discoveredCmd != "" {
+		if discoveredCmd, _, _ := discoverVerifyProbe(top); discoveredCmd != "" {
 			checkCmd = discoveredCmd
 			_ = c.updateState(func(s *State) {
-				if k, cur := findLoopKeyForCLI(s, sid, wd, true); cur != nil && cur.CheckCmd == "" {
-					cur.Top = top
-					if cur.StartHead == "" {
-						cur.StartHead = startHead
-					}
-					cur.CheckCmd = discoveredCmd
-					cur.CheckFileRel = discoveredRel
-					cur.CheckFileSHA256 = discoveredDigest
+				if k, cur := findLoopKeyForCLI(s, sid, wd, true); cur != nil && cur.Top == "" {
+					bindLoopRepo(cur, top, startHead)
 					cur.UpdatedAt = time.Now()
 					s.Loops[k] = cur
 				}
@@ -2845,6 +2878,15 @@ func cmdLoopRecord(c *cli, args []string) error {
 			return perr
 		}
 	}
+	inStageB2 := v == "pass" && cur.RequireFrontierSignoff && !cur.NoVerifier &&
+		cur.LastVerifyVerdict == "pass" && (head == "" || cur.LastVerifySHA == head) &&
+		(!cur.LastFrontierPassed || (head != "" && cur.LastFrontierSHA != head))
+	if inStageB2 && !*selfVerify {
+		effectiveFrontier := cmpStr(verifiedModel, strings.TrimSpace(*verifierModel))
+		if !verifierSatisfiesFrontierTier(cur.AuthorModel, effectiveFrontier) {
+			return fmt.Errorf("cannot clear Stage B2 frontier sign-off: verified model %q is below frontier tier (TierMid+ distinct family required, e.g. gemini-4-neon, claude-sonnet, grok-4.7, or gpt-5.3-codex)", effectiveFrontier)
+		}
+	}
 
 	var failedFiles []string
 	if v == "fail" && head != "" {
@@ -2862,10 +2904,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 			return
 		}
 		if l.Top == "" && top != "" {
-			l.Top = top
-			if l.StartHead == "" {
-				l.StartHead = startHead
-			}
+			bindLoopRepo(l, top, startHead)
 		}
 		now := time.Now()
 		model := strings.TrimSpace(*verifierModel)
@@ -2903,16 +2942,21 @@ func cmdLoopRecord(c *cli, args []string) error {
 			Gaps:          strings.TrimSpace(*gaps),
 			At:            now,
 		})
-		l.LastVerifySHA = head
-		l.LastVerifyVerdict = v
-		l.LastVerifyModel = model
-		l.LastVerifyRef = strings.TrimSpace(*verifierRef)
-		l.LastVerifyProof = verifyProof
-		l.LastVerifySummary = strings.TrimSpace(*summary)
+		if !inStageB2 {
+			l.LastVerifySHA = head
+			l.LastVerifyVerdict = v
+			l.LastVerifyModel = model
+			l.LastVerifyRef = strings.TrimSpace(*verifierRef)
+			l.LastVerifyProof = verifyProof
+			l.LastVerifySummary = strings.TrimSpace(*summary)
+		} else if l.LastVerifyProof == "" || l.LastVerifyProof == "declared" {
+			l.LastVerifyProof = verifyProof
+		}
 		l.StageNudgeKey = ""
 		l.StageNudges = 0
 		l.UpdatedAt = now
 		if v == "fail" {
+			l.LastFrontierPassed = false
 			if !parallelSameHeadFail {
 				if head != "" && head == l.LastFailHead {
 					l.NoProgressStreak++
@@ -2938,11 +2982,12 @@ func cmdLoopRecord(c *cli, args []string) error {
 			effectiveFrontierModel := cmpStr(verifiedModel, model)
 			if *selfVerify || verifierSatisfiesFrontierTier(l.AuthorModel, effectiveFrontierModel) {
 				l.LastFrontierSHA = head
+				l.LastFrontierPassed = true
 				l.LastFrontierModel = effectiveFrontierModel
 				l.LastFrontierRef = strings.TrimSpace(*verifierRef)
 				l.LastFrontierProof = verifyProof
 			}
-			if l.RequireFrontierSignoff && !l.NoVerifier && (head == "" || l.LastFrontierSHA != head) {
+			if l.RequireFrontierSignoff && !l.NoVerifier && (!l.LastFrontierPassed || (head != "" && l.LastFrontierSHA != head)) {
 				l.Phase = "frontier_verify"
 			} else if l.RequireShip && (head == "" || l.ShippedHead != head) {
 				l.Phase = "ship"

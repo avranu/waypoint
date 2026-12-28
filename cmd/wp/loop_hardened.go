@@ -405,7 +405,23 @@ func isLikelyNonFileToken(pathPart string) bool {
 func resolveCitationPath(pathPart string, roots []string) string {
 	clean := filepath.Clean(filepath.FromSlash(pathPart))
 	if filepath.IsAbs(clean) {
-		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() { // #nosec G703 -- read-only citation verification for user-supplied source path
+		slash := filepath.ToSlash(clean)
+		if isSensitivePath(slash) || strings.HasPrefix(slash, "/dev/") || slash == "/dev" {
+			return ""
+		}
+		allowed := strings.HasPrefix(slash, "/projects/") || strings.HasPrefix(slash, "/tmp/")
+		if !allowed {
+			for _, root := range roots {
+				if samePath(root, clean) || isSubpath(root, clean) {
+					allowed = true
+					break
+				}
+			}
+		}
+		if !allowed {
+			return ""
+		}
+		if fi, err := os.Stat(clean); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped to workspace/project/tmp regular files
 			return clean
 		}
 		return ""
@@ -415,7 +431,7 @@ func resolveCitationPath(pathPart string, roots []string) string {
 	}
 	for _, root := range roots {
 		cand := filepath.Join(root, clean)
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() { // #nosec G703 -- read-only citation verification scoped under workspace roots
+		if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped under workspace roots
 			return cand
 		}
 	}
@@ -428,7 +444,8 @@ func countFileLines(path string) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = f.Close() }()
-	r := bufio.NewReader(f)
+	const maxCitationFileBytes = 8 << 20
+	r := bufio.NewReader(io.LimitReader(f, maxCitationFileBytes))
 	n := 0
 	for {
 		line, rerr := r.ReadBytes('\n')
@@ -471,15 +488,21 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 
 	hasOCDB := openCodeDBExists()
 	dbFound := 0
-	dbCrossFamily := false
-	var dbVerifiedModels []string
-	llmTaskMatched := false
-	var llmTaskModel string
+	transcriptFound := 0
+	var verifiedSources []string
+	var verifiedModels []string
 	var llmTaskErr error
-	var transcriptModel string
 	var dbMissing []string
-	var dbSameFamily []string
-	var dbUnverified []string
+	var sameFamily []string
+	var unverified []string
+	addSource := func(src string) {
+		for _, s := range verifiedSources {
+			if s == src {
+				return
+			}
+		}
+		verifiedSources = append(verifiedSources, src)
+	}
 	for _, ref := range refs {
 		// Case 1: OpenCode session ID (ses_...) — check opencode.db when present.
 		if strings.HasPrefix(ref, "ses_") && reSafeID.MatchString(ref) {
@@ -493,12 +516,12 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 					return "", "", fmt.Errorf("verifier session %s last updated at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, updatedAt.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
 				}
 				if model == "" {
-					dbUnverified = append(dbUnverified, fmt.Sprintf("%s (empty model in opencode.db)", ref))
+					unverified = append(unverified, fmt.Sprintf("%s (empty model in opencode.db)", ref))
 				} else if af != "" && modelFamily(model) == af {
-					dbSameFamily = append(dbSameFamily, fmt.Sprintf("%s (%s)", ref, model))
+					sameFamily = append(sameFamily, fmt.Sprintf("%s (%s)", ref, model))
 				} else {
-					dbCrossFamily = true
-					dbVerifiedModels = append(dbVerifiedModels, model)
+					addSource("opencode_db")
+					verifiedModels = append(verifiedModels, model)
 				}
 			} else if hasOCDB {
 				dbMissing = append(dbMissing, ref)
@@ -509,8 +532,8 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		if strings.EqualFold(ref, "llm-task") || strings.HasPrefix(strings.ToLower(ref), "llm-task:") {
 			ok, matchedModel, err := verifyLLMTaskLogAfter(headTime, authorModel)
 			if ok {
-				llmTaskMatched = true
-				llmTaskModel = matchedModel
+				addSource("llm_task_log")
+				verifiedModels = append(verifiedModels, matchedModel)
 			} else if err != nil {
 				llmTaskErr = err
 			}
@@ -520,26 +543,24 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		// matches an existing local session ID on disk.
 		if reSafeID.MatchString(ref) {
 			if m, mtime, ok := localHarnessVerifierTranscript(ref); ok {
+				transcriptFound++
 				if !headTime.IsZero() && !mtime.IsZero() && mtime.Add(5*time.Second).Before(headTime) {
 					return "", "", fmt.Errorf("verifier transcript %s last modified at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, mtime.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
 				}
-				if m != "" && af != "" && modelFamily(m) == af {
-					return "", "", fmt.Errorf("verifier transcript %s actually ran on same family %s as author %q; run a cross-family verifier", ref, af, authorModel)
-				}
-				if m != "" {
-					transcriptModel = m
+				if m == "" {
+					unverified = append(unverified, fmt.Sprintf("%s (empty model in local transcript)", ref))
+				} else if af != "" && modelFamily(m) == af {
+					sameFamily = append(sameFamily, fmt.Sprintf("%s (%s)", ref, m))
+				} else {
+					addSource("local_transcript")
+					verifiedModels = append(verifiedModels, m)
 				}
 			}
 		}
 	}
-	if dbCrossFamily {
-		return "opencode_db", strings.Join(dbVerifiedModels, ","), nil
-	}
-	if llmTaskMatched {
-		return "llm_task_log", llmTaskModel, nil
-	}
-	if transcriptModel != "" {
-		return "local_transcript", transcriptModel, nil
+	if len(verifiedModels) > 0 {
+		proof := verifiedSources[0]
+		return proof, strings.Join(verifiedModels, ","), nil
 	}
 	if llmTaskErr != nil {
 		return "", "", llmTaskErr
@@ -547,11 +568,11 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 	if len(dbMissing) > 0 && dbFound == 0 {
 		return "", "", fmt.Errorf("verifier session(s) %s not found in local opencode.db; pass the real OpenCode verifier session ID", strings.Join(dbMissing, ", "))
 	}
-	if dbFound > 0 && len(dbSameFamily) > 0 {
-		return "", "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(dbSameFamily, ", "), af, authorModel)
+	if (dbFound > 0 || transcriptFound > 0) && len(sameFamily) > 0 {
+		return "", "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(sameFamily, ", "), af, authorModel)
 	}
-	if dbFound > 0 && len(dbUnverified) > 0 {
-		return "", "", fmt.Errorf("verifier session(s) %s have no verified model recorded in opencode.db; wait for the verifier turn to complete or pass a valid cross-family session ID", strings.Join(dbUnverified, ", "))
+	if (dbFound > 0 || transcriptFound > 0) && len(unverified) > 0 {
+		return "", "", fmt.Errorf("verifier session(s) %s have no verified model recorded locally; wait for the verifier turn to complete or pass a valid cross-family session ID", strings.Join(unverified, ", "))
 	}
 	return "declared", "", nil
 }
@@ -621,43 +642,51 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 	var raw string
 	var ts int64
 	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session_v2 WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
-		m, _ := parseOpenCodeStoredModel(raw)
-		if m == "" {
-			var msgData string
-			var msgTS int64
-			if merr := db.QueryRow(`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1`, sessionID).Scan(&msgData, &msgTS); merr == nil {
-				m, _ = parseOpenCodeMessageData(msgData, false)
-				if msgTS > ts {
-					ts = msgTS
-				}
+		found = true
+		if m, _ := parseOpenCodeStoredModel(raw); m != "" {
+			model = pickWeakerModel(model, m)
+		}
+	}
+	if !found {
+		if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
+			found = true
+			if m, _ := parseOpenCodeStoredModel(raw); m != "" {
+				model = pickWeakerModel(model, m)
 			}
 		}
-		return m, unixAutoTime(ts), true
 	}
-	// Fallback for OpenCode v1 `session` + `message` tables.
-	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
-		m, _ := parseOpenCodeStoredModel(raw)
-		if m == "" {
-			if rows, merr := db.Query(`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 200`, sessionID); merr == nil {
-				defer func() { _ = rows.Close() }()
-				for rows.Next() {
-					var d string
-					var msgTS int64
-					if rows.Scan(&d, &msgTS) == nil {
-						if mm, _ := parseOpenCodeMessageData(d, true); mm != "" {
-							m = mm
-							if msgTS > ts {
-								ts = msgTS
-							}
-							break
+	if !found {
+		return "", time.Time{}, false
+	}
+	// Always scan head+tail assistant rows in session_message and v1 message so
+	// a session that started on a weaker/same-family model and switched up
+	// cannot spoof cross-family or frontier sign-off (WP-2228 / Audit 7111.2).
+	for _, q := range []struct {
+		sql               string
+		requireAssistRole bool
+	}{
+		{`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created ASC LIMIT 1000`, false},
+		{`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1000`, false},
+		{`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 1000`, true},
+		{`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 1000`, true},
+	} {
+		if rows, merr := db.Query(q.sql, sessionID); merr == nil {
+			for rows.Next() {
+				var d string
+				var msgTS int64
+				if rows.Scan(&d, &msgTS) == nil {
+					if mm, _ := parseOpenCodeMessageData(d, q.requireAssistRole); mm != "" {
+						model = pickWeakerModel(model, mm)
+						if msgTS > ts {
+							ts = msgTS
 						}
 					}
 				}
 			}
+			_ = rows.Close()
 		}
-		return m, unixAutoTime(ts), true
 	}
-	return "", time.Time{}, false
+	return model, unixAutoTime(ts), true
 }
 
 func unixAutoTime(v int64) time.Time {
@@ -928,7 +957,7 @@ func cmdLoopMetrics(c *cli, args []string) error {
 		case "passed":
 			s.Passed++
 			passRoundsSum[fam] += max(e.Rounds, 1)
-			if e.CrossFamilyProof == "opencode_db" || e.CrossFamilyProof == "llm_task_log" {
+			if e.CrossFamilyProof == "opencode_db" || e.CrossFamilyProof == "llm_task_log" || e.CrossFamilyProof == "local_transcript" {
 				dbVerifiedPass[fam]++
 			}
 		case "exhausted":

@@ -325,19 +325,19 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 	}
 
 	// Anti-spoofing: claiming frontier model (gemini-4-neon) with an opencode.db session that ran deepseek-v4.1-flash
-	// MUST NOT clear Stage B2 because DB-verified model is TierFast (< TierMid)!
+	// MUST return an error (7111.6) and MUST NOT clear Stage B2 or overwrite Stage B1 provenance!
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "antigravity/gemini-4-neon",
 		"--verifier-ref", "ses_fresh_ds",
 		"--summary", "Attempted frontier spoof with deepseek session",
 		"--evidence", "Tried to claim gemini-4-neon using a fast-tier deepseek session ID",
-	}); err != nil {
-		t.Fatalf("cmdLoopRecord spoof attempt: %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "below frontier tier") {
+		t.Fatalf("DB-verified fast-tier session claiming frontier must error (7111.6), got: %v", err)
 	}
 	_, afterSpoof := findLoopKey(&c.state, sid, repo, true)
-	if afterSpoof == nil || afterSpoof.LastFrontierSHA != "" {
-		t.Fatalf("DB-verified fast-tier session must NOT clear Stage B2 frontier sign-off, got: %+v", afterSpoof)
+	if afterSpoof == nil || afterSpoof.LastFrontierPassed || afterSpoof.LastVerifyProof != "opencode_db" {
+		t.Fatalf("failed frontier spoof must preserve Stage B1 proof and not clear Stage B2, got: %+v", afterSpoof)
 	}
 
 	// Stop MUST block at Stage B2 (Final frontier sign-off gate) rather than releasing after deepseek alone!
@@ -411,8 +411,8 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		t.Fatalf("expected 1 family summary, got: %+v", summaries)
 	}
 	m := summaries[0]
-	if m.Family != "muse-ember" || m.Total != 1 || m.AutoArmed != 1 || m.Passed != 1 || m.VerifierCaughtFails != 1 {
-		t.Fatalf("unexpected metrics summary: %+v", m)
+	if m.Family != "muse-ember" || m.Total != 1 || m.AutoArmed != 1 || m.Passed != 1 || m.VerifierCaughtFails != 1 || m.DBVerifiedCrossRatio != 1.0 {
+		t.Fatalf("unexpected metrics summary (7111.6 DBVerifiedCrossRatio preserved): %+v", m)
 	}
 
 	// Also verify llm-task call log proof path.
@@ -925,6 +925,115 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		})
 		if rep.Decision != "continue" || !strings.Contains(rep.Reason, "shell-docker-logs-drop-stderr") {
 			t.Fatalf("TOCTOU concurrent grounding must NOT skip Stage A2a diff-hygiene (7105.14), got: %+v", rep)
+		}
+	})
+
+	// Audit #7111 regressions: 7111.2, 7111.4, 7111.5, 7111.7, 7111.11, 7111.12.
+	t.Run("7111-audit-regressions", func(t *testing.T) {
+		// 7111.11: placeholder and punctuation verifier models rejected.
+		for _, bad := range []string{"opencode-go/auto", "---", "<synthetic>", "none", "unknown"} {
+			if verifierSatisfiesCrossFamily("opencode-go/muse-ember-1.1", bad) {
+				t.Fatalf("verifierSatisfiesCrossFamily(%q) = true, want false (7111.11)", bad)
+			}
+		}
+
+		// 7111.12: non-regular devices (/dev/zero) and host sensitive files (/etc/passwd) rejected.
+		repo := initTempGitRepo(t)
+		if _, err := verifyGroundingContracts("/dev/zero:1 checked device", repo); err == nil {
+			t.Fatalf("/dev/zero:1 must be rejected (7111.12)")
+		}
+		if _, err := verifyGroundingContracts("/etc/passwd:1 checked host file", repo); err == nil {
+			t.Fatalf("/etc/passwd:1 must be rejected (7111.12)")
+		}
+
+		// 7111.7: Stage B2 clears cleanly when head == "" (non-git dir).
+		nonGitDir := t.TempDir()
+		cNG, _, _ := newLoopTestCLI(t)
+		t.Chdir(nonGitDir)
+		const ngSid = "ses_nongit_b2"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", ngSid)
+		if _, err := cNG.armLoop(ngSid, nonGitDir, loopStartOpts{
+			Mode:                   "ralph",
+			Goal:                   "Verify non-git Stage B2",
+			RequireGrounding:       true,
+			RequireCrossFamily:     true,
+			RequireFrontierSignoff: true,
+			AuthorModel:            "opencode-go/muse-ember-1.1",
+			HumanArmed:             true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nonGitDir, "notes.txt"), []byte("line1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdLoopGround(cNG, []string{"--summary", "Verified notes file in non-git dir", "--contracts", "notes.txt:1 verified non-git file"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdLoopRecord(cNG, []string{
+			"--verdict", "pass",
+			"--verifier-model", "antigravity/gemini-4-neon",
+			"--verifier-ref", "node:delegated-task:ng-1",
+			"--summary", "Non-git frontier pass",
+			"--evidence", "Verified notes.txt directly in non-git dir",
+		}); err != nil {
+			t.Fatalf("non-git frontier record failed: %v", err)
+		}
+		stopNG := cNG.evalLoopStop(hookEventInput{SessionID: ngSid, Cwd: nonGitDir, Model: "opencode-go/muse-ember-1.1", HookEventName: harness.EventStop})
+		if stopNG.Decision != "" {
+			t.Fatalf("non-git Stage B2 must release cleanly after frontier PASS (7111.7), got: %+v", stopNG)
+		}
+
+		// 7111.4 & 7111.5: multi-repo child .waypoint/verify discovered on Stop bind AND child SessionStart during parent work phase does not auto-arm.
+		ws := t.TempDir()
+		childRepo := filepath.Join(ws, "anansi")
+		seedRepo := initTempGitRepo(t)
+		if err := os.Rename(seedRepo, childRepo); err != nil {
+			t.Fatal(err)
+		}
+		verifyPath := filepath.Join(childRepo, ".waypoint", "verify")
+		commitFile(t, childRepo, ".waypoint/verify", "#!/bin/sh\nexit 1\n", "add child verify")
+		if err := os.Chmod(verifyPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cWS, _, _ := newLoopTestCLI(t)
+		t.Chdir(ws)
+		const pSid = "ses_ws_7111"
+		_, _ = evalHookEvent(cWS, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     pSid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Build child feature",
+		}, false)
+		// Child SessionStart with empty prompt while parent is in Phase="work" MUST NOT auto-arm (7111.5).
+		childWorkRep, _ := evalHookEvent(cWS, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "ses_scout_during_work",
+			Cwd:           childRepo,
+			Source:        "model-sync",
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventSessionStart,
+		}, false)
+		if childWorkRep.Context != "" {
+			t.Fatalf("child session during parent work phase must not get coding guidance (7111.5), got: %q", childWorkRep.Context)
+		}
+		if _, childL := findLoopKey(&cWS.state, "ses_scout_during_work", childRepo, true); childL != nil && childL.SessionID == "ses_scout_during_work" {
+			t.Fatalf("child session during parent work phase must not auto-arm (7111.5), got: %+v", childL)
+		}
+		// Commit in childRepo -> Stop binds l.Top AND discovers childRepo/.waypoint/verify (7111.4)!
+		commitFile(t, childRepo, "feat.py", "def f(): return 1\n", "add feat")
+		_, _ = evalHookEvent(cWS, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     pSid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		_, boundL := findLoopKey(&cWS.state, pSid, ws, true)
+		if boundL == nil || boundL.CheckCmd != "./.waypoint/verify" {
+			t.Fatalf("Stop binding multi-repo l.Top must auto-discover child .waypoint/verify (7111.4), got: %+v", boundL)
 		}
 	})
 }
