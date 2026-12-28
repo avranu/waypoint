@@ -1,0 +1,755 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// diffHygieneFinding is one deterministic code/script defect detected in the
+// branch diff before invoking an LLM verifier (Stage A2 built-in backstop).
+type diffHygieneFinding struct {
+	Rule    string `json:"rule"`
+	File    string `json:"file"`
+	Line    int    `json:"line,omitempty"`
+	Message string `json:"message"`
+}
+
+func (f diffHygieneFinding) String() string {
+	loc := f.File
+	if f.Line > 0 {
+		loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+	}
+	return fmt.Sprintf("[%s] %s — %s", f.Rule, loc, f.Message)
+}
+
+var (
+	reDiffHunk          = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
+	reWorldTempRedirect = regexp.MustCompile(`>\s*"?\$[{]?tmp[}]?\.[A-Za-z0-9_-]+"?`)
+	reCurlArgvSecret    = regexp.MustCompile(`\bcurl\b[^\n#]*(?:-H|--header)\s+['"][^'"]*(?:Authorization|X-Api-Key|Api-Key)[^'"]*\$`)
+	reDockerLogsNoStdEr = regexp.MustCompile(`\bdocker\s+logs\b[^\n#]*2>/dev/null`)
+	reGrepChangedSubstr = regexp.MustCompile(`\bgrep\s+-[a-zA-Z]*q[a-zA-Z]*\s+['"]?CHANGED['"]?(?:\s|$|;|&&|\|\|)`)
+	reDoneEchoMask      = regexp.MustCompile(`\bdone\s*;\s*echo\b`)
+	reJSONLSplitlines   = regexp.MustCompile(`\.decode\([^)]*\)\.splitlines\(\)`)
+	reContractCitation  = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `,'";])((?:/[A-Za-z0-9._/@-]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+\.[A-Za-z][A-Za-z0-9]*|(?:Dockerfile|Makefile|Caddyfile)):([0-9]+))`)
+	rePrefixedCitation  = regexp.MustCompile(`(?i)\b(?:origin/main|upstream|live-probe|cli|probe):`)
+)
+
+// evalDiffHygiene runs fast, zero-false-positive deterministic checks across
+// files changed between baseSHA and headSHA (or the HEAD commit when baseSHA
+// is empty/equal):
+//  1. `bash -n` syntax validation on modified `.sh` files
+//  2. `python3 -m py_compile` syntax validation on modified `.py` files
+//  3. Added-line mechanical hazard scanning (world-readable `$tmp.2` copies,
+//     bearer tokens on `curl` argv, `docker logs 2>/dev/null`, `grep -q CHANGED`,
+//     Dockerfile `done; echo` exit-code masking, `decode(...).splitlines()` on
+//     JSONL/export streams).
+func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
+	if repoDir == "" || headSHA == "" {
+		return nil
+	}
+	var diffArgs []string
+	if baseSHA != "" && baseSHA != headSHA {
+		diffArgs = []string{"-C", repoDir, "diff", "--unified=0", "--no-color", baseSHA + ".." + headSHA}
+	} else {
+		diffArgs = []string{"-C", repoDir, "show", "--format=", "--unified=0", "--no-color", headSHA}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "git", diffArgs...).Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return nil
+	}
+
+	var findings []diffHygieneFinding
+	var curFile string
+	curLine := 0
+	changedFiles := map[string]bool{}
+	seen := map[string]bool{}
+	addFinding := func(rule, file string, line int, msg string) {
+		key := fmt.Sprintf("%s|%s|%d", rule, file, line)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		findings = append(findings, diffHygieneFinding{
+			Rule:    rule,
+			File:    file,
+			Line:    line,
+			Message: msg,
+		})
+	}
+
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "+++ b/") {
+			curFile = strings.TrimPrefix(line, "+++ b/")
+			changedFiles[curFile] = true
+			curLine = 0
+			continue
+		}
+		if strings.HasPrefix(line, "+++ /dev/null") {
+			curFile = ""
+			curLine = 0
+			continue
+		}
+		if m := reDiffHunk.FindStringSubmatch(line); len(m) == 2 {
+			n, _ := strconv.Atoi(m[1])
+			curLine = n
+			continue
+		}
+		if curFile == "" || !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+			continue
+		}
+		added := line[1:]
+		lineNo := curLine
+		curLine++
+
+		trimmed := strings.TrimSpace(added)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//") {
+			continue
+		}
+		if isHygieneTestOrDocFile(curFile) {
+			continue
+		}
+		base := filepath.Base(curFile)
+		ext := strings.ToLower(filepath.Ext(curFile))
+		isShell := ext == ".sh" || base == "Dockerfile" || strings.HasPrefix(base, "Dockerfile.")
+		if isShell {
+			if reWorldTempRedirect.MatchString(added) {
+				addFinding("shell-world-readable-tmp", curFile, lineNo,
+					`avoid redirecting into "$tmp.<suffix>" (created with process umask); create temp files with mktemp or filter directly into the mktemp target`)
+			}
+			if reCurlArgvSecret.MatchString(added) {
+				addFinding("shell-curl-secret-argv", curFile, lineNo,
+					`do not pass Authorization/API-key tokens on curl CLI argv (visible in ps); pass headers via stdin using curl --config - (or -K -)`)
+			}
+			if reDockerLogsNoStdEr.MatchString(added) {
+				addFinding("shell-docker-logs-drop-stderr", curFile, lineNo,
+					`docker logs writes container stderr to its own stderr; 2>/dev/null discards half the log stream — capture 2>&1`)
+			}
+			if reGrepChangedSubstr.MatchString(added) {
+				addFinding("shell-grep-changed-substr", curFile, lineNo,
+					`grep -q CHANGED matches "UNCHANGED" as a substring; match exact line/value (e.g. grep -qx CHANGED or [[ $out == CHANGED ]])`)
+			}
+			if (base == "Dockerfile" || strings.HasPrefix(base, "Dockerfile.")) && reDoneEchoMask.MatchString(added) {
+				addFinding("dockerfile-done-echo-mask", curFile, lineNo,
+					`"done; echo" masks failures from commands inside the loop; use "set -e" and "done && echo"`)
+			}
+		}
+		if ext == ".py" && reJSONLSplitlines.MatchString(added) {
+			addFinding("py-jsonl-splitlines", curFile, lineNo,
+				`str.splitlines() splits on U+2028/U+2029/U+0085 inside JSON strings; split raw bytes on b"\n" before decoding per line`)
+		}
+	}
+
+	// Syntax checks on modified shell and Python files currently present on disk.
+	var files []string
+	for f := range changedFiles {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	hasBash := false
+	if _, err := exec.LookPath("bash"); err == nil {
+		hasBash = true
+	}
+	hasPy3 := false
+	if _, err := exec.LookPath("python3"); err == nil {
+		hasPy3 = true
+	}
+	for _, rel := range files {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		fi, err := os.Stat(full)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(rel))
+		switch ext {
+		case ".sh":
+			if !hasBash {
+				continue
+			}
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(sctx, "bash", "-n", full) // #nosec G204 -- syntax check on git-tracked file
+			out, serr := cmd.CombinedOutput()
+			scancel()
+			if serr != nil {
+				addFinding("bash-syntax", rel, 0, firstNonEmptyLine(string(out), serr.Error()))
+			}
+		case ".py":
+			if !hasPy3 {
+				continue
+			}
+			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+			cmd := exec.CommandContext(sctx, "python3", "-B", "-c",
+				`import sys
+p = sys.argv[1]
+try:
+    with open(p, "rb") as f:
+        compile(f.read(), p, "exec")
+except Exception as e:
+    sys.stderr.write(f"{type(e).__name__}: {e}\n")
+    sys.exit(1)
+`, full) // #nosec G204 -- in-memory syntax check on git-tracked file
+			out, serr := cmd.CombinedOutput()
+			scancel()
+			if serr != nil {
+				addFinding("python-syntax", rel, 0, firstNonEmptyLine(string(out), serr.Error()))
+			}
+		}
+	}
+	return findings
+}
+
+func isHygieneTestOrDocFile(rel string) bool {
+	low := strings.ToLower(filepath.ToSlash(rel))
+	ext := filepath.Ext(low)
+	if ext == ".md" || ext == ".txt" || ext == ".rst" || ext == ".json" {
+		return true
+	}
+	base := filepath.Base(low)
+	if strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") || strings.HasSuffix(base, ".test.ts") || strings.HasSuffix(base, ".test.js") {
+		return true
+	}
+	return strings.Contains(low, "/tests/") || strings.HasPrefix(low, "tests/")
+}
+
+func firstNonEmptyLine(s, fallback string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			if len(t) > 180 {
+				return t[:180] + "…"
+			}
+			return t
+		}
+	}
+	return fallback
+}
+
+// verifyGroundingContracts mechanically verifies `path:line` citations in a
+// `wp loop ground --contracts` payload against real files on disk. It rejects
+// contracts that have neither a verified file:line citation nor an explicit
+// `origin/main:` / `upstream:` / `live-probe:` / `cli:` citation, and rejects
+// any cited local file that does not exist or whose line number exceeds EOF.
+func verifyGroundingContracts(workDir, contracts string) (verified int, err error) {
+	matches := reContractCitation.FindAllStringSubmatch(contracts, -1)
+	if len(matches) == 0 {
+		if rePrefixedCitation.MatchString(contracts) {
+			return 0, nil
+		}
+		return 0, errors.New("--contracts must include concrete `path:line` citations verified in source (or explicit `origin/main:` / `live-probe:` / `cli:` citations)")
+	}
+	var roots []string
+	if workDir != "" {
+		cleanWD := filepath.Clean(workDir)
+		roots = append(roots, cleanWD)
+		for _, child := range workspaceGitCheckouts(cleanWD) {
+			if !samePath(child, cleanWD) {
+				roots = append(roots, child)
+			}
+		}
+		parent := filepath.Dir(cleanWD)
+		if parent != "" && parent != cleanWD {
+			roots = append(roots, parent)
+		}
+	}
+	for _, m := range matches {
+		rawPath := m[1]
+		pathPart, lineStr, ok := strings.Cut(rawPath, ":")
+		if !ok {
+			continue
+		}
+		// Skip URLs or prefixed upstream refs like origin/main:foo.go:10 where
+		// the regex matched the tail after a colon.
+		if strings.HasPrefix(pathPart, "//") || strings.Contains(contracts, "origin/main:"+rawPath) || strings.Contains(contracts, "upstream:"+rawPath) {
+			continue
+		}
+		lineNo, convErr := strconv.Atoi(lineStr)
+		if convErr != nil || lineNo <= 0 {
+			return verified, fmt.Errorf("invalid citation %q: line number must be >= 1", rawPath)
+		}
+		resolved := resolveCitationPath(pathPart, roots)
+		if resolved == "" {
+			return verified, fmt.Errorf("grounding citation %q not found on disk (verify exact repo path or prefix remote refs with origin/main: / upstream:)", rawPath)
+		}
+		totalLines, rerr := countFileLines(resolved)
+		if rerr != nil {
+			return verified, fmt.Errorf("cannot read cited file %q: %w", rawPath, rerr)
+		}
+		if lineNo > totalLines {
+			return verified, fmt.Errorf("grounding citation %q out of range: file has %d lines", rawPath, totalLines)
+		}
+		verified++
+	}
+	return verified, nil
+}
+
+func resolveCitationPath(pathPart string, roots []string) string {
+	clean := filepath.Clean(filepath.FromSlash(pathPart))
+	if filepath.IsAbs(clean) {
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() { // #nosec G703 -- read-only citation verification for user-supplied source path
+			return clean
+		}
+		return ""
+	}
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	for _, root := range roots {
+		cand := filepath.Join(root, clean)
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() { // #nosec G703 -- read-only citation verification scoped under workspace roots
+			return cand
+		}
+	}
+	return ""
+}
+
+func countFileLines(path string) (int, error) {
+	f, err := os.Open(path) // #nosec G304,G703 -- read-only line count on verified local citation file
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	n := 0
+	for sc.Scan() {
+		n++
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// verifyCrossFamilyRef mechanically cross-checks one or more comma-separated
+// `--verifier-ref` tokens against local OpenCode DB (`opencode.db`) or
+// `llm-task` call logs when applicable, preventing honor-system model spoofing
+// or stale pre-commit verifier reuse. Returns proof source ("opencode_db",
+// "llm_task_log", or "declared").
+func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, headSHA string) (string, error) {
+	raw := strings.TrimSpace(verifierRef)
+	if raw == "" {
+		return "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
+	}
+	headTime := gitCommitTime(repoDir, headSHA)
+	af := modelFamily(authorModel)
+
+	var refs []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			refs = append(refs, p)
+		}
+	}
+	if len(refs) == 0 {
+		return "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
+	}
+
+	dbFound := 0
+	dbCrossFamily := false
+	var dbSameFamily []string
+	for _, ref := range refs {
+		// Case 1: OpenCode session ID (ses_...) — check opencode.db when present.
+		if strings.HasPrefix(ref, "ses_") && reSafeID.MatchString(ref) {
+			model, updatedAt, found := opencodeSessionModelAndTime(ref)
+			if found {
+				dbFound++
+				if !headTime.IsZero() && !updatedAt.IsZero() && updatedAt.Add(5*time.Second).Before(headTime) {
+					return "", fmt.Errorf("verifier session %s last updated at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, updatedAt.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
+				}
+				if model != "" && af != "" && modelFamily(model) == af {
+					dbSameFamily = append(dbSameFamily, fmt.Sprintf("%s (%s)", ref, model))
+				} else if model != "" {
+					dbCrossFamily = true
+				}
+			}
+			continue
+		}
+		// Case 2: llm-task log check when ref indicates llm-task.
+		if strings.EqualFold(ref, "llm-task") || strings.HasPrefix(strings.ToLower(ref), "llm-task:") {
+			if ok, err := verifyLLMTaskLogAfter(headTime, authorModel); err != nil {
+				return "", err
+			} else if ok {
+				return "llm_task_log", nil
+			}
+		}
+	}
+	if dbCrossFamily {
+		return "opencode_db", nil
+	}
+	if dbFound > 0 && len(dbSameFamily) > 0 {
+		return "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(dbSameFamily, ", "), af, authorModel)
+	}
+	return "declared", nil
+}
+
+func gitCommitTime(repoDir, headSHA string) time.Time {
+	if repoDir == "" || headSHA == "" {
+		return time.Time{}
+	}
+	out, err := exec.Command("git", "-C", repoDir, "show", "-s", "--format=%ct", headSHA).Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return time.Time{}
+	}
+	sec, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
+func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time.Time, found bool) {
+	dbPath := openCodeDBPath()
+	if dbPath == "" {
+		return "", time.Time{}, false
+	}
+	fi, err := os.Lstat(dbPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return "", time.Time{}, false
+	}
+	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
+	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	defer func() { _ = db.Close() }()
+	var raw string
+	var ts int64
+	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session_v2 WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
+		m, _ := parseOpenCodeStoredModel(raw)
+		if m == "" {
+			var msgModel string
+			var msgTS int64
+			if merr := db.QueryRow(`SELECT coalesce(json_extract(data, '$.model'), ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1`, sessionID).Scan(&msgModel, &msgTS); merr == nil {
+				m, _ = parseOpenCodeStoredModel(msgModel)
+				if msgTS > ts {
+					ts = msgTS
+				}
+			}
+		}
+		return m, unixAutoTime(ts), true
+	}
+	return "", time.Time{}, false
+}
+
+func unixAutoTime(v int64) time.Time {
+	if v <= 0 {
+		return time.Time{}
+	}
+	// OpenCode stores epoch milliseconds (13 digits); support seconds too.
+	if v > 1_000_000_000_000 {
+		return time.UnixMilli(v)
+	}
+	return time.Unix(v, 0)
+}
+
+func llmTaskCallsLogPath() string {
+	if p := strings.TrimSpace(os.Getenv("WP_LLM_TASK_LOG")); p != "" {
+		return p
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "urbanlens-llm", "calls.jsonl")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "urbanlens-llm", "calls.jsonl")
+}
+
+func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, error) {
+	p := llmTaskCallsLogPath()
+	if p == "" {
+		return false, nil
+	}
+	b, err := os.ReadFile(p) // #nosec G304 -- local llm-task audit log
+	if err != nil {
+		return false, nil
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	start := max(0, len(lines)-50)
+	af := modelFamily(authorModel)
+	for i := len(lines) - 1; i >= start; i-- {
+		var row struct {
+			TS    string `json:"ts"`
+			At    string `json:"at"`
+			Model string `json:"model"`
+			OK    *bool  `json:"ok"`
+		}
+		if json.Unmarshal([]byte(lines[i]), &row) != nil {
+			continue
+		}
+		if row.OK != nil && !*row.OK {
+			continue
+		}
+		if af != "" && row.Model != "" && modelFamily(row.Model) == af {
+			continue
+		}
+		rawTS := cmpStr(row.TS, row.At)
+		if !headTime.IsZero() && rawTS != "" {
+			if parsed, perr := time.Parse(time.RFC3339, rawTS); perr == nil && parsed.Add(5*time.Second).Before(headTime) {
+				continue
+			}
+		}
+		return true, nil
+	}
+	return false, errors.New("no matching cross-family llm-task call found in calls.jsonl after HEAD commit; run llm-task on current HEAD first")
+}
+
+// loopLedgerEntry is one durable, append-only audit record written whenever a
+// verification loop finishes (passed, exhausted, or stopped), powering
+// `wp loop metrics` for longitudinal regression tracking.
+type loopLedgerEntry struct {
+	LoopID                     string    `json:"loop_id"`
+	SessionID                  string    `json:"session_id,omitempty"`
+	TaskKey                    string    `json:"task_key,omitempty"`
+	Repo                       string    `json:"repo,omitempty"`
+	Mode                       string    `json:"mode"`
+	AutoArmed                  bool      `json:"auto_armed,omitempty"`
+	AuthorModel                string    `json:"author_model,omitempty"`
+	AuthorFamily               string    `json:"author_family,omitempty"`
+	Outcome                    string    `json:"outcome"` // "passed" | "exhausted" | "stopped"
+	Rounds                     int       `json:"rounds"`
+	FailRounds                 int       `json:"fail_rounds,omitempty"`
+	TotalNudges                int       `json:"total_nudges,omitempty"`
+	Grounded                   bool      `json:"grounded,omitempty"`
+	GroundingCitationsVerified int       `json:"grounding_citations_verified,omitempty"`
+	DiffHygieneBlocks          int       `json:"diff_hygiene_blocks,omitempty"`
+	CheckPassed                bool      `json:"check_passed,omitempty"`
+	VerifierModels             []string  `json:"verifier_models,omitempty"`
+	CrossFamilyProof           string    `json:"cross_family_proof,omitempty"`
+	ChurnFiles                 []string  `json:"churn_files,omitempty"`
+	FirstPass                  bool      `json:"first_pass,omitempty"`
+	DurationSeconds            int64     `json:"duration_s,omitempty"`
+	StartedAt                  time.Time `json:"started_at"`
+	FinishedAt                 time.Time `json:"finished_at"`
+}
+
+func loopLedgerPath() string {
+	if p := strings.TrimSpace(os.Getenv("WP_LOOP_LEDGER")); p != "" {
+		return p
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "waypoint", "loop-history.jsonl")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "waypoint", "loop-history.jsonl")
+}
+
+func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) {
+	if l == nil || l.LedgerRecorded {
+		return
+	}
+	p := loopLedgerPath()
+	if p == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	repo := ""
+	if dir := cmpStr(l.Top, l.Cwd); dir != "" {
+		repo, _, _ = gitInfo(dir)
+	}
+	failRounds := 0
+	seenFailRound := map[int]bool{}
+	modelSet := map[string]bool{}
+	var verifierModels []string
+	for _, h := range l.History {
+		if h.Verdict == "fail" && !seenFailRound[h.Round] {
+			seenFailRound[h.Round] = true
+			failRounds++
+		}
+		for _, m := range strings.Split(h.VerifierModel, ",") {
+			m = strings.TrimSpace(m)
+			if m != "" && !modelSet[m] {
+				modelSet[m] = true
+				verifierModels = append(verifierModels, m)
+			}
+		}
+	}
+	dur := int64(0)
+	if !l.StartedAt.IsZero() && now.After(l.StartedAt) {
+		dur = int64(now.Sub(l.StartedAt).Seconds())
+	}
+	entry := loopLedgerEntry{
+		LoopID:                     l.ID,
+		SessionID:                  l.SessionID,
+		TaskKey:                    l.TaskKey,
+		Repo:                       repo,
+		Mode:                       l.Mode,
+		AutoArmed:                  l.AutoArmed,
+		AuthorModel:                l.AuthorModel,
+		AuthorFamily:               modelFamily(l.AuthorModel),
+		Outcome:                    outcome,
+		Rounds:                     l.Round,
+		FailRounds:                 failRounds,
+		TotalNudges:                l.TotalNudges,
+		Grounded:                   !l.GroundedAt.IsZero(),
+		GroundingCitationsVerified: l.GroundingVerifiedCount,
+		DiffHygieneBlocks:          l.DiffHygieneBlocks,
+		CheckPassed:                l.LastCheckPassed,
+		VerifierModels:             verifierModels,
+		CrossFamilyProof:           l.LastVerifyProof,
+		ChurnFiles:                 loopHotChurnFiles(l),
+		FirstPass:                  outcome == "passed" && failRounds == 0 && len(l.History) > 0,
+		DurationSeconds:            dur,
+		StartedAt:                  l.StartedAt,
+		FinishedAt:                 now,
+	}
+	b, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- user state ledger path
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(b, '\n'))
+	_ = f.Close()
+}
+
+type loopMetricsSummary struct {
+	Family               string  `json:"family"`
+	Total                int     `json:"total"`
+	AutoArmed            int     `json:"auto_armed"`
+	Passed               int     `json:"passed"`
+	Exhausted            int     `json:"exhausted"`
+	Stopped              int     `json:"stopped"`
+	FirstPass            int     `json:"first_pass"`
+	PassRate             float64 `json:"pass_rate"`
+	FirstPassRate        float64 `json:"first_pass_rate"`
+	AvgRoundsToPass      float64 `json:"avg_rounds_to_pass"`
+	AvgDurationSeconds   float64 `json:"avg_duration_s"`
+	DiffHygieneBlocks    int     `json:"diff_hygiene_blocks"`
+	VerifierCaughtFails  int     `json:"verifier_caught_fails"`
+	DBVerifiedCrossRatio float64 `json:"db_verified_cross_ratio"`
+	ChurnAlerts          int     `json:"churn_alerts"`
+}
+
+func cmdLoopMetrics(c *cli, args []string) error {
+	fs := c.flags()
+	modelFilter := fs.String("model", "", "filter by author model or family (e.g. muse-ember)")
+	days := fs.Int("days", 30, "lookback window in `DAYS` (0 = all history)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	p := loopLedgerPath()
+	raw, err := os.ReadFile(p) // #nosec G304 -- user state ledger path
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if c.asJSON {
+				return c.emit([]byte("[]\n"), nil)
+			}
+			c.printf("No loop history recorded yet (%s).\n", p)
+			return nil
+		}
+		return err
+	}
+	cutoff := time.Time{}
+	if *days > 0 {
+		cutoff = time.Now().Add(-time.Duration(*days) * 24 * time.Hour)
+	}
+	filterLow := strings.ToLower(strings.TrimSpace(*modelFilter))
+	byFam := map[string]*loopMetricsSummary{}
+	passRoundsSum := map[string]int{}
+	durSum := map[string]int64{}
+	dbVerifiedPass := map[string]int{}
+
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var e loopLedgerEntry
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		if !cutoff.IsZero() && !e.FinishedAt.IsZero() && e.FinishedAt.Before(cutoff) {
+			continue
+		}
+		fam := cmpStr(e.AuthorFamily, cmpStr(modelFamily(e.AuthorModel), "unknown"))
+		if filterLow != "" && fam != filterLow && !strings.Contains(strings.ToLower(e.AuthorModel), filterLow) {
+			continue
+		}
+		s := byFam[fam]
+		if s == nil {
+			s = &loopMetricsSummary{Family: fam}
+			byFam[fam] = s
+		}
+		s.Total++
+		if e.AutoArmed {
+			s.AutoArmed++
+		}
+		switch e.Outcome {
+		case "passed":
+			s.Passed++
+			passRoundsSum[fam] += max(e.Rounds, 1)
+			if e.CrossFamilyProof == "opencode_db" || e.CrossFamilyProof == "llm_task_log" {
+				dbVerifiedPass[fam]++
+			}
+		case "exhausted":
+			s.Exhausted++
+		default:
+			s.Stopped++
+		}
+		if e.FirstPass {
+			s.FirstPass++
+		}
+		s.DiffHygieneBlocks += e.DiffHygieneBlocks
+		s.VerifierCaughtFails += e.FailRounds
+		if len(e.ChurnFiles) > 0 {
+			s.ChurnAlerts++
+		}
+		durSum[fam] += e.DurationSeconds
+	}
+	var out []loopMetricsSummary
+	for fam, s := range byFam {
+		if s.Total > 0 {
+			s.PassRate = float64(s.Passed) / float64(s.Total)
+			s.FirstPassRate = float64(s.FirstPass) / float64(s.Total)
+			s.AvgDurationSeconds = float64(durSum[fam]) / float64(s.Total)
+		}
+		if s.Passed > 0 {
+			s.AvgRoundsToPass = float64(passRoundsSum[fam]) / float64(s.Passed)
+			s.DBVerifiedCrossRatio = float64(dbVerifiedPass[fam]) / float64(s.Passed)
+		}
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Family < out[j].Family })
+	if c.asJSON {
+		b, _ := json.MarshalIndent(out, "", "  ")
+		return c.emit(append(b, '\n'), nil)
+	}
+	if len(out) == 0 {
+		c.println("No matching loop runs in window.")
+		return nil
+	}
+	for _, s := range out {
+		c.printf("%-14s total=%d (auto=%d) pass=%.0f%% (%d/%d) first-pass=%.0f%% avg-rounds=%.1f exhausted=%d hygiene-blocks=%d verifier-catches=%d churn-alerts=%d db-proof=%.0f%% avg-dur=%ds\n",
+			s.Family, s.Total, s.AutoArmed, s.PassRate*100, s.Passed, s.Total, s.FirstPassRate*100,
+			s.AvgRoundsToPass, s.Exhausted, s.DiffHygieneBlocks, s.VerifierCaughtFails,
+			s.ChurnAlerts, s.DBVerifiedCrossRatio*100, int64(s.AvgDurationSeconds))
+	}
+	return nil
+}

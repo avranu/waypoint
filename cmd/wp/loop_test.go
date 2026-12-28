@@ -998,10 +998,10 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 		t.Fatalf("expected short grounding summary to be rejected")
 	}
 
-	// Record real Stage-0 grounding contract.
+	// Record real Stage-0 grounding contract (explicit origin/main + real repo file citation).
 	if err := cmdLoopGround(c, []string{
 		"--summary", "Verified Hermes v0.22.2 retention and logrotate contracts",
-		"--contracts", "agent/hermes/config.yaml:200 sessions.auto_prune=false; hermes_state_maintenance.py:250 retention_days=0 prunes all",
+		"--contracts", "README.md:1 repo baseline; origin/main:agent/hermes/config.yaml:200 sessions.auto_prune=false; upstream:hermes_state_maintenance.py:250 retention_days=0 prunes all",
 	}); err != nil {
 		t.Fatalf("cmdLoopGround: %v", err)
 	}
@@ -1072,6 +1072,7 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
+		"--verifier-ref", "thread:verify-dual-1",
 		"--summary", "Dual adversarial review passed cleanly",
 		"--evidence", "Both DeepSeek 1214 and fresh Muse Ember ran prefix/scaling repros on clean HEAD with 0 blocking findings",
 	}); err != nil {
@@ -1402,6 +1403,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		if err := cmdLoopRecord(c, []string{
 			"--verdict", "pass",
 			"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
+			"--verifier-ref", "thread:verify-delta-1",
 			"--summary", "Delta verification clean",
 			"--evidence", "Verified empty path and error handling via repro tests on clean HEAD",
 		}); err != nil {
@@ -1546,7 +1548,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		// Grounding -> Stop enforces Stage B cross-family review!
 		if err := cmdLoopGround(c, []string{
 			"--summary", "Verified Waypoint API endpoints from origin/main",
-			"--contracts", "internal/api/admin.go:42 verified read-only routes",
+			"--contracts", "anansi/admin.py:1 verified admin entrypoint; origin/main:internal/api/admin.go:42 verified read-only routes",
 		}); err != nil {
 			t.Fatalf("cmdLoopGround: %v", err)
 		}
