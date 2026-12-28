@@ -90,12 +90,35 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 		t.Fatalf("classifier auto_approve = %s, want allow", out)
 	}
 
-	// 2. CRITICAL: Antigravity top-level "allow" means pass-through / defer to
-	// human confirmation and MUST map to "ask", NEVER silent auto-approval.
+	// 2. Antigravity top-level "allow" means pass-through:
+	// - When OpenCode itself asked (permission_effect="ask"), pass-through MUST
+	//   stay "ask" (never silent auto-approval).
+	// - When OpenCode is in full-access (permission_effect="allow") and a
+	//   healthy classifier did not deny, preserve OpenCode's allow ({}) so
+	//   routine actions, external_directory reads, and MCP calls are not blocked
+	//   on manual approval while classifier denies and failures still enforce.
 	writeFakeClassifier(t, "allow")
-	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"permission_effect": "allow"}), false)
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"permission_effect": "ask"}), false)
 	if !strings.Contains(out, `"decision":"ask"`) {
-		t.Fatalf("Antigravity pass-through allow = %s, want ask (never silent allow)", out)
+		t.Fatalf("Antigravity pass-through allow under ask = %s, want ask (never silent allow)", out)
+	}
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, permissionPayload(sess, cwd, map[string]any{"permission_effect": "allow"}), false)
+	if strings.TrimSpace(out) != "{}" {
+		t.Fatalf("Antigravity pass-through allow under full-access = %s, want {} (preserve full-access allow)", out)
+	}
+	extDirPayload := map[string]any{
+		"session_id":           sess,
+		"cwd":                  cwd,
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "call-oc-extdir",
+		"permission_action":    "external_directory",
+		"permission_resources": []string{"/tmp/opencode/*"},
+		"permission_effect":    "allow",
+		"from_cache":           false,
+	}
+	out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, extDirPayload, false)
+	if strings.TrimSpace(out) != "{}" {
+		t.Fatalf("external_directory under full-access = %s, want {} (preserve full-access allow)", out)
 	}
 
 	// 3. Claude hookSpecificOutput permissionDecision:"allow" maps to auto_approve -> allow,

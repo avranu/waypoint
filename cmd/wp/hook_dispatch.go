@@ -894,27 +894,40 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		if classifierPath := resolvePermissionClassifier(); classifierPath != "" {
 			calls := canonicalClassifierCalls(ev)
-			dec, reason, failed := evalPermissionClassifier(context.Background(), classifierPath, in.SessionID, in.Cwd, in.ToolUseID, calls)
-			switch dec {
-			case "deny":
-				rep.Decision = "deny"
-				rep.Reason = reason
-				writeAdapterReply(stdout, adapter, rep)
-				runPostWrite(postFns...)
-				return
-			case "auto_approve":
-				rep.Decision = "allow"
-			default:
-				// Fail safe to "ask" on any classifier failure, untranslatable
-				// call, or missing args — never let a cached wp_decision stand
-				// in for a broken classifier. On a clean pass-through ("allow"/
-				// "ask") from a healthy classifier, honor Waypoint's explicit
-				// verified permit (WP-1137 picture read); otherwise downgrade
-				// any ev.effect="allow" to "ask".
-				if !failed && len(calls) > 0 && wpDecision == "allow" {
-					rep.Decision = "allow"
-				} else {
+			if len(calls) == 0 {
+				// Non-translatable scopes: keep doom_loop, malformed/unseen
+				// file mutations, sensitive external_directory paths (e.g. /etc),
+				// and unknown MCP actions failing safe to "ask". Only preserve
+				// OpenCode's full-access "allow" for explicitly routine safe
+				// scopes (scratch /tmp, workspace /projects or .t3/worktrees,
+				// and T3 Code's own orchestration tools).
+				if !(ev.PermissionEffect == "allow" && isSafeFullAccessOpenCodeScope(ev)) {
 					rep.Decision = "ask"
+				}
+			} else {
+				dec, reason, failed := evalPermissionClassifier(context.Background(), classifierPath, in.SessionID, in.Cwd, in.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					rep.Decision = "allow"
+				default:
+					// Fail safe to "ask" on any classifier failure, or when
+					// OpenCode itself asked. In full-access sessions where a
+					// healthy classifier did not deny, preserve OpenCode's allow.
+					if failed {
+						rep.Decision = "ask"
+					} else if ev.PermissionEffect == "allow" {
+						// Preserve OpenCode's full-access allow (empty decision keeps ev.effect).
+					} else if wpDecision == "allow" {
+						rep.Decision = "allow"
+					} else {
+						rep.Decision = "ask"
+					}
 				}
 			}
 		} else if wpDecision == "allow" {
@@ -929,6 +942,35 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	default:
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}
+}
+
+// isSafeFullAccessOpenCodeScope reports whether a non-translatable OpenCode
+// permission action is a routine safe scope that may preserve OpenCode's own
+// full-access "allow" (scratch /tmp, workspace /projects or .t3/worktrees, or
+// T3 Code's own orchestration MCP tools). Sensitive paths (/etc, .ssh, etc.),
+// doom_loop, unseen-content writes, and arbitrary MCP tools return false so
+// they continue to fail safe to "ask".
+func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
+	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
+	if strings.HasPrefix(act, "t3-code-") {
+		return true
+	}
+	if act != "external_directory" || len(ev.PermissionResources) == 0 {
+		return false
+	}
+	for _, raw := range ev.PermissionResources {
+		p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+		if strings.Contains(p, "/..") || strings.Contains(p, "/.ssh") || strings.Contains(p, "/.gnupg") || strings.Contains(p, "/.env") {
+			return false
+		}
+		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
+			strings.HasPrefix(p, "/projects/") ||
+			strings.Contains(p, "/.t3/worktrees/") {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func preToolWatched(name string) bool {
