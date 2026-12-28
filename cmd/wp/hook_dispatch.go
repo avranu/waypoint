@@ -947,39 +947,21 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 // isSafeFullAccessOpenCodeScope reports whether a non-translatable OpenCode
 // permission action is a routine safe scope that may preserve OpenCode's own
 // full-access "allow" (scratch /tmp, workspace /projects or .t3/worktrees, or
-// T3 Code's own orchestration MCP tools). Sensitive paths (/etc, .ssh, etc.),
-// doom_loop, unseen-content writes, and arbitrary MCP tools return false so
-// they continue to fail safe to "ask".
+// T3 Code's own orchestration MCP tools). Sensitive paths (/etc, /root, /proc,
+// .ssh, .config, .docker, .env, etc., including through symlinks), doom_loop,
+// unseen-content writes, webfetch/websearch, and arbitrary MCP tools return
+// false so they continue to fail safe to "ask".
 func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
-	if strings.HasPrefix(act, "t3-code-") ||
-		strings.HasPrefix(act, "t3-code_") ||
-		strings.HasPrefix(act, "t3-code:") ||
-		strings.HasPrefix(act, "mcp_t3-code_") ||
-		strings.HasPrefix(act, "mcp__t3-code__") {
+	if isKnownT3CodeOrchestrationAction(act) {
 		return true
 	}
-	hasSensitiveResource := func() bool {
-		for _, raw := range ev.PermissionResources {
-			p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-			if strings.Contains(p, "/..") ||
-				strings.Contains(p, "/.ssh") ||
-				strings.Contains(p, "/.gnupg") ||
-				strings.Contains(p, "/.aws") ||
-				strings.Contains(p, "/.kube") ||
-				strings.Contains(p, "/.env") ||
-				strings.Contains(p, "/.config/") ||
-				p == "/etc" || strings.HasPrefix(p, "/etc/") {
-				return true
-			}
-		}
+	if hasSensitivePermissionResource(ev.PermissionResources) {
 		return false
 	}
 	switch act {
-	case "skill", "todowrite", "todoread", "lsp", "execute", "question", "codesearch":
+	case "skill", "todowrite", "todoread", "lsp", "execute", "question", "codesearch", "list", "glob", "grep":
 		return true
-	case "list", "glob", "grep", "webfetch", "websearch":
-		return !hasSensitiveResource()
 	}
 	if act != "external_directory" || len(ev.PermissionResources) == 0 {
 		return false
@@ -989,13 +971,8 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 		home = strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
 	}
 	for _, raw := range ev.PermissionResources {
-		p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-		if strings.Contains(p, "/..") ||
-			strings.Contains(p, "/.ssh") ||
-			strings.Contains(p, "/.gnupg") ||
-			strings.Contains(p, "/.aws") ||
-			strings.Contains(p, "/.kube") ||
-			strings.Contains(p, "/.env") {
+		p := resolvePathForSafety(raw)
+		if isSensitivePath(p) {
 			return false
 		}
 		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
@@ -1015,6 +992,93 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 		return false
 	}
 	return true
+}
+
+func isKnownT3CodeOrchestrationAction(act string) bool {
+	var suffix string
+	switch {
+	case strings.HasPrefix(act, "mcp__t3-code__"):
+		suffix = strings.TrimPrefix(act, "mcp__t3-code__")
+	case strings.HasPrefix(act, "mcp_t3-code_"):
+		suffix = strings.TrimPrefix(act, "mcp_t3-code_")
+	case strings.HasPrefix(act, "t3-code-"):
+		suffix = strings.TrimPrefix(act, "t3-code-")
+	case strings.HasPrefix(act, "t3-code_"):
+		suffix = strings.TrimPrefix(act, "t3-code_")
+	case strings.HasPrefix(act, "t3-code:"):
+		suffix = strings.TrimPrefix(act, "t3-code:")
+	default:
+		return false
+	}
+	switch suffix {
+	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
+		"tool_search", "tool_call", "link_pull_request", "link_pull_requests",
+		"unlink_pull_request", "unlink_pull_requests", "watch_pull_request", "unwatch_pull_request":
+		return true
+	}
+	return strings.HasPrefix(suffix, "t3_") || strings.HasPrefix(suffix, "pull_request_") || strings.HasPrefix(suffix, "ci_")
+}
+
+// resolvePathForSafety cleans raw and resolves symlinks on the deepest
+// existing ancestor so symlinked scratch paths (e.g. /tmp/link/* -> ~/.ssh/*)
+// are evaluated against their real target.
+func resolvePathForSafety(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	// Strip glob suffix (e.g. /tmp/link/*) before symlink resolution, then re-append.
+	clean := filepath.Clean(trimmed)
+	cur := clean
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.ToSlash(filepath.Clean(resolved))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return filepath.ToSlash(clean)
+}
+
+func isSensitivePath(slashPath string) bool {
+	if slashPath == "" {
+		return false
+	}
+	low := strings.ToLower(slashPath)
+	if low == "/etc" || strings.HasPrefix(low, "/etc/") ||
+		low == "/root" || strings.HasPrefix(low, "/root/") ||
+		low == "/proc" || strings.HasPrefix(low, "/proc/") ||
+		strings.HasPrefix(low, "/var/run/secrets") {
+		return true
+	}
+	for _, seg := range strings.Split(low, "/") {
+		switch seg {
+		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".netrc", ".npmrc", ".git-credentials":
+			return true
+		}
+		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitivePermissionResource(resources []string) bool {
+	for _, raw := range resources {
+		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+		if isSensitivePath(clean) || isSensitivePath(resolvePathForSafety(raw)) {
+			return true
+		}
+	}
+	return false
 }
 
 func preToolWatched(name string) bool {

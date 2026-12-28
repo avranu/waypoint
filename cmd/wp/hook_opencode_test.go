@@ -429,6 +429,38 @@ func TestOpenCodePermissionCacheMissGuardAndFailSafe(t *testing.T) {
 	if !strings.Contains(out, `"decision":"ask"`) {
 		t.Fatalf("list on ~/.ssh must fail safe to ask, got: %s", out)
 	}
+	// Symlink escape (/tmp/link -> ~/.ssh) and bare /.config MUST fail safe to ask (7098.6).
+	fakeSSH := filepath.Join(t.TempDir(), ".ssh")
+	if err := os.MkdirAll(fakeSSH, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(t.TempDir(), "escape")
+	if err := os.Symlink(fakeSSH, symDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		action string
+		res    string
+	}{
+		{"list", "/home/user/.config"},
+		{"external_directory", symDir + "/*"},
+		{"t3-code-evil_unknown", "/projects/app"},
+	} {
+		p := map[string]any{
+			"session_id":           "ses-oc-7098-6",
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-7098-6",
+			"permission_action":    tc.action,
+			"permission_resources": []string{tc.res},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("7098.6 %s %s must fail safe to ask, got: %s", tc.action, tc.res, out)
+		}
+	}
 }
 
 func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {

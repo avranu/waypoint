@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,22 +44,24 @@ var (
 	reGrepChangedSubstr = regexp.MustCompile(`\bgrep\s+-[a-zA-Z]*q[a-zA-Z]*\s+['"]?CHANGED['"]?(?:\s|$|;|&&|\|\|)`)
 	reDoneEchoMask      = regexp.MustCompile(`\bdone\s*;\s*echo\b`)
 	reJSONLSplitlines   = regexp.MustCompile(`\.decode\([^)]*\)\.splitlines\(\)`)
-	reContractCitation  = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `,'";])((?:/[A-Za-z0-9._/@-]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+\.[A-Za-z][A-Za-z0-9]*|(?:Dockerfile|Makefile|Caddyfile)):([0-9]+))`)
-	rePrefixedCitation  = regexp.MustCompile(`(?i)\b(?:origin/main|upstream|live-probe|cli|probe):`)
+	reContractCitation  = regexp.MustCompile(`(?:^|[\s(\[` + "`" + `,'";])((?:(?:/[A-Za-z0-9._/@-]+|[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)\.(?:go|py|sh|bash|zsh|js|ts|tsx|jsx|mjs|cjs|yaml|yml|json|toml|sql|md|txt|conf|nft|cfg|ini|css|html|rs|c|h|cpp|hpp|java|rb|php|tf|hcl|env|service|timer|xml|proto)|(?:/[A-Za-z0-9._/@-]+/|[A-Za-z0-9._-]+/)*(?:Dockerfile(?:\.[A-Za-z0-9._-]+)?|Makefile|Caddyfile)):([0-9]+))`)
+	rePrefixedCitation  = regexp.MustCompile(`(?i)\b(?:(?:origin/main|upstream):[A-Za-z0-9._/@-]+:[0-9]+|(?:live-probe|cli|probe):\s*\S+\s+\S+)`)
 )
 
 // evalDiffHygiene runs fast, zero-false-positive deterministic checks across
 // files changed between baseSHA and headSHA (or the HEAD commit when baseSHA
 // is empty/equal):
-//  1. `bash -n` syntax validation on modified `.sh` files
-//  2. `python3 -m py_compile` syntax validation on modified `.py` files
+//  1. `bash -n` / `sh -n` syntax validation on modified `.sh` files (shebang-aware)
+//  2. in-memory Python `compile()` syntax validation on modified `.py` files
 //  3. Added-line mechanical hazard scanning (world-readable `$tmp.2` copies,
 //     bearer tokens on `curl` argv, `docker logs 2>/dev/null`, `grep -q CHANGED`,
 //     Dockerfile `done; echo` exit-code masking, `decode(...).splitlines()` on
 //     JSONL/export streams).
-func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
+//
+// Returns an error if git diff/show fails or times out so callers never fail open.
+func evalDiffHygiene(repoDir, baseSHA, headSHA string) ([]diffHygieneFinding, error) {
 	if repoDir == "" || headSHA == "" {
-		return nil
+		return nil, nil
 	}
 	var diffArgs []string
 	if baseSHA != "" && baseSHA != headSHA {
@@ -70,7 +73,7 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "git", diffArgs...).Output() // #nosec G204 -- fixed git subcommand
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("git diff for hygiene check failed: %w", err)
 	}
 
 	var findings []diffHygieneFinding
@@ -92,10 +95,13 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
 		})
 	}
 
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
+	r := bufio.NewReader(bytes.NewReader(out))
+	for {
+		rawLine, rerr := r.ReadString('\n')
+		if len(rawLine) == 0 && rerr != nil {
+			break
+		}
+		line := strings.TrimRight(rawLine, "\r\n")
 		if strings.HasPrefix(line, "+++ b/") {
 			curFile = strings.TrimPrefix(line, "+++ b/")
 			changedFiles[curFile] = true
@@ -155,6 +161,9 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
 			addFinding("py-jsonl-splitlines", curFile, lineNo,
 				`str.splitlines() splits on U+2028/U+2029/U+0085 inside JSON strings; split raw bytes on b"\n" before decoding per line`)
 		}
+		if rerr != nil {
+			break
+		}
 	}
 
 	// Syntax checks on modified shell and Python files currently present on disk.
@@ -166,6 +175,10 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
 	hasBash := false
 	if _, err := exec.LookPath("bash"); err == nil {
 		hasBash = true
+	}
+	hasSh := false
+	if _, err := exec.LookPath("sh"); err == nil {
+		hasSh = true
 	}
 	hasPy3 := false
 	if _, err := exec.LookPath("python3"); err == nil {
@@ -180,11 +193,12 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) []diffHygieneFinding {
 		ext := strings.ToLower(filepath.Ext(rel))
 		switch ext {
 		case ".sh":
-			if !hasBash {
+			interp := shellSyntaxChecker(full)
+			if interp == "" || (interp == "bash" && !hasBash) || (interp == "sh" && !hasSh) {
 				continue
 			}
 			sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
-			cmd := exec.CommandContext(sctx, "bash", "-n", full) // #nosec G204 -- syntax check on git-tracked file
+			cmd := exec.CommandContext(sctx, interp, "-n", full) // #nosec G204 -- syntax check on git-tracked file
 			out, serr := cmd.CombinedOutput()
 			scancel()
 			if serr != nil {
@@ -212,7 +226,33 @@ except Exception as e:
 			}
 		}
 	}
-	return findings
+	return findings, nil
+}
+
+// shellSyntaxChecker inspects line 1 of a .sh script so non-bash/sh scripts
+// (e.g. zsh, fish, python) are not falsely linted with bash -n.
+func shellSyntaxChecker(path string) string {
+	f, err := os.Open(path) // #nosec G304 -- syntax check on git-tracked file
+	if err != nil {
+		return "bash"
+	}
+	defer func() { _ = f.Close() }()
+	line, _ := bufio.NewReader(f).ReadString('\n')
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "#!") {
+		return "bash"
+	}
+	low := strings.ToLower(line)
+	switch {
+	case strings.Contains(low, "bash"):
+		return "bash"
+	case strings.HasSuffix(low, "/sh") || strings.Contains(low, "/sh ") || strings.HasSuffix(low, " sh") || strings.Contains(low, " sh "):
+		return "sh"
+	case strings.Contains(low, "zsh") || strings.Contains(low, "fish") || strings.Contains(low, "ksh") || strings.Contains(low, "csh") || strings.Contains(low, "python"):
+		return ""
+	default:
+		return "bash"
+	}
 }
 
 func isHygieneTestOrDocFile(rel string) bool {
@@ -337,16 +377,20 @@ func countFileLines(path string) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	r := bufio.NewReader(f)
 	n := 0
-	for sc.Scan() {
-		n++
+	for {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			n++
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return n, nil
+			}
+			return 0, rerr
+		}
 	}
-	if err := sc.Err(); err != nil {
-		return 0, err
-	}
-	return n, nil
 }
 
 // verifyCrossFamilyRef mechanically cross-checks one or more comma-separated
@@ -372,8 +416,12 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		return "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
 	}
 
+	hasOCDB := openCodeDBExists()
 	dbFound := 0
 	dbCrossFamily := false
+	llmTaskMatched := false
+	var llmTaskErr error
+	var dbMissing []string
 	var dbSameFamily []string
 	for _, ref := range refs {
 		// Case 1: OpenCode session ID (ses_...) — check opencode.db when present.
@@ -389,25 +437,46 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 				} else if model != "" {
 					dbCrossFamily = true
 				}
+			} else if hasOCDB {
+				dbMissing = append(dbMissing, ref)
 			}
 			continue
 		}
 		// Case 2: llm-task log check when ref indicates llm-task.
 		if strings.EqualFold(ref, "llm-task") || strings.HasPrefix(strings.ToLower(ref), "llm-task:") {
-			if ok, err := verifyLLMTaskLogAfter(headTime, authorModel); err != nil {
-				return "", err
-			} else if ok {
-				return "llm_task_log", nil
+			ok, err := verifyLLMTaskLogAfter(headTime, authorModel)
+			if ok {
+				llmTaskMatched = true
+			} else if err != nil {
+				llmTaskErr = err
 			}
 		}
 	}
 	if dbCrossFamily {
 		return "opencode_db", nil
 	}
+	if llmTaskMatched {
+		return "llm_task_log", nil
+	}
+	if llmTaskErr != nil {
+		return "", llmTaskErr
+	}
+	if len(dbMissing) > 0 && dbFound == 0 {
+		return "", fmt.Errorf("verifier session(s) %s not found in local opencode.db; pass the real OpenCode verifier session ID", strings.Join(dbMissing, ", "))
+	}
 	if dbFound > 0 && len(dbSameFamily) > 0 {
 		return "", fmt.Errorf("verifier session(s) %s actually ran on same family %s as author %q; run a cross-family verifier", strings.Join(dbSameFamily, ", "), af, authorModel)
 	}
 	return "declared", nil
+}
+
+func openCodeDBExists() bool {
+	dbPath := openCodeDBPath()
+	if dbPath == "" {
+		return false
+	}
+	fi, err := os.Lstat(dbPath)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
 }
 
 func gitCommitTime(repoDir, headSHA string) time.Time {
@@ -455,6 +524,11 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 				}
 			}
 		}
+		return m, unixAutoTime(ts), true
+	}
+	// Fallback for OpenCode v1 `session` table.
+	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
+		m, _ := parseOpenCodeStoredModel(raw)
 		return m, unixAutoTime(ts), true
 	}
 	return "", time.Time{}, false
@@ -510,12 +584,18 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, error)
 		if row.OK != nil && !*row.OK {
 			continue
 		}
-		if af != "" && row.Model != "" && modelFamily(row.Model) == af {
+		// Require a concrete non-empty verifier model from a different family.
+		if strings.TrimSpace(row.Model) == "" {
 			continue
 		}
-		rawTS := cmpStr(row.TS, row.At)
-		if !headTime.IsZero() && rawTS != "" {
-			if parsed, perr := time.Parse(time.RFC3339, rawTS); perr == nil && parsed.Add(5*time.Second).Before(headTime) {
+		if af != "" && modelFamily(row.Model) == af {
+			continue
+		}
+		// Require a parseable timestamp >= headTime when headTime is known.
+		rawTS := strings.TrimSpace(cmpStr(row.TS, row.At))
+		if !headTime.IsZero() {
+			parsed, perr := time.Parse(time.RFC3339, rawTS)
+			if perr != nil || parsed.Add(5*time.Second).Before(headTime) {
 				continue
 			}
 		}

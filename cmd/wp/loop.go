@@ -363,30 +363,37 @@ func hardenedCompactionContext(l *sessionLoop, cwd string) string {
 }
 
 // isReadOnlyReviewPrompt detects read-only verification/review subagent prompts
-// (including our own `wp loop verify-prompt` output and T3 review delegates) so
-// a read-only verifier running on muse-ember never auto-arms a coding loop.
+// anchored at the prompt opening (so ordinary coding prompts like "make the
+// endpoint strictly read-only" are never excluded).
 func isReadOnlyReviewPrompt(prompt string) bool {
-	low := strings.ToLower(prompt)
-	return strings.Contains(low, "# independent verification assignment") ||
-		strings.Contains(low, "act as the review sub-agent") ||
-		strings.Contains(low, "strictly read-only") ||
-		strings.Contains(low, "strictly **read-only**")
+	low := strings.ToLower(strings.TrimSpace(prompt))
+	return strings.HasPrefix(low, "# independent verification assignment") ||
+		strings.HasPrefix(low, "act as the review sub-agent") ||
+		strings.HasPrefix(low, "you are a fresh-context, strictly read-only") ||
+		strings.HasPrefix(low, "you are an independent evaluator") ||
+		strings.HasPrefix(low, "you are a strictly **read-only**")
 }
 
-// hasOtherActiveLoopInWorkspace reports whether another session already owns an
-// active verification loop on the same checkout or workspace directory, so a
-// read-only child verifier spawned inside the author's worktree cannot
-// recursively auto-arm a nested loop.
+// hasOtherActiveLoopInWorkspace reports whether another session is currently
+// in a live verification phase on the same checkout or workspace directory
+// (updated within the last 20 minutes), so a read-only child verifier spawned
+// inside the author's worktree cannot recursively auto-arm a nested loop while
+// abandoned/crashed sessions never lock out future sessions.
 func hasOtherActiveLoopInWorkspace(s *State, sessionID, dir string) bool {
 	if s == nil || len(s.Loops) == 0 || dir == "" {
 		return false
 	}
+	const activeParentVerifyWindow = 20 * time.Minute
+	now := time.Now()
 	top := checkoutOf(dir)
 	for _, l := range s.Loops {
-		if l == nil || l.Status != "active" {
+		if l == nil || l.Status != "active" || l.Phase != "verify" {
 			continue
 		}
 		if sessionID != "" && l.SessionID == sessionID {
+			continue
+		}
+		if !l.UpdatedAt.IsZero() && now.Sub(l.UpdatedAt) > activeParentVerifyWindow {
 			continue
 		}
 		if samePath(l.Cwd, dir) ||
@@ -397,6 +404,17 @@ func hasOtherActiveLoopInWorkspace(s *State, sessionID, dir string) bool {
 		}
 	}
 	return false
+}
+
+func (c *cli) unmarkHardenedGuidanceSent(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	_ = c.updateState(func(s *State) {
+		if cur := s.Sessions[sessionID]; cur != nil {
+			cur.HardenedGuidanceSent = false
+		}
+	})
 }
 
 // maybeArmHardenedSession automatically injects concise coding-mode guidance
@@ -455,9 +473,20 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			}
 		}
 	}
+	if in.HookEventName == "SessionStart" && in.Source == "clear" {
+		c.unmarkHardenedGuidanceSent(in.SessionID)
+	}
 	if shouldArm {
 		_, existing := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
 		if existing == nil {
+			// If a prior auto-armed Q&A loop just released on this session and
+			// the follow-up prompt is short (e.g. "yes" / "do option 2"), carry
+			// the prior goal forward so verification retains original context.
+			if isPrompt && len(armGoal) < 60 {
+				if prev := c.state.Loops[in.SessionID]; prev != nil && prev.AutoArmed && prev.Status == "passed" && len(prev.History) == 0 && prev.OriginalGoal != "" && prev.OriginalGoal != defaultAutoLoopGoal {
+					armGoal = prev.OriginalGoal + "\n\nFollow-up: " + armGoal
+				}
+			}
 			_, _ = c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
 				Mode:               "auto",
 				Goal:               armGoal,
@@ -471,15 +500,20 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			})
 		} else {
 			needModel := existing.AuthorModel == "" && hookModel != ""
-			needGoal := existing.AutoArmed && !existing.TaskFetched && isPrompt && p != "" && existing.OriginalGoal == defaultAutoLoopGoal
+			needGoal := existing.AutoArmed && !existing.TaskFetched && isPrompt && p != "" &&
+				(existing.OriginalGoal == defaultAutoLoopGoal || (len(p) >= 15 && !strings.Contains(existing.OriginalGoal, p) && len(existing.OriginalGoal)+len(p) < 2000))
 			if needModel || needGoal {
 				_ = c.updateState(func(s *State) {
 					if k, cur := findLoopKey(s, in.SessionID, in.Cwd, true); cur != nil {
 						if cur.AuthorModel == "" && hookModel != "" {
 							cur.AuthorModel = hookModel
 						}
-						if cur.AutoArmed && !cur.TaskFetched && isPrompt && p != "" && cur.OriginalGoal == defaultAutoLoopGoal {
-							cur.OriginalGoal = p
+						if cur.AutoArmed && !cur.TaskFetched && isPrompt && p != "" {
+							if cur.OriginalGoal == defaultAutoLoopGoal {
+								cur.OriginalGoal = p
+							} else if len(p) >= 15 && !strings.Contains(cur.OriginalGoal, p) && len(cur.OriginalGoal)+len(p) < 2000 {
+								cur.OriginalGoal += "\n\nFollow-up user guidance:\n" + p
+							}
 						}
 						cur.UpdatedAt = time.Now()
 						s.Loops[k] = cur
@@ -488,15 +522,10 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			}
 		}
 	}
-	// Inject concise Coding-Mode guidance at most once per session (re-grounding
-	// on compaction is handled above).
-	alreadySent := false
-	if sess := c.state.Sessions[in.SessionID]; sess != nil && sess.HardenedGuidanceSent {
-		alreadySent = true
-	}
-	if alreadySent {
-		return ""
-	}
+	// Atomically check-and-set HardenedGuidanceSent under state.lock so
+	// concurrent SessionStart / model-sync / UserPromptSubmit hooks never
+	// double-inject the coding-mode guidance.
+	sendNow := false
 	_ = c.updateState(func(s *State) {
 		if s.Sessions == nil {
 			s.Sessions = map[string]*sessionState{}
@@ -506,8 +535,14 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			cur = &sessionState{}
 			s.Sessions[in.SessionID] = cur
 		}
-		cur.HardenedGuidanceSent = true
+		if !cur.HardenedGuidanceSent {
+			cur.HardenedGuidanceSent = true
+			sendNow = true
+		}
 	})
+	if !sendNow {
+		return ""
+	}
 	return museEmberCodingGuidance
 }
 
@@ -1552,14 +1587,22 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	}
 
 	// Run deterministic diff-hygiene checks BEFORE taking state.lock so
-	// subprocess syntax checks (`bash -n`, `py_compile`) never block other
+	// subprocess syntax checks (`bash -n`, `python3`) never block other
 	// concurrent wp hook invocations.
 	hygieneChecked := false
 	var hygieneFindings []diffHygieneFinding
+	var hygieneErr error
 	if cur.RequireDiffHygiene && !dirty && head != "" && cur.LastHygieneSHA != head &&
 		(!cur.RequireGrounding || !cur.GroundedAt.IsZero()) {
 		hygieneBase := cmpStr(cur.StartHead, discoveredStartHead)
-		hygieneFindings = evalDiffHygiene(cmpStr(top, workDir), hygieneBase, head)
+		hygieneFindings, hygieneErr = evalDiffHygiene(cmpStr(top, workDir), hygieneBase, head)
+		if hygieneErr != nil {
+			hygieneFindings = append(hygieneFindings, diffHygieneFinding{
+				Rule:    "diff-hygiene-error",
+				File:    "(git)",
+				Message: hygieneErr.Error(),
+			})
+		}
 		hygieneChecked = true
 	}
 
@@ -1628,7 +1671,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		}
 
 		maxTotalNudges := max(l.MaxRounds*4, 8)
-		if l.Round > l.MaxRounds {
+		alreadyVerifiedHead := !dirty && (l.NoVerifier || (l.LastVerifyVerdict == "pass" && (head == "" || l.LastVerifySHA == head)))
+		if l.Round > l.MaxRounds && !alreadyVerifiedHead {
 			failClosed(fmt.Sprintf("reached max rounds %d/%d", l.MaxRounds, l.MaxRounds))
 			return
 		}
@@ -2246,7 +2290,10 @@ func cmdLoopCheck(c *cli, args []string) error {
 	head := gitCurrentHead(cmpStr(top, runDir))
 
 	if l.RequireDiffHygiene && head != "" {
-		findings := evalDiffHygiene(cmpStr(top, runDir), l.StartHead, head)
+		findings, herr := evalDiffHygiene(cmpStr(top, runDir), l.StartHead, head)
+		if herr != nil {
+			return fmt.Errorf("diff-hygiene check error on HEAD %s: %w", short7(head), herr)
+		}
 		if len(findings) > 0 {
 			_ = c.updateState(func(s *State) {
 				if k, cur := findLoopKeyForCLI(s, sid, wd, true); cur != nil {
@@ -2458,7 +2505,8 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 	if l.GroundingSummary != "" || l.GroundingContracts != "" {
 		b.WriteString("\n## Recorded Grounding Contract (Spot-Check Against Actual Source!)\n")
 		if l.GroundingSummary != "" {
-			fmt.Fprintf(&b, "- Summary: %s\n", l.GroundingSummary)
+			sf := markdownFence(l.GroundingSummary)
+			b.WriteString("### Grounding Summary\n" + sf + "\n" + l.GroundingSummary + "\n" + sf + "\n")
 		}
 		if l.GroundingContracts != "" {
 			gf := markdownFence(l.GroundingContracts)
@@ -2559,6 +2607,15 @@ func cmdLoopRecord(c *cli, args []string) error {
 		}
 		if cur.RequireCrossFamily && !*selfVerify && cur.AuthorModel != "" && !verifierSatisfiesCrossFamily(cur.AuthorModel, *verifierModel) {
 			return fmt.Errorf("cannot record PASS: --verifier-model %q is in the same model family (%s) as author %q (--cross-family requires a distinct family)", *verifierModel, modelFamily(cur.AuthorModel), cur.AuthorModel)
+		}
+		// Never let a later PASS from one parallel verifier erase an earlier
+		// unresolved FAIL on the exact same HEAD commit.
+		if head != "" {
+			for _, prev := range cur.History {
+				if prev.Verdict == "fail" && prev.HeadSHA == head {
+					return fmt.Errorf("cannot record PASS on HEAD %s: an earlier verifier (%s) already recorded FAIL on this commit; fix the gaps and commit a new HEAD before re-verifying", short7(head), cmpStr(prev.VerifierModel, "prior"))
+				}
+			}
 		}
 	}
 	verifyProof := ""

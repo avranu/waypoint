@@ -255,6 +255,17 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		t.Fatalf("expected stale pre-commit verifier rejection, got: %v", err)
 	}
 
+	// 3b. Unknown ses_ ID when opencode.db exists -> rejected (7098.3).
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--verifier-ref", "ses_fabricated_missing",
+		"--summary", "Missing session",
+		"--evidence", "Fabricated session ID not present in opencode.db",
+	}); err == nil || !strings.Contains(err.Error(), "not found in local opencode.db") {
+		t.Fatalf("expected missing opencode.db session rejection, got: %v", err)
+	}
+
 	// 4. Record parallel FAILs from two distinct verifiers on the same HEAD:
 	// MUST advance Round only once and NOT falsely trigger NoProgressStreak=2!
 	if err := cmdLoopRecord(c, []string{
@@ -274,6 +285,16 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		"--gaps", "api.py missing error guard",
 	}); err != nil {
 		t.Fatalf("record parallel exploit fail: %v", err)
+	}
+	// 4b. A later PASS on the EXACT SAME HEAD as an earlier FAIL MUST be rejected (7098.2)!
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--verifier-ref", "ses_fresh_ds",
+		"--summary", "Trying to overwrite earlier FAIL on same HEAD",
+		"--evidence", "Claiming pass without fixing earlier fail on same commit",
+	}); err == nil || !strings.Contains(err.Error(), "already recorded FAIL on this commit") {
+		t.Fatalf("expected PASS after FAIL on same HEAD to be rejected, got: %v", err)
 	}
 	_, afterParallelFail := findLoopKey(&c.state, sid, repo, true)
 	if afterParallelFail == nil || afterParallelFail.Round != 2 || afterParallelFail.NoProgressStreak != 1 {
@@ -407,8 +428,14 @@ func TestEmptyPromptModelSyncArmsAndUpgradesGoal(t *testing.T) {
 		t.Fatalf("expected Stop after empty-prompt model-sync + commit to enforce Stage-A0 grounding, got: %+v", stopA0)
 	}
 
-	// A child verifier session spawned in the SAME worktree (different session ID)
-	// MUST NOT auto-arm a nested loop or receive coding-mode guidance.
+	// A child verifier session spawned in the SAME worktree while parent is in
+	// active `verify` phase MUST NOT auto-arm a nested loop or receive guidance.
+	_ = c.updateState(func(s *State) {
+		if _, cur := findLoopKey(s, sid, ws, true); cur != nil {
+			cur.Phase = "verify"
+			cur.UpdatedAt = time.Now()
+		}
+	})
 	const childSid = "ses_child_verifier_1"
 	childStart, _ := evalHookEvent(c, hookEventInput{
 		Harness:       "opencode",
@@ -420,10 +447,54 @@ func TestEmptyPromptModelSyncArmsAndUpgradesGoal(t *testing.T) {
 		HookEventName: harness.EventSessionStart,
 	}, false)
 	if childStart.Context != "" {
-		t.Fatalf("child verifier in active-loop workspace must not get coding guidance, got: %q", childStart.Context)
+		t.Fatalf("child verifier in active-verify workspace must not get coding guidance, got: %q", childStart.Context)
 	}
 	if _, nested := findLoopKey(&c.state, childSid, ws, true); nested != nil && nested.SessionID == childSid {
 		t.Fatalf("child verifier must not auto-arm recursive loop, got: %+v", nested)
+	}
+
+	// An abandoned/stale loop (>20m old) MUST NOT block a brand-new session (7098.4).
+	_ = c.updateState(func(s *State) {
+		if _, cur := findLoopKey(s, sid, ws, true); cur != nil {
+			cur.UpdatedAt = time.Now().Add(-30 * time.Minute)
+		}
+	})
+	const freshSid = "ses_fresh_after_abandoned"
+	freshRep, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     freshSid,
+		Cwd:           ws,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "Make the settings endpoint strictly read-only",
+	}, false)
+	if !strings.Contains(freshRep.Context, "[Waypoint Hardened Coding Mode]") {
+		t.Fatalf("fresh session after stale loop + normal 'strictly read-only' prompt MUST arm (7098.4 & 7098.8), got: %q", freshRep.Context)
+	}
+	if _, freshLoop := findLoopKey(&c.state, freshSid, ws, true); freshLoop == nil || freshLoop.SessionID != freshSid {
+		t.Fatalf("expected fresh loop armed for %s, got: %+v", freshSid, freshLoop)
+	}
+
+	// /clear (SessionStart source=clear) MUST re-emit guidance (7098.5).
+	clearRep, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     freshSid,
+		Cwd:           ws,
+		Source:        "clear",
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventSessionStart,
+	}, false)
+	if !strings.Contains(clearRep.Context, "[Waypoint Hardened Coding Mode]") {
+		t.Fatalf("SessionStart source=clear must re-emit guidance (7098.5), got: %q", clearRep.Context)
+	}
+
+	// URLs/ports (api.example.com:443, /health:200) must NOT fail grounding as missing files (7098.10).
+	if _, err := verifyGroundingContracts("gate/app.py:1 hits api.example.com:443 and /health:200", childRepo); err == nil {
+		// gate/app.py doesn't exist so should fail on gate/app.py, NOT api.example.com:443.
+		t.Fatalf("expected missing gate/app.py error")
+	}
+	if v, err := verifyGroundingContracts("README.md:1 hits api.example.com:443 and /health:200", childRepo); err != nil || v != 1 {
+		t.Fatalf("valid file + host:port should verify 1 citation without failing on host:port, got (%d, %v)", v, err)
 	}
 
 	// Even in a clean repo with NO active loop, a read-only verification prompt must NOT auto-arm.

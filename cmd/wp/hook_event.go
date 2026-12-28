@@ -1028,6 +1028,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		if res.Block != "" {
+			if hardenedCtx != "" && in.SessionID != "" {
+				c.unmarkHardenedGuidanceSent(in.SessionID)
+			}
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: res.Block}, nil
 		}
 		if text := joinParts(shipText, joinParts(hardenedCtx, res.Text)); text != "" {
