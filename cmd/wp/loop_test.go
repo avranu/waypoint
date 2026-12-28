@@ -1560,5 +1560,32 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		if stopB.Decision != "continue" || !strings.Contains(stopB.Reason, "deepseek-v4.1-flash") {
 			t.Fatalf("expected Stage-B cross-family gate in multi-repo workspace, got: %+v", stopB)
 		}
+
+		// Async delegate_task in flight via OpenCode background_tasks MUST yield
+		// cleanly on Stop without burning a StageNudge!
+		_, beforeWait := findLoopKey(&c.state, sid, ws, true)
+		nudgesBefore := beforeWait.TotalNudges
+		waitOut := runHarnessHook(t, c, "opencode", harness.KindStop, map[string]any{
+			"session_id":       sid,
+			"cwd":              ws,
+			"hook_event_name":  "Stop",
+			"model":            "opencode-go/muse-ember-1.1",
+			"background_tasks": []map[string]string{{"type": "delegate_task", "status": "running", "description": "node:delegated-task:abc"}},
+		}, false)
+		if strings.Contains(waitOut, `"continue"`) {
+			t.Fatalf("Stop with active OpenCode background_tasks must yield cleanly, got: %s", waitOut)
+		}
+		_, afterWait := findLoopKey(&c.state, sid, ws, true)
+		if afterWait.TotalNudges != nudgesBefore {
+			t.Fatalf("Stop while waiting for async verifier burned a nudge: %d -> %d", nudgesBefore, afterWait.TotalNudges)
+		}
+
+		// rememberClaim inside child repo binds TaskKey on the auto-armed loop!
+		t.Chdir(childRepo)
+		c.rememberClaim("ASSIST-19")
+		_, bound := findLoopKey(&c.state, sid, ws, true)
+		if bound == nil || bound.TaskKey != "ASSIST-19" {
+			t.Fatalf("expected rememberClaim to bind TaskKey ASSIST-19 on auto-armed loop, got: %+v", bound)
+		}
 	})
 }

@@ -1597,12 +1597,12 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				if l.AuthorModel != "" {
 					authorHint = fmt.Sprintf(" (must include a family other than `%s`)", modelFamily(l.AuthorModel))
 				}
-				msg.WriteString("1. Run `wp loop verify-prompt --focus exploit` for the systems/upstream/exploit prompt and `wp loop verify-prompt --focus spec` for the requirements/wiring/lifecycle prompt.\n")
+				msg.WriteString("1. Run `wp loop verify-prompt --focus exploit` (and `--focus spec`) YOURSELF and paste that full prompt verbatim into the verifier (do NOT tell a child verifier to run `wp loop verify-prompt`, because loops are isolated per session).\n")
 				fmt.Fprintf(&msg, "2. Spawn fresh read-only cross-family verification%s:\n", authorHint)
-				msg.WriteString("   - If `delegate_task` is available: run a read-only `opencode-go/deepseek-v4.1-flash` (`driverKind: \"opencode\"`) delegate with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` delegate with `--focus spec`.\n")
-				msg.WriteString("   - Otherwise: run `wp loop verify-prompt --focus exploit | llm-task adversarial --repo .` (and/or `wp scout`) for cross-family adversarial review.\n")
+				msg.WriteString("   - If `delegate_task` is available: run a read-only `opencode-go/deepseek-v4.1-flash` (`driverKind: \"opencode\"`) delegate with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` delegate with `--focus spec`, then end your turn and wait for their completion notifications (do NOT poll `task_status`).\n")
+				msg.WriteString("   - Or run synchronously via `wp loop verify-prompt --focus exploit | llm-task adversarial --repo .` (and/or `wp scout`) for cross-family adversarial review.\n")
 			} else {
-				msg.WriteString("1. Run `wp loop verify-prompt` to get the blind, original-goal-grounded evaluation prompt.\n")
+				msg.WriteString("1. Run `wp loop verify-prompt` yourself and paste the full prompt verbatim into the verifier.\n")
 				msg.WriteString("2. Spawn a fresh read-only verifier subagent/delegate (prefer a different model family when available) with that exact prompt.\n")
 			}
 			msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <model> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")

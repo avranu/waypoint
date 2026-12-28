@@ -167,6 +167,7 @@ type opencodeWire struct {
 	AgentType           string          `json:"agent_type"`
 	Reason              string          `json:"reason"`
 	StopHookActive      bool            `json:"stop_hook_active"`
+	BackgroundTasks     json.RawMessage `json:"background_tasks,omitempty"`
 	PermissionAction    string          `json:"permission_action"`
 	PermissionResources []string        `json:"permission_resources"`
 	PermissionEffect    string          `json:"permission_effect"`
@@ -199,6 +200,7 @@ func (opencodeAdapter) Decode(raw []byte) (Event, error) {
 		AgentType:           w.AgentType,
 		Reason:              w.Reason,
 		StopHookActive:      w.StopHookActive,
+		BackgroundTasks:     w.BackgroundTasks,
 		PermissionAction:    w.PermissionAction,
 		PermissionResources: w.PermissionResources,
 		PermissionEffect:    w.PermissionEffect,
@@ -371,7 +373,55 @@ const sessionCwd = new Map();
 const sessionModels = new Map();
 const sessionModelSynced = new Map();
 const sessionLastPrompt = new Map();
+const pendingAsyncTasks = new Map();
 const subagentStopped = new Set();
+
+function recordPendingAsyncTasks(sessionID, toolResp) {
+  if (!sessionID || toolResp === undefined || toolResp === null) return;
+  const text = typeof toolResp === "string" ? toolResp : (() => { try { return JSON.stringify(toolResp); } catch (_) { return ""; } })();
+  if (!text || text.indexOf("node:delegated-task:") === -1) return;
+  if (!/"workState"\s*:\s*"working"|"status"\s*:\s*"(?:running|starting)"/.test(text)) return;
+  const matches = text.match(/node:delegated-task:[^\s"'\\,}]+/g);
+  if (!matches || matches.length === 0) return;
+  let tasks = pendingAsyncTasks.get(sessionID);
+  if (!tasks) {
+    tasks = new Map();
+    pendingAsyncTasks.set(sessionID, tasks);
+  }
+  const now = Date.now();
+  for (const id of matches) tasks.set(id, now);
+}
+
+function clearPendingAsyncTasksForPrompt(sessionID, prompt) {
+  if (!sessionID) return;
+  const tasks = pendingAsyncTasks.get(sessionID);
+  if (!tasks || tasks.size === 0) return;
+  const p = String(prompt || "").trim();
+  if (p.startsWith("Delegated task ")) {
+    for (const id of [...tasks.keys()]) {
+      if (p.includes(id)) tasks.delete(id);
+    }
+    if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
+    return;
+  }
+  pendingAsyncTasks.delete(sessionID);
+}
+
+function activeAsyncTaskPayloads(sessionID) {
+  const tasks = pendingAsyncTasks.get(sessionID);
+  if (!tasks || tasks.size === 0) return [];
+  const cutoff = Date.now() - 20 * 60 * 1000;
+  const out = [];
+  for (const [id, at] of [...tasks.entries()]) {
+    if (at < cutoff) {
+      tasks.delete(id);
+      continue;
+    }
+    out.push({ type: "delegate_task", status: "running", description: id });
+  }
+  if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
+  return out;
+}
 
 function formatOpenCodeModel(m) {
   if (!m) return "";
@@ -547,11 +597,13 @@ async function handleStop(ctx, sessionID, cwd) {
     }
     return;
   }
+  const bgTasks = activeAsyncTaskPayloads(sessionID);
   const rep = await runWaypointHook("stop", {
     session_id: sessionID,
     cwd: resolveCwd(ctx, cwd, sessionID, sessionID),
     hook_event_name: "Stop",
     stop_hook_active: stopActive.has(sessionID),
+    ...(bgTasks.length > 0 ? { background_tasks: bgTasks } : {}),
     ...modelFields(sessionID),
   }, 20000);
   if (rep.decision === "continue" && rep.reason) {
@@ -629,6 +681,7 @@ async function handleSessionEvent(ctx, event) {
     sessionModels.delete(sessionID);
     sessionModelSynced.delete(sessionID);
     sessionLastPrompt.delete(sessionID);
+    pendingAsyncTasks.delete(sessionID);
     if (id.isChild) {
       if (!alreadyStopped) {
         await runWaypointHook("event", {
@@ -691,6 +744,7 @@ export default {
           }
           stopActive.delete(sessionID);
           pendingStopReason.delete(sessionID);
+          clearPendingAsyncTasksForPrompt(sessionID, prompt);
           if (ev?.model) rememberSessionModel(sessionID, ev.model);
           sessionLastPrompt.set(sessionID, prompt);
           const promptModel = sessionModels.get(sessionID) || "";
@@ -784,6 +838,9 @@ export default {
           const toolResp = ev?.status === "completed"
             ? (ev?.result?.output ?? ev?.result?.content ?? "")
             : (ev?.error ? String(ev.error?.message || ev.error) : "");
+          if (!(cached && cached.isChild) && !id.isChild) {
+            recordPendingAsyncTasks((cached && cached.rootSessionID) || id.rootSessionID || sessionID, toolResp);
+          }
           const rep = await runWaypointHook("post-tool", {
             session_id: (cached && cached.rootSessionID) || id.rootSessionID || sessionID,
             cwd: (cached && cached.cwd) || resolveCwd(ctx, "", sessionID, id.rootSessionID),
