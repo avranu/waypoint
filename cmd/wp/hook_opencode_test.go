@@ -1101,13 +1101,17 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		}
 	}
 
-	// Instance-hashed T3 Code MCP server names (e.g. t3-code-e165b71e062ac931_read_issue)
-	// preserve full-access allow so routine T3 read/delegation calls never pop blanket '*' prompts.
+	// Instance-hashed T3 Code MCP server names (e.g. t3-code-8eeb05e961d93b83_list_thread_issues)
+	// preserve full-access allow for read/orchestration tools while keeping config-mutating/destructive
+	// T3 tools gated behind "ask".
 	for _, act := range []string{
 		"t3-code-e165b71e062ac931_read_issue",
+		"t3-code-8eeb05e961d93b83_list_thread_issues",
+		"t3-code-8eeb05e961d93b83_list_thread_pull_requests",
 		"t3-code-e165b71e062ac931_t3_thread_read",
 		"t3-code-e165b71e062ac931_delegate_task",
 		"mcp__t3-code-deadbeef0123__link_issue",
+		"t3-code-deadbeef0123_html_preview",
 	} {
 		p := map[string]any{
 			"session_id":           sess,
@@ -1122,6 +1126,98 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
 		if strings.TrimSpace(out) != "{}" {
 			t.Fatalf("hashed T3 MCP action %q = %s, want {} (preserve full-access allow)", act, out)
+		}
+	}
+	for _, gated := range []string{
+		"t3-code-e165b71e062ac931_t3_mcp_server_update",
+		"t3-code-e165b71e062ac931_t3_environment_link",
+		"t3-code-e165b71e062ac931_delete_scheduled_task",
+		"t3-code-e165b71e062ac931_request_secret",
+	} {
+		p := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-t3-gated-" + gated,
+			"permission_action":    gated,
+			"permission_resources": []string{"*"},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("config-mutating/destructive T3 MCP action %q = %s, want ask", gated, out)
+		}
+	}
+
+	// Audit 7118.2: LSP file:// URIs targeting sensitive paths or symlinks MUST ask.
+	for _, uri := range []string{
+		"file:///etc/passwd",
+		"file:///root/.bashrc",
+		"file://" + danglingEtc,
+		"file://evil.example/etc/passwd",
+	} {
+		p := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-7118-2-lsp",
+			"permission_action":    "lsp",
+			"permission_resources": []string{},
+			"permission_effect":    "allow",
+			"tool_name":            "lsp",
+			"tool_input":           map[string]any{"uri": uri},
+			"from_cache":           true,
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("7118.2 lsp file:// URI %q = %s, want ask", uri, out)
+		}
+	}
+
+	// WP-2988: Catastrophic `cd / && rm -rf "$tmp"` and unanchored variable `rm -rf`
+	// MUST be hard-denied in PreToolUse across all sessions, while safe anchored cleanups pass.
+	for _, badCmd := range []string{
+		`cd / && rm -rf "$tmp"`,
+		`cd / && rm -rf /tmp/opencode/wp-build.123`,
+		`cd ~ && rm -rf build`,
+		`rm -rf "$tmp"`,
+		`rm -rf "${dir}"/*`,
+		`rm -rf /tmp/$dir`,
+		`rm -rf /`,
+		`rm -rf .`,
+		`sh -c 'cd / && rm -rf "$tmp"'`,
+	} {
+		p := map[string]any{
+			"session_id":      sess,
+			"cwd":             cwd,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "bash",
+			"tool_use_id":     "call-wp2988-bad",
+			"tool_input":      map[string]any{"command": badCmd},
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPreTool, p, false)
+		if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, "WP-2988") {
+			t.Fatalf("WP-2988 catastrophic rm %q = %s, want deny", badCmd, out)
+		}
+	}
+	for _, safeCmd := range []string{
+		`rm -rf /tmp/opencode/wp-build.123`,
+		`rm -rf ./build`,
+		`rm -rf /tmp/wp-build-$id`,
+		`rm -f "$tmp"`,
+	} {
+		p := map[string]any{
+			"session_id":      sess,
+			"cwd":             cwd,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "bash",
+			"tool_use_id":     "call-wp2988-safe",
+			"tool_input":      map[string]any{"command": safeCmd},
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPreTool, p, false)
+		if strings.Contains(out, `"decision":"deny"`) {
+			t.Fatalf("WP-2988 safe cleanup %q unexpectedly denied: %s", safeCmd, out)
 		}
 	}
 }

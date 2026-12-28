@@ -532,7 +532,21 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 	// Never inject coding-mode guidance or auto-arm a nested loop for read-only
 	// review/verification subagents or a second session inside a worktree that
 	// already has an active loop.
-	if isReadOnlyReviewPrompt(p) || hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
+	if isReadOnlyReviewPrompt(p) {
+		_ = c.updateState(func(s *State) {
+			if s.Sessions == nil {
+				s.Sessions = map[string]*sessionState{}
+			}
+			cur := s.Sessions[in.SessionID]
+			if cur == nil {
+				cur = &sessionState{}
+				s.Sessions[in.SessionID] = cur
+			}
+			cur.ReadOnlyReviewSession = true
+		})
+		return ""
+	}
+	if hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
 		return ""
 	}
 	_, activeLoop := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
@@ -1689,8 +1703,14 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	if cur == nil {
 		// Fail-safe backstop: if a primary non-runner session on a hardened-mode
 		// model mutated the checkout without having armed on UserPromptSubmit
-		// (e.g. model was not reported until first assistant turn), arm now.
-		if !isRunnerSession() && modelNeedsHardenedHarness(effModel) {
+		// (e.g. model was not reported until first assistant turn), arm now —
+		// NEVER re-arming a session that already had a stopped/exhausted/passed
+		// loop, a read-only review/scout session, or a child session inside a
+		// workspace already owned by another active loop (Audit 7118.1).
+		priorLoop := c.state.Loops[in.SessionID]
+		isReadOnlySession := c.state.Sessions[in.SessionID] != nil && c.state.Sessions[in.SessionID].ReadOnlyReviewSession
+		if !isRunnerSession() && modelNeedsHardenedHarness(effModel) &&
+			priorLoop == nil && !isReadOnlySession && !hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
 			if fallbackTop, _, fallbackDirty := findMutatedWorkspaceRepo(in.Cwd, nil); fallbackTop != "" && fallbackDirty {
 				goal := "Complete the current code changes cleanly and verify all literal requirements and upstream contracts."
 				taskKey := ""

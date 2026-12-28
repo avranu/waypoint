@@ -391,7 +391,13 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 
 func isPlaceholderModelSegment(s string) bool {
 	s = strings.TrimSpace(s)
-	return s == "" || strings.EqualFold(s, "auto") || strings.EqualFold(s, "inherit") || strings.HasPrefix(s, "<")
+	return s == "" ||
+		strings.EqualFold(s, "auto") ||
+		strings.EqualFold(s, "inherit") ||
+		strings.EqualFold(s, "default") ||
+		strings.EqualFold(s, "none") ||
+		strings.EqualFold(s, "unknown") ||
+		strings.HasPrefix(s, "<")
 }
 
 func hasPlaceholderModel(s string) bool {

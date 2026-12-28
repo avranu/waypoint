@@ -67,9 +67,9 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) ([]diffHygieneFinding, er
 	}
 	var diffArgs []string
 	if baseSHA != "" && baseSHA != headSHA {
-		diffArgs = []string{"-C", repoDir, "diff", "--unified=0", "--no-color", baseSHA + ".." + headSHA}
+		diffArgs = []string{"-C", repoDir, "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--no-color", baseSHA + ".." + headSHA}
 	} else {
-		diffArgs = []string{"-C", repoDir, "show", "--format=", "--unified=0", "--no-color", headSHA}
+		diffArgs = []string{"-C", repoDir, "-c", "core.quotePath=false", "show", "--format=", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--no-color", headSHA}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -324,6 +324,18 @@ func verifyGroundingContracts(contracts string, searchDirs ...string) (verified 
 			roots = append(roots, clean)
 		}
 	}
+	homeDir, _ := os.UserHomeDir()
+	cleanHome := ""
+	if homeDir != "" {
+		cleanHome = filepath.Clean(homeDir)
+	}
+	addParentIfSafe := func(dir string) {
+		p := filepath.Dir(filepath.Clean(dir))
+		if p == "" || p == string(filepath.Separator) || (cleanHome != "" && samePath(p, cleanHome)) {
+			return
+		}
+		addRoot(p)
+	}
 	for _, d := range searchDirs {
 		if strings.TrimSpace(d) == "" {
 			continue
@@ -332,12 +344,12 @@ func verifyGroundingContracts(contracts string, searchDirs ...string) (verified 
 		addRoot(cleanWD)
 		if top := checkoutOf(cleanWD); top != "" {
 			addRoot(top)
-			addRoot(filepath.Dir(filepath.Clean(top)))
+			addParentIfSafe(top)
 		}
 		for _, child := range workspaceGitCheckouts(cleanWD) {
 			addRoot(child)
 		}
-		addRoot(filepath.Dir(cleanWD))
+		addParentIfSafe(cleanWD)
 	}
 	for _, idx := range matchIdxs {
 		rawStart, rawEnd := idx[2], idx[3]
@@ -402,27 +414,32 @@ func isLikelyNonFileToken(pathPart string) bool {
 	return false
 }
 
+func isAllowedResolvedCitation(resolved string, roots []string) bool {
+	if resolved == "" || isSensitivePath(resolved) || resolved == "/dev" || strings.HasPrefix(resolved, "/dev/") {
+		return false
+	}
+	if strings.HasPrefix(resolved, "/projects/") || strings.HasPrefix(resolved, "/tmp/") {
+		return true
+	}
+	osResolved := filepath.FromSlash(resolved)
+	for _, root := range roots {
+		if samePath(root, osResolved) || isSubpath(root, osResolved) {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveCitationPath(pathPart string, roots []string) string {
 	clean := filepath.Clean(filepath.FromSlash(pathPart))
 	if filepath.IsAbs(clean) {
-		slash := filepath.ToSlash(clean)
-		if isSensitivePath(slash) || strings.HasPrefix(slash, "/dev/") || slash == "/dev" {
+		resolved, ok := resolvePathForSafety(clean)
+		if !ok || !isAllowedResolvedCitation(resolved, roots) {
 			return ""
 		}
-		allowed := strings.HasPrefix(slash, "/projects/") || strings.HasPrefix(slash, "/tmp/")
-		if !allowed {
-			for _, root := range roots {
-				if samePath(root, clean) || isSubpath(root, clean) {
-					allowed = true
-					break
-				}
-			}
-		}
-		if !allowed {
-			return ""
-		}
-		if fi, err := os.Stat(clean); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped to workspace/project/tmp regular files
-			return clean
+		osResolved := filepath.FromSlash(resolved)
+		if fi, err := os.Stat(osResolved); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped to resolved regular files under workspace/projects/tmp
+			return osResolved
 		}
 		return ""
 	}
@@ -431,8 +448,13 @@ func resolveCitationPath(pathPart string, roots []string) string {
 	}
 	for _, root := range roots {
 		cand := filepath.Join(root, clean)
-		if fi, err := os.Stat(cand); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped under workspace roots
-			return cand
+		resolved, ok := resolvePathForSafety(cand)
+		if !ok || !isAllowedResolvedCitation(resolved, roots) {
+			continue
+		}
+		osResolved := filepath.FromSlash(resolved)
+		if fi, err := os.Stat(osResolved); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- read-only citation verification scoped under resolved workspace roots
+			return osResolved
 		}
 	}
 	return ""
@@ -506,7 +528,7 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 	for _, ref := range refs {
 		// Case 1: OpenCode session ID (ses_...) — check opencode.db when present.
 		if strings.HasPrefix(ref, "ses_") && reSafeID.MatchString(ref) {
-			model, updatedAt, found := opencodeSessionModelAndTime(ref)
+			models, updatedAt, found := opencodeSessionModelsAndTime(ref)
 			if found {
 				dbFound++
 				if !headTime.IsZero() && updatedAt.IsZero() {
@@ -515,13 +537,30 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 				if !headTime.IsZero() && !updatedAt.IsZero() && updatedAt.Add(5*time.Second).Before(headTime) {
 					return "", "", fmt.Errorf("verifier session %s last updated at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, updatedAt.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
 				}
-				if model == "" {
-					unverified = append(unverified, fmt.Sprintf("%s (empty model in opencode.db)", ref))
-				} else if af != "" && modelFamily(model) == af {
-					sameFamily = append(sameFamily, fmt.Sprintf("%s (%s)", ref, model))
+				var validModels []string
+				var sameFamMatch string
+				for _, m := range models {
+					mf := modelFamily(m)
+					if mf == "" {
+						continue
+					}
+					if af != "" && mf == af {
+						sameFamMatch = m
+						break
+					}
+					validModels = append(validModels, m)
+				}
+				if sameFamMatch != "" {
+					sameFamily = append(sameFamily, fmt.Sprintf("%s (%s)", ref, sameFamMatch))
+				} else if len(validModels) == 0 {
+					unverified = append(unverified, fmt.Sprintf("%s (empty/placeholder model in opencode.db)", ref))
 				} else {
+					weakest := ""
+					for _, m := range validModels {
+						weakest = pickWeakerModel(weakest, m)
+					}
 					addSource("opencode_db")
-					verifiedModels = append(verifiedModels, model)
+					verifiedModels = append(verifiedModels, weakest)
 				}
 			} else if hasOCDB {
 				dbMissing = append(dbMissing, ref)
@@ -547,9 +586,10 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 				if !headTime.IsZero() && !mtime.IsZero() && mtime.Add(5*time.Second).Before(headTime) {
 					return "", "", fmt.Errorf("verifier transcript %s last modified at %s, BEFORE HEAD %s (%s); run a fresh verifier on current HEAD", ref, mtime.Format(time.RFC3339), short7(headSHA), headTime.Format(time.RFC3339))
 				}
-				if m == "" {
-					unverified = append(unverified, fmt.Sprintf("%s (empty model in local transcript)", ref))
-				} else if af != "" && modelFamily(m) == af {
+				mf := modelFamily(m)
+				if mf == "" {
+					unverified = append(unverified, fmt.Sprintf("%s (empty/placeholder model in local transcript)", ref))
+				} else if af != "" && mf == af {
 					sameFamily = append(sameFamily, fmt.Sprintf("%s (%s)", ref, m))
 				} else {
 					addSource("local_transcript")
@@ -624,43 +664,62 @@ func gitCommitTime(repoDir, headSHA string) time.Time {
 }
 
 func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time.Time, found bool) {
+	models, ts, ok := opencodeSessionModelsAndTime(sessionID)
+	if !ok {
+		return "", time.Time{}, false
+	}
+	for _, m := range models {
+		model = pickWeakerModel(model, m)
+	}
+	return model, ts, true
+}
+
+func opencodeSessionModelsAndTime(sessionID string) (models []string, updatedAt time.Time, found bool) {
 	dbPath := openCodeDBPath()
 	if dbPath == "" {
-		return "", time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	fi, err := os.Lstat(dbPath)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		return "", time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
 	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return "", time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	defer func() { _ = db.Close() }()
+	seen := map[string]bool{}
+	addModel := func(m string) {
+		if m == "" || seen[m] {
+			return
+		}
+		seen[m] = true
+		models = append(models, m)
+	}
 	var raw string
 	var ts int64
 	if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session_v2 WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
 		found = true
 		if m, _ := parseOpenCodeStoredModel(raw); m != "" {
-			model = pickWeakerModel(model, m)
+			addModel(m)
 		}
 	}
 	if !found {
 		if err := db.QueryRow(`SELECT coalesce(model, ''), coalesce(time_updated, 0) FROM session WHERE id = ? LIMIT 1`, sessionID).Scan(&raw, &ts); err == nil {
 			found = true
 			if m, _ := parseOpenCodeStoredModel(raw); m != "" {
-				model = pickWeakerModel(model, m)
+				addModel(m)
 			}
 		}
 	}
 	if !found {
-		return "", time.Time{}, false
+		return nil, time.Time{}, false
 	}
 	// Always scan head+tail assistant rows in session_message and v1 message so
-	// a session that started on a weaker/same-family model and switched up
-	// cannot spoof cross-family or frontier sign-off (WP-2228 / Audit 7111.2).
+	// every model observed in the session is returned (catching both downgrades
+	// and same-family switches between unranked/same-tier models; Audit 7118.7).
 	for _, q := range []struct {
 		sql               string
 		requireAssistRole bool
@@ -676,7 +735,7 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 				var msgTS int64
 				if rows.Scan(&d, &msgTS) == nil {
 					if mm, _ := parseOpenCodeMessageData(d, q.requireAssistRole); mm != "" {
-						model = pickWeakerModel(model, mm)
+						addModel(mm)
 						if msgTS > ts {
 							ts = msgTS
 						}
@@ -686,7 +745,7 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 			_ = rows.Close()
 		}
 	}
-	return model, unixAutoTime(ts), true
+	return models, unixAutoTime(ts), true
 }
 
 func unixAutoTime(v int64) time.Time {
@@ -739,11 +798,12 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string
 		if row.OK != nil && !*row.OK {
 			continue
 		}
-		// Require a concrete non-empty verifier model from a different family.
-		if strings.TrimSpace(row.Model) == "" {
+		// Require a concrete non-empty, non-placeholder verifier model from a different family (Audit 7118.3).
+		mf := modelFamily(row.Model)
+		if mf == "" {
 			continue
 		}
-		if af != "" && modelFamily(row.Model) == af {
+		if af != "" && mf == af {
 			continue
 		}
 		// Require a parseable timestamp >= headTime when headTime is known.

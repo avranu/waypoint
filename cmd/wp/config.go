@@ -394,6 +394,10 @@ type sessionState struct {
 	// models requiring the hardened harness (e.g. muse-ember) has already been
 	// injected once into this session.
 	HardenedGuidanceSent bool `json:"hardened_guidance_sent,omitempty"`
+	// ReadOnlyReviewSession records that this session was prompted as a
+	// read-only reviewer/grounding scout so evalLoopStop's dirty-worktree
+	// backstop never traps it in a coding loop (Audit 7118.1).
+	ReadOnlyReviewSession bool `json:"read_only_review_session,omitempty"`
 }
 
 type pendingReport struct {

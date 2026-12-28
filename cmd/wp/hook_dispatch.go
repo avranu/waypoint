@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1036,19 +1037,28 @@ func stripSingleTrailingGlob(raw string) (string, bool) {
 
 func isKnownT3CodeOrchestrationAction(act string) bool {
 	suffix, ok := stripT3CodeServerPrefix(act)
-	if !ok {
+	if !ok || suffix == "" {
 		return false
 	}
 	switch suffix {
+	case "t3_mcp_server_update", "t3_environment_link", "delete_scheduled_task", "request_secret":
+		return false
 	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
-		"tool_search", "tool_call",
+		"tool_search", "tool_call", "create_threads",
 		"read_issue", "link_issue", "unlink_issue", "search_issues", "list_issues",
+		"list_thread_issues", "list_thread_pull_requests", "list_pull_requests", "get_pull_request",
 		"link_pull_request", "link_pull_requests",
-		"unlink_pull_request", "unlink_pull_requests", "watch_pull_request", "unwatch_pull_request",
-		"list_pull_requests", "get_pull_request":
+		"unlink_pull_request", "unlink_pull_requests",
+		"watch_pull_request", "unwatch_pull_request",
+		"list_scheduled_tasks", "schedule_task",
+		"html_preview", "html_render":
 		return true
 	}
-	return strings.HasPrefix(suffix, "t3_") || strings.HasPrefix(suffix, "pull_request_") || strings.HasPrefix(suffix, "ci_")
+	return strings.HasPrefix(suffix, "t3_") ||
+		strings.HasPrefix(suffix, "pull_request_") ||
+		strings.HasPrefix(suffix, "ci_") ||
+		strings.HasPrefix(suffix, "preview_") ||
+		strings.HasPrefix(suffix, "device_")
 }
 
 // stripT3CodeServerPrefix strips T3 Code's MCP server name prefixes, including
@@ -1269,7 +1279,11 @@ func hasSensitivePermissionResource(ev harness.Event) bool {
 		}
 	}
 	for _, raw := range candidates {
-		base, ok := stripSingleTrailingGlob(raw)
+		normRaw, ok := normalizePermissionPathCandidate(raw)
+		if !ok {
+			return true
+		}
+		base, ok := stripSingleTrailingGlob(normRaw)
 		if !ok {
 			continue
 		}
@@ -1282,6 +1296,37 @@ func hasSensitivePermissionResource(ev harness.Event) bool {
 		}
 	}
 	return false
+}
+
+// normalizePermissionPathCandidate unwraps file:// URIs (e.g. LSP tool_input
+// {"uri":"file:///etc/passwd"}) and percent-decodes them so sensitive paths and
+// symlinks cannot hide behind URI syntax (Audit 7118.2). Malformed or remote
+// file:// URIs fail closed (ok == false).
+func normalizePermissionPathCandidate(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	if !strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		return trimmed, true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", false
+	}
+	p := u.Path
+	if p == "" {
+		return "", false
+	}
+	if dec, derr := url.PathUnescape(p); derr == nil {
+		p = dec
+	} else {
+		return "", false
+	}
+	return p, true
 }
 
 func preToolWatched(name string) bool {

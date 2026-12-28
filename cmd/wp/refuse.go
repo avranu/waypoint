@@ -47,6 +47,9 @@ func hookRefusalWith(in hookEventInput, task func(cmd string) (kind, text string
 	if json.Unmarshal(in.ToolInput, &ti) != nil || ti.Command == "" {
 		return "", ""
 	}
+	if text := catastrophicRmRefusal(ti.Command); text != "" {
+		return "catastrophic-rm", text
+	}
 	if text := sessionHookForgeRefusal(ti.Command); text != "" {
 		return "session-hook-forge", text
 	}
@@ -223,6 +226,136 @@ func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
 			if msg := sessionHookForgeCmds(body, depth+1); msg != "" {
 				return msg
 			}
+		}
+	}
+	return ""
+}
+
+// catastrophicRmRefusal hard-denies shell commands that combine `cd /` (or
+// `cd ~` / `cd $HOME` / bare `cd`) with recursive `rm`, or run recursive `rm`
+// against root, home, dot, parent, or an unanchored shell variable (such as
+// `cd / && rm -rf "$tmp"` or `rm -rf "$var"` / `rm -rf /tmp/$var`) where an
+// empty, dot, or slash value could wipe the filesystem (WP-2988).
+func catastrophicRmRefusal(command string) string {
+	return catastrophicRmCmds(parseShell(command), 0, "")
+}
+
+func catastrophicRmCmds(cmds []*guardCmd, depth int, riskyDir string) string {
+	if depth > sessionHookMaxDepth {
+		return ""
+	}
+	for _, c := range cmds {
+		for _, sub := range c.Subs {
+			if msg := catastrophicRmCmds(sub, depth+1, riskyDir); msg != "" {
+				return msg
+			}
+		}
+		words := hookForgeWords(c)
+		if len(words) == 0 {
+			continue
+		}
+		bin := path.Base(words[0])
+		args := words[1:]
+		if bin == "cd" {
+			target := ""
+			endOpts := false
+			for _, a := range args {
+				if !endOpts && a == "--" {
+					endOpts = true
+					continue
+				}
+				if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+					continue
+				}
+				target = strings.TrimSpace(a)
+				break
+			}
+			if isRiskyRmWorkingDir(target) {
+				if target == "" {
+					riskyDir = "$HOME"
+				} else {
+					riskyDir = target
+				}
+			} else if !strings.ContainsAny(target, "$`*") {
+				riskyDir = ""
+			}
+			continue
+		}
+		if bin == "rm" {
+			recursive, targets := parseRmArgs(args)
+			if recursive {
+				if riskyDir != "" {
+					return "Waypoint refuses recursive `rm` after `cd " + riskyDir + "` (WP-2988): never change to `/` or `$HOME` before running `rm -rf`. Remove a concrete anchored path directly (e.g. `rm -rf -- /tmp/your-dir`)."
+				}
+				for _, t := range targets {
+					if why := catastrophicRmTargetReason(t); why != "" {
+						return "Waypoint refuses recursive `rm` on `" + t + "` (" + why + "; WP-2988): pass a concrete anchored path (e.g. `/tmp/prefix-name` or `./subdir`), never root, dot, `$HOME`, or an unanchored shell variable."
+					}
+				}
+			}
+		}
+		for _, body := range shellBodies(words) {
+			if msg := catastrophicRmCmds(body, depth+1, riskyDir); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
+func isRiskyRmWorkingDir(target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return true // bare `cd` changes to $HOME
+	}
+	switch t {
+	case "/", "//", "~", "~/", "$HOME", "${HOME}", "$HOME/", "${HOME}/", "/etc", "/usr", "/var", "/root":
+		return true
+	}
+	return strings.HasPrefix(t, "/etc/") || strings.HasPrefix(t, "/usr/") || strings.HasPrefix(t, "/root/")
+}
+
+func parseRmArgs(args []string) (recursive bool, targets []string) {
+	endOpts := false
+	for _, a := range args {
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+			if a == "--recursive" || a == "-r" || a == "-R" {
+				recursive = true
+			} else if !strings.HasPrefix(a, "--") && (strings.Contains(a[1:], "r") || strings.Contains(a[1:], "R")) {
+				recursive = true
+			}
+			continue
+		}
+		targets = append(targets, a)
+	}
+	return recursive, targets
+}
+
+func catastrophicRmTargetReason(raw string) string {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return "empty target"
+	}
+	// Strip trailing slashes except for root "/" itself.
+	trimmed := strings.TrimRight(t, "/")
+	if trimmed == "" {
+		return "targets filesystem root"
+	}
+	switch t {
+	case "/", "/*", "//", ".", "./", "./*", "..", "../", "../*", "~", "~/", "~/*", "*",
+		"$HOME", "${HOME}", "$HOME/", "$HOME/*", "${HOME}/", "${HOME}/*":
+		return "targets root, current/parent dir, home, or bare glob"
+	}
+	if idx := strings.IndexAny(t, "$`"); idx >= 0 {
+		prefix := t[:idx]
+		switch prefix {
+		case "", "/", "//", ".", "./", "..", "../", "~", "~/", "/tmp/", "/var/tmp/",
+			"/etc/", "/usr/", "/var/", "/root/", "/home/":
+			return "unanchored shell variable expansion in recursive rm"
 		}
 	}
 	return ""

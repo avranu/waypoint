@@ -982,6 +982,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if in.HookEventName == "SessionStart" {
 			rep := c.sessionStartReply(in, nil, kit, runnerSession)
 			if hardenedCtx != "" {
+				if rep.Event == "" {
+					rep.Event = harness.EventSessionStart
+				}
+				if rep.RawEvent == "" {
+					rep.RawEvent = in.RawEvent
+				}
 				rep.Context = c.cutHookContext(in.HookEventName, joinParts(hardenedCtx, rep.Context))
 			}
 			return rep, nil
@@ -1014,6 +1020,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		rep := c.sessionStartReply(in, res, kit, runnerSession)
 		if hardenedCtx != "" {
+			if rep.Event == "" {
+				rep.Event = harness.EventSessionStart
+			}
+			if rep.RawEvent == "" {
+				rep.RawEvent = in.RawEvent
+			}
 			rep.Context = c.cutHookContext(in.HookEventName, joinParts(hardenedCtx, rep.Context))
 		}
 		return rep, nil

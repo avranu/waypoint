@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1034,6 +1035,134 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		_, boundL := findLoopKey(&cWS.state, pSid, ws, true)
 		if boundL == nil || boundL.CheckCmd != "./.waypoint/verify" {
 			t.Fatalf("Stop binding multi-repo l.Top must auto-discover child .waypoint/verify (7111.4), got: %+v", boundL)
+		}
+	})
+
+	// Audit #7118 regressions: 7118.1, 7118.3, 7118.4, 7118.5, 7118.6, 7118.7.
+	t.Run("7118-audit-regressions", func(t *testing.T) {
+		// 7118.1: evalLoopStop dirty-worktree backstop must NOT trap child scouts/verifiers or re-arm stopped loops.
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const parentSid = "ses_parent_7118"
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     parentSid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Build feature",
+		}, false)
+		if err := os.WriteFile(filepath.Join(repo, "dirty.go"), []byte("package p\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		childStop := c.evalLoopStop(hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "ses_scout_dirty_7118",
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		})
+		if childStop.Decision != "" {
+			t.Fatalf("child scout Stop in dirty parent worktree must not auto-arm (7118.1), got: %+v", childStop)
+		}
+		// Stopped loop must NOT be re-armed by evalLoopStop backstop on dirty tree.
+		c.stopLoop(parentSid, repo, false)
+		afterStop := c.evalLoopStop(hookEventInput{
+			Harness:       "opencode",
+			SessionID:     parentSid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		})
+		if afterStop.Decision != "" {
+			t.Fatalf("stopped loop must not be re-armed by Stop backstop on dirty tree (7118.1), got: %+v", afterStop)
+		}
+
+		// 7118.4: evalDiffHygiene works even with diff.mnemonicPrefix=true and diff.noprefix=true.
+		repoCfg := initTempGitRepo(t)
+		base := gitCurrentHead(repoCfg)
+		for _, args := range [][]string{
+			{"-C", repoCfg, "config", "diff.mnemonicPrefix", "true"},
+			{"-C", repoCfg, "config", "diff.noprefix", "true"},
+		} {
+			if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+				t.Fatalf("git config %v: %v\n%s", args, err, out)
+			}
+		}
+		head := commitFile(t, repoCfg, "bad.sh", "#!/usr/bin/env bash\ndocker logs app 2>/dev/null\n", "bad script under mnemonicPrefix")
+		findings, err := evalDiffHygiene(repoCfg, base, head)
+		if err != nil || len(findings) == 0 {
+			t.Fatalf("evalDiffHygiene must catch hazard under diff.mnemonicPrefix/noprefix (7118.4), got findings=%v err=%v", findings, err)
+		}
+
+		// 7118.5: SessionStart source=resume with hardenedCtx populates Event and RawEvent for Antigravity/Gemini.
+		repResume, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "antigravity",
+			SessionID:     "ses_resume_7118",
+			Cwd:           repoCfg,
+			Source:        "resume",
+			RawEvent:      "SessionStart",
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventSessionStart,
+		}, false)
+		if repResume.Event != harness.EventSessionStart || repResume.Context == "" {
+			t.Fatalf("SessionStart resume with hardenedCtx must populate Event (7118.5), got: %+v", repResume)
+		}
+
+		// 7118.6: symlinked citation /tmp/cit-escape -> /etc/passwd MUST be rejected.
+		citSym := filepath.Join(t.TempDir(), "cit-escape")
+		if err := os.Symlink("/etc/passwd", citSym); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyGroundingContracts(citSym+":1 verified symlink", repoCfg); err == nil {
+			t.Fatalf("symlink citation to /etc/passwd must be rejected (7118.6)")
+		}
+
+		// 7118.3 & 7118.7: placeholder llm-task model rejected, and opencode.db unranked model switch (qwen-3 + muse-ember) rejected.
+		llmLog := filepath.Join(t.TempDir(), "calls.jsonl")
+		t.Setenv("WP_LLM_TASK_LOG", llmLog)
+		badLine, _ := json.Marshal(map[string]any{"ts": time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339), "model": "unknown", "ok": true})
+		if err := os.WriteFile(llmLog, append(badLine, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repoCfg, head); err == nil {
+			t.Fatalf("placeholder llm-task model 'unknown' must be rejected (7118.3), got (%q, %q, nil)", proof, m)
+		}
+
+		xdgData := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		t.Setenv("WP_OPENCODE_DB", "")
+		ocDir := filepath.Join(xdgData, "opencode")
+		if err := os.MkdirAll(ocDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowMS := time.Now().Add(10 * time.Second).UnixMilli()
+		for _, q := range []struct {
+			sql  string
+			args []any
+		}{
+			{`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT, time_updated INTEGER)`, nil},
+			{`CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT)`, nil},
+			{`INSERT INTO session_v2 VALUES ('ses_unranked_switch', '{"providerID":"opencode-go","id":"qwen-3-coder"}', ?)`, []any{nowMS}},
+			{`INSERT INTO session_message VALUES ('m1', 'ses_unranked_switch', 'assistant', ?, '{"model":{"providerID":"opencode-go","id":"muse-ember-1.1"}}')`, []any{nowMS}},
+			{`INSERT INTO session_v2 VALUES ('ses_placeholder_db', '{"providerID":"opencode-go","id":"unknown"}', ?)`, []any{nowMS}},
+		} {
+			if _, err = db.Exec(q.sql, q.args...); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		_ = db.Close()
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/qwen-3-coder", "ses_unranked_switch", repoCfg, head); err == nil {
+			t.Fatalf("session with muse-ember-1.1 + qwen-3-coder must be rejected as same-family (7118.7), got (%q, %q, nil)", proof, m)
+		}
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_placeholder_db", repoCfg, head); err == nil {
+			t.Fatalf("session with placeholder 'unknown' model must be rejected (7118.3), got (%q, %q, nil)", proof, m)
 		}
 	})
 }
