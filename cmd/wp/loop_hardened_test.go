@@ -356,3 +356,54 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		t.Fatalf("verifyCrossFamilyRef(llm-task) = (%q, %v), want (llm_task_log, nil)", proof, perr)
 	}
 }
+
+func TestEmptyPromptModelSyncArmsAndUpgradesGoal(t *testing.T) {
+	ws := t.TempDir()
+	childRepo := filepath.Join(ws, "anansi")
+	if err := os.MkdirAll(childRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedRepo := initTempGitRepo(t)
+	if err := os.RemoveAll(childRepo); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(seedRepo, childRepo); err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(ws)
+	const sid = "ses_http_t3_launch_1"
+	t.Setenv("OPENCODE_SESSION_ID", sid)
+	t.Setenv("OPENCODE", "1")
+
+	// SessionStart (model-sync) arrives with empty prompt (T3 HTTP launch) -> MUST still arm lazy loop and capture StartHeads!
+	rep, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     sid,
+		Cwd:           ws,
+		Source:        "model-sync",
+		Model:         "opencode-go/muse-ember-1.1",
+		Prompt:        "",
+		HookEventName: harness.EventSessionStart,
+	}, false)
+	if !strings.Contains(rep.Context, "[Waypoint Hardened Coding Mode]") {
+		t.Fatalf("expected coding guidance on empty-prompt model-sync, got: %q", rep.Context)
+	}
+	_, l := findLoopKey(&c.state, sid, ws, true)
+	if l == nil || !l.AutoArmed || l.StartHeads[filepath.Clean(childRepo)] == "" {
+		t.Fatalf("expected empty-prompt model-sync to arm lazy loop with multi-repo StartHeads, got: %+v", l)
+	}
+
+	// Mutating child repo and hitting Stop MUST enforce Stage A0 grounding even without a prior UserPromptSubmit!
+	commitFile(t, childRepo, "watchlist.py", "def add(): return True\n", "implement watchlist")
+	stopA0, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     sid,
+		Cwd:           ws,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventStop,
+	}, false)
+	if stopA0.Decision != "continue" || !strings.Contains(stopA0.Reason, "wp loop ground") {
+		t.Fatalf("expected Stop after empty-prompt model-sync + commit to enforce Stage-A0 grounding, got: %+v", stopA0)
+	}
+}

@@ -245,7 +245,7 @@ func firstNonEmptyLine(s, fallback string) string {
 // contracts that have neither a verified file:line citation nor an explicit
 // `origin/main:` / `upstream:` / `live-probe:` / `cli:` citation, and rejects
 // any cited local file that does not exist or whose line number exceeds EOF.
-func verifyGroundingContracts(workDir, contracts string) (verified int, err error) {
+func verifyGroundingContracts(contracts string, searchDirs ...string) (verified int, err error) {
 	matches := reContractCitation.FindAllStringSubmatch(contracts, -1)
 	if len(matches) == 0 {
 		if rePrefixedCitation.MatchString(contracts) {
@@ -254,18 +254,31 @@ func verifyGroundingContracts(workDir, contracts string) (verified int, err erro
 		return 0, errors.New("--contracts must include concrete `path:line` citations verified in source (or explicit `origin/main:` / `live-probe:` / `cli:` citations)")
 	}
 	var roots []string
-	if workDir != "" {
-		cleanWD := filepath.Clean(workDir)
-		roots = append(roots, cleanWD)
+	seenRoot := map[string]bool{}
+	addRoot := func(d string) {
+		if strings.TrimSpace(d) == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if !seenRoot[clean] {
+			seenRoot[clean] = true
+			roots = append(roots, clean)
+		}
+	}
+	for _, d := range searchDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		cleanWD := filepath.Clean(d)
+		addRoot(cleanWD)
+		if top := checkoutOf(cleanWD); top != "" {
+			addRoot(top)
+			addRoot(filepath.Dir(filepath.Clean(top)))
+		}
 		for _, child := range workspaceGitCheckouts(cleanWD) {
-			if !samePath(child, cleanWD) {
-				roots = append(roots, child)
-			}
+			addRoot(child)
 		}
-		parent := filepath.Dir(cleanWD)
-		if parent != "" && parent != cleanWD {
-			roots = append(roots, parent)
-		}
+		addRoot(filepath.Dir(cleanWD))
 	}
 	for _, m := range matches {
 		rawPath := m[1]

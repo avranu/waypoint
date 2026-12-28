@@ -423,6 +423,17 @@ function activeAsyncTaskPayloads(sessionID) {
   return out;
 }
 
+function extractPromptText(ev) {
+  if (!ev) return "";
+  if (typeof ev?.prompt === "string") return ev.prompt;
+  if (typeof ev?.prompt?.text === "string") return ev.prompt.text;
+  const parts = Array.isArray(ev?.prompt?.parts) ? ev.prompt.parts : (Array.isArray(ev?.parts) ? ev.parts : null);
+  if (parts) {
+    return parts.map((p) => (typeof p?.text === "string" ? p.text : "")).filter(Boolean).join("\n").trim();
+  }
+  return "";
+}
+
 function formatOpenCodeModel(m) {
   if (!m) return "";
   let out = "";
@@ -735,8 +746,7 @@ export default {
             }
             return;
           }
-          const prompt = typeof ev?.prompt?.text === "string" ? ev.prompt.text
-            : (typeof ev?.prompt === "string" ? ev.prompt : "");
+          const prompt = extractPromptText(ev);
           if (ev?.metadata?.source === "waypoint" ||
               (pendingStopReason.has(sessionID) && pendingStopReason.get(sessionID) === prompt)) {
             pendingStopReason.delete(sessionID);

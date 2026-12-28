@@ -34,6 +34,7 @@ const (
 	loopDeployProbeTimeout     = 2500 * time.Millisecond
 	loopFileChurnWarnThreshold = 2
 	loopMaxChurnFilesReported  = 5
+	defaultAutoLoopGoal        = "Complete the user's request thoroughly and verify all literal requirements against real code and tests."
 )
 
 var loopTaskKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
@@ -379,7 +380,8 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 	}
 	p := strings.TrimSpace(in.Prompt)
 	shouldArm := false
-	if isPrompt || (in.HookEventName == "SessionStart" && in.Source == "model-sync" && p != "") {
+	armGoal := p
+	if isPrompt {
 		if p != "" &&
 			!strings.HasPrefix(p, "<task-notification>") &&
 			!strings.HasPrefix(p, "Delegated task ") &&
@@ -390,12 +392,23 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			if _, _, ok := parseLoopSlashCommand(p); !ok {
 				if _, _, _, isWp := parseWpCommand(p); !isWp {
 					if len(workspaceGitCheckouts(in.Cwd)) > 0 {
-						// Never re-arm mid-session on model-sync if this session already had a loop.
-						if isPrompt || c.state.Loops[in.SessionID] == nil {
-							shouldArm = true
-						}
+						shouldArm = true
 					}
 				}
+			}
+		}
+	} else if in.HookEventName == harness.EventSessionStart && c.state.Loops[in.SessionID] == nil {
+		// Arm lazily even when SessionStart / model-sync arrives before (or
+		// without) a prompt string (e.g. T3 HTTP message delivery): StartHeads
+		// is captured up front, pure Q&A still releases cleanly on Stop, and
+		// UserPromptSubmit or `wp next KEY` upgrades OriginalGoal automatically.
+		if p == "" || (!strings.HasPrefix(p, "<task-notification>") &&
+			!strings.HasPrefix(p, "Delegated task ") &&
+			!isSessionCommand(p) &&
+			!core.IsKeepWarmPing(p)) {
+			if len(workspaceGitCheckouts(in.Cwd)) > 0 {
+				shouldArm = true
+				armGoal = cmpStr(p, defaultAutoLoopGoal)
 			}
 		}
 	}
@@ -404,7 +417,7 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 		if existing == nil {
 			_, _ = c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
 				Mode:               "auto",
-				Goal:               p,
+				Goal:               armGoal,
 				MaxRounds:          defaultLoopMaxRounds,
 				RequireGrounding:   true,
 				RequireDiffHygiene: true,
@@ -413,14 +426,23 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 				AutoArmed:          true,
 				AutoOnMutation:     true,
 			})
-		} else if existing.AuthorModel == "" && hookModel != "" {
-			_ = c.updateState(func(s *State) {
-				if k, cur := findLoopKey(s, in.SessionID, in.Cwd, true); cur != nil && cur.AuthorModel == "" {
-					cur.AuthorModel = hookModel
-					cur.UpdatedAt = time.Now()
-					s.Loops[k] = cur
-				}
-			})
+		} else {
+			needModel := existing.AuthorModel == "" && hookModel != ""
+			needGoal := existing.AutoArmed && !existing.TaskFetched && isPrompt && p != "" && existing.OriginalGoal == defaultAutoLoopGoal
+			if needModel || needGoal {
+				_ = c.updateState(func(s *State) {
+					if k, cur := findLoopKey(s, in.SessionID, in.Cwd, true); cur != nil {
+						if cur.AuthorModel == "" && hookModel != "" {
+							cur.AuthorModel = hookModel
+						}
+						if cur.AutoArmed && !cur.TaskFetched && isPrompt && p != "" && cur.OriginalGoal == defaultAutoLoopGoal {
+							cur.OriginalGoal = p
+						}
+						cur.UpdatedAt = time.Now()
+						s.Loops[k] = cur
+					}
+				})
+			}
 		}
 	}
 	// Inject concise Coding-Mode guidance at most once per session (re-grounding
@@ -2122,8 +2144,7 @@ func cmdLoopGround(c *cli, args []string) error {
 	if cur == nil {
 		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
 	}
-	verifyDir := cmpStr(cur.Top, cmpStr(cur.Cwd, wd))
-	verifiedCitations, verr := verifyGroundingContracts(verifyDir, contractText)
+	verifiedCitations, verr := verifyGroundingContracts(contractText, cur.Top, cur.Cwd, wd)
 	if verr != nil {
 		return verr
 	}
