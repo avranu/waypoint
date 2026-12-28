@@ -10,6 +10,16 @@ version=${2:-dev}
 # Warm-cache cost on the e2e host-only cli build (WP_TARGETS=linux/amd64) is
 # +3.4s (9.2s vs 5.9s) on a 45m job; set BUILD_JOBS=N to override.
 jobs=${BUILD_JOBS:-1}
+case "$jobs" in
+  ''|*[!0-9]*)
+    echo "build-all.sh: BUILD_JOBS must be a positive integer, got '$jobs'" >&2
+    exit 2
+    ;;
+esac
+if [ "$jobs" -lt 1 ]; then
+  echo "build-all.sh: BUILD_JOBS must be a positive integer, got '$jobs'" >&2
+  exit 2
+fi
 rm -rf "$out"
 mkdir -p "$out"
 

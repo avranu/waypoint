@@ -941,6 +941,27 @@ func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
 		}
 	})
 
+	t.Run("build-all.sh rejects invalid BUILD_JOBS", func(t *testing.T) {
+		for _, bad := range []string{"abc", "0", "-1", "00"} {
+			t.Run(bad, func(t *testing.T) {
+				coord := newFakeGoCoordinator(t, "", 1, 10*time.Millisecond)
+				outDir := filepath.Join(tmp, "cli-bad-"+bad)
+				cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+				cmd.Dir = "../.."
+				cmd.Env = append(baseEnv(coord.srv.URL),
+					"WP_TARGETS=linux/amd64 darwin/arm64",
+					"BUILD_JOBS="+bad,
+				)
+				if out, err := cmd.CombinedOutput(); err == nil {
+					t.Fatalf("build-all.sh succeeded with invalid BUILD_JOBS=%q:\n%s", bad, out)
+				}
+				if _, total := coord.stats(); total != 0 {
+					t.Fatalf("build-all.sh with invalid BUILD_JOBS=%q launched %d go builds, want 0", bad, total)
+				}
+			})
+		}
+	})
+
 	t.Run("Makefile cross-check runs sequentially and propagates failure", func(t *testing.T) {
 		// Static check runs in every environment (even without make installed):
 		// verify the cross-check recipe builds both targets without backgrounding (&).
@@ -1005,4 +1026,74 @@ func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
 			t.Fatalf("make cross-check succeeded despite failing darwin build:\n%s", out)
 		}
 	})
+}
+
+// TestRepoLintCrossRunsAfterWplintAndSast guards .forgejo/workflows/ci.yml's
+// lint job against overlapping cmd/wp cross-compiles (>4 GiB RSS) with wplint
+// and gosec (~4.5 GiB RSS), which spiked container RSS past 7 GiB (WP-2937).
+func TestRepoLintCrossRunsAfterWplintAndSast(t *testing.T) {
+	t.Run("repo ci.yml", func(t *testing.T) {
+		skipWithoutForgejo(t)
+		src, err := os.ReadFile("../../.forgejo/workflows/ci.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probs := lintCrossOrderProblems(src); len(probs) != 0 {
+			t.Errorf("ci.yml lint cross ordering violations:\n  %s", strings.Join(probs, "\n  "))
+		}
+	})
+
+	t.Run("rejects overlapping cross", func(t *testing.T) {
+		bad := []byte(`jobs:
+  lint:
+    steps:
+      - name: lint step 2
+        run: |
+          make sast &
+          p_sast=$!
+          (GOOS=windows go build ./cmd/wp) &
+          p_cross=$!
+          wait "$p_wplint"
+          wait "$p_sast"
+          wait "$p_cross"
+`)
+		if probs := lintCrossOrderProblems(bad); len(probs) == 0 {
+			t.Fatalf("expected lintCrossOrderProblems to flag overlapping cross subshell")
+		}
+	})
+}
+
+func lintCrossOrderProblems(src []byte) []string {
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		return []string{err.Error()}
+	}
+	lintJob, ok := wf.Jobs["lint"]
+	if !ok {
+		return []string{"ci.yml has no lint job"}
+	}
+	for _, s := range lintJob.Steps {
+		if !strings.Contains(s.Run, "make sast") || !strings.Contains(s.Run, "GOOS=windows") {
+			continue
+		}
+		wplintWait := strings.Index(s.Run, `wait "$p_wplint"`)
+		sastWait := strings.Index(s.Run, `wait "$p_sast"`)
+		crossStart := strings.Index(s.Run, "GOOS=windows")
+		var probs []string
+		if wplintWait < 0 || wplintWait > crossStart {
+			probs = append(probs, fmt.Sprintf("lint step %q starts cross-compile before waiting for wplint (WP-2937)", s.Name))
+		}
+		if sastWait < 0 || sastWait > crossStart {
+			probs = append(probs, fmt.Sprintf("lint step %q starts cross-compile before waiting for sast (WP-2937)", s.Name))
+		}
+		return probs
+	}
+	return []string{"lint job in ci.yml has no step running both make sast and GOOS=windows cross-check"}
 }
