@@ -92,7 +92,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow, urgent_lane_missed
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -168,6 +168,9 @@ type CILine struct {
 	// Stacks is how the line's stacks and batches (WP-404, WP-509) fared
 	// over the trend window.
 	Stacks CIStackStats `json:"stacks"`
+	// positions maps PR number -> 1-based position in this line's ordered
+	// moving list (WP-2867) so doctorCIWork agrees with Front.
+	positions map[int]int
 }
 
 // CIStackStats counts a line's candidate rows (one per pull request a
@@ -706,6 +709,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		s.log.WarnContext(ctx, "ci doctor: read a project role", "err", roleErr)
 		t.missing = append(t.missing, "what you may see of some repos ("+doctorWhy(roleErr)+")")
 	}
+	t.missing = append(t.missing, d.Missing...)
 	slices.Sort(t.missing)
 	d.Missing = t.missing
 	extra := append(timeoutFindings, runnerFindings...)
@@ -809,19 +813,24 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	if err != nil {
 		return err
 	}
+	var firstFixerErr error
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
 		if !ok {
 			continue
 		}
-		l, err := s.doctorLine(ctx, ref, key, now, hist[ciRepoKey(ref.forge, ref.repo)])
+		l, fixerErr, err := s.doctorLine(ctx, ref, key, now, hist[ciRepoKey(ref.forge, ref.repo)])
 		if err != nil {
 			return err
 		}
+		firstFixerErr = firstErr(firstFixerErr, fixerErr)
 		if l.Armed == 0 && l.Merges24h == 0 {
 			continue
 		}
 		d.Lines = append(d.Lines, *l)
+	}
+	if firstFixerErr != nil {
+		d.Missing = append(d.Missing, "red-base fixer order for the merge lines ("+doctorWhy(firstFixerErr)+")")
 	}
 	slices.SortStableFunc(d.Lines, func(x, y CILine) int {
 		if c := stdcmp.Compare(y.Drain, x.Drain); c != 0 {
@@ -832,14 +841,14 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	return nil
 }
 
-func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, now time.Time, repo *ciRepoData) (*CILine, error) {
+func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, now time.Time, repo *ciRepoData) (*CILine, error, error) {
 	l := &CILine{ForgeID: ref.forge, Repo: ref.repo, Base: ref.base, Project: project, Merged: []CIMergeTiming{}}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.number, p.title, p.head_sha, p.merged_at, coalesce(p.head_at, 0),
 		  coalesce((SELECT min(b.created_at) FROM babysits b WHERE b.pr_id = p.id), 0), coalesce(p.opened_at, p.updated_at)
 		FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.state = 'merged' AND p.merged_at >= ?
 		ORDER BY p.merged_at`, ref.forge, ref.repo, ref.base, now.Add(-doctorWeek-24*time.Hour).UnixMilli())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	type merge struct {
 		id                    int64
@@ -853,14 +862,14 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		var m merge
 		if err := rows.Scan(&m.id, &m.number, &m.title, &m.head, &m.merged, &m.headAt, &m.start, &m.opened); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		merges = append(merges, m)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var holdsSince int64
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(first_at), 0) FROM merge_holds`).Scan(&holdsSince)
@@ -900,7 +909,7 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 				l.HeldOf++
 				green := merged.Add(-time.Duration(mt.AfterGreen) * time.Second)
 				if mt.Held, err = s.mergeHolds(ctx, m.id, m.head, green, merged); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 			}
 			if mt.Early {
@@ -942,27 +951,27 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.armed_at IS NOT NULL AND p.state IN ('open','draft')
 		ORDER BY coalesce(p.queued_at, p.armed_at), p.number`, ref.forge, ref.repo, ref.base)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var prs []*PullRequest
 	for prows.Next() {
 		p, err := scanPR(prows)
 		if err != nil {
 			prows.Close()
-			return nil, err
+			return nil, nil, err
 		}
 		prs = append(prs, p)
 	}
 	err = prows.Err()
 	prows.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var projectID int64
 	if len(prs) > 0 {
 		projectID, err = s.attachedProject(ctx, s.db.R, ref.forge, ref.repo)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var moving []doctorPR
@@ -970,12 +979,12 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		l.Armed++
 		b, err := s.activeBabysit(ctx, s.db.R, p.ID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if b == nil {
 			last, err := s.latestBabysit(ctx, s.db.R, p.ID)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if last != nil && last.State == BabysitGaveUp && last.EndedAt != nil && now.Sub(*last.EndedAt) < 24*time.Hour {
 				lp := linePR(p, last, now)
@@ -1012,35 +1021,35 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 			l.Resting++
 			continue
 		}
+		if !slices.Contains(queueStates, b.State) {
+			continue
+		}
 		var first int64
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(created_at), 0) FROM babysits WHERE pr_id = ?`, p.ID).Scan(&first)
 		moving = append(moving, doctorPR{pr: p, b: b, firstStart: msTime(first)})
 	}
 	l.Moving = len(moving)
-	slices.SortStableFunc(moving, func(x, y doctorPR) int {
-		hx, hy := queueHolder(x.pr), queueHolder(y.pr)
-		switch {
-		case hx && !hy:
-			return -1
-		case hy && !hx:
-			return 1
-		case hx && hy:
-			return x.pr.ReadyAt.Compare(*y.pr.ReadyAt)
-		}
-		qx, qy := x.pr.QueuedAt != nil, y.pr.QueuedAt != nil
-		switch {
-		case qx && !qy:
-			return -1
-		case qy && !qx:
-			return 1
-		}
-		if c := stdcmp.Compare(lineKey(x.pr), lineKey(y.pr)); c != 0 {
-			return c
-		}
-		return stdcmp.Compare(x.pr.Number, y.pr.Number)
-	})
+	l.positions = make(map[int]int, len(moving))
+	var fixerErr error
 	if len(moving) > 0 {
-		f := moving[0]
+		movingPRs := make([]*PullRequest, len(moving))
+		byID := make(map[int64]doctorPR, len(moving))
+		for i, m := range moving {
+			movingPRs[i] = m.pr
+			byID[m.pr.ID] = m
+		}
+		ordered, fErr, ctxErr := s.orderDoctorMoving(ctx, movingPRs)
+		if ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		if fErr != nil {
+			s.log.WarnContext(ctx, "ci doctor: order merge line with base fixer", "repo", ref.repo, "base", ref.base, "err", fErr)
+			fixerErr = fErr
+		}
+		for i, p := range ordered {
+			l.positions[p.Number] = i + 1
+		}
+		f := byID[ordered[0].ID]
 		lp := linePR(f.pr, f.b, now)
 		lp.Position = 1
 		lp.Queued = s.queuedRound(ctx, f.b.JobID, now)
@@ -1056,12 +1065,103 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 	}
 	l.Drain = int64(l.Moving) * l.PerMerge
 	if l.Stacks, err = s.lineStacks(ctx, ref, now.Add(-doctorTrend)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stall := max(doctorStallMin, doctorStallTimes*secs(float64(stdcmp.Or(l.PerMerge7d, l.PerMerge))))
 	l.StallFrom = int64(stall.Seconds())
 	l.Stalled = l.Front != nil && l.AtFront > l.StallFrom
-	return l, nil
+	return l, fixerErr, nil
+}
+
+// orderDoctorMoving orders a line's moving pull requests using the canonical
+// merge-line order (queueHolder -> red-base fixer -> ci-urgent -> armed_at ->
+// number, WP-2867) without outbound forge calls. Holders and queued PRs precede
+// unqueued moving PRs so an unqueued PR cannot displace a queued member or
+// claim its fixer slot.
+//
+// On context cancellation, ctxErr is non-nil and ordered is nil. On a
+// non-context DB error reading red-base fixer state, ordered still returns the
+// lineSort(prs, 0) fallback alongside fixerErr so callers keep the line while
+// surfacing the incompleteness in CIDoctor.Missing.
+func (s *Service) orderDoctorMoving(ctx context.Context, prs []*PullRequest) (ordered []*PullRequest, fixerErr, ctxErr error) {
+	if len(prs) == 0 {
+		return nil, nil, nil
+	}
+	var queuedOrHeld, unqueued []*PullRequest
+	for _, p := range prs {
+		if queueHolder(p) || p.QueuedAt != nil {
+			queuedOrHeld = append(queuedOrHeld, p)
+		} else {
+			unqueued = append(unqueued, p)
+		}
+	}
+	orderGroup := func(group []*PullRequest, withFixer bool) error {
+		if len(group) <= 1 {
+			return nil
+		}
+		lineSort(group, 0)
+		if !withFixer {
+			return nil
+		}
+		if _, _, err := s.lineOrderCached(ctx, group, ""); err != nil {
+			if ctx.Err() != nil {
+				return err
+			}
+			if fixerErr == nil {
+				fixerErr = err
+			}
+		}
+		return nil
+	}
+	if err := orderGroup(queuedOrHeld, true); err != nil {
+		return nil, nil, err
+	}
+	if err := orderGroup(unqueued, len(queuedOrHeld) == 0); err != nil {
+		return nil, nil, err
+	}
+	ordered = make([]*PullRequest, 0, len(prs))
+	ordered = append(ordered, queuedOrHeld...)
+	ordered = append(ordered, unqueued...)
+	return ordered, fixerErr, nil
+}
+
+// doctorLinePositions loads the current moving pull requests for ref from
+// SQLite and returns their 1-based canonical positions via orderDoctorMoving.
+// Used by doctorCIWork when a line has no precomputed positions (e.g. a
+// synthetic CILine) or its moving membership changed after doctorLine ran.
+func (s *Service) doctorLinePositions(ctx context.Context, ref lineRef) (positions map[int]int, fixerErr, err error) {
+	// #nosec G202 -- a fixed column list; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		JOIN babysits b ON b.pr_id = p.id AND b.ended_at IS NULL AND b.state IN (?, ?, ?, ?)
+		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.armed_at IS NOT NULL AND p.state IN ('open','draft')
+		ORDER BY coalesce(p.queued_at, p.armed_at), p.number`,
+		queueStates[0], queueStates[1], queueStates[2], queueStates[3], ref.forge, ref.repo, ref.base)
+	if err != nil {
+		return nil, nil, err
+	}
+	var prs []*PullRequest
+	for rows.Next() {
+		p, scanErr := scanPR(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, nil, scanErr
+		}
+		prs = append(prs, p)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	ordered, fixerErr, ctxErr := s.orderDoctorMoving(ctx, prs)
+	if ctxErr != nil {
+		return nil, nil, ctxErr
+	}
+	positions = make(map[int]int, len(ordered))
+	for i, p := range ordered {
+		positions[p.Number] = i + 1
+	}
+	return positions, fixerErr, nil
 }
 
 // lineStacks counts the stacked places of a line that started since since.
@@ -2511,24 +2611,41 @@ func doctorMains(d *CIDoctor, snap *ciSnapshot, now time.Time, visible func(int6
 // ciWorkRE: words a pull request or its task about CI uses.
 var ciWorkRE = lazyre.New(`(?i)\b(ci|runners?|merge (line|queue)|babysit\w*|flak(y|e|es)|full[- ]run|draft[- ]tier|workflows?|pipelines?|re-?runs?)\b`)
 
+type doctorCIWorkRow struct {
+	w      CIWorkPR
+	issues string
+}
+
+// linePositionsMatch reports whether precomputed canonical positions from
+// doctorLine still cover the exact set of currently moving PRs in rows.
+func linePositionsMatch(positions map[int]int, rows []doctorCIWorkRow) bool {
+	if positions == nil {
+		return false
+	}
+	moving := 0
+	for _, r := range rows {
+		if !slices.Contains(queueStates, r.w.State) {
+			continue
+		}
+		if _, ok := positions[r.w.Number]; !ok {
+			return false
+		}
+		moving++
+	}
+	return moving == len(positions)
+}
+
 // doctorCIWork lists the armed pull requests of the lines whose title, task,
 // or task's parent is about CI. Only linked tasks and parents the actor can
 // open count: the pull request's project being visible says nothing about
 // a task in another project, or a draft.
 func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, now time.Time) error {
-	pos := map[string]int{}
-	state := map[string]string{}
-	type lineOf struct {
-		forge      int64
-		repo, base string
-	}
-	var lines []lineOf
-	for _, l := range d.Lines {
-		if l.Armed > 0 {
-			lines = append(lines, lineOf{l.ForgeID, l.Repo, l.Base})
+	var firstFixerErr error
+	for i := range d.Lines {
+		l := &d.Lines[i]
+		if l.Armed == 0 {
+			continue
 		}
-	}
-	for _, l := range lines {
 		// #nosec G202 -- a fixed column list; values are bound
 		rows, err := s.db.R.QueryContext(ctx, `SELECT p.number, p.title, p.url, coalesce(b.state, ''), p.labels,
 			  coalesce((SELECT group_concat(pr.key || '-' || i.number || char(31) || i.title || char(31) ||
@@ -2539,17 +2656,13 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 			    WHERE el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number))), '')
 			FROM pull_requests p LEFT JOIN babysits b ON b.pr_id = p.id AND b.ended_at IS NULL
 			WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.armed_at IS NOT NULL AND p.state IN ('open','draft')`,
-			l.forge, l.repo, l.base)
+			l.ForgeID, l.Repo, l.Base)
 		if err != nil {
 			return err
 		}
-		type found struct {
-			w      CIWorkPR
-			issues string
-		}
-		var got []found
+		var got []doctorCIWorkRow
 		for rows.Next() {
-			var f found
+			var f doctorCIWorkRow
 			var labels string
 			if err := rows.Scan(&f.w.Number, &f.w.Title, &f.w.URL, &f.w.State, &labels, &f.issues); err != nil {
 				rows.Close()
@@ -2565,9 +2678,11 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 		if err != nil {
 			return err
 		}
+		var hits []CIWorkPR
+		hasMovingHit := false
 		for _, g := range got {
 			w := g.w
-			w.Repo = l.repo
+			w.Repo = l.Repo
 			hit := ciWorkRE.MatchString(w.Title)
 			for _, is := range strings.Split(g.issues, "\x1e") {
 				f := strings.Split(is, "\x1f")
@@ -2594,16 +2709,35 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 				}
 			}
 			if hit {
-				k := fmt.Sprintf("%d|%s|%d", l.forge, strings.ToLower(l.repo), w.Number)
-				pos[k], state[k] = 0, w.State
-				d.CIWork = append(d.CIWork, w)
+				if slices.Contains(queueStates, w.State) {
+					hasMovingHit = true
+				}
+				hits = append(hits, w)
 			}
 		}
-	}
-	for i := range d.CIWork {
-		w := &d.CIWork[i]
-		if p, err := s.linePosition(ctx, d, w.Repo, w.Number); err == nil {
-			w.Position = p
+		if len(hits) == 0 {
+			continue
+		}
+		var positions map[int]int
+		if hasMovingHit {
+			positions = l.positions
+			if !linePositionsMatch(positions, got) {
+				refreshed, fErr, err := s.doctorLinePositions(ctx, lineRef{forge: l.ForgeID, repo: l.Repo, base: l.Base})
+				if err != nil {
+					return err
+				}
+				positions = refreshed
+				if fErr != nil {
+					s.log.WarnContext(ctx, "ci doctor: order merge line with base fixer for CI work", "repo", l.Repo, "base", l.Base, "err", fErr)
+					firstFixerErr = firstErr(firstFixerErr, fErr)
+				}
+			}
+		}
+		for _, w := range hits {
+			if slices.Contains(queueStates, w.State) {
+				w.Position = positions[w.Number]
+			}
+			d.CIWork = append(d.CIWork, w)
 		}
 	}
 	slices.SortStableFunc(d.CIWork, func(x, y CIWorkPR) int {
@@ -2617,48 +2751,7 @@ func (s *Service) doctorCIWork(ctx context.Context, actor *Actor, d *CIDoctor, n
 		return stdcmp.Or(strings.Compare(strings.ToLower(x.Repo), strings.ToLower(y.Repo)), stdcmp.Compare(px, py), stdcmp.Compare(x.Number, y.Number))
 	})
 	_ = now
-	return nil
-}
-
-// linePosition is a pull request's place in its line (lineAhead + 1), 0
-// when it doesn't move in one.
-func (s *Service) linePosition(ctx context.Context, d *CIDoctor, repo string, number int) (int, error) {
-	for _, l := range d.Lines {
-		if !strings.EqualFold(l.Repo, repo) {
-			continue
-		}
-		pr, err := s.prByNumber(ctx, s.db.R, l.ForgeID, l.Repo, number)
-		if err != nil || pr == nil || pr.BaseRef != l.Base {
-			continue
-		}
-		if !s.inQueueOrMoving(ctx, pr) {
-			return 0, nil
-		}
-		if l.Front != nil && l.Front.Number == number {
-			return 1, nil
-		}
-		n, err := s.lineAhead(ctx, pr)
-		if err != nil {
-			return 0, err
-		}
-		return n + 1, nil
-	}
-	return 0, nil
-}
-
-// inQueueOrMoving: armed, with a babysit that moves it on.
-func (s *Service) inQueueOrMoving(ctx context.Context, pr *PullRequest) bool {
-	if pr.ArmedAt == nil {
-		return false
-	}
-	b, err := s.activeBabysit(ctx, s.db.R, pr.ID)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read in queue or moving", "pr", pr.ID, "err", err)
-		}
-		return false
-	}
-	return b != nil && slices.Contains(queueStates, b.State)
+	return firstFixerErr
 }
 
 func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) {
@@ -2848,12 +2941,16 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			Next: "wp ci status"})
 	}
 	for _, a := range b.Alerts {
+		if strings.HasPrefix(a.key, "urgent_lane_missed:") {
+			continue // surfaced as Kind "urgent_lane_missed" by doctorUrgentLaneRouting below
+		}
 		level := map[string]string{"error": "problem", "warn": "warn"}[a.Level]
 		if level == "" {
 			continue
 		}
 		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, key: a.key})
 	}
+	doctorUrgentLaneRouting(b, add)
 	d.Findings = append(d.Findings, extra...)
 	rank := map[string]int{"problem": 0, "warn": 1, "info": 2}
 	slices.SortStableFunc(d.Findings, func(x, y CIFinding) int { return stdcmp.Compare(rank[x.Level], rank[y.Level]) })
@@ -2972,6 +3069,28 @@ func doctorBottleneck(d *CIDoctor) {
 	bn.Evidence = append(bn.Evidence, fmt.Sprintf("the runners are not it: %.0f%% busy over the last 3h, typical wait %s", p.Busy3h*100, dur(p.WaitP50_3h)))
 	bn.Summary = head
 	d.Bottleneck = bn
+}
+
+// doctorUrgentLaneRouting warns when an active urgent pull request or urgent
+// merge-queue candidate push (wp-queue/...-urgent) is running or waiting on a
+// forge whose pool advertises forgejo-ci-urgent, yet none of its active jobs
+// asks for forgejo-ci-urgent (WP-2851).
+func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
+		what := r.Ref
+		prNum := 0
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+			prNum = r.PR.Number
+		}
+		add(CIFinding{Level: "problem", Kind: "urgent_lane_missed", Repo: r.Repo, PR: prNum,
+			Title:  fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
+			URL:    r.URL,
+			key:    fmt.Sprintf("urgent_lane_missed:%d:%s:%d", r.ForgeID, strings.ToLower(r.Repo), r.RunID)})
+	}
 }
 
 // doctorUrgentLane says, for each place CI is stuck, how a fix there can

@@ -25,10 +25,15 @@ type lineEntry struct {
 	// run on that head is its test.
 	Branch bool
 	// OnTip: the head holds the base's tip. FullPassed, FullRunning: the
-	// full tier on the head.
+	// full tier on the head. FullUrgent: that full run itself runs on the
+	// urgent CI lane (i.e. the pull request carries ci-urgent, WP-2851).
 	OnTip       bool
 	FullPassed  bool
 	FullRunning bool
+	FullUrgent  bool
+	// Urgent: its candidate should run on the urgent CI lane (ci-urgent PR or
+	// confirmed base-recovery fixer on a red base, WP-2851).
+	Urgent bool
 }
 
 // lineCand is a live candidate: Heads merged in order onto Base.
@@ -48,6 +53,8 @@ type lineCand struct {
 	// BaseOnly: its run failed and every job that failed in it also fails on
 	// the base's tip.
 	BaseOnly bool
+	// Urgent: built on an urgent candidate branch (wp-queue/...-urgent).
+	Urgent bool
 }
 
 // lineSnap is a line as read once.
@@ -94,6 +101,7 @@ const (
 	endBatchSplit         = "batch_split"
 	endUnreadable         = "unreadable"
 	endBaseRed            = "base_red"
+	endUrgentLane         = "urgent_lane"
 )
 
 // isLineChangeEnd reports whether reason is one of the line/base mismatch
@@ -123,10 +131,49 @@ type lineAction struct {
 	PR       int64
 	Cand     int64
 	Heads    []stackHead
+	Urgent   bool // lineStart: build on the urgent candidate branch (WP-2851)
 	Conflict bool // lineEject: its head didn't merge
 	Why      string
 	// End: lineEnd's end_reason word.
 	End string
+}
+
+// entriesUrgent reports whether any entry in es needs the urgent CI lane.
+func entriesUrgent(es []lineEntry) bool {
+	for _, e := range es {
+		if e.Urgent {
+			return true
+		}
+	}
+	return false
+}
+
+// candWantUrgent reports whether a candidate covering the first n places
+// should run on the urgent CI lane (WP-2851). Under saturation the line runs
+// one candidate for the whole front batch, so any urgent entry in it makes it
+// urgent. Otherwise each candidate n speculatively tests place n-1, so only
+// places that are themselves urgent take the urgent lane (keeping non-urgent
+// speculative candidates from competing for urgent slots).
+func candWantUrgent(s lineSnap, n int) bool {
+	if n <= 0 || n > len(s.Entries) {
+		return false
+	}
+	if s.Saturated {
+		return entriesUrgent(s.Entries[:n])
+	}
+	return s.Entries[n-1].Urgent
+}
+
+// frontFullCovers reports whether the front's own full run on the base's tip
+// already covers place 1 at the required CI lane, so no place-1 candidate is
+// needed. A base-recovery fixer without the ci-urgent label runs its own PR
+// checks on the normal lane, so it still needs an urgent place-1 candidate
+// (WP-2851).
+func frontFullCovers(front lineEntry) bool {
+	if !front.OnTip || !front.FullRunning {
+		return false
+	}
+	return !front.Urgent || front.FullUrgent
 }
 
 // candKey names a set of heads in order.
@@ -231,6 +278,9 @@ func planLine(s lineSnap) []lineAction {
 		return nil
 	}
 	var acts []lineAction
+	// Phase 1: structural invalidation and dedup only. Urgent-lane upgrades
+	// live in Phase 3 alongside candidate starts so endUrgentLane is never
+	// emitted without a concrete urgent replacement in the same step (WP-2851).
 	by := map[int]lineCand{}
 	for _, c := range s.Cands {
 		n := c.covers(s.Entries)
@@ -268,6 +318,18 @@ func planLine(s lineSnap) []lineAction {
 	// same heads aren't started again in this step (the snapshot's Tried and
 	// BatchDepth were read before the end): the next batch is two places.
 	split := map[string]bool{}
+	// pendingRerun defers lineRerun until Phase 3 settles so a failed
+	// non-urgent candidate that is upgraded to an urgent candidate is ended
+	// and replaced instead of rerun on the normal lane.
+	pendingRerun := map[int]lineCand{}
+	flushReruns := func() {
+		for n := 1; n <= len(s.Entries); n++ {
+			if c, ok := pendingRerun[n]; ok {
+				acts = append(acts, lineAction{Kind: lineRerun, Cand: c.ID})
+				delete(pendingRerun, n)
+			}
+		}
+	}
 	for n := 1; n <= len(s.Entries) && !ejected; n++ {
 		c, ok := by[n]
 		if !ok || c.State == candRunning {
@@ -282,8 +344,9 @@ func planLine(s lineSnap) []lineAction {
 			delete(by, n)
 			redEnded[candKey(c.Heads[c.Merged:])] = true
 		case c.State == candFailed && !c.Reran:
-			acts = append(acts, lineAction{Kind: lineRerun, Cand: c.ID})
-			by[n] = lineCand{ID: c.ID, State: candRunning}
+			pendingRerun[n] = c
+			c.State = candRunning
+			by[n] = c
 		case c.State == candFailed:
 			_, has := by[n-1]
 			switch {
@@ -299,10 +362,12 @@ func planLine(s lineSnap) []lineAction {
 		}
 	}
 	if ejected {
+		flushReruns()
 		return acts
 	}
 
 	if front.Branch {
+		flushReruns()
 		if !front.OnTip || !front.FullRunning {
 			acts = append(acts, lineAction{Kind: lineUpdate, PR: front.PRID})
 		}
@@ -323,32 +388,104 @@ func planLine(s lineSnap) []lineAction {
 	if s.BaseRed {
 		places = min(places, 1)
 	}
-	start := func(n int) bool {
-		heads := entryHeads(s.Entries, n)
-		if _, live := by[n]; live || s.Tried[candKey(heads)] || redEnded[candKey(heads)] {
+	canStart := func(n int) bool {
+		if n < 1 || n > places {
 			return false
 		}
-		acts = append(acts, lineAction{Kind: lineStart, Heads: heads})
+		if n == 1 && frontFullCovers(front) {
+			return false
+		}
+		heads := entryHeads(s.Entries, n)
+		return !s.Tried[candKey(heads)] && !redEnded[candKey(heads)]
+	}
+	canStartOrUpgrade := func(n int) bool {
+		if !canStart(n) || split[candKey(entryHeads(s.Entries, n))] {
+			return false
+		}
+		if c, live := by[n]; live {
+			return !c.Urgent && c.State == candRunning
+		}
+		return true
+	}
+	endForUrgent := func(n int, c lineCand) {
+		delete(pendingRerun, n)
+		delete(by, n)
+		acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "an urgent pull request needs the urgent CI lane", End: endUrgentLane})
+	}
+	start := func(n int) bool {
+		if !canStart(n) {
+			return false
+		}
+		if _, live := by[n]; live {
+			return false
+		}
+		acts = append(acts, lineAction{Kind: lineStart, Heads: entryHeads(s.Entries, n), Urgent: candWantUrgent(s, n)})
 		return true
 	}
 	if s.Saturated {
-		if len(by) == 0 {
-			depth := max(s.BatchDepth, 1)
-			if len(split) > 0 {
-				depth = 2
+		depth := max(s.BatchDepth, 1)
+		if len(split) > 0 {
+			depth = 2
+		}
+		n := min(places, depth)
+		urgentN := 0
+		for i := range n {
+			if s.Entries[i].Urgent {
+				urgentN = i + 1
 			}
-			n := min(places, depth)
+		}
+		urgentCover := 0
+		if frontFullCovers(front) {
+			urgentCover = 1
+		}
+		for k, c := range by {
+			if k > urgentCover && c.Urgent && c.State == candRunning {
+				urgentCover = k
+			}
+		}
+		if urgentN > urgentCover {
+			target := 0
+			for k := urgentN; k > urgentCover; k-- {
+				if s.Entries[k-1].Urgent && canStartOrUpgrade(k) {
+					target = k
+					break
+				}
+			}
+			if target > 0 {
+				for k := urgentCover + 1; k <= len(s.Entries); k++ {
+					if c, ok := by[k]; ok && !c.Urgent && c.State == candRunning && entriesUrgent(s.Entries[urgentCover:k]) {
+						endForUrgent(k, c)
+					}
+				}
+				start(target)
+				flushReruns()
+				return acts
+			}
+		}
+		if len(by) == 0 {
+			if urgentN > 0 {
+				n = urgentN
+			}
 			if n < 1 || split[candKey(entryHeads(s.Entries, n))] || !start(n) {
 				start(1)
 			}
 		}
+		flushReruns()
 		return acts
 	}
 	for n := 1; n <= places; n++ {
-		if n == 1 && front.OnTip && front.FullRunning {
+		if !canStart(n) {
 			continue
+		}
+		if c, live := by[n]; live {
+			if candWantUrgent(s, n) && !c.Urgent && c.State == candRunning {
+				endForUrgent(n, c)
+			} else {
+				continue
+			}
 		}
 		start(n)
 	}
+	flushReruns()
 	return acts
 }

@@ -169,6 +169,10 @@ func lineSort(prs []*PullRequest, fixer int64) {
 // the forge says it, so the line reads one tip for its fixer, its red test
 // and its candidates; "" reads the tip Waypoint last stored.
 func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineFixerMode(ctx, prs, tip, true)
+}
+
+func (s *Service) lineFixerMode(ctx context.Context, prs []*PullRequest, tip string, allowForge bool) (fixer int64, failing map[string]bool, err error) {
 	if len(prs) == 0 {
 		return 0, nil, nil
 	}
@@ -187,7 +191,12 @@ func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string)
 		if queueHolder(p) || p.HeadSHA == "" {
 			continue
 		}
-		fixes, err := s.fixesBase(ctx, p, tip, failing)
+		var fixes bool
+		if allowForge {
+			fixes, err = s.fixesBase(ctx, p, tip, failing)
+		} else {
+			fixes, err = s.fixesBaseCached(ctx, p, tip, failing)
+		}
 		if err != nil {
 			return 0, nil, err
 		}
@@ -202,8 +211,19 @@ func (s *Service) lineFixer(ctx context.Context, prs []*PullRequest, tip string)
 // base in its place (lineSort), and says which one that is and what fails on
 // the base's tip. tip is as lineFixer's.
 func (s *Service) lineOrder(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineOrderMode(ctx, prs, tip, true)
+}
+
+// lineOrderCached is lineOrder without outbound forge calls: it reads stored
+// checks from SQLite and uses only cached s.baseRed ancestry entries populated
+// by the merge line (WP-2867).
+func (s *Service) lineOrderCached(ctx context.Context, prs []*PullRequest, tip string) (fixer int64, failing map[string]bool, err error) {
+	return s.lineOrderMode(ctx, prs, tip, false)
+}
+
+func (s *Service) lineOrderMode(ctx context.Context, prs []*PullRequest, tip string, allowForge bool) (fixer int64, failing map[string]bool, err error) {
 	lineSort(prs, 0)
-	if fixer, failing, err = s.lineFixer(ctx, prs, tip); err != nil {
+	if fixer, failing, err = s.lineFixerMode(ctx, prs, tip, allowForge); err != nil {
 		return 0, nil, err
 	}
 	lineSort(prs, fixer)
@@ -300,7 +320,13 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	}
 	ls.candOK = ls.candOK && s.lineCandidatesOn(ctx, ref) && !s.lineFallback(ctx, ref)
 	for i, p := range ls.order {
-		e := lineEntry{PRID: p.ID, Number: p.Number, Head: p.HeadSHA, Branch: !ls.candOK || !s.stackable(ctx, p, ls.style)}
+		e := lineEntry{
+			PRID:   p.ID,
+			Number: p.Number,
+			Head:   p.HeadSHA,
+			Branch: !ls.candOK || !s.stackable(ctx, p, ls.style),
+			Urgent: p.urgent() || (i == 0 && ls.snap.BaseRed && ls.snap.FrontFixes),
+		}
 		if i == 0 {
 			s.lineFrontFacts(ctx, ls, p, &e)
 		}
@@ -498,6 +524,7 @@ func (s *Service) lineFrontFacts(ctx context.Context, ls *lineState, p *PullRequ
 	passed := p.ciSHA == p.HeadSHA && p.CIState == CIPassed
 	e.FullPassed = len(reasons) == 0 && passed
 	e.FullRunning = !e.FullPassed && p.CIState != CIFailed
+	e.FullUrgent = e.FullRunning && p.urgent()
 }
 
 // lineFallbackUntil: when the base's candidates ended without a run or a
@@ -628,7 +655,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		}
 		if ls.snap.TipStale {
 			ls.rows[st.ID] = st
-			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0})
+			ls.snap.Cands = append(ls.snap.Cands, lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, State: candRunning, Merged: 0, Urgent: st.urgent()})
 			continue
 		}
 		m, err := s.candMerged(ctx, ls, st)
@@ -648,7 +675,7 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 			}
 			continue
 		}
-		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
+		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0, Urgent: st.urgent()}
 		switch st.State {
 		case stackPassed, stackReady:
 			if st.RerunAt != 0 && st.FlakeRerun != "" {
@@ -1070,14 +1097,15 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 	}
 	// A member's branch in the front batch window moved, so don't start new
 	// candidates on a head that is about to change; existing candidates can
-	// still merge or end cleanly (WP-1815).
+	// still merge or end cleanly (WP-1815). One ended only to restart it on
+	// the urgent lane waits too: its replacement would not start.
 	moved := !ls.snap.TipStale && s.renumberPass(ctx, ls.ref, ls.tip, ls.order)
 	acts := planLine(ls.snap)
 	for _, a := range acts {
 		if ctx.Err() != nil {
 			return
 		}
-		if moved && (a.Kind == lineStart || a.Kind == lineUpdate || (a.Kind == lineMerge && a.Cand == 0)) {
+		if moved && (a.Kind == lineStart || a.Kind == lineUpdate || (a.Kind == lineMerge && a.Cand == 0) || a.End == endUrgentLane) {
 			continue
 		}
 		if err := s.lineAct(ctx, ls, a); err != nil {
@@ -1097,7 +1125,7 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 func (s *Service) lineAct(ctx context.Context, ls *lineState, a lineAction) error {
 	switch a.Kind {
 	case lineStart:
-		s.candStart(ctx, ls, a.Heads)
+		s.candStart(ctx, ls, a.Heads, a.Urgent)
 	case lineEnd:
 		if st := ls.rows[a.Cand]; st != nil {
 			reason, note := a.End, a.Why
@@ -1347,8 +1375,10 @@ func (s *Service) candPrefixOutside(ctx context.Context, f *Forge, st *queueStac
 }
 
 // candStart makes a candidate for heads (the line's first places): a branch
-// cut from the base's tip with one commit that lists them.
-func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead) {
+// cut from the base's tip with one commit that lists them. When urgent is set,
+// the branch carries stackUrgentSuffix under stackPrefix so workflows route
+// the push run to forgejo-ci-urgent (WP-2851).
+func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHead, urgent bool) {
 	last := ls.prs[heads[len(heads)-1].PRID]
 	cm, ok := s.Forges.(ForgeCommitter)
 	if last == nil || !ok || ls.tip == "" || ls.snap.TipStale {
@@ -1363,8 +1393,12 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 	for _, h := range heads {
 		fmt.Fprintf(&body, "%d %s\n", h.Number, h.SHA)
 	}
+	branch := fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36))
+	if urgent {
+		branch += stackUrgentSuffix
+	}
 	st := &queueStack{ForgeID: ls.ref.forge, Repo: ls.ref.repo, BaseRef: ls.ref.base, PRID: last.ID, BaseSHA: tip, Heads: heads, Pos: len(heads) - 1, State: stackRunning,
-		Branch: fmt.Sprintf("%s%s/%d-%s", stackPrefix, ls.ref.base, last.Number, strconv.FormatInt(s.nowMS(), 36)), CreatedAt: s.now()}
+		Branch: branch, CreatedAt: s.now()}
 	c, err := cm.CommitFiles(ctx, ls.f, ls.ref.repo, CommitInput{Base: ls.ref.base, Branch: st.Branch,
 		Message: "Merge line candidate: " + st.name(), Files: []FileChange{{Path: stackFile, Content: body.String()}}})
 	if err != nil {
@@ -1385,7 +1419,12 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		return
 	}
 	st.ID, _ = res.LastInsertId()
-	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip))
+	lane := "normal"
+	if urgent {
+		lane = "urgent"
+	}
+	ciUrgentCandidatesTotal.WithLabelValues(lane).Inc()
+	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
 }
 
 // candRerun runs a failed candidate's failed jobs again, once; a forge that

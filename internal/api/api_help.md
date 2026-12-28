@@ -221,6 +221,7 @@ The queue and its controls (WP-D15; people only, except reading):
 A project's owners stop agents taking new work there with settings.agents_paused.
 A project's settings.audit_prs (off by default, WP-355) has Waypoint audit its members' pull requests when they open and when
 they are marked ready at a new head; see "Audits" below and WP design #353.
+A project's settings.no_pr_overlap_reconcile (false by default; CLI `wp settings set pr_overlap_reconcile off`) turns off proactive PR overlap detection and reconciliation and releases pre-push merge holds (post-push safety holds remain). Project setting changes via `PATCH /api/v1/projects/{key}` write an audit log entry (`project.settings` or `project.agents_paused`/`project.agents_resumed`).
 
 Autopilot (WP-ADR9, WP-ADR72; people only): in a project with autopilot on, your runner starts
 sessions of autopilot's own; once one has finished its task, Waypoint restarts it in its tmux pane
@@ -850,7 +851,10 @@ steers or clears one in effect.
 
 ## CLI
 
-    GET /cli                          install script (curl -fsSL <server>/cli | sh)
+    GET /cli                          install script (curl -fsSL <server>/cli | sh; PowerShell: irm <server>/cli.ps1 | iex)
+    GET /setup                        install + wp setup (curl -fsSL <server>/setup | sh; PowerShell: irm <server>/setup.ps1 | iex)
+    GET /cli.ps1                      PowerShell install script
+    GET /setup.ps1                    PowerShell install + wp setup script
     GET /cli/{wp-<os>-<arch>|SHA256SUMS}
     POST /cli/login {"name","agent"}  device login: {device_code, user_code, verification_url, interval}
     POST /cli/login/poll {"device_code"}   {"status":"pending"} or {"status":"approved","token"}
@@ -1487,12 +1491,17 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
-    GET /model-select/resolve?role=scout|worker|reasoning|background[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM]
-                                    ordered eligible models for a role by the caller's quota
-                                    (agents:read; carries no quota figures or internal hold codes)
+    GET /model-select/resolve?role=ROLE[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM][&count=N][&distinct_families=true|false]
+                                    ordered eligible models for a built-in (scout, worker,
+                                    reasoning, background) or custom policy role by the
+                                    caller's quota (agents:read; carries no quota figures or
+                                    internal hold codes; distinct_families returns at most one
+                                    candidate per family)
     GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
-                                    editable role membership and exclusion policy for model
-                                    selection (admins; PUT people only; {"reset":true} restores default)
+                                    editable role membership (built-in and custom slugs, with
+                                    optional purpose, weakest, effort, gateway_paid,
+                                    prefer_unmetered) and exclusion policy for model selection
+                                    (admins; PUT people only; {"reset":true} restores default)
     GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
                                     claim-time escalation for complex Claude runner jobs (admins;
                                     PUT people only): off by default; set target cli/model,

@@ -23,7 +23,7 @@ web: ## build the React app into web/dist
 server: ## build bin/waypoint (embeds whatever is in web/dist)
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/waypoint ./cmd/waypoint
 
-cli: ## cross-compile wp (linux/darwin amd64+arm64, windows/amd64; WP_TARGETS="os/arch ..." narrows) + SHA256SUMS into bin/cli
+cli: ## cross-compile wp (linux/darwin/windows amd64+arm64; WP_TARGETS="os/arch ..." narrows) + SHA256SUMS into bin/cli
 	cmd/wp/build-all.sh bin/cli $(VERSION)
 
 GOPKGS := ./cmd/... ./internal/... ./web

@@ -190,7 +190,7 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -593,6 +593,12 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 		return err
 	}
 	err = s.write(ctx, actor, func(t *tx) error {
+		// Unpin queued warm-resume audit jobs targeting this runner so another
+		// online runner can claim them instead of cancelling the audit (WP-2839).
+		if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+			JobAudit, auditSource, id); err != nil {
+			return err
+		}
 		rows, err := t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE state IN ('queued','running') AND (runner_id = ? OR target_runner_id = ?)`, id, id)
 		if err != nil {
 			return err
@@ -1143,11 +1149,14 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037), OpenLLMs routing on opencode (WP-2538,
-// WP-2883), and/or an unreported agent/review/audit job. Multiple features
-// are comma-separated and checked by runnerHasFeatures.
+// session's kickoff (WP-1037), non-Claude T3/tmux message delivery (WP-2361,
+// WP-2866), OpenLLMs routing on opencode (WP-2538, WP-2883), and/or an
+// unreported agent/review/audit job. Multiple features are comma-separated and
+// checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
+	`WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
@@ -1157,6 +1166,8 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
+	`WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
@@ -1816,7 +1827,7 @@ const jobUntakenError = "No runner took this job within a day."
 func (s *Service) CheckRunners(ctx context.Context) {
 	now := s.nowMS()
 	var wentOffline []*Runner
-	var expiredRunning bool
+	var expiredRunning, unpinned bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT id, name, owner_id FROM runners WHERE online = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)`, now-runnerOnlineFor.Milliseconds())
 		if err != nil {
@@ -1835,6 +1846,12 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		for _, r := range gone {
 			if _, err := t.ExecContext(ctx, `UPDATE runners SET online = 0 WHERE id = ?`, r.ID); err != nil {
 				return err
+			}
+			if res, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+				JobAudit, auditSource, r.ID); err != nil {
+				return err
+			} else if n, _ := res.RowsAffected(); n > 0 {
+				unpinned = true
 			}
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
@@ -1887,7 +1904,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}); err != nil {
 		s.log.WarnContext(ctx, "check runners", "err", err)
 	} else {
-		wake := expiredRunning
+		wake := expiredRunning || unpinned
 		for _, r := range wentOffline {
 			s.clearCapacity(r.ID)
 			if s.releaseDrainLease(r.Owner.ID, r.ID) {

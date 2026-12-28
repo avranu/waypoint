@@ -118,8 +118,25 @@ async function run(width, scheme, first, last) {
     const script = await (await fetch(`${base}/setup`)).text();
     ok(
       script.startsWith("#!/bin/sh") && script.includes("setup=1"),
-      `${tag} /setup serves the setup script`,
+      `${tag} /setup serves the shell setup script`,
     );
+    await page.getByRole("radio", { name: "Windows" }).click();
+    const psCmd = (await page.locator("code", { hasText: "irm " }).first().innerText()).trim();
+    ok(psCmd === `irm ${base}/setup.ps1 | iex`, `${tag} Windows command is "${psCmd}"`);
+    const psScript = await (await fetch(`${base}/setup.ps1`)).text();
+    ok(
+      psScript.includes("$setup = $true") && psScript.includes("wp-windows-$arch.exe"),
+      `${tag} /setup.ps1 serves the PowerShell setup script`,
+    );
+    await overflow("runners-connect-windows");
+    await page.getByRole("radio", { name: "Linux / macOS" }).click();
+    await page.goto(`${base}/settings?tab=connections`);
+    await page.getByRole("radio", { name: "Windows" }).click();
+    const connPS = await page.locator("input[readonly]").nth(1).inputValue();
+    ok(connPS === `irm ${base}/setup.ps1 | iex`, `${tag} Connections Windows setup is "${connPS}"`);
+    await overflow("connections-windows");
+    await page.goto(`${base}/settings?tab=runners`);
+    await page.getByText("No runners yet").waitFor();
     await shot("runners-empty");
     await overflow("empty runners");
 
