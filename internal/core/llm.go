@@ -246,6 +246,32 @@ type modelError struct{ name, code, msg string }
 
 func (e *modelError) Error() string { return e.name + ": " + e.msg }
 
+// noModelAtBar reports whether a streamed error chunk from the gateway says no
+// candidate model at the requested routing.weakest bar could answer.
+func (e *modelError) noModelAtBar() bool {
+	if e == nil {
+		return false
+	}
+	if strings.EqualFold(e.code, gatewayNoModelAtBar) {
+		return true
+	}
+	m := strings.ToLower(e.Error())
+	return strings.Contains(m, gatewayNoModelAtBar) ||
+		strings.Contains(m, "nothing at the quality bar") ||
+		strings.Contains(m, "no model at the")
+}
+
+// isNoModelAtBarError reports whether err is a gateway no_model_at_bar refusal,
+// either as an HTTP 503 *llmError or an in-stream HTTP 200 SSE *modelError.
+func isNoModelAtBarError(err error) bool {
+	var le *llmError
+	if errors.As(err, &le) && le.noModelAtBar() {
+		return true
+	}
+	var me *modelError
+	return errors.As(err, &me) && me.noModelAtBar()
+}
+
 type llmError struct {
 	status      int
 	body        string

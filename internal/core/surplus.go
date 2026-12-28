@@ -49,15 +49,34 @@ func surplusRefusal(err error) bool {
 	return le.status >= 400 && le.status != 413
 }
 
-// noteSurplusRefusal holds every surplus request to provider pid until the
-// gateway's Retry-After, else for surplusRetry; normal requests aren't held.
+// surplusRefusalWait returns the minimum cooldown for the nth consecutive
+// surplus refusal without an intervening surplus success: 15m -> 30m -> 1h.
+func surplusRefusalWait(streak int) time.Duration {
+	switch {
+	case streak <= 1:
+		return surplusRetry
+	case streak == 2:
+		return 30 * time.Minute
+	default:
+		return maxBusyWait
+	}
+}
+
+// noteSurplusRefusal holds every surplus request to provider pid until at least
+// surplusRefusalWait(streak) (honoring any longer gateway Retry-After up to
+// maxBusyWait); normal requests aren't held. Enforcing the escalating floor
+// prevents tiny gateway Retry-After values (e.g. 1s) from letting 10m background
+// jobs hammer refused surplus routes every tick.
 func (s *Service) noteSurplusRefusal(pid int64, err error) *aiWaitError {
-	wait := surplusRetry
+	streak := s.bumpSurplusRefusal(pid)
+	wait := surplusRefusalWait(streak)
 	var le *llmError
 	if errors.As(err, &le) && le.retryAfter > 0 && le.retryAfter <= maxGatewayWait {
-		wait = le.retryAfter
+		if le.retryAfter > wait {
+			wait = le.retryAfter
+		}
 		if wait > maxBusyWait {
-			s.log.Info("capped long gateway surplus Retry-After", "requested", wait, "capped", maxBusyWait)
+			s.log.Info("capped long gateway surplus Retry-After", "requested", le.retryAfter, "capped", maxBusyWait)
 			wait = maxBusyWait
 		}
 	}

@@ -760,3 +760,15 @@ func TestWhereOtherErrorsAreNotLimits(t *testing.T) {
 		t.Fatalf("launches %+v", r.Launches)
 	}
 }
+
+func TestWhereClassifiesT3DelegatedSessions(t *testing.T) {
+	dir := t.TempDir()
+	var w whLines
+	w.user("2026-11-24T10:00:00Z", `[T3 Code: the agent in T3 thread "78c93052-4b9a-4a4d-b7ab-1188418f158b" on linked environment "b989d" sent this message, not the user.]`+"\n\nAct as the review sub-agent for this task.")
+	w.call("2026-11-24T10:00:02Z", "m1", "r1", "claude-sonnet-5-6", 100)
+	whWrite(t, filepath.Join(dir, "projects", "anansi", "s1.jsonl"), w.b.String())
+	r, _ := whRun(t, dir, whWin)
+	if len(r.Launches) != 1 || r.Launches[0].Name != "t3 delegated session" {
+		t.Fatalf("launches = %+v, want t3 delegated session", r.Launches)
+	}
+}

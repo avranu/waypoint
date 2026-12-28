@@ -419,11 +419,16 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 	used, attempts, err := s.runChain(ctx, chain, system, prompt, schema, out, 2*time.Minute)
 	aiRequests.WithLabelValues(task, resultLabel(err)).Inc()
 	if err != nil {
-		s.log.WarnContext(ctx, "AI request failed", "task", task, "attempts", len(attempts), "err", err)
 		var wait *aiWaitError
 		if errors.As(err, &wait) {
+			if wait.why == "surplus" {
+				s.log.DebugContext(ctx, "surplus AI request deferred", "task", task, "attempts", len(attempts), "err", err)
+			} else {
+				s.log.WarnContext(ctx, "AI request failed", "task", task, "attempts", len(attempts), "err", err)
+			}
 			return "", "", wait
 		}
+		s.log.WarnContext(ctx, "AI request failed", "task", task, "attempts", len(attempts), "err", err)
 		var be *badOutputError
 		if errors.As(err, &be) {
 			// Preserve the served model and gateway X-Request-ID from the last
@@ -450,8 +455,7 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 			cause = err
 		}
 		pub := invalid("the AI model failed: %s", aiPublicError(cause))
-		var le *llmError
-		if errors.As(err, &le) && le.noModelAtBar() {
+		if isNoModelAtBarError(err) {
 			return "", "", &noModelAtBarError{err: pub}
 		}
 		return "", "", pub

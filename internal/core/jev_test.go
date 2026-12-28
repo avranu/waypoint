@@ -21,6 +21,7 @@ type fakeJev struct {
 	mu       sync.Mutex
 	yes      map[string]float64
 	status   int
+	errBody  string
 	bodies   []map[string]any
 	chat     *fakeGateway
 	onDecide func(*http.Request)
@@ -44,7 +45,11 @@ func (j *fakeJev) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer j.mu.Unlock()
 	if j.status != 0 {
 		w.WriteHeader(j.status)
-		w.Write([]byte(`{"error":{"message":"this API key may not use \"jev-latest\"","type":"permission_error","code":"permission"}}`))
+		body := j.errBody
+		if body == "" {
+			body = `{"error":{"message":"this API key may not use \"jev-latest\"","type":"permission_error","code":"permission"}}`
+		}
+		w.Write([]byte(body))
 		return
 	}
 	answers := map[string]any{}

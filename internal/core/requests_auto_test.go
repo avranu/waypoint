@@ -781,9 +781,12 @@ func sInsertPrompt(ctx context.Context, t *tx, sid int64, detail, typed string, 
 
 func TestIsDelegatedPrompt(t *testing.T) {
 	const header = `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]`
+	const linkedHeader = `[T3 Code: the agent in T3 thread "78c93052-4b9a-4a4d-b7ab-1188418f158b" on linked environment "b989dfa6-4dc7-4fe3-9071-5dac76d353ba" sent this message, not the user.]`
 	for prompt, want := range map[string]bool{
-		header + "\n\nReview WP-1936": true,
+		header + "\n\nReview WP-1936":                                   true,
+		linkedHeader + "\n\nAct as the review sub-agent for this task.": true,
 		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\n" + header + "\n\nReview WP-2280":   true,
+		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\n" + linkedHeader + "\n\nAudit":      true,
 		"<t3_code_instructions> Mode: Default </t3_code_instructions> <user_request> " + header:                                true,
 		"You are a read-only code reviewer. Inspect the diff.":                                                                 false,
 		"Break what you are given. You are read-only, and you are not here to help it succeed.":                                false,

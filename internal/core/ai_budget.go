@@ -39,6 +39,10 @@ const (
 	// against the gateway's daily limit (WP-2159). Not botBusyWaitMax, which
 	// bounds how long a bot run is requeued for such waits.
 	maxBusyWait = time.Hour
+	// streamedNoBarWait is how long a route is parked when OpenLLMs reports
+	// no_model_at_bar inside an HTTP 200 SSE stream, where HTTP headers were
+	// already flushed and no Retry-After header can be sent.
+	streamedNoBarWait = 5 * time.Minute
 )
 
 // keyUsageLLM is an LLM client that can read a gateway key's limits.
@@ -80,11 +84,12 @@ func (e *aiWaitError) Unwrap() error { return &InvalidError{Msg: e.Error()} }
 
 // aiBudget is what the Service knows of the gateway's waits.
 type aiBudget struct {
-	mu           sync.Mutex
-	parked       map[int64]aiPark
-	busy         map[askPark]busyPark
-	unavailCount map[modelKey]int
-	jevFails     map[int64]jevFailState
+	mu              sync.Mutex
+	parked          map[int64]aiPark
+	busy            map[askPark]busyPark
+	unavailCount    map[modelKey]int
+	jevFails        map[int64]jevFailState
+	surplusRefusals map[int64]int
 }
 
 type modelKey struct {
@@ -249,6 +254,37 @@ func (s *Service) modelUnavailableStreak(pid int64, model string) int {
 	return b.unavailCount[modelKey{pid: pid, model: model}]
 }
 
+// bumpSurplusRefusal increments the consecutive surplus-refusal streak for pid
+// unless surplus is already actively parked (so concurrent refusals do not
+// double-count).
+func (s *Service) bumpSurplusRefusal(pid int64) int {
+	now := s.now()
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.surplusRefusals == nil {
+		b.surplusRefusals = map[int64]int{}
+	}
+	if bp, ok := b.busy[askPark{pid: pid, priority: prioritySurplus}]; ok && now.Before(bp.until) {
+		if b.surplusRefusals[pid] > 0 {
+			return b.surplusRefusals[pid]
+		}
+		b.surplusRefusals[pid] = 1
+		return 1
+	}
+	b.surplusRefusals[pid]++
+	return b.surplusRefusals[pid]
+}
+
+// resetSurplusRefusals clears the consecutive surplus-refusal streak for pid
+// once a surplus request succeeds.
+func (s *Service) resetSurplusRefusals(pid int64) {
+	b := &s.aib
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.surplusRefusals, pid)
+}
+
 // freeBarParkNames returns an isolated askPark names key for a non-safety
 // paid="never" no_model_at_bar wait so it backs off only that free-only caller
 // without parking shared route names (e.g. review,free) for paid-allowed
@@ -267,6 +303,17 @@ func freeBarParkNames(task, names string) string {
 func (s *Service) noteWait(ctx context.Context, pid int64, names string, err error) *aiWaitError {
 	var le *llmError
 	if !errors.As(err, &le) {
+		var me *modelError
+		if errors.As(err, &me) && me.noModelAtBar() {
+			until := s.now().Add(streamedNoBarWait)
+			r := gatewayRoutingOf(ctx)
+			if r != nil && !r.safetyFloor && r.paid == "never" {
+				s.park(pid, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx), until, true)
+				return &aiWaitError{until: until, why: "busy"}
+			}
+			s.park(pid, names, priorityOf(ctx), aiTaskOf(ctx), until, r != nil && r.safetyFloor)
+			return &aiWaitError{until: until, why: "busy"}
+		}
 		return nil
 	}
 	now := s.now()

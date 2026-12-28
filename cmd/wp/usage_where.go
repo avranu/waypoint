@@ -309,6 +309,8 @@ func whLaunch(dirName, prompt, jobKind string) string {
 		return "runner checkout"
 	case traceGivenRE.MatchString(prompt), strings.HasPrefix(prompt, cmpReviewPrompt):
 		return "autopilot session"
+	case core.IsDelegatedPrompt(prompt):
+		return "t3 delegated session"
 	}
 	return "interactive or unknown"
 }

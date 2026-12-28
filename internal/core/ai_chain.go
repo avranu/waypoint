@@ -604,6 +604,9 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		call.priority = routing.priorityOrNone()
 		s.recordAICall(ctx, call)
+		if surplus && p.ID == gwID {
+			s.resetSurplusRefusals(p.ID)
+		}
 		a.chainFrom = at[0]
 		next := i + 1
 		if k := slices.Index(asked, served); k >= 0 {

@@ -131,7 +131,10 @@ func TestJevCircuitBreakerParksAfterConsecutiveOutageErrors(t *testing.T) {
 	}
 	qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Is this risky?"}}
 
-	// Non-outage errors (422, 403) between outages must reset the consecutive counter.
+	// Non-outage errors (422, generic 403) between outages must reset the consecutive counter.
+	j.mu.Lock()
+	j.errBody = `{"error":{"message":"forbidden","type":"auth_error"}}`
+	j.mu.Unlock()
 	for _, nonOutageStatus := range []int{http.StatusUnprocessableEntity, http.StatusForbidden} {
 		j.mu.Lock()
 		j.status = http.StatusServiceUnavailable

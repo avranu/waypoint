@@ -57,6 +57,45 @@ func jevOutageWait(streak int) time.Duration {
 	}
 }
 
+// jevRetryAfterWait computes the cooldown when /v1/systemone returns a 5xx/429
+// with an explicit Retry-After header. Streak 1 caps at maxBusyWait (1h) so
+// transient outages recover promptly (WP-2159); consecutive failures escalate
+// both cap and floor up to jevUnavailableMaxWait (6h) so persistent multi-hour
+// outages stop probing every hour forever.
+func jevRetryAfterWait(streak int, ra time.Duration) time.Duration {
+	var capDur, floorDur time.Duration
+	switch {
+	case streak <= 1:
+		capDur = maxBusyWait
+	case streak == 2:
+		capDur = 2 * time.Hour
+		floorDur = jevOutageWait(streak)
+	default:
+		capDur = jevUnavailableMaxWait
+		floorDur = jevOutageWait(streak)
+	}
+	wait := ra
+	if wait < floorDur {
+		wait = floorDur
+	}
+	if wait > capDur {
+		wait = capDur
+	}
+	return wait
+}
+
+// jevDegraded reports whether the gateway's jev-latest decision endpoint has
+// an active outage/unavailable streak (and no local WAYPOINT_DECIDE_URL
+// override), so multi-sample callers like decideAgain probe with a single
+// request before fanning out parallel samples.
+func (s *Service) jevDegraded(ctx context.Context) bool {
+	if strings.TrimSpace(s.cfg.DecideURL) != "" {
+		return false
+	}
+	id := s.gatewayWith(ctx, GatewayDecide)
+	return id != 0 && s.modelUnavailableStreak(id, jevModel) > 0
+}
+
 // jevUnavailableWait returns the cooldown duration for the nth consecutive
 // jevModelUnavailable response from /v1/systemone: 15m on the first failure
 // for fast recovery on transient blips, escalating 1h -> 2h -> 6h when the
@@ -366,14 +405,30 @@ func (s *Service) decideGateway(ctx context.Context, task, state string, questio
 		if ctx.Err() != nil {
 			return nil, "", err
 		}
+		var le *llmError
+		if errors.As(err, &le) && !le.dailyQuota() && le.retryAfter > 0 && le.retryAfter <= maxGatewayWait &&
+			(le.status == http.StatusTooManyRequests || le.status >= 500) {
+			s.resetJevFailures(id)
+			until, wait, streak, parked := s.parkModelUnavailable(id, jevModel, "", task+decisionSuffix, func(streak int) time.Duration {
+				return jevRetryAfterWait(streak, le.retryAfter)
+			})
+			s.parkAsk(id, jevModel, prioritySurplus, task+decisionSuffix, until)
+			if parked {
+				if le.retryAfter > wait {
+					s.log.InfoContext(ctx, "capped long gateway Retry-After", "task", task+decisionSuffix, "models", jevModel, "requested", le.retryAfter, "capped", wait, "streak", streak)
+				}
+				s.log.InfoContext(ctx, "the AI gateway asked to wait", "task", task+decisionSuffix, "models", jevModel, "priority", "", "streak", streak, "until", until.UTC().Format(time.RFC3339))
+			}
+			return nil, "", &aiWaitError{until: until, why: "busy"}
+		}
 		if w := s.noteWait(ctx, id, jevModel, err); w != nil {
 			s.resetJevFailures(id)
 			return nil, "", w
 		}
-		var le *llmError
 		if errors.As(err, &le) && jevModelUnavailable(le) {
 			s.resetJevFailures(id)
-			until, wait, streak, parked := s.parkModelUnavailable(id, jevModel, priorityOf(ctx), task+decisionSuffix, jevUnavailableWait)
+			until, wait, streak, parked := s.parkModelUnavailable(id, jevModel, "", task+decisionSuffix, jevUnavailableWait)
+			s.parkAsk(id, jevModel, prioritySurplus, task+decisionSuffix, until)
 			if parked {
 				switch {
 				case hasChainFallback:
@@ -494,10 +549,17 @@ func jevModelUnavailable(le *llmError) bool {
 	if le.dailyQuota() {
 		return true
 	}
+	b := strings.ToLower(le.body)
+	if le.status == http.StatusForbidden {
+		if strings.Contains(b, "jev") || strings.Contains(b, "may not use") {
+			return true
+		}
+		typ, code, ok := le.envelope()
+		return ok && (typ == "permission_error" || code == "permission") && strings.Contains(b, "model")
+	}
 	if le.status != http.StatusBadRequest {
 		return false
 	}
-	b := strings.ToLower(le.body)
 	if !strings.Contains(b, "model") {
 		return false
 	}

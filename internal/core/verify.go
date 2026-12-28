@@ -176,6 +176,10 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 				break
 			}
 			s.log.WarnContext(ctx, "verify a finding", "finding", fnd.ID, "err", err)
+			var wait *aiWaitError
+			if errors.As(err, &wait) || isNoModelAtBarError(err) {
+				break
+			}
 			continue
 		}
 		out.checked++

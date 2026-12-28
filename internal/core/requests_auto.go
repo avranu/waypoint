@@ -49,7 +49,7 @@ var (
 	// Only that position counts: a person's prompt that quotes the header on
 	// a later line is still the person's. T3 writes it, not the agent or the
 	// person, so it says who the turn is for without reading the prompt's prose.
-	t3AgentPromptRE = lazyre.New(`(?s)^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?(?:<user_request>\s*)?\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
+	t3AgentPromptRE = lazyre.New(`(?s)^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?(?:<user_request>\s*)?\[T3 Code: the agent in T3 thread "[^"]+"(?:\s+on linked environment "[^"]+")?\s+sent this message, not the user\.\]`)
 
 	// reviewAgentTypeRE matches dedicated read-only reviewer agent types
 	// (e.g. `claude --agent adversarial-review`), without matching general

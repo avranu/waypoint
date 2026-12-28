@@ -1582,6 +1582,12 @@ func (s *Service) decideAgain(ctx context.Context, d *againDecision, state strin
 	judged := 0
 	for asked, want := 0, againSamplesMin; len(got) < want && asked < againSamplesMax; {
 		n := min(want-len(got), againSamplesMax-asked)
+		if asked == 0 && n > 1 && s.jevDegraded(ctx) {
+			// Probe with a single request while jev-latest is recovering from
+			// a prior outage/park so a still-broken endpoint does not receive
+			// an entire parallel burst on every cooldown expiry.
+			n = 1
+		}
 		res, models, errs := make([]map[string]jevAnswer, n), make([]string, n), make([]error, n)
 		waveCtx := withJevBurst(ctx)
 		var wg sync.WaitGroup
