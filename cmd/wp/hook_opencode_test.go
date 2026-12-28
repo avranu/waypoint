@@ -120,6 +120,36 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 	if strings.TrimSpace(out) != "{}" {
 		t.Fatalf("external_directory under full-access = %s, want {} (preserve full-access allow)", out)
 	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homeRepoPayload := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-oc-homerepo",
+			"permission_action":    "external_directory",
+			"permission_resources": []string{filepath.Join(home, "UrbanLens", "*")},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, homeRepoPayload, false)
+		if strings.TrimSpace(out) != "{}" {
+			t.Fatalf("non-hidden home repo external_directory = %s, want {}", out)
+		}
+		sshPayload := map[string]any{
+			"session_id":           sess,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-oc-ssh",
+			"permission_action":    "external_directory",
+			"permission_resources": []string{filepath.Join(home, ".ssh", "*")},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, sshPayload, false)
+		if !strings.Contains(out, `"decision":"ask"`) {
+			t.Fatalf("sensitive ~/.ssh external_directory = %s, want ask", out)
+		}
+	}
 
 	// 3. Claude hookSpecificOutput permissionDecision:"allow" maps to auto_approve -> allow,
 	// and "deny" maps to deny with reason.

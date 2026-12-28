@@ -955,18 +955,40 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	if strings.HasPrefix(act, "t3-code-") {
 		return true
 	}
+	switch act {
+	case "skill", "todowrite", "todoread", "lsp", "execute":
+		return true
+	}
 	if act != "external_directory" || len(ev.PermissionResources) == 0 {
 		return false
 	}
+	home := ""
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		home = strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+	}
 	for _, raw := range ev.PermissionResources {
 		p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
-		if strings.Contains(p, "/..") || strings.Contains(p, "/.ssh") || strings.Contains(p, "/.gnupg") || strings.Contains(p, "/.env") {
+		if strings.Contains(p, "/..") ||
+			strings.Contains(p, "/.ssh") ||
+			strings.Contains(p, "/.gnupg") ||
+			strings.Contains(p, "/.aws") ||
+			strings.Contains(p, "/.kube") ||
+			strings.Contains(p, "/.env") {
 			return false
 		}
 		if strings.HasPrefix(p, "/tmp/") || p == "/tmp" ||
 			strings.HasPrefix(p, "/projects/") ||
 			strings.Contains(p, "/.t3/worktrees/") {
 			continue
+		}
+		// Non-hidden directories directly under the user's home directory
+		// (e.g. ~/UrbanLens/*) are routine repo/project workspaces, unlike
+		// dotfiles (~/.ssh, ~/.config) or system directories (/etc, /root).
+		if home != "" && strings.HasPrefix(p, home+"/") {
+			rest := strings.TrimPrefix(p, home+"/")
+			if rest != "" && !strings.HasPrefix(rest, ".") {
+				continue
+			}
 		}
 		return false
 	}
