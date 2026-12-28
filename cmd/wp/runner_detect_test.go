@@ -21,7 +21,7 @@ func TestDetectCLIs(t *testing.T) {
 	write("codex", `case "$1" in --version) echo "codex-cli 0.5.1";; login) echo "Not logged in"; exit 1;; esac`)
 	write("opencode", `case "$1" in --version) echo "1.18.32";; auth) printf '\033[90m└  0 credentials\033[0m\n';; esac`)
 	write("cursor-agent", `case "$1" in --version) echo "2026.10.01";; status) echo "Not logged in";; esac`)
-	write("agy", `case "$1" in --version) echo "1.5.18";; --help) echo "Usage: agy [--disable-slash-commands]";; models) printf 'gemini-4-neon-high  Gemini 4 Neon (High)\nclaude-sonnet-5-5-medium  Claude Sonnet 5.5 (Medium)\n';; esac`)
+	write("agy", `case "$1" in --version) echo "1.5.18";; --help) printf 'Options:\n  --disable-slash-commands        Disable slash command and skill expansion\n';; models) printf 'gemini-4-neon-high  Gemini 4 Neon (High)\nclaude-sonnet-5-5-medium  Claude Sonnet 5.5 (Medium)\n';; esac`)
 	t.Setenv("PATH", bin)
 	got := detectCLIs(context.Background())
 	if len(got) != 5 {
@@ -46,10 +46,16 @@ func TestDetectCLIs(t *testing.T) {
 	if c := by["antigravity"]; c.Version != "1.5.18" || c.SignedIn == nil || !*c.SignedIn || c.Detail != "2 models available" || !c.disableSlashKnown || !c.disableSlash {
 		t.Errorf("antigravity = %+v (want disableSlash=true, disableSlashKnown=true)", c)
 	}
-	write("agy", `case "$1" in --version) echo "1.5.18";; models) echo "Not authenticated"; exit 1;; esac`)
+	write("agy", `case "$1" in --version) echo "1.5.18";; --help) printf 'Note: --disable-slash-commands was removed in 2.0.\n';; models) echo "Not authenticated"; exit 1;; esac`)
 	for _, c := range detectCLIs(context.Background()) {
-		if c.Name == "antigravity" && (c.SignedIn == nil || *c.SignedIn || c.Detail != "Not authenticated") {
-			t.Errorf("antigravity signed out = %+v", c)
+		if c.Name == "antigravity" {
+			if c.SignedIn == nil || *c.SignedIn || c.Detail != "Not authenticated" {
+				t.Errorf("antigravity signed out = %+v", c)
+			}
+			// Audit 7051.3: prose mention of the flag must NOT set disableSlash=true.
+			if c.disableSlash {
+				t.Errorf("antigravity prose mention in --help falsely enabled disableSlash: %+v", c)
+			}
 		}
 	}
 	write("cursor-agent", `case "$1 $2 $3" in

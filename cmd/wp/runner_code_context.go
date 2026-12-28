@@ -25,7 +25,21 @@ const (
 	diffSymbolMaxFileBytes    = 1 << 20 // 1 MiB
 	diffSymbolGrepMaxBytes    = 64 << 10
 	diffSymbolTotalBudget     = 5 * time.Second
+	cursorPromptSoftCap       = 92 << 10
 )
+
+// appendSymbolContextToJob appends symCtx to target.Prompt unless empty or
+// Cursor would approach its hard 100 KiB CLI prompt cap (Audit 7051.10).
+func appendSymbolContextToJob(target *agentJob, symCtx string) bool {
+	if target == nil || symCtx == "" {
+		return false
+	}
+	if target.CLI == "cursor" && len(target.Prompt)+len(symCtx)+len(target.JSONSchema) >= cursorPromptSoftCap {
+		return false
+	}
+	target.Prompt += symCtx
+	return true
+}
 
 type diffLineRange struct {
 	start, end int

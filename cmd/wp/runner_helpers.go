@@ -2325,6 +2325,13 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 		}
 		if isHelperUsageLimitError(fbErr) {
 			e.noteClaudeFallbackLimit(fbErr)
+			// When OpenLLMs is primary (and Claude was only a fallback), do NOT
+			// return errHelperLimit: batch verify/read loops treat errHelperLimit
+			// as a global stop and skip splitting the batch into individual
+			// OpenLLMs calls even though OpenLLMs is still working (Audit 7051.7).
+			if e.usingOpenLLMs() {
+				return fbRes, err
+			}
 			return fbRes, fmt.Errorf("%w: %v", errHelperLimit, fbErr)
 		}
 		return fbRes, fbErr

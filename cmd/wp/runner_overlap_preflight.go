@@ -123,18 +123,19 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 	}
 
 	// Parse the shared file first to know its package name, then collect
-	// package-level var names from sibling .go files in the same package
-	// directory across mergeBase, headA, and headB (Audit 6989.5).
+	// package-level var names, sibling function bodies, and var initializers
+	// from sibling .go files in the same package directory across mergeBase,
+	// headA, and headB (Audit 6989.5, 7051.2).
 	baseParsed, okBase := parseGoForPreflight(rel, baseSrc)
 	if !okBase {
 		return fail("base Go parse failed")
 	}
-	extraPkgVars, okVars := p.siblingPackageVars(pctx, bare, rel, baseParsed.pkgName, mergeBase, headA, headB)
-	if !okVars {
-		return fail("sibling package-var inspection failed")
+	sibPkg, okSib := p.siblingPackageInfo(pctx, bare, rel, baseParsed.pkgName, mergeBase, headA, headB)
+	if !okSib {
+		return fail("sibling package inspection failed")
 	}
 
-	keysA, keysB, bareA, bareB, reason, ok := goASTDisjointFuncEdits(rel, baseSrc, srcA, srcB, extraPkgVars)
+	keysA, keysB, bareA, bareB, reason, ok := goASTDisjointFuncEdits(rel, baseSrc, srcA, srcB, sibPkg)
 	if !ok {
 		return fail(reason)
 	}
@@ -174,12 +175,24 @@ func (p *runnerProc) tryOverlapPreflight(ctx context.Context, run *jobRun, repoK
 	}, true
 }
 
-// siblingPackageVars extracts all package-level var identifiers declared in
-// sibling non-test .go files in the same directory and Go package as sharedRel
-// across the given commit revisions. Fails closed (ok=false) on git or parse errors.
-func (p *runnerProc) siblingPackageVars(ctx context.Context, bare, sharedRel, pkgName string, revs ...string) (map[string]bool, bool) {
+type siblingPackageGraph struct {
+	pkgVars    map[string]bool
+	funcIdents map[string]map[string]bool
+	varInits   map[string]map[string]bool
+}
+
+// siblingPackageInfo parses all sibling non-test .go files in the same
+// directory and Go package as sharedRel across the given commit revisions to
+// collect package-level var names, var initializer idents, and sibling
+// function body idents so transitive package-wide call/state coupling cannot
+// bypass preflight (Audit 6989.5, 7051.2). Fails closed on git or parse errors.
+func (p *runnerProc) siblingPackageInfo(ctx context.Context, bare, sharedRel, pkgName string, revs ...string) (siblingPackageGraph, bool) {
 	dir := path.Dir(sharedRel)
-	out := map[string]bool{}
+	out := siblingPackageGraph{
+		pkgVars:    map[string]bool{},
+		funcIdents: map[string]map[string]bool{},
+		varInits:   map[string]map[string]bool{},
+	}
 	seenBlob := map[string]bool{}
 	for _, rev := range revs {
 		var treeArg string
@@ -190,7 +203,7 @@ func (p *runnerProc) siblingPackageVars(ctx context.Context, bare, sharedRel, pk
 		}
 		raw, err := p.git(ctx, bare, "ls-tree", treeArg)
 		if err != nil {
-			return nil, false
+			return siblingPackageGraph{}, false
 		}
 		for line := range strings.SplitSeq(raw, "\n") {
 			meta, name, ok := strings.Cut(line, "\t")
@@ -218,34 +231,65 @@ func (p *runnerProc) siblingPackageVars(ctx context.Context, bare, sharedRel, pk
 			seenBlob[blobSHA] = true
 			src, err := p.gitRaw(ctx, bare, nil, nil, "cat-file", "blob", blobSHA)
 			if err != nil {
-				return nil, false
-			}
-			if !strings.Contains(src, "var") {
-				continue
+				return siblingPackageGraph{}, false
 			}
 			fset := token.NewFileSet()
 			f, err := parser.ParseFile(fset, sibRel, src, 0)
 			if err != nil || f == nil {
-				return nil, false
+				return siblingPackageGraph{}, false
 			}
 			if f.Name == nil || f.Name.Name != pkgName {
 				continue
 			}
 			for _, d := range f.Decls {
-				gd, ok := d.(*ast.GenDecl)
-				if !ok || gd.Tok != token.VAR {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
+				switch decl := d.(type) {
+				case *ast.GenDecl:
+					if decl.Tok != token.VAR {
 						continue
 					}
-					for _, nm := range vs.Names {
-						if nm.Name != "" && nm.Name != "_" {
-							out[nm.Name] = true
+					for _, spec := range decl.Specs {
+						vs, ok := spec.(*ast.ValueSpec)
+						if !ok {
+							continue
+						}
+						initIdents := map[string]bool{}
+						for _, v := range vs.Values {
+							ast.Inspect(v, func(n ast.Node) bool {
+								if id, ok := n.(*ast.Ident); ok && id.Name != "" {
+									initIdents[id.Name] = true
+								}
+								return true
+							})
+						}
+						for _, nm := range vs.Names {
+							if nm.Name != "" && nm.Name != "_" {
+								out.pkgVars[nm.Name] = true
+								dst := out.varInits[nm.Name]
+								if dst == nil {
+									dst = map[string]bool{}
+									out.varInits[nm.Name] = dst
+								}
+								for id := range initIdents {
+									dst[id] = true
+								}
+							}
 						}
 					}
+				case *ast.FuncDecl:
+					if decl.Name == nil || decl.Body == nil {
+						continue
+					}
+					dst := out.funcIdents[decl.Name.Name]
+					if dst == nil {
+						dst = map[string]bool{}
+						out.funcIdents[decl.Name.Name] = dst
+					}
+					ast.Inspect(decl.Body, func(n ast.Node) bool {
+						if id, ok := n.(*ast.Ident); ok && id.Name != "" {
+							dst[id.Name] = true
+						}
+						return true
+					})
 				}
 			}
 		}
@@ -497,10 +541,24 @@ type intraFileGraph struct {
 	varInits   map[string]map[string]bool
 }
 
-func buildIntraFileGraph(files ...*parsedGoFile) intraFileGraph {
+func buildPackageGraph(sib siblingPackageGraph, files ...*parsedGoFile) intraFileGraph {
 	g := intraFileGraph{
 		funcIdents: map[string]map[string]bool{},
 		varInits:   map[string]map[string]bool{},
+	}
+	for fnName, ids := range sib.funcIdents {
+		dst := map[string]bool{}
+		for id := range ids {
+			dst[id] = true
+		}
+		g.funcIdents[fnName] = dst
+	}
+	for vName, ids := range sib.varInits {
+		dst := map[string]bool{}
+		for id := range ids {
+			dst[id] = true
+		}
+		g.varInits[vName] = dst
 	}
 	for _, f := range files {
 		for _, fn := range f.funcs {
@@ -568,7 +626,7 @@ func (g intraFileGraph) closureForFuncIndices(indices []int, files ...*parsedGoF
 	return g.closureFromIdents(seeds...)
 }
 
-func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, extraPkgVars map[string]bool) (keysA, keysB, bareA, bareB []string, reason string, ok bool) {
+func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, sib siblingPackageGraph) (keysA, keysB, bareA, bareB []string, reason string, ok bool) {
 	base, ok0 := parseGoForPreflight(filename, baseSrc)
 	fa, ok1 := parseGoForPreflight(filename, srcA)
 	fb, ok2 := parseGoForPreflight(filename, srcB)
@@ -639,8 +697,9 @@ func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, extraPkgVars m
 		}
 	}
 
-	// Build intra-file call/initializer graph across base, A, and B.
-	g := buildIntraFileGraph(base, fa, fb)
+	// Build package-wide call/initializer graph across shared file (base, A, B)
+	// and all sibling non-test .go files in the same package (Audit 7051.2).
+	g := buildPackageGraph(sib, base, fa, fb)
 	reachA := g.closureForFuncIndices(idxA, base, fa, fb)
 	reachB := g.closureForFuncIndices(idxB, base, fa, fb)
 	for _, ib := range idxB {
@@ -654,9 +713,9 @@ func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, extraPkgVars m
 		}
 	}
 
-	// Audit 6989.4: fail closed if ANY unchanged function or package-var
-	// initializer in the same file transitively reaches BOTH a touched A
-	// function and a touched B function (e.g. RoundTrip calling Decode(Encode(x))).
+	// Audit 6989.4 & 7051.2: fail closed if ANY unchanged function or package-var
+	// initializer in this file OR any sibling file of the same package transitively
+	// reaches BOTH a touched A function and a touched B function.
 	reachesBoth := func(cl map[string]bool) bool {
 		var hitA, hitB bool
 		for _, ia := range idxA {
@@ -689,15 +748,25 @@ func goASTDisjointFuncEdits(filename, baseSrc, srcA, srcB string, extraPkgVars m
 			return nil, nil, nil, nil, "package-var initializer references both touched functions", false
 		}
 	}
+	for _, ids := range sib.funcIdents {
+		if reachesBoth(g.closureFromIdents(ids)) {
+			return nil, nil, nil, nil, "sibling-file caller transitively references both touched functions", false
+		}
+	}
+	for _, ids := range sib.varInits {
+		if reachesBoth(g.closureFromIdents(ids)) {
+			return nil, nil, nil, nil, "sibling-file package-var initializer references both touched functions", false
+		}
+	}
 
 	// Shared mutable package-level variable (in this file OR any sibling file
-	// of the same package, Audit 6989.5) referenced by both closures -> fail closed.
+	// of the same package, Audit 6989.5 & 7051.2) referenced by both closures -> fail closed.
 	for v := range base.pkgVars {
 		if reachA[v] && reachB[v] {
 			return nil, nil, nil, nil, "shared package-level variable in file", false
 		}
 	}
-	for v := range extraPkgVars {
+	for v := range sib.pkgVars {
 		if reachA[v] && reachB[v] {
 			return nil, nil, nil, nil, "shared package-level variable in package", false
 		}

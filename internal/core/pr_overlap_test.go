@@ -3187,7 +3187,11 @@ new file mode 100644
 
 func TestPROverlapRunningDoesNotClobberProdDiffHashAndPreflightAuth(t *testing.T) {
 	be := newOverlapEnv(t)
-	be.runnerOnline()
+	yes := true
+	box := be.runner(be.admin, "overlap-runner", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+	})
+	be.online = true
 
 	diffA := "diff --git a/a.go b/a.go\nindex 111..222 100644\n--- a/a.go\n+++ a/a.go\n@@ -1,2 +1,3 @@\n+var a = 1\n"
 	diffB := "diff --git a/a.go b/a.go\nindex 111..333 100644\n--- a/a.go\n+++ a/a.go\n@@ -20,2 +20,3 @@\n+var b = 2\n"
@@ -3209,15 +3213,24 @@ func TestPROverlapRunningDoesNotClobberProdDiffHashAndPreflightAuth(t *testing.T
 
 	jobs := overlapReconcileJobs(t, be)
 	if len(jobs) != 1 {
-		t.Fatalf("expected 1 running reconcile job, got %d", len(jobs))
+		t.Fatalf("expected 1 queued reconcile job, got %d", len(jobs))
 	}
 	var ovID int64
 	var beforeHash string
 	if err := be.s.db.R.QueryRow(`SELECT id, prod_diff_hash FROM pr_overlaps LIMIT 1`).Scan(&ovID, &beforeHash); err != nil || beforeHash == "" {
 		t.Fatalf("expected non-empty prod_diff_hash before mid-run sync, got %q err=%v", beforeHash, err)
 	}
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps SET status = ? WHERE id = ?`, PROverlapStatusRunning, ovID); err != nil {
-		t.Fatal(err)
+	// Drive the job through the real runner-poll lifecycle (queued -> running)
+	// rather than forcing status via SQL (Audit 7051.12).
+	zero := 0.0
+	claimed, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: box.ID, Wait: &zero})
+	if err != nil || claimed == nil || claimed.Job == nil || claimed.Job.ID != jobs[0] {
+		t.Fatalf("expected runner to claim reconcile job %d, got %+v err=%v", jobs[0], claimed, err)
+	}
+	be.s.Wait()
+	var liveStatus string
+	if err := be.s.db.R.QueryRow(`SELECT status FROM pr_overlaps WHERE id = ?`, ovID).Scan(&liveStatus); err != nil || liveStatus != PROverlapStatusRunning {
+		t.Fatalf("overlap status after RunnerPoll = %q (err=%v), want %q", liveStatus, err, PROverlapStatusRunning)
 	}
 
 	// Push a new production commit while Stage 1 is still StatusRunning:

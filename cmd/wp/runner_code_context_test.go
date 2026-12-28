@@ -148,4 +148,20 @@ diff --git "a/sub dir/my file.go" "b/sub dir/my file.go"
 	if gotSym := buildDiffSymbolContext(context.Background(), dir, symlinkDiff); strings.Contains(gotSym, "LeakedSecretFunc") {
 		t.Errorf("buildDiffSymbolContext followed symlink outside checkout:\n%s", gotSym)
 	}
+
+	// Audit 7051.10: Cursor skips symbol context when prompt+context+schema >= 92 KiB.
+	bigPrompt := strings.Repeat("a", 90<<10)
+	sym3K := strings.Repeat("b", 3<<10)
+	curJob := agentJob{CLI: "cursor", Prompt: bigPrompt}
+	if appendSymbolContextToJob(&curJob, sym3K) || len(curJob.Prompt) != len(bigPrompt) {
+		t.Errorf("cursor exceeded 92 KiB cap and still appended symbol context (len=%d)", len(curJob.Prompt))
+	}
+	curSmall := agentJob{CLI: "cursor", Prompt: "short"}
+	if !appendSymbolContextToJob(&curSmall, sym3K) || !strings.HasSuffix(curSmall.Prompt, sym3K) {
+		t.Errorf("cursor below 92 KiB cap failed to append symbol context")
+	}
+	claudeJob := agentJob{CLI: "claude", Prompt: bigPrompt}
+	if !appendSymbolContextToJob(&claudeJob, sym3K) || !strings.HasSuffix(claudeJob.Prompt, sym3K) {
+		t.Errorf("non-cursor CLI should append symbol context even above 92 KiB")
+	}
 }

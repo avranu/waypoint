@@ -150,6 +150,38 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 	headOpsA := mkOpsBranch("feat-ops-put", strings.Replace(opsBase, "extCache[k] = v", `extCache["v2:"+k] = v`, 1))
 	headOpsB := mkOpsBranch("feat-ops-get", strings.Replace(opsBase, "return extCache[k]", `return extCache["v1:"+k]`, 1))
 
+	// Audit 7051.2 Case 1: Sibling file function bridge (Encode -> sibNormalize -> Decode).
+	// Audit 7051.2 Case 2: Sibling function mutating sibling package var (Alpha -> sibRecord -> sibStats <- Beta).
+	// Audit 7051.6: //go:embed directive edit on a var declaration.
+	runGit(work, "checkout", "-q", "main")
+	sibBridge := "package demo\n\nvar sibStats int\n\nfunc sibRecord() { sibStats++ }\n\nfunc sibNormalize(x int) int { return SibDecode(x) }\n"
+	sibOpsBase := "package demo\n\nimport _ \"embed\"\n\n//go:embed a.txt\nvar embeddedData string\n\nfunc SibEncode(x int) int {\n\treturn sibNormalize(x + 1)\n}\n\nfunc SibDecode(x int) int {\n\treturn x - 1\n}\n\nfunc SibAlpha() {\n\tsibRecord()\n}\n\nfunc SibBeta() int {\n\treturn sibStats + 1\n}\n\nfunc SibPureA(x int) int {\n\treturn x + 1\n}\n\nfunc SibPureB(y int) int {\n\treturn y + 2\n}\n"
+	if err := os.WriteFile(filepath.Join(work, "sib_bridge.go"), []byte(sibBridge), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "sib_ops.go"), []byte(sibOpsBase), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", "sib_bridge.go", "sib_ops.go")
+	runGit(work, "commit", "-q", "-m", "add sibling bridge and embed")
+	runGit(work, "push", "-q", "origin", "main")
+	mkSibOpsBranch := func(name, content string) string {
+		runGit(work, "checkout", "-q", "main")
+		runGit(work, "checkout", "-q", "-b", name)
+		if err := os.WriteFile(filepath.Join(work, "sib_ops.go"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(work, "commit", "-q", "-am", name)
+		runGit(work, "push", "-q", "origin", name)
+		return runGit(work, "rev-parse", "HEAD")
+	}
+	headSibEnc := mkSibOpsBranch("feat-sib-enc", strings.Replace(sibOpsBase, "sibNormalize(x + 1)", "sibNormalize(x + 2)", 1))
+	headSibDec := mkSibOpsBranch("feat-sib-dec", strings.Replace(sibOpsBase, "return x - 1", "return x - 2", 1))
+	headSibAlpha := mkSibOpsBranch("feat-sib-alpha", strings.Replace(sibOpsBase, "\tsibRecord()\n", "\tsibRecord()\n\tsibRecord()\n", 1))
+	headSibBeta := mkSibOpsBranch("feat-sib-beta", strings.Replace(sibOpsBase, "return sibStats + 1", "return sibStats + 9", 1))
+	headSibEmbed := mkSibOpsBranch("feat-sib-embed", strings.Replace(strings.Replace(sibOpsBase, "//go:embed a.txt", "//go:embed b.txt", 1), "return x + 1", "return x + 9", 1))
+	headSibPureB := mkSibOpsBranch("feat-sib-pureb", strings.Replace(sibOpsBase, "return y + 2", "return y + 20", 1))
+
 	// Non-Go shared file (must always fail closed because only exact Go AST is proven).
 	runGit(work, "checkout", "-q", "main")
 	if err := os.WriteFile(filepath.Join(work, "app.ts"), []byte("export function a() { return 1; }\nexport function b() { return 2; }\n"), 0o644); err != nil {
@@ -224,6 +256,9 @@ func TestOverlapPreflightSoundnessAndFailClosedCases(t *testing.T) {
 		{"shared package-level var state", headP, "feat-q-var-b", headQ, headP, headQ, "demo.go"},
 		{"same-file 3rd caller uses both (6989.4)", headS, "feat-t-decode", headT, headS, headT, "demo.go"},
 		{"cross-file package-level var state (6989.5)", headOpsA, "feat-ops-get", headOpsB, headOpsA, headOpsB, "ops.go"},
+		{"sibling-file call bridge Encode->sibNormalize->Decode (7051.2)", headSibEnc, "feat-sib-dec", headSibDec, headSibEnc, headSibDec, "sib_ops.go"},
+		{"sibling-file var mutation Alpha->sibRecord->sibStats<-Beta (7051.2)", headSibAlpha, "feat-sib-beta", headSibBeta, headSibAlpha, headSibBeta, "sib_ops.go"},
+		{"//go:embed directive change (7051.6)", headSibEmbed, "feat-sib-pureb", headSibPureB, headSibEmbed, headSibPureB, "sib_ops.go"},
 		{"missing remote OtherBranch fetch fails closed (6989.13)", headA, "does-not-exist-branch", headB, headA, headB, "demo.go"},
 		{"cross-file external glue referencing both", headA, "feat-r-extglue", headR, headA, headR, "demo.go"},
 		{"non-Go file fails closed", headTSA, "feat-ts-b", headTSB, headTSA, headTSB, "app.ts"},

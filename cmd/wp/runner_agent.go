@@ -806,14 +806,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		default:
 			symCtx = buildDiffSymbolContext(ctx, work, change)
 		}
-		if symCtx == "" {
-			return
-		}
-		// Never push Cursor over its hard 100 KiB CLI prompt cap.
-		if target.CLI == "cursor" && len(target.Prompt)+len(symCtx)+len(target.JSONSchema) >= 92<<10 {
-			return
-		}
-		target.Prompt += symCtx
+		appendSymbolContextToJob(target, symCtx)
 	}
 
 	attemptIn := in
