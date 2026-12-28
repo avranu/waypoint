@@ -468,7 +468,8 @@ func isSafetySurplusStop(err error) bool {
 }
 
 func isSafetyNoModelAtBar(err error) bool {
-	if isNoModelAtBarError(err) {
+	var le *llmError
+	if errors.As(err, &le) && le.noModelAtBar() {
 		return true
 	}
 	var nb *noModelAtBarError

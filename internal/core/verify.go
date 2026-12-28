@@ -136,6 +136,9 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	var verdicts []verdict
 	var unchanged []int64
+	// Deferred findings stay unchecked until a later push so fix_check
+	// cooldown never blocks paid-allowed PR reviews (post-cooldown resume is
+	// tracked in WP-2960).
 	var deferred bool
 	var deferredUntil time.Time
 	for _, fnd := range sr.findings {
@@ -275,15 +278,17 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 
 // allAttemptsBarBlocked reports whether a failed chain call saw at least one
 // no_model_at_bar refusal and every attempt in the call was bar-blocked (never
-// an unparked fallback failing for its own per-finding reason).
+// an unparked fallback failing for its own per-finding reason, including a real
+// HTTP 429 from a direct provider; Audit #7002.5).
 func allAttemptsBarBlocked(attempts []ModelAttempt) bool {
 	sawNoBar := false
 	for _, a := range attempts {
-		switch a.Outcome {
-		case "no_model_at_bar":
+		switch {
+		case a.Outcome == "no_model_at_bar":
 			sawNoBar = true
-		case "rate_limit":
-			// Parked gateway batch skipped before another gateway entry.
+		case a.Outcome == "rate_limit" && a.status == 0 && a.providerID == 0:
+			// Locally skipped parked gateway batch (ai_chain.go records no
+			// HTTP status or providerID); a real provider HTTP 429 has status>0.
 		default:
 			return false
 		}

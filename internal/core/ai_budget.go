@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -265,17 +266,6 @@ func (s *Service) modelUnavailableStreak(pid int64, model string) int {
 // stage_arbiter) or flip normalWaits (WP-2829).
 func usesIsolatedFreeBarPark(r *gatewayRouting) bool {
 	return r != nil && !r.safetyFloor && (r.paid == "never" || r.isolatedBarPark)
-}
-
-// isNoModelAtBarError reports whether err is a gateway no_model_at_bar error
-// delivered over HTTP 503 (*llmError) or an SSE stream (*modelError).
-func isNoModelAtBarError(err error) bool {
-	var le *llmError
-	if errors.As(err, &le) && le.noModelAtBar() {
-		return true
-	}
-	var me *modelError
-	return errors.As(err, &me) && me.noModelAtBar()
 }
 
 // isTransientBarCooldown reports whether err is a transient gateway
@@ -664,9 +654,24 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 				}
 			} else {
 				// Wildcard patterns resolve dynamically in runChainAt, so match
-				// any active task-scoped busy park on this provider.
+				// only busy parks on this provider whose model list matches
+				// asked element-by-element (free-bar parks apply only to unpaid
+				// entries, never to Paid fallbacks; Audit #7002.1).
+				prefix := freeBarParkPrefix(task)
 				for k, bp := range b.busy {
-					if k.pid == pid && k.priority == "" && bp.task == task && now.Before(bp.until) && bp.until.After(w.until) {
+					if k.pid != pid || k.priority != "" || !now.Before(bp.until) {
+						continue
+					}
+					candidate := k.names
+					if strings.HasPrefix(candidate, prefix) {
+						if cm.Paid {
+							continue
+						}
+						candidate = strings.TrimPrefix(candidate, prefix)
+					} else if strings.HasPrefix(candidate, "free-bar:") {
+						continue
+					}
+					if matchAskNames(asked, candidate) && bp.until.After(w.until) {
 						w.until = bp.until
 					}
 				}
@@ -680,6 +685,22 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 		}
 	}
 	return first
+}
+
+// matchAskNames reports whether parkedNames (comma-separated resolved models)
+// matches asked (model names or glob patterns) element-by-element.
+func matchAskNames(asked []string, parkedNames string) bool {
+	parts := strings.Split(parkedNames, ",")
+	if len(parts) != len(asked) {
+		return false
+	}
+	for i, pat := range asked {
+		ok, err := path.Match(pat, parts[i])
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // screenAllowance is how many screens a sweep may start now: none while the

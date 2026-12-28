@@ -262,6 +262,8 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 	if s.requestReviewAIWait(ctx, chain) != nil {
 		return
 	}
+	// Aged-out historical open request bounds in PendingSweepIDs remain scoped
+	// to WP-2615 so WP-2951 only adds gateway cooldown backoff here.
 	ids, err := s.reqReviews.PendingSweepIDs(ctx, requestReviewStaleAfter, requestReviewRetryAfter, requestReviewMaxAttempts, requestReviewSweepLimit)
 	if err != nil {
 		if readFault(err) {
@@ -390,7 +392,15 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
-	if s.requestReviewAIWait(ctx, chain) != nil {
+	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
+	exclude := requestReviewExclude(filingFam)
+	callChain := chain
+	if len(exclude) > 0 {
+		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
+			callChain = filtered
+		}
+	}
+	if s.requestReviewAIWait(ctx, callChain) != nil {
 		return
 	}
 	started, err := s.reqReviews.MarkRunning(ctx, requestID)
@@ -430,15 +440,9 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), sysNoTools)
 	}
 
-	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
-	exclude := requestReviewExclude(filingFam)
-	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
 		callCtx = withGatewayExclude(baseCtx, exclude)
-		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
-			callChain = filtered
-		}
 	}
 
 	var ans requestreview.Answer
