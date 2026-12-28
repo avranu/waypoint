@@ -186,22 +186,69 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 	return h
 }
 
+// claudeHelpersQuotaHeldQ reports whether Claude Code helpers for ownerID (in
+// projectID, or owner saved defaults when 0) should divert to OpenLLMs/gateway
+// helpers because Claude is unavailable/exhausted, recently hit a plan limit,
+// or currently held by Claude quota pacing / ceilings / live guard.
+func (s *Service) claudeHelpersQuotaHeldQ(ctx context.Context, q queryer, ownerID, projectID int64) (bool, error) {
+	if ownerID == 0 {
+		return false, nil
+	}
+	if s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now()) {
+		return true, nil
+	}
+	hold, err := s.claudeQuotaHoldFor(ctx, q, ownerID, projectID)
+	if err != nil {
+		return false, err
+	}
+	return hold != nil, nil
+}
+
+// claudeHelpersQuotaHeldAnyProjectQ reports whether Claude Code helpers are
+// held under ownerID's defaults OR any project-scoped autopilot override for
+// ownerID, so a non-OpenLLMs runner knows to inspect per-job deferral when a
+// project has a stricter pace cap than the owner's default.
+func (s *Service) claudeHelpersQuotaHeldAnyProjectQ(ctx context.Context, q queryer, ownerID int64) (bool, error) {
+	held, err := s.claudeHelpersQuotaHeldQ(ctx, q, ownerID, 0)
+	if err != nil || held {
+		return held, err
+	}
+	rows, err := s.autopilotRows(ctx, q, ownerID)
+	if err != nil {
+		return false, err
+	}
+	for pid := range rows {
+		if pid == 0 {
+			continue
+		}
+		hold, qerr := s.claudeQuotaHoldFor(ctx, q, ownerID, pid)
+		if qerr != nil {
+			return false, qerr
+		}
+		if hold != nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // resolveAuditHelpersForRunner adjusts a claimed audit job's helper CLI/model
 // for the specific claiming runner r:
 //   - When Waypoint server has a configured LLM gateway and r advertises
 //     FeatureGatewayHelpers (WP-2742), helpers route directly through
-//     GatewayCLI when Claude is unavailable/exhausted, and set FallbackCLI to
-//     GatewayCLI when Claude is primary so mid-run quota exhaustion fails over
-//     through the server proxy without needing local opencode or API keys.
+//     GatewayCLI when Claude is unavailable, exhausted, or quota-held, and set
+//     FallbackCLI to GatewayCLI when Claude is primary so mid-run quota
+//     exhaustion fails over through the server proxy without needing local
+//     opencode or API keys.
 //   - Otherwise, when r advertises local opencode + FeatureOpenLLMs (WP-2538),
 //     helpers fall back through local opencode/openllms.
 //
 // Returns a copy and never mutates h.
 func (s *Service) resolveAuditHelpersForRunner(ctx context.Context, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
-	return s.resolveAuditHelpersForRunnerQ(ctx, s.db.R, ownerID, r, h)
+	return s.resolveAuditHelpersForRunnerQ(ctx, s.db.R, ownerID, 0, r, h)
 }
 
-func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
+func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID, projectID int64, r *Runner, h *AuditHelpers) *AuditHelpers {
 	if h == nil {
 		return nil
 	}
@@ -214,7 +261,11 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 	}
 	if c.CLI == helperCLI && r != nil {
 		hasGW := slices.Contains(r.Features, FeatureGatewayHelpers) && s.hasGatewayHelpersQ(ctx, q)
-		claudeUnavailable := !cliReady(claudeCLI)(r) || s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now())
+		quotaHeld, err := s.claudeHelpersQuotaHeldQ(ctx, q, ownerID, projectID)
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for audit helpers", "owner", ownerID, "project", projectID, "err", err)
+		}
+		claudeUnavailable := !cliReady(claudeCLI)(r) || quotaHeld
 		switch {
 		case hasGW:
 			if claudeUnavailable {
@@ -241,7 +292,7 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 // applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
 // input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
 // onto the server gateway proxy or local OpenLLMs (WP-2538, WP-2742).
-func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID int64, r *Runner, raw json.RawMessage) json.RawMessage {
+func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ownerID, projectID int64, r *Runner, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 || r == nil {
 		return raw
 	}
@@ -249,7 +300,7 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 	if json.Unmarshal(raw, &in) != nil || in.Helpers == nil {
 		return raw
 	}
-	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, r, in.Helpers)
+	resolved := s.resolveAuditHelpersForRunnerQ(ctx, q, ownerID, projectID, r, in.Helpers)
 	if resolved.CLI == in.Helpers.CLI && resolved.Model == in.Helpers.Model && resolved.Weakest == in.Helpers.Weakest && resolved.JudgeWeakest == in.Helpers.JudgeWeakest && resolved.FallbackCLI == in.Helpers.FallbackCLI && resolved.FallbackModel == in.Helpers.FallbackModel {
 		return raw
 	}
@@ -265,8 +316,8 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 // audit helpers via OpenLLMs (either through Waypoint server's gateway proxy
 // with FeatureGatewayHelpers or via local opencode + FeatureOpenLLMs) when r
 // itself cannot run OpenLLMs helpers and cannot run Claude helpers (Claude
-// quota unavailable or Claude CLI not ready). Returning nil signals that r does
-// not need to defer audit jobs for helpers.
+// quota unavailable/pace-held or Claude CLI not ready). Returning nil signals
+// that r does not need to defer audit jobs for helpers.
 func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
 	if r == nil || r.Owner.ID == 0 {
 		return nil
@@ -275,8 +326,14 @@ func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *R
 	if openLLMsHelperReady(r, serverGW) {
 		return nil
 	}
-	if cliReady(claudeCLI)(r) && !s.claudeQuotaUnavailableQ(ctx, q, r.Owner.ID) && !s.auditSpentClaudeActive(ctx, r.Owner.ID, s.now()) {
-		return nil
+	if cliReady(claudeCLI)(r) {
+		held, err := s.claudeHelpersQuotaHeldAnyProjectQ(ctx, q, r.Owner.ID)
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for helper deferral", "owner", r.Owner.ID, "err", err)
+		}
+		if !held {
+			return nil
+		}
 	}
 	runners, err := s.ownerRunnersQ(ctx, q, r.Owner.ID)
 	if err != nil {
@@ -319,12 +376,22 @@ func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCL
 // auditHelperDefersToOpenLLMsRunner reports whether runner r should defer
 // claiming queued audit job jobID so an online OpenLLMs-capable runner in
 // openLLMsRunners can claim it and run its helpers through OpenLLMs instead of
-// failing on unavailable/exhausted Claude (WP-2538, WP-2742). Never defers if
-// the job explicitly targets r, has no Claude->OpenLLMs fallback helpers, or if
-// no runner in openLLMsRunners can take the job's own requirements.
-func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
+// spending pace-held or failing on unavailable/exhausted Claude (WP-2538,
+// WP-2742). Never defers if the job explicitly targets r, has no
+// Claude->OpenLLMs fallback helpers, its project's Claude quota is healthy on
+// r, or if no runner in openLLMsRunners can take the job's own requirements.
+func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID, projectID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
 	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
+	}
+	if cliReady(claudeCLI)(r) {
+		held, err := s.claudeHelpersQuotaHeldQ(ctx, q, r.Owner.ID, projectID)
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota hold for job helper deferral", "owner", r.Owner.ID, "project", projectID, "job", jobID, "err", err)
+		}
+		if !held {
+			return false
+		}
 	}
 	var target sql.NullInt64
 	var helperCLIVal, fallbackCLIVal string
@@ -347,15 +414,25 @@ func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q q
 	}
 	var n jobNeeds
 	var target sql.NullInt64
+	var projectID int64
 	var helperCLIVal, fallbackCLIVal string
 	// #nosec G202 -- jobFeatureCol is a fixed SQL expression; values are bound
-	err := q.QueryRowContext(ctx, `SELECT kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id,
+	err := q.QueryRowContext(ctx, `SELECT kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, coalesce(project_id, 0),
 		coalesce(json_extract(input, '$.helpers.cli'), ''),
 		coalesce(json_extract(input, '$.helpers.fallback_cli'), '')
 		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(
-		&n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &helperCLIVal, &fallbackCLIVal)
+		&n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &projectID, &helperCLIVal, &fallbackCLIVal)
 	if err != nil || n.kind != JobAudit || n.source != auditSource {
 		return false
+	}
+	if cliReady(claudeCLI)(r) {
+		held, qerr := s.claudeHelpersQuotaHeldQ(ctx, q, r.Owner.ID, projectID)
+		if readFault(qerr) {
+			s.log.WarnContext(ctx, "read Claude quota hold for tx helper deferral", "owner", r.Owner.ID, "project", projectID, "job", jobID, "err", qerr)
+		}
+		if !held {
+			return false
+		}
 	}
 	return auditHelperDefers(r, target, helperCLIVal, fallbackCLIVal, n, openLLMsRunners)
 }

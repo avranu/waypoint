@@ -277,3 +277,51 @@ func TestQuotaGuardPhaseAsGatesSaw(t *testing.T) {
 		t.Errorf("off from hour 5: breach %v by phase %v limits %+v", c.Breach, c.ByPhase, c.Limits)
 	}
 }
+
+// TestQuotaGuardBoundaryHourNotFalseBreach proves that hours where the weekly
+// even-pace hold legitimately clears mid-hour (pct - even(h) > week_ahead at
+// :00, but pct - even(h+1h) <= week_ahead before the hour ends) are classified
+// as GuardPhaseAhead rather than GuardPhaseOver, preventing false daily
+// breaches when automation cleanly tracks week = even + week_ahead, while hours
+// that remain strictly over pace for the entire hour still breach.
+func TestQuotaGuardBoundaryHourNotFalseBreach(t *testing.T) {
+	// 1. Automation rides week = even + 15% across 4 boundary hours where the
+	// hold clears mid-hour (each hour starts ~15.2% ahead and ends ~14.6% ahead).
+	g := newGuardEnv(t)
+	// At h(0), even = 30.0%. Each hour adds 100/168 ≈ 0.5952%.
+	// Hour 0: even(0)=30.00%, even(1h)=30.595%. Reading 45.2% clears at ~20m -> ahead.
+	// Hour 2: even(2h)=31.19%, even(3h)=31.786%. Reading 46.4% clears at ~20m -> ahead.
+	// Hour 4: even(4h)=32.38%, even(5h)=32.976%. Reading 47.6% clears at ~20m -> ahead.
+	// Hour 6: even(6h)=33.57%, even(7h)=34.167%. Reading 48.8% clears at ~20m -> ahead.
+	g.reading(-time.Hour, 45.2)
+	g.reading(0, 45.2)
+	g.reading(time.Hour, 46.4)
+	g.reading(2*time.Hour, 46.4)
+	g.reading(3*time.Hour, 47.6)
+	g.reading(4*time.Hour, 47.6)
+	g.reading(5*time.Hour, 48.8)
+	g.reading(6*time.Hour, 48.8)
+	g.reading(7*time.Hour, 50.0)
+	g.session("auto-ride", time.Duration(0), "Waypoint autopilot: work on WP-1")
+	for _, off := range []time.Duration{0, 2 * time.Hour, 4 * time.Hour, 6 * time.Hour} {
+		g.used("auto-ride", off)
+	}
+	c := g.check()
+	if c.Breach || c.ByPhase[GuardPhaseOver] != 0 || c.ByPhase[GuardPhaseAhead] != 4.8 {
+		t.Fatalf("riding pace boundary: breach=%v by_phase=%v; want no breach, over=0, ahead=4.8", c.Breach, c.ByPhase)
+	}
+
+	// 2. Strictly-over hours (pct - even(h+1h) > 15, e.g. 50% at 30.6% even = +19.4%)
+	// MUST still classify as GuardPhaseOver and trigger a breach.
+	g2 := newGuardEnv(t)
+	g2.reading(-time.Hour, 50.0)
+	g2.reading(0, 50.0)
+	g2.reading(2*time.Hour, 54.0)
+	g2.session("auto-over", time.Duration(0), "Waypoint autopilot: work on WP-2")
+	g2.used("auto-over", 0)
+	g2.used("auto-over", time.Hour)
+	c2 := g2.check()
+	if !c2.Breach || c2.ByPhase[GuardPhaseOver] != 4 {
+		t.Fatalf("strictly over pace: breach=%v by_phase=%v; want breach=true, over=4", c2.Breach, c2.ByPhase)
+	}
+}

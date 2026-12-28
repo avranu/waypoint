@@ -1283,7 +1283,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
 			}
-			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, r, c.id, c.needs, openLLMsRunners) {
+			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, r, c.id, c.projectID, c.needs, openLLMsRunners) {
 				continue
 			}
 			if c.isBabysit {
@@ -1482,6 +1482,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var claim *RunnerClaim
 		var claimIsAudit bool
 		var claimAuditID int64
+		var claimProjectID int64
 		var claimStrippedPanel bool
 		deferred := false
 		var txNudgePRs []int64
@@ -1490,6 +1491,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			txNudgePRs = nil
 			claimIsAudit = false
 			claimAuditID = 0
+			claimProjectID = 0
 			claimStrippedPanel = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
 			inTxOpenLLMs := s.openLLMsHelperRunnersForQ(ctx, t, r)
@@ -1555,6 +1557,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if c.Kind == JobAudit && source == auditSource {
 					claimIsAudit = true
 					claimAuditID = sid
+					claimProjectID = project.Int64
 					if sid != 0 {
 						updated, strippedPanel := s.stripPanelIfHeldElsewhereQ(ctx, t, c.Input, sid)
 						if strippedPanel {
@@ -1628,7 +1631,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			if !slices.Contains(r.Features, FeatureTieredHelpers) {
 				updated = stripTieredJudgeChecks(updated)
 			}
-			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, r, updated)
+			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, claimProjectID, r, updated)
 			claim.Input = updated
 		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {

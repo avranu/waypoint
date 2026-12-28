@@ -568,10 +568,13 @@ func guardActiveLineAt(lines []*quota.Line, h int64) (*quota.Line, quota.Knot, b
 	return bestLine, bestKnot, bestLine != nil
 }
 
-// guardPhase is the phase of the week at h, as autopilot's gates read it
-// then (quotaPaused): from the latest active-window readings taken by h, with
-// the week's even pace evaluated at h. It returns the week's percent and even
-// pace it went by.
+// guardPhase is the phase of the week for hour [h, h+1h), as autopilot's gates
+// read it then (quotaPaused): from the latest active-window readings taken by
+// h, returning the week's percent and even pace at h. For week_ahead, an hour
+// counts as over only when the reading stays past even + week_ahead through
+// the end of the hour: when linear even pace catches up mid-hour, the hold
+// legitimately lifts during that hour and automation riding week = even +
+// week_ahead must not trigger false daily breaches.
 func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h int64) (string, *float64, *float64) {
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil
@@ -592,7 +595,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	if c := weekCap(m, lim, now); c > 0 && pct >= c {
 		return GuardPhaseOver, p, e
 	}
-	if ahead := valueOf(lim.WeekAhead); ahead > 0 && pct-even > ahead {
+	if ahead := valueOf(lim.WeekAhead); ahead > 0 && pct-w.Even(k.From, min(h+time.Hour.Milliseconds(), w.Reset)) > ahead {
 		return GuardPhaseOver, p, e
 	}
 	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < end*float64(time.Hour.Milliseconds()) {

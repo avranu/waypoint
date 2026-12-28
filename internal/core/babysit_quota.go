@@ -176,13 +176,118 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 		QuotaUnknown: p.QuotaUnknown,
 	}
 	why, recheck := quotaPaused(m, lim, now)
+	if why != "" {
+		return &claudeQuotaHold{
+			Kind:   pauseReason(why),
+			Reason: why,
+			Until:  recheck,
+		}, nil
+	}
+	if pool == QuotaPoolClaude {
+		return s.claudeInFlightPaceHoldQ(ctx, q, ownerID, m, lim, now)
+	}
+	return nil, nil
+}
+
+// claudeInFlightReserve is the quota percentage reserved per in-flight (or
+// recently finished, unmeasured) automated Claude runner job when evaluating
+// remaining pace/ceiling headroom. Claude reports weekly utilization in
+// integer 1% steps with upload lag after a job finishes; reserving 1 point per
+// in-flight job prevents a queued backlog from stampeding simultaneously the
+// moment even pace catches up to week - week_ahead (0% remaining headroom),
+// while leaving full concurrency untouched whenever ample headroom exists.
+const (
+	claudeInFlightReserve = 1.0
+	claudeInFlightLag     = 3 * time.Minute
+)
+
+// claudeInFlightPaceHoldQ reports whether starting another automated Claude
+// runner job right now would push the owner's Claude quota past an active
+// pace/ceiling limit once currently running (and recently finished, not yet
+// sampled) automated Claude runner jobs are accounted for.
+func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerID int64, m *AutopilotMeter, lim AutopilotLimits, now time.Time) (*claudeQuotaHold, error) {
+	if m == nil || (m.WeekPercent == nil && m.FiveHour == nil) {
+		return nil, nil
+	}
+	if valueOf(lim.WeekAhead) <= 0 && valueOf(lim.WeekMax) <= 0 && valueOf(lim.FiveHourMax) <= 0 {
+		return nil, nil
+	}
+	var running int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
+		WHERE owner_id = ? AND state = 'running' AND cli = ? AND source != 'manual' AND kind IN (?,?,?)`,
+		ownerID, claudeCLI, JobAgent, JobReview, JobAudit).Scan(&running); err != nil {
+		return nil, err
+	}
+	lagFloor := now.Add(-claudeInFlightLag).UnixMilli()
+	weekCutoff := lagFloor
+	if m.QuotaSampled != nil && m.QuotaSampled.UnixMilli() > weekCutoff {
+		weekCutoff = m.QuotaSampled.UnixMilli()
+	}
+	fiveCutoff := lagFloor
+	if m.FiveSampled != nil && m.FiveSampled.UnixMilli() > fiveCutoff {
+		fiveCutoff = m.FiveSampled.UnixMilli()
+	}
+	var minCutoff int64
+	switch {
+	case m.WeekPercent != nil && m.FiveHour != nil:
+		minCutoff = min(weekCutoff, fiveCutoff)
+	case m.WeekPercent != nil:
+		minCutoff = weekCutoff
+	default:
+		minCutoff = fiveCutoff
+	}
+	// Literal cli = 'claude' matches partial index runner_jobs_claude_finished(finished_at)
+	// WHERE cli = 'claude' (0159_quota_guard.sql); +owner_id keeps SQLite on that index.
+	rows, err := q.QueryContext(ctx, `SELECT finished_at FROM runner_jobs
+		WHERE cli = 'claude' AND finished_at > ? AND +owner_id = ?
+		  AND started_at IS NOT NULL AND state NOT IN ('queued', 'running', 'cancelled', 'expired')
+		  AND source != 'manual' AND kind IN (?,?,?)`,
+		minCutoff, ownerID, JobAgent, JobReview, JobAudit)
+	if err != nil {
+		return nil, err
+	}
+	var weekUnmeasured, fiveUnmeasured int
+	for rows.Next() {
+		var fin int64
+		if err := rows.Scan(&fin); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if fin > weekCutoff {
+			weekUnmeasured++
+		}
+		if fin > fiveCutoff {
+			fiveUnmeasured++
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	weekInFlight := running + weekUnmeasured
+	fiveInFlight := running + fiveUnmeasured
+	if weekInFlight == 0 && fiveInFlight == 0 {
+		return nil, nil
+	}
+	adj := *m
+	if adj.WeekPercent != nil && weekInFlight > 0 {
+		v := *adj.WeekPercent + float64(weekInFlight)*claudeInFlightReserve
+		adj.WeekPercent = &v
+	}
+	if adj.FiveHour != nil && fiveInFlight > 0 {
+		v := *adj.FiveHour + float64(fiveInFlight)*claudeInFlightReserve
+		adj.FiveHour = &v
+	}
+	why, _ := quotaPaused(&adj, lim, now)
 	if why == "" {
 		return nil, nil
 	}
 	return &claudeQuotaHold{
 		Kind:   pauseReason(why),
-		Reason: why,
-		Until:  recheck,
+		Reason: fmt.Sprintf("waiting for %s to report quota near the Claude limit", plural1(max(weekInFlight, fiveInFlight), "in-flight Claude job")),
+		Until:  now.Add(time.Minute),
 	}, nil
 }
 

@@ -1317,6 +1317,7 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 	state := in.State
 	savedHelpers := false
 	finishedAudit := false
+	finishedClaude := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		_, cur, _, cancel, kind, err := s.runnerJobFor(ctx, t, actor, id)
 		if err != nil {
@@ -1369,9 +1370,13 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 			return err
 		}
 		finishedAudit = kind == JobAudit
+		var cli string
+		if t.QueryRowContext(ctx, `SELECT cli FROM runner_jobs WHERE id = ?`, id).Scan(&cli) == nil {
+			finishedClaude = strings.EqualFold(cli, claudeCLI)
+		}
 		return nil
 	})
-	if err == nil && (savedHelpers || finishedAudit) {
+	if err == nil && (savedHelpers || finishedAudit || finishedClaude) {
 		s.kickRunners()
 	}
 	return state, err
