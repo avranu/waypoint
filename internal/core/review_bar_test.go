@@ -3,6 +3,8 @@ package core
 import (
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // The gateway refuses a route, purpose or provider as routing.weakest, and
@@ -14,7 +16,7 @@ func TestTrustedAuditBarIsNoGatewayRoute(t *testing.T) {
 			t.Fatalf("trustedAuditBar %q is a gateway route or provider", trustedAuditBar)
 		}
 	}
-	if !gatewayWeakestRE.MatchString(trustedAuditBar) {
+	if !opencode.IsValidWeakestModel(trustedAuditBar) {
 		t.Fatalf("trustedAuditBar %q isn't a name the gateway job takes", trustedAuditBar)
 	}
 }

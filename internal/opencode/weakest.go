@@ -75,31 +75,22 @@ func NormalizeWeakest(raw string) string {
 	return strings.Join(models, ", ")
 }
 
-// WeakestJSONValue encodes raw for OpenLLMs's routing.weakest JSON field:
-// nil when empty, a JSON string for a single model (preserving wire
-// compatibility), or a []string JSON array when multiple models are listed
-// (matching OpenLLMs's llm.Weakest.UnmarshalJSON).
+// WeakestJSONValue encodes raw for OpenLLMs's routing.weakest JSON field via
+// ParseWeakest (single parser for one syntax): nil when empty or invalid, a
+// JSON string for a single valid model (preserving wire compatibility), or a
+// []string JSON array when multiple valid models are listed (matching
+// OpenLLMs's llm.Weakest.UnmarshalJSON).
 func WeakestJSONValue(raw string) any {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	models, ok := ParseWeakest(raw)
+	if !ok {
 		return nil
 	}
-	if !strings.Contains(trimmed, ",") {
-		return trimmed
-	}
-	parts := strings.Split(trimmed, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if name := strings.TrimSpace(p); name != "" {
-			out = append(out, name)
-		}
-	}
-	switch len(out) {
+	switch len(models) {
 	case 0:
 		return nil
 	case 1:
-		return out[0]
+		return models[0]
 	default:
-		return out
+		return models
 	}
 }

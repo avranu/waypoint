@@ -656,7 +656,7 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 		if aCopy.Weakest == "" {
 			aCopy.Weakest = reviewFloorBar
 		}
-	} else if aCopy.Weakest == reviewFloorBar {
+	} else if isReviewFloorBar(aCopy.Weakest) {
 		aCopy.Weakest = ""
 	}
 	models, _ := json.Marshal(aCopy.chain)

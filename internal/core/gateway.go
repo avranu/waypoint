@@ -618,9 +618,12 @@ func excludePatterns(model string) []string {
 
 // safetyFamilySpec defines matching tokens and explicit gateway exclude globs
 // for model families used in cross-family safety adjudication and paired PR
-// audits (WP-2717, WP-2977). Lives in gateway.go (below pr and safety in
-// coremap) so both pr_audits and safety_feedback can share it without upward
-// references.
+// audits (WP-2717, WP-2977). Short tokens (<=3 chars, or tokenOnly=true) match
+// only on alphanumeric token boundaries so substrings never misclassify
+// unrelated model IDs, and every family carries explicit globs covering all of
+// its spellings (never naive "*<name>*" synthesis). Lives in gateway.go (below
+// pr and safety in coremap) so both pr_audits and safety_feedback can share it
+// without upward references.
 type safetyFamilySpec struct {
 	name      string
 	words     []string
@@ -652,7 +655,7 @@ var safetyExtraFamilies = []safetyFamilySpec{
 	{name: "llama", words: []string{"llama"}, globs: []string{"llama*", "*/llama*", "*-llama*", "*_llama*", "*codellama*", "*tinyllama*"}},
 	{name: "sealion", words: []string{"sealion", "sea-lion"}, globs: []string{"*sealion*", "*sea-lion*"}},
 	{name: "gemma", words: []string{"gemma"}, globs: []string{"*gemma*"}},
-	{name: "cohere", words: []string{"cohere", "command"}, globs: []string{"*cohere*", "*command-*", "*/command*"}},
+	{name: "cohere", words: []string{"cohere", "command"}, globs: []string{"*cohere*", "*command-*", "*/command*"}, tokenOnly: true},
 	{name: "phi", words: []string{"phi"}, globs: []string{"*phi-*", "*/phi-*"}, tokenOnly: true},
 	{name: "granite", words: []string{"granite"}, globs: []string{"*granite*"}},
 	{name: "step", words: []string{"step", "stepfun"}, globs: []string{"*step-*", "*/step-*", "*stepfun*"}, tokenOnly: true},
@@ -757,10 +760,10 @@ func safetyCrossFamilyExcludes(model string) ([]string, bool) {
 			}
 		}
 	}
-	if len(pats) == 0 {
+	if len(pats) == 0 || len(pats) > maxExcludes {
 		return nil, false
 	}
-	return pats[:min(len(pats), maxExcludes)], true
+	return pats, true
 }
 
 // safetyModelsShareFamily reports whether two served models are the same model,

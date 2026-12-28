@@ -597,10 +597,6 @@ func auditFamilyExclude(weakest, author string) []string {
 
 var gatewayGlobRE = lazyre.New(`^[A-Za-z0-9*][A-Za-z0-9._:/@+*-]{0,99}$`)
 
-// gatewayWeakestRE is a model name as a task's quality bar takes it: an id
-// or a loose name, never a pattern.
-var gatewayWeakestRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@+ -]{0,99}$`)
-
 // gatewayArmRE: an arm label a task is compared under at the gateway.
 var gatewayArmRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 

@@ -2285,8 +2285,8 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
 // bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
-// elevatedAuditBar, trustedAuditBar) and any weakest list containing a model
-// at or below Sonnet (e.g. haiku, sonnet, deepseek-v4.1-flash, qwen4-35b-a3b),
+// elevatedAuditBar, trustedAuditBar), any individual model listed in
+// reviewFloorBar, and any weakest list containing a model satisfied by Sonnet,
 // but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
 	if isReviewFloorBar(weakest) {
@@ -2305,8 +2305,12 @@ func sonnetMeetsBar(weakest string) bool {
 		}
 		return false
 	}
-	if w == strings.ToLower(qwen4FloorModel) {
-		return true
+	if floorModels, ok := opencode.ParseWeakest(reviewFloorBar); ok {
+		for _, fm := range floorModels {
+			if strings.EqualFold(w, fm) {
+				return true
+			}
+		}
 	}
 	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")
 }

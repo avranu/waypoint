@@ -212,6 +212,7 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 		"aisingapore/qwen-sea-lion-v4":                             {"qwen", "sealion"},
 		"google/gemma-3-27b":                                       {"gemma"},
 		"cohere/command-a-translate":                               {"cohere"},
+		"vendor/commander-x":                                       nil,
 		"microsoft/phi-4":                                          {"phi"},
 		"cognitivecomputations/dolphin-3":                          nil,
 		"ibm/granite-3.3-8b":                                       {"granite"},
@@ -327,5 +328,12 @@ func TestSafetyRoutingModelFamilyAndExcludes(t *testing.T) {
 	}
 	if !safetyModelsShareFamily("ollama-eshu/olmo-3", "ollama-other/olmo-3-7b") {
 		t.Error("ollama-hosted unlisted olmo-3 models must fail closed as sharing family (c11796)")
+	}
+
+	// Exceeding maxExcludes (32) must fail closed (nil, false) instead of
+	// silently truncating tail family globs (7106.3).
+	manyFams := "provider/claude-gpt-mistral-llama-cohere-sealion-gemma-qwen-glm-minimax-mimo-inkling-solar-flint-nemotron-phi-step-yi-granite-doubao-hunyuan-kimi-deepseek-gemini-grok-muse"
+	if got, ok := safetyCrossFamilyExcludes(manyFams); ok || got != nil {
+		t.Errorf("safetyCrossFamilyExcludes(>maxExcludes) = (%d globs, %v), want (nil, false)", len(got), ok)
 	}
 }

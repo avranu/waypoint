@@ -78,4 +78,12 @@ func TestWeakestJSONValue(t *testing.T) {
 	if err != nil || string(b2) != `["deepseek-v4.1-flash","qwen4-35b-a3b"]` {
 		t.Fatalf("multi = %s, err=%v; want [\"deepseek-v4.1-flash\",\"qwen4-35b-a3b\"]", b2, err)
 	}
+
+	// Malformed inputs rejected by ParseWeakest must return nil rather than
+	// silently dropping empty items or forwarding invalid names (7106.1).
+	for _, bad := range []string{"a,,b", "a,", ",x", "../bad", "deepseek-v4.1-flash, ;bad"} {
+		if v := WeakestJSONValue(bad); v != nil {
+			t.Errorf("WeakestJSONValue(%q) = %#v, want nil", bad, v)
+		}
+	}
 }

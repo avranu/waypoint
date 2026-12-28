@@ -550,11 +550,39 @@ func TestReviewFloorBarIncludesQwen4AndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("tool completion routing.weakest = %#v, want array matching %q", got, reviewFloorBar)
 	}
 
-	// Legacy review_stakes rows stored with "deepseek-v4.1-flash" upgrade to the
-	// current reviewFloorBar (including qwen4-35b-a3b) when read by roundStakes.
+	// parkGatewayBar never parks floor bars (current or legacy), and
+	// gatewayMeetsBar always keeps them open (7106.9).
+	for _, floorBar := range []string{reviewFloorBar, legacyReviewFloorBar} {
+		e.s.parkGatewayBar(e.ctx, &CodeAudit{ID: 1, Weakest: floorBar}, 999)
+		if !e.s.gatewayMeetsBar(floorBar, "") {
+			t.Errorf("gatewayMeetsBar(%q) = false after parkGatewayBar, want true", floorBar)
+		}
+	}
+
+	// Legacy code_audits rows stored with "deepseek-v4.1-flash" are adopted by
+	// prAuditAtHead for a reviewFloorBar round (7106.8).
 	a, _ := auditAPEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
 	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "aaa")
+	var prID, forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id, forge_id FROM pull_requests WHERE number = 7`).Scan(&prID, &forgeID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, status, model, models, author_model, title, owner_id, created_at, weakest)
+		VALUES (?, ?, 'acme/app', 'pr', ?, 7, 'aaa', 'done', 'gateway/deepseek/deepseek-v4.1-flash', '[{"cli":"gateway","model":"audit"}]', 'claude-opus-5-5', 'acme/app#7', ?, 0, ?)`,
+		a.p.ID, forgeID, prID, a.admin.User.ID, legacyReviewFloorBar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyAuditID, _ := res.LastInsertId()
+	adopted, err := a.s.prAuditAtHead(a.ctx, &PullRequest{ID: prID, HeadSHA: "aaa"}, "claude-opus-5-5", reviewFloorBar, nil)
+	if err != nil || adopted != legacyAuditID {
+		t.Fatalf("prAuditAtHead(reviewFloorBar) = %d (%v), want legacy audit %d", adopted, err, legacyAuditID)
+	}
+
+	// Legacy review_stakes rows stored with "deepseek-v4.1-flash" upgrade to the
+	// current reviewFloorBar (including qwen4-35b-a3b) when read by roundStakes.
 	a.stopWith("Shipped as #7.")
 	id := a.step().reviewID.Int64
 	if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO review_stakes(round_id, tier, why, bar, rule, created_at) VALUES (?, ?, '', ?, ?, ?)`,
@@ -565,15 +593,28 @@ func TestReviewFloorBarIncludesQwen4AndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("legacy review_stakes read = %q (%v), want %q", rs.bar, err, reviewFloorBar)
 	}
 
-	// EnqueueRunnerJob accepts valid weakest lists and rejects malformed ones.
+	// EnqueueRunnerJob accepts valid weakest lists, normalizes the stored
+	// GatewayWeakest value, and rejects malformed ones (7106.12).
 	ae := newAgentEnv(t)
 	ae.gatewayBox()
 	validIn, _ := json.Marshal(AgentJob{
 		CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://example.invalid/r.git", Base: "main",
 		GatewayWeakest: " deepseek-v4.1-flash , qwen4-35b-a3b ",
 	})
-	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobAudit, Input: validIn, Timeout: 60}); err != nil {
+	storedJob, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobAudit, Input: validIn, Timeout: 60})
+	if err != nil {
 		t.Fatalf("EnqueueRunnerJob valid weakest list: %v", err)
+	}
+	var storedInput []byte
+	if err := ae.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, storedJob.ID).Scan(&storedInput); err != nil {
+		t.Fatalf("read stored job input: %v", err)
+	}
+	var gotAgentJob AgentJob
+	if err := json.Unmarshal(storedInput, &gotAgentJob); err != nil {
+		t.Fatalf("unmarshal stored job input: %v", err)
+	}
+	if gotAgentJob.GatewayWeakest != reviewFloorBar {
+		t.Fatalf("stored GatewayWeakest = %q, want normalized %q", gotAgentJob.GatewayWeakest, reviewFloorBar)
 	}
 	badIn, _ := json.Marshal(AgentJob{
 		CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://example.invalid/r.git", Base: "main",

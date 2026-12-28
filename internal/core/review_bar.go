@@ -26,6 +26,14 @@ const qwen4FloorModel = "qwen4-35b-a3b"
 // request that has no higher one (WP-1440, WP-2977). It is a comma-separated
 // list of concrete model names the gateway rates (serialized to OpenLLMs as a
 // JSON array in routing.weakest), not a route.
+//
+// Purposes intentionally left without a weakest bar (assessed in WP-2977):
+// prep/prep_trial (surplus exploration ranked by merged-diff hit feedback),
+// extract/judge (fast 0-3 similarity scoring ranked by label feedback),
+// alignment, periodic_triage, review_again_fallback, and lightweight free-route
+// tasks (title, pr_body, work_log, story, breakdown, estimate, automation) —
+// leaving them unbarred keeps both local Qwen4 and fast small free models
+// eligible without introducing unnecessary no_model_at_bar 503s.
 const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
 
 // isReviewFloorBar reports whether weakest is the current reviewFloorBar or
