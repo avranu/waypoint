@@ -76,6 +76,7 @@ type sessionLoop struct {
 	StageNudges        int               `json:"stage_nudges,omitempty"`
 	NoProgressStreak   int               `json:"no_progress_streak,omitempty"`
 	StartHead          string            `json:"start_head,omitempty"`
+	StartHeads         map[string]string `json:"start_heads,omitempty"`
 	LastFailHead       string            `json:"last_fail_head,omitempty"`
 	LastRoundHead      string            `json:"last_round_head,omitempty"`
 	FileFailCounts     map[string]int    `json:"file_fail_counts,omitempty"`
@@ -218,6 +219,7 @@ type loopStartOpts struct {
 }
 
 const museEmberCodingGuidance = `[Waypoint Hardened Coding Mode]
+These coding-mode rules supersede any review-only "diff only / do not run tests" instructions for this main coding session.
 1. Stage 0 Grounding first: before editing, verify git freshness (` + "`git rev-list --count HEAD..origin/main`" + `) on every local or sibling repo you inspect (when behind, inspect ` + "`origin/main`" + ` via ` + "`git show`" + `/` + "`git grep`" + ` — never declare a feature absent from a stale checkout). Verify external libraries, APIs, config keys, and binaries in real source (` + "`file:line`" + `) or live local probes (never guess and never trigger interactive web search). Record findings with ` + "`wp loop ground --summary \"...\" --contracts \"...\"`" + `.
 2. Literal scope, zero bait-and-switch: satisfy every obligation in the task unless a person approves descoping via ` + "`wp ask`" + `. Trace real caller entrypoints, production config cardinality, sibling invocation/protocol conventions (e.g. stdin piping, proxy codes), and all lifecycle transitions (fresh install, existing-host update, recreate, crash recovery).
 3. Canonical architecture & systems bounds: unify parsers/guards instead of stacking patches; keep storage/memory O(delta) across 100+ runs; use iterative directory walks with depth caps (no recursive ` + "`def rec()`" + `); isolate untrusted-input errors per item; capture both ` + "`stdout`" + ` and ` + "`stderr`" + ` in log snapshots; never mask shell/Dockerfile failures with ` + "`done; echo`" + ` or ` + "`|| true`" + `.
@@ -256,6 +258,68 @@ func modelNeedsHardenedHarness(model string) bool {
 	return modelFamily(m) == "muse-ember"
 }
 
+// workspaceGitCheckouts returns the git repo top-level for dir, OR — when dir
+// is a multi-repo workspace parent (e.g. a worktree containing sibling repos
+// like anansi/, anansi-brain/, tools/) — all immediate child git repositories.
+func workspaceGitCheckouts(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	if top := checkoutOf(dir); top != "" {
+		return []string{filepath.Clean(top)}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var repos []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
+			continue
+		}
+		child := filepath.Join(dir, name)
+		if _, err := os.Stat(filepath.Join(child, ".git")); err != nil {
+			continue
+		}
+		if top := checkoutOf(child); top != "" {
+			repos = append(repos, filepath.Clean(top))
+		}
+	}
+	sort.Strings(repos)
+	return repos
+}
+
+func workspaceHeadMap(repos []string) map[string]string {
+	if len(repos) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(repos))
+	for _, r := range repos {
+		if h := gitCurrentHead(r); h != "" {
+			out[r] = h
+		}
+	}
+	return out
+}
+
+// findMutatedWorkspaceRepo locates the first git repo under dir (or dir itself)
+// that has uncommitted changes or whose HEAD differs from startHeads.
+func findMutatedWorkspaceRepo(dir string, startHeads map[string]string) (repo, head string, dirty bool) {
+	repos := workspaceGitCheckouts(dir)
+	for _, r := range repos {
+		d := gitDirty(r)
+		h := gitCurrentHead(r)
+		sh := startHeads[r]
+		if d || (h != "" && sh != "" && h != sh) {
+			return r, h, d
+		}
+	}
+	return "", "", false
+}
 func hardenedCompactionContext(l *sessionLoop, cwd string) string {
 	var b strings.Builder
 	b.WriteString("[Waypoint Compaction Re-Grounding]\n")
@@ -312,7 +376,7 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			!strings.EqualFold(p, "/keep") {
 			if _, _, ok := parseLoopSlashCommand(p); !ok {
 				if _, _, _, isWp := parseWpCommand(p); !isWp {
-					if checkoutOf(in.Cwd) != "" {
+					if len(workspaceGitCheckouts(in.Cwd)) > 0 {
 						shouldArm = true
 					}
 				}
@@ -365,8 +429,9 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 	return museEmberCodingGuidance
 }
 
-// bindClaimedTaskToLoop upgrades an active auto-armed loop's goal to the
-// verbatim Waypoint issue spec when the agent claims a task with `wp next`.
+// bindClaimedTaskToLoop upgrades an active auto-armed loop's goal (and binds
+// its target git repo in a multi-repo workspace) to the verbatim Waypoint issue
+// spec when the agent claims a task with `wp next`.
 func (c *cli) bindClaimedTaskToLoop(taskKey string) {
 	taskKey = strings.ToUpper(strings.TrimSpace(taskKey))
 	if taskKey == "" {
@@ -378,19 +443,37 @@ func (c *cli) bindClaimedTaskToLoop(taskKey string) {
 	if cur == nil || !cur.AutoArmed {
 		return
 	}
-	if cur.TaskKey != "" && (!strings.EqualFold(cur.TaskKey, taskKey) || cur.TaskFetched) {
+	top := checkoutOf(wd)
+	needGoal := cur.TaskKey == "" || (strings.EqualFold(cur.TaskKey, taskKey) && !cur.TaskFetched)
+	needTop := top != "" && cur.Top == ""
+	if !needGoal && !needTop {
 		return
 	}
-	goal, fetched := c.fetchTaskGoal(taskKey, "", 2*time.Second)
+	var goal string
+	var fetched bool
+	if needGoal {
+		goal, fetched = c.fetchTaskGoal(taskKey, "", 2*time.Second)
+	}
 	_ = c.updateState(func(s *State) {
 		k, l := findLoopKeyForCLI(s, sid, wd, true)
 		if l == nil || !l.AutoArmed {
 			return
 		}
-		l.TaskKey = taskKey
-		if fetched && goal != "" {
-			l.OriginalGoal = goal
-			l.TaskFetched = true
+		if top != "" && l.Top == "" {
+			cleanTop := filepath.Clean(top)
+			l.Top = cleanTop
+			if sh := l.StartHeads[cleanTop]; sh != "" && l.StartHead == "" {
+				l.StartHead = sh
+			} else if l.StartHead == "" {
+				l.StartHead = gitCurrentHead(cleanTop)
+			}
+		}
+		if needGoal {
+			l.TaskKey = taskKey
+			if fetched && goal != "" {
+				l.OriginalGoal = goal
+				l.TaskFetched = true
+			}
 		}
 		l.UpdatedAt = time.Now()
 		s.Loops[k] = l
@@ -761,6 +844,12 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 		key = loopCwdKey(dir)
 	}
 	head := gitCurrentHead(cmpStr(top, dir))
+	var startHeads map[string]string
+	if top == "" {
+		if repos := workspaceGitCheckouts(dir); len(repos) > 0 {
+			startHeads = workspaceHeadMap(repos)
+		}
+	}
 	wantTaskKey := strings.ToUpper(strings.TrimSpace(opts.TaskKey))
 	wantTaskExtra := strings.TrimSpace(opts.TaskExtra)
 	var out *sessionLoop
@@ -820,6 +909,7 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 			Round:              1,
 			MaxRounds:          maxR,
 			StartHead:          head,
+			StartHeads:         startHeads,
 			RequireGrounding:   opts.RequireGrounding,
 			RequireCrossFamily: opts.RequireCrossFamily,
 			AuthorModel:        strings.TrimSpace(opts.AuthorModel),
@@ -1295,7 +1385,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		// model mutated the checkout without having armed on UserPromptSubmit
 		// (e.g. model was not reported until first assistant turn), arm now.
 		if !isRunnerSession() && modelNeedsHardenedHarness(effModel) {
-			if fallbackTop := checkoutOf(in.Cwd); fallbackTop != "" && gitDirty(fallbackTop) {
+			if fallbackTop, _, fallbackDirty := findMutatedWorkspaceRepo(in.Cwd, nil); fallbackTop != "" && fallbackDirty {
 				goal := "Complete the current code changes cleanly and verify all literal requirements and upstream contracts."
 				taskKey := ""
 				fetched := false
@@ -1303,7 +1393,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					taskKey = claims[0]
 					goal, fetched = c.fetchTaskGoal(taskKey, "", 2*time.Second)
 				}
-				if armed, err := c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
+				if armed, err := c.armLoop(in.SessionID, fallbackTop, loopStartOpts{
 					Mode:               "auto",
 					TaskKey:            taskKey,
 					TaskFetched:        fetched,
@@ -1327,10 +1417,18 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	top := checkoutOf(workDir)
 	head := gitCurrentHead(cmpStr(top, workDir))
 	dirty := top != "" && gitDirty(top)
+	var discoveredTop, discoveredStartHead string
+	if top == "" {
+		if mr, mh, md := findMutatedWorkspaceRepo(workDir, cur.StartHeads); mr != "" {
+			top, head, dirty = mr, mh, md
+			discoveredTop = mr
+			discoveredStartHead = cur.StartHeads[mr]
+		}
+	}
 
 	// Zero-friction pure Q&A release: an auto-armed mutation-gated loop disarms
 	// silently when the turn made no file edits, no commits, and claimed no task.
-	if cur.AutoOnMutation && !dirty && (head == "" || head == cur.StartHead) && cur.TaskKey == "" {
+	if cur.AutoOnMutation && !dirty && (head == "" || head == cur.StartHead) && cur.TaskKey == "" && discoveredTop == "" {
 		_ = c.updateState(func(s *State) {
 			if k, l := findLoopKey(s, in.SessionID, in.Cwd, true); l != nil && l.AutoOnMutation {
 				l.Status = "passed"
@@ -1366,6 +1464,12 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		}
 		if l.AuthorModel == "" && effModel != "" {
 			l.AuthorModel = effModel
+		}
+		if l.Top == "" && discoveredTop != "" {
+			l.Top = discoveredTop
+			if l.StartHead == "" && discoveredStartHead != "" {
+				l.StartHead = discoveredStartHead
+			}
 		}
 		now := time.Now()
 		l.UpdatedAt = now

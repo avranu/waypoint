@@ -1476,4 +1476,89 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 			t.Fatalf("WP_HARDENED_MODELS=off did not disable hardened harness")
 		}
 	})
+
+	// 5. Multi-repo workspace (parent dir is NOT a git repo, child repo anansi/ IS):
+	// matches real T3 Code workspaces like /home/claude/.t3/worktrees/anansi/wp-XXXX!
+	t.Run("multi_repo_workspace_auto_harness", func(t *testing.T) {
+		ws := t.TempDir()
+		childRepo := filepath.Join(ws, "anansi")
+		if err := os.MkdirAll(childRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", childRepo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-q")
+		if err := os.WriteFile(filepath.Join(childRepo, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "README.md")
+		runGit("commit", "-q", "-m", "init")
+
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(ws)
+		const sid = "ses_multi_repo_1"
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("OPENCODE", "1")
+
+		// Plain prompt from parent multi-repo workspace arms lazy loop with StartHeads[childRepo].
+		rep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Implement ASSIST-18 cleanly in anansi/",
+		}, false)
+		if !strings.Contains(rep.Context, "[Waypoint Hardened Coding Mode]") {
+			t.Fatalf("expected coding guidance in multi-repo workspace, got: %q", rep.Context)
+		}
+		_, l := findLoopKey(&c.state, sid, ws, true)
+		if l == nil || !l.AutoArmed || l.StartHeads[filepath.Clean(childRepo)] == "" {
+			t.Fatalf("expected multi-repo StartHeads recorded, got: %+v", l)
+		}
+
+		// Commit a change inside child anansi/ (clean tree, HEAD moved) -> Stop MUST bind Top=childRepo and enforce Stage A0 Grounding!
+		commitFile(t, childRepo, "admin.py", "def overview(): return {}\n", "add admin tool")
+		stopA0, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopA0.Decision != "continue" || !strings.Contains(stopA0.Reason, "wp loop ground") {
+			t.Fatalf("expected multi-repo Stop to enforce Stage-A0 grounding after child commit, got: %+v", stopA0)
+		}
+		_, l = findLoopKey(&c.state, sid, ws, true)
+		if l == nil || !samePath(l.Top, childRepo) {
+			t.Fatalf("expected Stop to bind l.Top to child repo %s, got: %+v", childRepo, l)
+		}
+
+		// Grounding -> Stop enforces Stage B cross-family review!
+		if err := cmdLoopGround(c, []string{
+			"--summary", "Verified Waypoint API endpoints from origin/main",
+			"--contracts", "internal/api/admin.go:42 verified read-only routes",
+		}); err != nil {
+			t.Fatalf("cmdLoopGround: %v", err)
+		}
+		stopB, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopB.Decision != "continue" || !strings.Contains(stopB.Reason, "deepseek-v4.1-flash") {
+			t.Fatalf("expected Stage-B cross-family gate in multi-repo workspace, got: %+v", stopB)
+		}
+	})
 }
