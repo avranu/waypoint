@@ -272,19 +272,6 @@ func (p *runnerProc) checkJobRefs(ctx context.Context, in agentJob) error {
 	if in.WarmTTLSecs < 0 {
 		return fmt.Errorf("warm_ttl_secs must be non-negative")
 	}
-	if pf := in.OverlapPreflight; pf != nil {
-		if !core.ValidBranch(pf.OtherBranch) {
-			return fmt.Errorf("overlap_preflight other_branch %q isn't a valid git branch name", pf.OtherBranch)
-		}
-		if _, err := p.git(ctx, "", "check-ref-format", "refs/heads/"+pf.OtherBranch); err != nil {
-			return fmt.Errorf("overlap_preflight other_branch %q isn't a valid git branch name", pf.OtherBranch)
-		}
-		for _, sf := range pf.SharedFiles {
-			if !core.ValidRelPath(sf) || strings.HasPrefix(sf, ":") || strings.HasPrefix(sf, "-") {
-				return fmt.Errorf("overlap_preflight shared_file %q isn't a valid repository path", sf)
-			}
-		}
-	}
 	return nil
 }
 
@@ -574,16 +561,6 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return p.agentError(ctx, run, "%v", err)
 	}
 	clock.noteOutput()
-
-	// Deterministic Stage-1 overlap preflight operates directly on bare before
-	// allocating or checking out a worktree: when an overlap only triggered on
-	// an unproven single shared production file, prove clean 3-way mergeability
-	// and independent modified functions deterministically before spending LLM tokens.
-	if in.OverlapPreflight != nil && in.perm() == "read" && !gateway {
-		if pfOut, ok := p.tryOverlapPreflight(ctx, run, cloneKey(in.Repo), bare, env, baseSHA, in.OverlapPreflight); ok {
-			return pfOut
-		}
-	}
 	workRoot := filepath.Join(p.cacheDir(), "work")
 	if err := os.MkdirAll(workRoot, 0o750); err != nil {
 		return failed("%v", err)

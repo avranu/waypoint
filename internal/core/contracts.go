@@ -386,23 +386,6 @@ type AgentJob struct {
 	// worktree/session after completion; 0 uses a provider-aware default when
 	// WarmKey is non-empty (WP-2571).
 	WarmTTLSecs int `json:"warm_ttl_secs,omitempty"`
-	// OverlapPreflight, for a read-only Stage-1 PR overlap assessment that
-	// only triggered on a single unproven shared file (no hunk conflicts,
-	// forge conflicts, or explicit issue relations), lets the runner prove
-	// clean 3-way mergeability + disjoint modified symbols deterministically
-	// via git merge-tree and codeindex before invoking an LLM.
-	OverlapPreflight *OverlapPreflight `json:"overlap_preflight,omitempty"`
-}
-
-// OverlapPreflight carries the minimal metadata needed for deterministic
-// runner-side git merge-tree + AST symbol overlap preflight on Stage-1 PR
-// overlap assessments.
-type OverlapPreflight struct {
-	BaseRef       string   `json:"base_ref,omitempty"`
-	OtherBranch   string   `json:"other_branch,omitempty"`
-	ExpectedHeadA string   `json:"expected_head_a,omitempty"`
-	ExpectedHeadB string   `json:"expected_head_b,omitempty"`
-	SharedFiles   []string `json:"shared_files,omitempty"`
 }
 
 // ReviewFloorBar is the minimum rated model capability bar for code reviews,

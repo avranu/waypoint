@@ -2415,7 +2415,7 @@ func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, 
 				excerpt(origErr.Error(), 120), backend))
 			return fbRes, true
 		}
-		if !(errors.Is(fbErr, errGatewayNoGateway) || errors.Is(fbErr, errGatewayCallLimit)) || !e.canFallbackToOpenLLMs() {
+		if (!errors.Is(fbErr, errGatewayNoGateway) && !errors.Is(fbErr, errGatewayCallLimit)) || !e.canFallbackToOpenLLMs() {
 			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescue via %s also failed (%s)\n",
 				excerpt(origErr.Error(), 100), backend, excerpt(fbErr.Error(), 100)))
 			return fbRes, false

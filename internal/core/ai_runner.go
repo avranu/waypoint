@@ -537,9 +537,6 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 }
 
 // sanitizeRunnerGatewayExclude converts context exclude patterns (which may
-// contain runner display labels such as "claude sonnet (runner)") into valid
-// gatewayGlobRE patterns so EnqueueRunnerJob never rejects them.
-// sanitizeRunnerGatewayExclude converts context exclude patterns (which may
 // contain runner display labels like "claude sonnet (runner)" or
 // "*/claude sonnet (runner)") into valid OpenLLMs gateway exclude globs
 // preserving family wildcards (e.g. "*claude*") so second-model / verifier

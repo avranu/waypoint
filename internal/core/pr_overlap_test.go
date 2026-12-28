@@ -3269,33 +3269,4 @@ func TestPROverlapRunningDoesNotClobberProdDiffHashAndPreflightAuth(t *testing.T
 	if afterSameHeadsHash != beforeHash {
 		t.Fatalf("same-heads sweep with live RunnerJobID clobbered prod_diff_hash: before=%q after=%q", beforeHash, afterSameHeadsHash)
 	}
-
-	// Non-system callers or non-pr_reconcile sources must be rejected when
-	// submitting OverlapPreflight on EnqueueRunnerJob.
-	validSHA := strings.Repeat("a", 40)
-	pfIn, _ := json.Marshal(AgentJob{
-		CLI: claudeCLI, Prompt: "hi", Repo: "https://git.example.com/me/app.git",
-		Base: "main", ReadOnly: true, Permission: AgentRead,
-		OverlapPreflight: &OverlapPreflight{
-			BaseRef: "main", OtherBranch: "feat-271",
-			ExpectedHeadA: validSHA, ExpectedHeadB: validSHA, SharedFiles: []string{"a.go"},
-		},
-	})
-	if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{
-		Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID,
-		Source: "manual", Input: pfIn,
-	}); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("non-system OverlapPreflight err = %v, want ErrForbidden", err)
-	}
-	badSHAIn, _ := json.Marshal(AgentJob{
-		CLI: claudeCLI, Prompt: "hi", Repo: "https://git.example.com/me/app.git",
-		Base: "main", ReadOnly: true, Permission: AgentRead,
-		OverlapPreflight: &OverlapPreflight{
-			BaseRef: "main", OtherBranch: "feat-271",
-			ExpectedHeadA: "not-a-sha", ExpectedHeadB: validSHA, SharedFiles: []string{"a.go"},
-		},
-	})
-	if _, _, _, err := checkRunnerInput(JobAgent, badSHAIn); !IsInvalid(err) {
-		t.Fatalf("bad SHA OverlapPreflight err = %v, want invalid", err)
-	}
 }

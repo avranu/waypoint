@@ -1041,7 +1041,6 @@ type jobNeeds struct {
 	source                string
 	feature               string
 	patch                 bool
-	overlapPreflight      bool
 }
 
 // runnerHasFeatures reports whether r.Features satisfies a comma-separated
