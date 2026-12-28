@@ -39,6 +39,10 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/after/{number}", a(s.mergeAfterPull))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/supersede", a(s.supersedePull))
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/supersede", a(s.unsupersedePull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/close", a(s.closePull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/ready", a(s.readyPull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/draft", a(s.draftPull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/labels", a(s.labelPull))
 	mux.HandleFunc("POST /api/v1/findings/{id}/dismiss", a(s.dismissFinding))
 	mux.HandleFunc("POST /api/v1/findings/{id}/reopen", a(s.reopenFinding))
 	mux.HandleFunc("GET /api/v1/branches", a(s.listBranches))
@@ -337,6 +341,46 @@ func (s *Server) unsupersedePull(w http.ResponseWriter, r *http.Request) (any, e
 		return nil, err
 	}
 	return s.svc.UnsupersedePullRequest(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) closePull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in core.ClosePRInput
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.ClosePullRequest(r.Context(), actorFrom(r), id, in)
+}
+
+func (s *Server) readyPull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.SetPRDraft(r.Context(), actorFrom(r), id, false)
+}
+
+func (s *Server) draftPull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.SetPRDraft(r.Context(), actorFrom(r), id, true)
+}
+
+func (s *Server) labelPull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in core.ChangePRLabelsInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.ChangePullRequestLabels(r.Context(), actorFrom(r), id, in)
 }
 
 func (s *Server) dismissFinding(w http.ResponseWriter, r *http.Request) (any, error) {

@@ -90,9 +90,11 @@ func TestCLIPullRequests(t *testing.T) {
 	if out, code := e.run("pr", "show", "abc"); code != 2 || !strings.Contains(out, "isn't a pull request number") {
 		t.Errorf("bad number: %d %s", code, out)
 	}
-	// Immediate merge still requires owning or having authored the PR.
-	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
-		t.Errorf("an agent immediately merged a person's pull request: %d %s", code, out)
+	// Competent agents (>= sonnet 5.5 medium; e.login() uses opus 5.5) are no
+	// longer blocked by PR authorship on immediate merge (WP-2987): this reaches
+	// the forge check instead of failing with an ownership refusal.
+	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "no API token") {
+		t.Errorf("competent agent immediate merge should reach forge check without ownership refusal: %d %s", code, out)
 	}
 	// An agent can reorder, disarm, arm (--when-ready), link/unlink, and comment
 	// on pull requests it didn't author.

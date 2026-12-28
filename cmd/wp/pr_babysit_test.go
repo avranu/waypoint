@@ -101,8 +101,11 @@ func TestCLIBabysit(t *testing.T) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
 	}
-	if out, code := e.run("pr", "babysit", "3", "--stop"); code != 1 || !strings.Contains(out, "a person stops this babysit") {
-		t.Errorf("an agent stops it: %d %s", code, out)
+	// An agent can always stop babysitting even with open review comments
+	// (WP-2987), while open review comments stay holding merge until dealt with
+	// or explicitly cleared by a person.
+	if out := e.wp("pr", "babysit", "3", "--stop"); !strings.Contains(out, "Stopped babysitting #3.") {
+		t.Errorf("an agent stops it:\n%s", out)
 	}
 	var shown struct {
 		ID int64 `json:"id"`
@@ -111,7 +114,7 @@ func TestCLIBabysit(t *testing.T) {
 		t.Fatalf("pr show --json: %v", err)
 	}
 	if _, err := e.svc.StopBabysit(context.Background(), &core.Actor{User: me.User}, shown.ID); err != nil {
-		t.Fatal(err)
+		t.Fatalf("person clearing agent-stopped babysit hold: %v", err)
 	}
 	if out := e.wp("pr", "babysit", "3", "--status"); !strings.Contains(out, "babysitting ended, stopped") {
 		t.Errorf("status after:\n%s", out)
