@@ -131,11 +131,41 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 			forbid:    []string{"SCAN r", "SCAN pr", "SCAN l", "SCAN x"},
 		},
 		{
-			name:      "sessionPlaces",
-			query:     sessionPlacesSQL,
-			args:      []any{e.admin.User.ID, e.admin.User.ID},
-			wantIndex: []string{"agent_sessions_nonworktree"},
-			forbid:    []string{"SCAN agent_sessions", "SCAN y"},
+			name:  "sessionPlaces",
+			query: sessionPlacesSQL,
+			args:  []any{e.admin.User.ID, e.admin.User.ID},
+			wantIndex: []string{
+				"SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=?)",
+				"SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=?)",
+			},
+			forbid: []string{"SCAN agent_sessions", "SCAN y"},
+		},
+		{
+			name:  "allowedCheckout",
+			query: allowedCheckoutSQL,
+			args:  []any{e.admin.User.ID, "m1", "a/b"},
+			wantIndex: []string{
+				"SEARCH agent_sessions USING COVERING INDEX agent_sessions_checkout_lookup (user_id=? AND machine=? AND repo=?)",
+			},
+			forbid: []string{"SCAN agent_sessions", "USE TEMP B-TREE FOR GROUP BY"},
+		},
+		{
+			name:  "escapeMachinePlaces",
+			query: escapeMachinePlacesSQL,
+			args:  []any{e.admin.User.ID, "m1", e.admin.User.ID, "m1"},
+			wantIndex: []string{
+				"SEARCH agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=? AND project_id>?)",
+				"SEARCH y USING COVERING INDEX agent_sessions_nonworktree_machine (user_id=? AND machine=?)",
+			},
+			forbid: []string{"SCAN agent_sessions", "SCAN y"},
+		},
+		{
+			name:  "collectorNonWorktreeRepos",
+			query: collectorNonWorktreeReposSQL,
+			wantIndex: []string{
+				"SCAN agent_sessions USING COVERING INDEX agent_sessions_nonworktree_machine",
+			},
+			forbid: []string{"USING INDEX agent_sessions_"},
 		},
 	}
 
@@ -228,9 +258,12 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 		INSERT INTO ci_heads (forge_id, repo, sha, state, seen_at, checked_at)
 		SELECT ?, 'a/b', 'sha-' || i, CASE WHEN i <= 10 THEN 'pending' ELSE 'passed' END, ?, ? FROM n`, forgeID, now, now)
 	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
-		INSERT INTO agent_sessions (user_id, machine, cli_id, cwd, repo, branch, worktree, project_id, started_at, last_seen_at)
-		SELECT ?, 'm1', 'cli-' || i, '/repo', 'a/b', 'feat-' || i,
+		INSERT INTO agent_sessions (user_id, machine, cli_id, cwd, root, repo, branch, worktree, project_id, started_at, last_seen_at)
+		SELECT ?, CASE WHEN i % 5 = 0 THEN 'm2' ELSE 'm1' END, 'cli-' || i, '/repo', '/repo', 'a/b', 'feat-' || i,
 		       CASE WHEN i <= 20 THEN 0 ELSE 1 END, ?, ?, ? FROM n`, e.admin.User.ID, p.ID, now, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 100)
+		INSERT INTO agent_runs (issue_id, agent, session_id, started_at)
+		SELECT ?, 'claude', 1 + (i % 20), ? FROM n`, iss.ID, now)
 	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
 		INSERT INTO requests (project_id, number, user_id, session_id, issue_id, kind, title, state, created_at, updated_at)
 		SELECT ?, i, ?, 1, ?, CASE WHEN i % 4 = 0 THEN 'question' ELSE 'action' END, 'req',
