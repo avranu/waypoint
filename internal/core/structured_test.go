@@ -5019,6 +5019,71 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		}
 	})
 
+	t.Run("message_delivery_never_rebinds_reviewing_or_failed_stage_to_replacement", func(t *testing.T) {
+		// Audit 7017.1: a replacement session that takes the task while the
+		// author's review is in flight must not inherit the failed stage.
+		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
+		e := a.env
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/jobh-1083", RedTestsOK: true, Summary: "Round 2 by actor1",
+		}); err != nil {
+			t.Fatalf("actor1 FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
+			h.EndReason = "exit"
+		})}); err != nil {
+			t.Fatalf("SessionEnd actor1: %v", err)
+		}
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("actor2 AgentTake during review: %v", err)
+		}
+		assertUnbound := func(when string) {
+			t.Helper()
+			runs, err := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if err != nil {
+				t.Fatalf("%s: GetIssueStageRuns: %v", when, err)
+			}
+			if runs[0].SessionID != nil {
+				t.Fatalf("%s: stage must stay unbound, got session %d", when, *runs[0].SessionID)
+			}
+			if got := stages.LastAuthorSession(runs[0].Reflexion); got != actor1.Session {
+				t.Fatalf("%s: author session = %d, want %d", when, got, actor1.Session)
+			}
+		}
+		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if got := e.s.resolveLiveStageSession(e.ctx, iss.Issue, runs[0]); got == nil || got.ID != actor2.Session {
+			t.Fatalf("reviewing stage messages must still reach actor2, got %+v", got)
+		}
+		assertUnbound("reviewing")
+
+		llm := &stageArbiterMockLLM{
+			served: "claude-opus-5-5",
+			answer: `{"decision":"fail","claims_verified":true,"blocking_defects_remain":true,"reason":"Still broken.","guidance":"","followups":[]}`,
+		}
+		configureArbiterReviewChain(t, e, llm, "claude-opus-5-5")
+		aud, _ := e.s.auditRow(e.ctx, audID)
+		aud.Model = "cursor/grok-4.7-high"
+		e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+			Findings: []CodeAuditFinding{{Severity: "high", Path: "a_test.go", Line: 20, Title: "Broken test"}},
+		})
+		e.s.Wait()
+		runs, _ = e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if runs[0].State != StructuredStageFailed {
+			t.Fatalf("expected stage 0 failed, got %q", runs[0].State)
+		}
+		assertUnbound("failed")
+
+		if _, err := e.s.AgentRelease(e.ctx, actor2, iss.Key, ReleaseInput{Comment: "handing back"}); err != nil {
+			t.Fatalf("actor2 AgentRelease: %v", err)
+		}
+		assertUnbound("released")
+		if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err != nil {
+			t.Fatalf("replacement actor2 must recover the failed stage: %v", err)
+		}
+	})
+
 	t.Run("anti_self_reset_preserves_author_when_unbound_during_reviewing", func(t *testing.T) {
 		a, iss, actor1, _, actor2 := setupRevisingIssue(t)
 		e := a.env

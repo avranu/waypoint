@@ -2103,6 +2103,9 @@ func stageReviewInstructions(cur *StructuredStageRun, noCodeChange bool) string 
 // resolveLiveStageSession returns the live session bound to stage, falling back
 // to the issue's newest live session and rebinding structured_stage_runs.session_id
 // if the previously bound session ended (e.g. after reconnect or /clear) (2525.7).
+// Only working and revising rows are rebound: a reviewing or failed row keeps
+// its binding, so receiving its messages never makes a replacement session the
+// stage's author (WP-2679).
 func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage StructuredStageRun) *AgentSession {
 	now := s.nowMS()
 	if stage.SessionID != nil && *stage.SessionID > 0 {
@@ -2138,7 +2141,8 @@ func (s *Service) resolveLiveStageSession(ctx context.Context, iss *Issue, stage
 	}
 	if stage.ID > 0 {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ?`, x.ID, stage.ID)
+			_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ? WHERE id = ? AND state IN (?, ?)`,
+				x.ID, stage.ID, stages.StateWorking, stages.StateRevising)
 			return err
 		}); err != nil {
 			s.log.WarnContext(ctx, "structured stage: rebind live session", "stage", stage.ID, "session", x.ID, "err", err)
