@@ -201,6 +201,10 @@ func allDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
+const allowedCheckoutSQL = `SELECT root FROM agent_sessions
+		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
+		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`
+
 // allowedCheckoutQ is the checkout of repo (owner/name) that rn allows, as
 // the latest of ownerID's sessions on rn's machine to record one says: the
 // root git reports for the session's cwd (agent_sessions.root), never a
@@ -210,9 +214,7 @@ func (s *Service) allowedCheckoutQ(ctx context.Context, q queryer, ownerID int64
 	if repo == "" {
 		return "", nil
 	}
-	rows, err := q.QueryContext(ctx, `SELECT root FROM agent_sessions
-		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
-		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`, ownerID, rn.Name, repo)
+	rows, err := q.QueryContext(ctx, allowedCheckoutSQL, ownerID, rn.Name, repo)
 	if err != nil {
 		return "", err
 	}
