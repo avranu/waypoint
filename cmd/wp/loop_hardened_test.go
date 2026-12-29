@@ -443,9 +443,52 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 	}
 }
 
+func TestLLMTaskCallsLogPathDiscovery(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv("WP_LLM_TASK_LOG", "")
+	t.Setenv("XDG_STATE_HOME", stateDir)
+
+	// When no log exists yet, fall back to XDG_STATE_HOME/llm-task/calls.jsonl.
+	defaultLog := filepath.Join(stateDir, "llm-task", "calls.jsonl")
+	if got := llmTaskCallsLogPath(); got != defaultLog {
+		t.Fatalf("llmTaskCallsLogPath() with no logs = %q, want %q", got, defaultLog)
+	}
+
+	// Discovers *-llm/calls.jsonl under XDG_STATE_HOME.
+	customLog := filepath.Join(stateDir, "demo-llm", "calls.jsonl")
+	if err := os.MkdirAll(filepath.Dir(customLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customLog, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := llmTaskCallsLogPath(); got != customLog {
+		t.Fatalf("llmTaskCallsLogPath() with custom *-llm log = %q, want %q", got, customLog)
+	}
+
+	// When both exist, prefers the newer log file.
+	if err := os.MkdirAll(filepath.Dir(defaultLog), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defaultLog, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	older := time.Now().Add(-time.Minute)
+	newer := time.Now()
+	if err := os.Chtimes(customLog, older, older); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(defaultLog, newer, newer); err != nil {
+		t.Fatal(err)
+	}
+	if got := llmTaskCallsLogPath(); got != defaultLog {
+		t.Fatalf("llmTaskCallsLogPath() with newer default log = %q, want %q", got, defaultLog)
+	}
+}
+
 func TestEmptyPromptModelSyncArmsAndUpgradesGoal(t *testing.T) {
 	ws := t.TempDir()
-	childRepo := filepath.Join(ws, "anansi")
+	childRepo := filepath.Join(ws, "myapp")
 	if err := os.MkdirAll(childRepo, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -681,7 +724,7 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 	// 7105.7 & 7105.8: multi-repo CLI before Stop + Stage-0 scout / child verifier non-rearming.
 	t.Run("7105.7-7105.8-multirepo-and-scout", func(t *testing.T) {
 		ws := t.TempDir()
-		childRepo := filepath.Join(ws, "anansi")
+		childRepo := filepath.Join(ws, "myapp")
 		seedRepo := initTempGitRepo(t)
 		if err := os.Rename(seedRepo, childRepo); err != nil {
 			t.Fatal(err)
@@ -1005,7 +1048,7 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 
 		// 7111.4 & 7111.5: multi-repo child .waypoint/verify discovered on Stop bind AND child SessionStart during parent work phase does not auto-arm.
 		ws := t.TempDir()
-		childRepo := filepath.Join(ws, "anansi")
+		childRepo := filepath.Join(ws, "myapp")
 		seedRepo := initTempGitRepo(t)
 		if err := os.Rename(seedRepo, childRepo); err != nil {
 			t.Fatal(err)

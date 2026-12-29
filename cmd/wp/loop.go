@@ -330,7 +330,7 @@ func modelNeedsHardenedHarness(model string) bool {
 
 // workspaceGitCheckouts returns the git repo top-level for dir, OR — when dir
 // is a multi-repo workspace parent (e.g. a worktree containing sibling repos
-// like anansi/, anansi-brain/, tools/) — all immediate child git repositories.
+// like app/, app-brain/, tools/) — all immediate child git repositories.
 func workspaceGitCheckouts(dir string) []string {
 	if dir == "" {
 		return nil

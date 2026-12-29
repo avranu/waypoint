@@ -127,7 +127,7 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 			"hook_event_name":      "PermissionEvaluate",
 			"tool_use_id":          "call-oc-worktree",
 			"permission_action":    "external_directory",
-			"permission_resources": []string{filepath.Join(home, ".t3", "worktrees", "anansi", "*")},
+			"permission_resources": []string{filepath.Join(home, ".t3", "worktrees", "myapp", "*")},
 			"permission_effect":    "allow",
 			"from_cache":           false,
 		}
@@ -138,7 +138,7 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 		for _, blocked := range []string{
 			filepath.Join(home, ".ssh", "*"),
 			filepath.Join(home, "Library", "Keychains", "*"),
-			filepath.Join(home, "UrbanLens", "*"),
+			filepath.Join(home, "MyProject", "*"),
 		} {
 			blockedPayload := map[string]any{
 				"session_id":           sess,
@@ -419,7 +419,7 @@ func TestOpenCodePermissionCacheMissGuardAndFailSafe(t *testing.T) {
 			"hook_event_name":      "PermissionEvaluate",
 			"tool_use_id":          "call-safe-" + action,
 			"permission_action":    action,
-			"permission_resources": []string{"/projects/management/anansi"},
+			"permission_resources": []string{"/projects/management/myapp"},
 			"permission_effect":    "allow",
 			"from_cache":           false,
 		}

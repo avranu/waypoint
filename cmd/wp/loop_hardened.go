@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -828,14 +829,40 @@ func llmTaskCallsLogPath() string {
 	if p := strings.TrimSpace(os.Getenv("WP_LLM_TASK_LOG")); p != "" {
 		return p
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		return filepath.Join(xdg, "urbanlens-llm", "calls.jsonl")
+	stateDir := strings.TrimSpace(os.Getenv("XDG_STATE_HOME"))
+	if stateDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		stateDir = filepath.Join(home, ".local", "state")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
+	fallback := filepath.Join(stateDir, "llm-task", "calls.jsonl")
+	root, err := os.OpenRoot(stateDir)
+	if err != nil {
+		return fallback
 	}
-	return filepath.Join(home, ".local", "state", "urbanlens-llm", "calls.jsonl")
+	defer func() { _ = root.Close() }()
+	candidates := []string{"llm-task/calls.jsonl"}
+	if matches, err := fs.Glob(root.FS(), "*-llm/calls.jsonl"); err == nil {
+		candidates = append(candidates, matches...)
+	}
+	bestRel := ""
+	var bestMod time.Time
+	for _, rel := range candidates {
+		info, err := root.Stat(rel)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if bestRel == "" || info.ModTime().After(bestMod) {
+			bestRel = rel
+			bestMod = info.ModTime()
+		}
+	}
+	if bestRel != "" {
+		return filepath.Join(stateDir, filepath.FromSlash(bestRel))
+	}
+	return fallback
 }
 
 func verifyLLMTaskLogAfter(headTime time.Time, authorModel, repoDir string) (bool, string, error) {
@@ -1046,7 +1073,7 @@ type loopMetricsSummary struct {
 
 func cmdLoopMetrics(c *cli, args []string) error {
 	fs := c.flags()
-	modelFilter := fs.String("model", "", "filter by author model or family (e.g. muse-ember)")
+	modelFilter := fs.String("model", "", "filter by author `MODEL` or family (e.g. muse-ember)")
 	days := fs.Int("days", 30, "lookback window in `DAYS` (0 = all history)")
 	if _, err := c.parse(fs, args); err != nil {
 		return err

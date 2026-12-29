@@ -1722,11 +1722,11 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		}
 	})
 
-	// 5. Multi-repo workspace (parent dir is NOT a git repo, child repo anansi/ IS):
-	// matches real T3 Code workspaces like /home/claude/.t3/worktrees/anansi/wp-XXXX!
+	// 5. Multi-repo workspace (parent dir is NOT a git repo, child repo myapp/ IS):
+	// matches real T3 Code workspaces like /home/alice/.t3/worktrees/myapp/wp-XXXX!
 	t.Run("multi_repo_workspace_auto_harness", func(t *testing.T) {
 		ws := t.TempDir()
-		childRepo := filepath.Join(ws, "anansi")
+		childRepo := filepath.Join(ws, "myapp")
 		if err := os.MkdirAll(childRepo, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -1761,7 +1761,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 			Cwd:           ws,
 			Model:         "opencode-go/muse-ember-1.1",
 			HookEventName: harness.EventUserPromptSubmit,
-			Prompt:        "Implement ASSIST-18 cleanly in anansi/",
+			Prompt:        "Implement APP-18 cleanly in myapp/",
 		}, false)
 		if !strings.Contains(rep.Context, "[Waypoint Hardened Coding Mode]") {
 			t.Fatalf("expected coding guidance in multi-repo workspace, got: %q", rep.Context)
@@ -1771,7 +1771,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 			t.Fatalf("expected multi-repo StartHeads recorded, got: %+v", l)
 		}
 
-		// Commit a change inside child anansi/ (clean tree, HEAD moved) -> Stop MUST bind Top=childRepo and enforce Stage A0 Grounding!
+		// Commit a change inside child myapp/ (clean tree, HEAD moved) -> Stop MUST bind Top=childRepo and enforce Stage A0 Grounding!
 		commitFile(t, childRepo, "admin.py", "def overview(): return {}\n", "add admin tool")
 		stopA0, _ := evalHookEvent(c, hookEventInput{
 			Harness:       "opencode",
@@ -1791,7 +1791,7 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		// Grounding -> Stop enforces Stage B cross-family review!
 		if err := cmdLoopGround(c, []string{
 			"--summary", "Verified Waypoint API endpoints from origin/main",
-			"--contracts", "anansi/admin.py:1 verified admin entrypoint; origin/main:internal/api/admin.go:42 verified read-only routes",
+			"--contracts", "myapp/admin.py:1 verified admin entrypoint; origin/main:internal/api/admin.go:42 verified read-only routes",
 		}); err != nil {
 			t.Fatalf("cmdLoopGround: %v", err)
 		}
