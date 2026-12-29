@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -170,9 +171,18 @@ func TestHeldShipOfSeveralTasksLinksAndMovesEvery(t *testing.T) {
 	if len(a.jobs) != 1 {
 		t.Fatalf("jobs = %+v", a.jobs)
 	}
-	// The review can't run, so Waypoint opens the pull request itself.
-	a.failJob(1, "failed", "tmux went away")
+	// The review completes cleanly with no findings, so Waypoint opens the pull
+	// request itself and links/moves both tasks (WP-1426, WP-2622).
+	var in AutopilotJob
+	if err := json.Unmarshal(a.jobs[0].Input, &in); err != nil {
+		t.Fatal(err)
+	}
+	a.jobDone(1, AutopilotJobResult{Outcome: "reviewing"})
+	a.prompt(in.Review)
+	a.reported(first.Key)
+	a.stopWith("No findings.")
 	a.tick(2 * time.Minute)
+	a.s.Wait()
 	if len(g.created) != 1 {
 		t.Fatalf("created %d pull requests", len(g.created))
 	}

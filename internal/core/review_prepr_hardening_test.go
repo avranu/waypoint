@@ -509,3 +509,338 @@ func TestWP2622PrePRFixerFirstAttemptModelIgnoresSessionModel(t *testing.T) {
 		t.Fatalf("attempt 1 model = %q, want %q", job.Model, babysitModel)
 	}
 }
+
+// 7034.1: when attempt 1 of a pre-PR fixer or recovery audit exceeds its wait
+// limit while still queued or running, advanceRound cancels attempt 1 and
+// dispatches attempt 2 instead of livelocking.
+func TestAudit7034_1FirstAttemptTimeoutCancelsAndStartsAttempt2(t *testing.T) {
+	t.Run("fixer running attempt 1 times out and starts attempt 2", func(t *testing.T) {
+		e, r1 := endedRoundWithFindings(t, "Leaked file handle")
+		job1ID := e.dispatchFixer(r1)
+		c1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if c1.Job == nil || c1.Job.ID != job1ID {
+			t.Fatalf("expected runner to claim fixer job #%d, got %+v", job1ID, c1.Job)
+		}
+		limit := time.Duration(roundWallTimeout(babysitJobTimeout)) * time.Second
+		e.setClock(e.clockNow().Add(limit + time.Minute))
+		out, err := e.s.advanceRound(e.ctx, r1)
+		if err != nil {
+			t.Fatalf("advanceRound after attempt 1 timeout: %v", err)
+		}
+		e.s.Wait()
+		if out.Do != doFix {
+			t.Fatalf("advanceRound = %+v, want doFix", out)
+		}
+		var state1 string
+		if err := e.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, job1ID).Scan(&state1); err != nil {
+			t.Fatal(err)
+		}
+		if state1 != "cancelled" {
+			t.Fatalf("timed-out attempt 1 job #%d state = %q, want cancelled", job1ID, state1)
+		}
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if bp == nil || bp.FixAttempts != 2 || bp.FixJobID == 0 || bp.FixJobID == job1ID || bp.FixModel != prePRFixEscalateModel {
+			t.Fatalf("before_pr after attempt 2 dispatch = %+v, want FixAttempts=2, new FixJobID, model=%q", bp, prePRFixEscalateModel)
+		}
+	})
+
+	t.Run("recovery attempt 1 times out and starts attempt 2", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		g.heads["wp-1-first"] = shippedHead
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, first.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.ship(first.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = shippedHead
+			in.HeadTime = shippedHeadTime
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		roundID := a.heldRound()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'review timed out', updated_at = ? WHERE id = ?`,
+			RoundFailed, a.s.nowMS(), roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := a.s.advanceRound(a.ctx, roundID); err != nil || out.Do != doRecover {
+			t.Fatalf("attempt 1 advanceRound = %+v, %v", out, err)
+		}
+		bp1 := roundBeforePR(a.ctx, a.s.db.R, roundID)
+		if bp1 == nil || bp1.RecoveryAuditID == 0 || bp1.RecoveryAttempts != 1 {
+			t.Fatalf("attempt 1 before_pr = %+v", bp1)
+		}
+		audit1ID := bp1.RecoveryAuditID
+
+		a.setClock(a.clockNow().Add(reviewAuditWait + time.Minute))
+		out, err := a.s.advanceRound(a.ctx, roundID)
+		if err != nil {
+			t.Fatalf("attempt 2 advanceRound: %v", err)
+		}
+		a.s.Wait()
+		if out.Do != doRecover {
+			t.Fatalf("advanceRound after recovery timeout = %+v, want doRecover", out)
+		}
+		var st1 string
+		if err := a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, audit1ID).Scan(&st1); err != nil {
+			t.Fatal(err)
+		}
+		if st1 != AuditCancelled {
+			t.Fatalf("timed-out recovery audit #%d status = %q, want %q", audit1ID, st1, AuditCancelled)
+		}
+		bp2 := roundBeforePR(a.ctx, a.s.db.R, roundID)
+		if bp2 == nil || bp2.RecoveryAttempts != 2 || bp2.RecoveryAuditID == 0 || bp2.RecoveryAuditID == audit1ID {
+			t.Fatalf("attempt 2 before_pr = %+v, want RecoveryAttempts=2 and new RecoveryAuditID", bp2)
+		}
+	})
+}
+
+// 7034.2 & 7034.5: wp ship (ShipAuto) never opens an unreviewed PR when a
+// RoundDone round escalated or a fixer is active with runner offline, holds
+// across sessions while a fixer/recovery runs on the branch, re-reviews
+// system-skipped rounds, and preserves escalation holds when refused.
+func TestAudit7034_2And5ShipAutoGuardsAndHoldPreservation(t *testing.T) {
+	t.Run("escalated RoundDone with runner offline holds and keeps escalation hold intact", func(t *testing.T) {
+		e, r1 := endedRoundWithFindings(t, "Unchecked error")
+		if err := e.s.escalateUnsettledRound(e.ctx, r1, nil, "fixer exhausted"); err != nil {
+			t.Fatal(err)
+		}
+		// Revive session and take runner offline so gateForBranch sets g.no.
+		e.exec(`UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, e.session)
+		e.exec(`DELETE FROM runners`)
+		res, err := e.ship(e.task.Key, ShipAuto)
+		if err != nil {
+			t.Fatalf("ship = %v", err)
+		}
+		if res.Pull != nil || len(e.g.created) != 0 || res.Held == "" {
+			t.Fatalf("ship after escalated RoundDone with runner offline = %+v (opened %d), want held with 0 PRs", res, len(e.g.created))
+		}
+		// 7034.5: escalation hold MUST still be intact when ship was refused.
+		iss, err := e.s.GetIssue(e.ctx, e.admin, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if iss.Hold == nil {
+			t.Fatal("liftEscalationHold prematurely cleared the escalation hold on a refused ship")
+		}
+	})
+
+	t.Run("active pre-PR fixer holds both runner-offline ship and second session ship", func(t *testing.T) {
+		e, r1 := endedRoundWithFindings(t, "Race on shared slice")
+		jobID := e.dispatchFixer(r1)
+
+		// Second live session on the same task/branch must hold on the active fixer.
+		otherSID := e.otherSession()
+		otherAg := &Actor{User: e.admin.User, Agent: "claude", Session: otherSID}
+		e.openRun(e.task.ID, otherSID)
+		res2, err := e.s.OpenPullRequest(e.ctx, otherAg, OpenPRInput{
+			Project: e.p.Key, Head: "wp-1-first", Title: e.task.Title, Body: "Changes.",
+			Issue: e.task.Key, For: e.task.Key, Review: ShipAuto,
+			HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil {
+			t.Fatalf("second session ship: %v", err)
+		}
+		if res2.Pull != nil || len(e.g.created) != 0 || !strings.Contains(res2.Held, fmt.Sprintf("job #%d", jobID)) {
+			t.Fatalf("second session ship = %+v (opened %d), want held on fixer job #%d", res2, len(e.g.created), jobID)
+		}
+
+		// With runner offline (g.no != ""), ShipAuto must still hold on active fixer.
+		e.exec(`DELETE FROM runners`)
+		res3, err := e.s.OpenPullRequest(e.ctx, otherAg, OpenPRInput{
+			Project: e.p.Key, Head: "wp-1-first", Title: e.task.Title, Body: "Changes.",
+			Issue: e.task.Key, For: e.task.Key, Review: ShipAuto,
+			HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil {
+			t.Fatalf("runner-offline ship: %v", err)
+		}
+		if res3.Pull != nil || len(e.g.created) != 0 || !strings.Contains(res3.Held, fmt.Sprintf("job #%d", jobID)) {
+			t.Fatalf("runner-offline ship = %+v (opened %d), want held on fixer job #%d", res3, len(e.g.created), jobID)
+		}
+	})
+
+	t.Run("system-skipped RoundSkipped schedules fresh review instead of opening unreviewed PR", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		g.heads["wp-1-first"] = shippedHead
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, first.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.ship(first.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = shippedHead
+			in.HeadTime = shippedHeadTime
+		}); err != nil || res.Held == "" {
+			t.Fatalf("initial ship = %+v, %v", res, err)
+		}
+		r1 := a.heldRound()
+		// Simulate endOf marking a pending round RoundSkipped when run ended.
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'the run ended before the review started' WHERE id = ?`, RoundSkipped, r1); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.ship(first.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = shippedHead
+			in.HeadTime = shippedHeadTime
+		})
+		if err != nil {
+			t.Fatalf("ship after system RoundSkipped: %v", err)
+		}
+		if res.Pull != nil || len(g.created) != 0 || res.Held == "" {
+			t.Fatalf("ship after system RoundSkipped = %+v (opened %d), want held for fresh review", res, len(g.created))
+		}
+	})
+}
+
+// 7034.3: an unpushed/failed fixer does not promote a failed/interrupted round
+// to RoundDone, and an unpromoted RoundInterrupted round with an agreeing check
+// promotes to RoundDone and runs reviewAgain (scheduling Round 2 on high findings).
+func TestAudit7034_3PromoteSafetyAndSettledByCheckRunsReviewAgain(t *testing.T) {
+	t.Run("failed unpushed fixer does not promote interrupted round to RoundDone", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+		r1 := e.review("Unchecked nil deref")
+		e.exec(`UPDATE code_audit_findings SET severity = 'low'`)
+		e.exec(`UPDATE work_log SET state = ?, reason = 'interrupted' WHERE id = ?`, RoundInterrupted, r1)
+		e.endSession()
+		e.expireRun(r1)
+		e.setClock(e.clockNow().Add(time.Minute))
+
+		job1ID := e.dispatchFixer(r1)
+		c1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if c1.Job == nil || c1.Job.ID != job1ID {
+			t.Fatalf("expected claim of job #%d, got %+v", job1ID, c1.Job)
+		}
+		// Fixer marks finding fixed, then fails without pushing.
+		e.mark(r1, "fixed")
+		resJSON, _ := json.Marshal(map[string]any{"pushed": false})
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, job1ID, RunnerFinish{State: "failed", Error: "tests failed", Result: resJSON}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+
+		if st := e.round(r1).state; st != RoundInterrupted {
+			t.Fatalf("round state = %q after failed unpushed fixer, want %q (must not promote)", st, RoundInterrupted)
+		}
+		if len(e.g.created) != 0 {
+			t.Fatalf("opened %d PRs after failed unpushed fixer, want 0", len(e.g.created))
+		}
+	})
+
+	t.Run("unpromoted interrupted round with high fixed finding and agreeing check runs reviewAgain", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Critical data corruption")
+		e.mark(r1, "fixed")
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "done")
+		e.s.Wait()
+		// Rewind state back to unpromoted RoundInterrupted with no round 2 yet,
+		// simulating a settledByCheck round that wasn't promoted before advanceRound.
+		e.exec(`DELETE FROM work_log WHERE id > ?`, r1)
+		e.exec(`DELETE FROM review_again_decisions WHERE round_id = ?`, r1)
+		e.exec(`UPDATE work_log SET state = ?, reason = 'interrupted' WHERE id = ?`, RoundInterrupted, r1)
+		e.endSession()
+		e.expireRun(r1)
+
+		if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
+			t.Fatalf("advanceRound on unpromoted settledByCheck round: %v", err)
+		}
+		e.s.Wait()
+		if st := e.round(r1).state; st != RoundDone {
+			t.Fatalf("round state = %q, want %q (promoted before shipRound)", st, RoundDone)
+		}
+		// High fixed finding must trigger reviewAgain -> Round 2 (NOT bypass reviewAgain and open PR!).
+		if len(e.g.created) != 0 {
+			t.Fatalf("bypassed reviewAgain and opened %d PRs on critical fixed finding, want 0 (Round 2 scheduled)", len(e.g.created))
+		}
+		var decCount int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_again_decisions WHERE round_id = ? AND arm = ?`, r1, AgainReview).Scan(&decCount); err != nil || decCount != 1 {
+			t.Fatalf("review_again_decisions (again) = %d (%v), want 1", decCount, err)
+		}
+	})
+}
+
+// 7034.4: when the runner holds protected-file edits in held_files/held_patch,
+// handlePrePRFixJobFinished must NOT silently drop them or ship a partial commit;
+// it escalates cleanly to a person naming the held protected files.
+func TestAudit7034_4PrePRFixerHeldProtectedFilesEscalate(t *testing.T) {
+	e, r1 := endedRoundWithFindings(t, "Broken CI workflow step")
+	job1ID := e.dispatchFixer(r1)
+	c1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if c1.Job == nil || c1.Job.ID != job1ID {
+		t.Fatalf("expected claim of job #%d, got %+v", job1ID, c1.Job)
+	}
+	e.mark(r1, "fixed")
+	resJSON, _ := json.Marshal(map[string]any{
+		"pushed":     true,
+		"commit":     "part1a1part1a1part1a1part1a1part1a1part1",
+		"held_files": []string{".forgejo/workflows/ci.yml"},
+		"held_patch": "diff --git a/.forgejo/workflows/ci.yml b/.forgejo/workflows/ci.yml\n",
+	})
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, job1ID, RunnerFinish{State: "done", Result: resJSON}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d PRs despite held protected-file edits, want 0", len(e.g.created))
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.ShipStop == "" || !strings.Contains(bp.ShipStop, ".forgejo/workflows/ci.yml") {
+		t.Fatalf("before_pr after held protected edits = %+v, want ShipStop naming .forgejo/workflows/ci.yml", bp)
+	}
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Fatalf("escalation requests = %d (%v), want 1", reqCount, err)
+	}
+}
+
+// 7034.6: when checkMarks returns a non-check hold (no queued/running check
+// audit, e.g. sameSHA because fixer did not push past the prior check's toSHA),
+// ensurePrePRFixMarkCheck returns checking=false so handlePrePRFixJobFinished
+// advances to attempt 2 instead of stalling.
+func TestAudit7034_6NonCheckHoldDoesNotStallFixer(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1 := e.review("Missing lock")
+	e.exec(`UPDATE code_audit_findings SET severity = 'low'`)
+	e.mark(r1, "rejected")
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	// Finish check #2 at shippedHead with a disagreement, then mark check finding
+	// fixed WITHOUT pushing past shippedHead -> checkResolvedFixed!
+	e.endCheck(e.box, "done", "[x.1] Missing lock")
+	e.s.Wait()
+	var chkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&chkID); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE code_audits SET to_sha = ? WHERE id = ?`, shippedHead, chkID)
+	e.exec(`UPDATE code_audit_findings SET state = 'fixed', decided_at = ? WHERE audit_id = ?`, e.s.nowMS()+5000, chkID)
+	e.doneRound(r1)
+	e.endSession()
+	e.expireRun(r1)
+	e.setClock(e.clockNow().Add(time.Minute))
+
+	// Attempt 1 fixer runs for checkResolvedFixed and finishes done with pushed=false.
+	job1ID := e.dispatchFixer(r1)
+	c1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if c1.Job == nil || c1.Job.ID != job1ID {
+		t.Fatalf("expected claim of job #%d, got %+v", job1ID, c1.Job)
+	}
+	resJSON, _ := json.Marshal(map[string]any{"pushed": false})
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, job1ID, RunnerFinish{State: "done", Result: resJSON}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	// Must NOT stall at attempt 1; must fall through to advanceRound and start attempt 2!
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.FixAttempts != 2 || bp.FixJobID == 0 || bp.FixJobID == job1ID {
+		t.Fatalf("before_pr after non-check hold = %+v, want FixAttempts=2 and new FixJobID (must not stall)", bp)
+	}
+}

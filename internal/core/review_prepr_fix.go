@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -60,6 +61,44 @@ func parseRecoveryAuditKey(key string) (roundID int64, attempt int, ok bool) {
 func roundRecoveryRange(roundID int64) (lo, hi string) {
 	prefix := fmt.Sprintf("review-round:%d:recover:", roundID)
 	return prefix, prefix[:len(prefix)-1] + ";"
+}
+
+// prePRFixJobTimedOut reports whether a queued/running pre-PR fixer job has
+// exceeded the same wait limit fixerWait enforces in decideRound (Audit #7034.1).
+func prePRFixJobTimedOut(bp *beforePR, job *RunnerJob, now int64) bool {
+	if job == nil || (job.State != "queued" && job.State != "running") {
+		return false
+	}
+	fixAt := bp.FixAt
+	limit := time.Duration(roundWallTimeout(babysitJobTimeout)) * time.Second
+	if job.State == "queued" {
+		limit = reviewAuditWait
+	} else if job.StartedAt != nil {
+		fixAt = job.StartedAt.UnixMilli()
+	}
+	if fixAt <= 0 {
+		return false
+	}
+	return time.Duration(max(now-fixAt, 0))*time.Millisecond >= limit
+}
+
+// prePRRecoveryAuditTimedOut reports whether a queued/running recovery audit
+// has exceeded reviewAuditWait (Audit #7034.1).
+func prePRRecoveryAuditTimedOut(bp *beforePR, a *CodeAudit, now int64) bool {
+	if a == nil || (a.Status != AuditQueued && a.Status != AuditRunning) {
+		return false
+	}
+	recAt := bp.RecoveryAt
+	if recAt == 0 && !a.CreatedAt.IsZero() {
+		recAt = a.CreatedAt.UnixMilli()
+	}
+	if a.Status == AuditRunning && a.StartedAt != nil {
+		recAt = a.StartedAt.UnixMilli()
+	}
+	if recAt <= 0 {
+		return false
+	}
+	return time.Duration(max(now-recAt, 0))*time.Millisecond >= reviewAuditWait
 }
 
 // lookupPrePRFixJob reads a pre-PR fixer runner job from runner_jobs first
@@ -116,9 +155,14 @@ func (s *Service) dispatchPrePRReviewRecovery(ctx context.Context, roundID int64
 			}
 			if aerr == nil && a != nil {
 				if a.Status == AuditQueued || a.Status == AuditRunning {
-					return
-				}
-				if a.Status == AuditDone && !a.readNothing() {
+					if !prePRRecoveryAuditTimedOut(bp, a, s.nowMS()) {
+						return
+					}
+					if _, cerr := s.CancelAudit(ctx, SystemActor(), a.ID); cerr != nil && !IsInvalid(cerr) && !errors.Is(cerr, ErrNotFound) {
+						err = fmt.Errorf("cancel timed-out pre-PR recovery audit #%d: %w", a.ID, cerr)
+						return
+					}
+				} else if a.Status == AuditDone && !a.readNothing() {
 					if perr := s.promoteRecoveryAuditLocked(ctx, roundID, r, bp, a); perr != nil {
 						err = perr
 						return
@@ -378,6 +422,9 @@ func (s *Service) continueAfterRecoveryAudit(ctx context.Context, auditID int64)
 		if bp == nil || bp.ShipDone || bp.ShipStop != "" {
 			return
 		}
+		if bp.RecoveryAuditID != 0 && bp.RecoveryAuditID != auditID {
+			return
+		}
 		if a.Status == AuditDone && !a.readNothing() {
 			if perr := s.promoteRecoveryAuditLocked(ctx, roundID, r, bp, a); perr != nil {
 				s.log.WarnContext(ctx, "review: promote recovery audit", "round", roundID, "audit", auditID, "err", perr)
@@ -557,7 +604,12 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 			return fmt.Errorf("read in-flight pre-PR fixer job #%d: %w", bp.FixJobID, jerr)
 		}
 		if jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
-			return nil
+			if !prePRFixJobTimedOut(bp, job, s.nowMS()) {
+				return nil
+			}
+			if _, cerr := s.cancelRunnerJob(ctx, SystemActor(), job.ID, "pre-PR fixer attempt timed out; starting next attempt"); cerr != nil && !IsInvalid(cerr) && !errors.Is(cerr, ErrNotFound) {
+				return fmt.Errorf("cancel timed-out pre-PR fixer job #%d: %w", job.ID, cerr)
+			}
 		}
 	}
 	if bp.FixAttempts >= prePRFixMaxAttempts {
@@ -873,6 +925,11 @@ func (s *Service) prePRFixJobFinished(ctx context.Context, e *Event) {
 
 func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID int64) {
 	shouldAdvance := false
+	var jobState string
+	var pushed bool
+	var heldFiles []string
+	var heldPatch string
+	var heldAll bool
 	func() {
 		defer s.shipLocks.lock(roundID)()
 		r, err := roundByID(ctx, s.db.R, roundID)
@@ -883,13 +940,22 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 		if bp == nil || bp.ShipDone || bp.ShipStop != "" {
 			return
 		}
+		// Ignore late finish events from an earlier attempt already superseded
+		// by a newer fixer job on this round.
+		if bp.FixJobID != 0 && bp.FixJobID != jobID {
+			return
+		}
 		job, jerr := s.lookupPrePRFixJob(ctx, jobID)
 		var res struct {
-			Commits []string `json:"commits"`
-			Commit  string   `json:"commit"`
-			Pushed  bool     `json:"pushed"`
+			Commits   []string `json:"commits"`
+			Commit    string   `json:"commit"`
+			Pushed    bool     `json:"pushed"`
+			HeldFiles []string `json:"held_files"`
+			HeldPatch string   `json:"held_patch"`
+			HeldAll   bool     `json:"held_all"`
+			HeldMerge bool     `json:"held_merge"`
 		}
-		jobState := "unknown"
+		jobState = "unknown"
 		if jerr == nil && job != nil {
 			if job.State != "" {
 				jobState = job.State
@@ -898,6 +964,10 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 				_ = json.Unmarshal(job.Result, &res)
 			}
 		}
+		pushed = res.Pushed
+		heldFiles = res.HeldFiles
+		heldPatch = strings.TrimSpace(res.HeldPatch)
+		heldAll = res.HeldAll
 		var newHead string
 		if res.Pushed {
 			if strings.TrimSpace(res.Commit) != "" {
@@ -920,6 +990,10 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 			}
 		}
 		now := s.nowMS()
+		detail := fmt.Sprintf("pre-PR fixer job #%d finished (%s; pushed=%v, head=%s)", jobID, jobState, res.Pushed, short(newHead))
+		if len(heldFiles) > 0 {
+			detail += fmt.Sprintf(" [held protected files: %s]", strings.Join(heldFiles, ", "))
+		}
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
 			cur := roundBeforePR(ctx, t, roundID)
 			if cur == nil {
@@ -933,7 +1007,7 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 				next.ShippedHeadSHA = newHead
 				next.ShippedHeadTime = now / 1000
 			}
-			if reflect.DeepEqual(next, *cur) {
+			if reflect.DeepEqual(next, *cur) && len(heldFiles) == 0 && !heldAll && heldPatch == "" {
 				return nil
 			}
 			enc, merr := json.Marshal(next)
@@ -951,7 +1025,7 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 				TargetID:   roundID,
 				Target:     r.label(),
 				Actor:      "pre-PR review",
-				Detail:     fmt.Sprintf("pre-PR fixer job #%d finished (%s; pushed=%v, head=%s)", jobID, jobState, res.Pushed, short(newHead)),
+				Detail:     detail,
 			})
 			return nil
 		}); err != nil {
@@ -961,6 +1035,25 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 		shouldAdvance = true
 	}()
 	if !shouldAdvance {
+		return
+	}
+	// Audit #7034.4: if the runner stripped protected-file edits into
+	// held_files/held_patch, never promote or ship a partial/unpushed fix;
+	// escalate cleanly to a person with the held files named.
+	if len(heldFiles) > 0 || heldAll || heldPatch != "" {
+		filesText := strings.Join(heldFiles, ", ")
+		if filesText == "" {
+			filesText = "protected files"
+		}
+		why := fmt.Sprintf("pre-PR fixer job #%d touched protected files (%s) that require human approval before shipping", jobID, filesText)
+		if pushed {
+			why += " (only non-protected changes were pushed; protected edits were held back)"
+		} else {
+			why += " (nothing was pushed)"
+		}
+		if eerr := s.escalateUnsettledRound(ctx, roundID, nil, why); eerr != nil {
+			s.log.WarnContext(ctx, "review: escalate pre-PR fixer held protected edits", "round", roundID, "job", jobID, "err", eerr)
+		}
 		return
 	}
 	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
@@ -981,7 +1074,19 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 			}
 		}
 	}
-	if undecided == 0 && aid != 0 {
+	// Audit #7034.3: only promote a failed/interrupted round and run mark checks
+	// when the fixer actually succeeded AND either pushed its commit or had no
+	// findings marked fixed (rejections only). Otherwise fall through to
+	// advanceRound so attempt 2 or escalation runs instead of shipping an
+	// unpushed commit.
+	canVerify := undecided == 0 && aid != 0 && jobState == "done"
+	if canVerify && !pushed {
+		_, fixedCount, _, cerr := s.auditReportCounts(ctx, s.db.R, roundID, aid)
+		if cerr != nil || fixedCount > 0 {
+			canVerify = false
+		}
+	}
+	if canVerify {
 		if perr := s.promoteFixedRound(ctx, roundID, aid); perr != nil {
 			s.log.WarnContext(ctx, "review: close the round the pre-PR fixer settled", "round", roundID, "err", perr)
 			return
@@ -1069,7 +1174,24 @@ func (s *Service) ensurePrePRFixMarkCheck(ctx context.Context, roundID int64) (c
 	if err != nil {
 		return false, err
 	}
-	return held != "", nil
+	if held == "" {
+		return false, nil
+	}
+	// Audit #7034.6: only treat held as an in-flight check when a check audit
+	// is genuinely queued or running so non-check holds (e.g. sameSHA when
+	// nothing was pushed) still fall through to advanceRound.
+	cid, cerr := s.latestRoundCheckID(ctx, s.db.R, roundID)
+	if cerr != nil || cid == 0 {
+		return false, cerr
+	}
+	ca, aerr := s.auditRow(ctx, cid)
+	if aerr != nil {
+		if errors.Is(aerr, ErrNotFound) || errors.Is(aerr, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, aerr
+	}
+	return ca != nil && (ca.Status == AuditQueued || ca.Status == AuditRunning), nil
 }
 
 // escalateUnsettledRound halts an unsettled pre-PR review round without

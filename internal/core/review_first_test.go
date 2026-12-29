@@ -421,8 +421,8 @@ func TestReviewBeforePRInterrupted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Pull == nil || len(g.created) != 1 || !strings.Contains(res.Notice, "goes ahead without it") {
-			t.Fatalf("ship = %+v (opened %d)", res, len(g.created))
+		if res.Pull != nil || len(g.created) != 0 || !strings.Contains(res.Held, "interrupted") || !strings.Contains(res.Held, "did not open an unreviewed pull request") {
+			t.Fatalf("ship = %+v (opened %d), want held without opening unreviewed PR (WP-2622)", res, len(g.created))
 		}
 	})
 }

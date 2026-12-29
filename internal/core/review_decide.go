@@ -1145,6 +1145,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 			s.cancelEndedRoundNews(ctx, id, r)
 		}
 	case doShip, doShipCarried, doFinish:
+		if in.settledByCheck() && in.AuditID != 0 {
+			if perr := s.promoteFixedRound(ctx, id, in.AuditID); perr != nil {
+				err = perr
+				break
+			}
+		}
 		err = s.shipRound(ctx, shipRoundIn{round: id, allowEnded: !in.RunOpen})
 	}
 	if out.Do == doShip || out.Do == doShipCarried || out.Do == doFinish {

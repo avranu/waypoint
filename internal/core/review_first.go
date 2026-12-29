@@ -350,13 +350,34 @@ func (s *Service) recoveryRunning(ctx context.Context, round int64) (int64, erro
 	return a.ID, nil
 }
 
+// fixerRunning returns the id of round's queued or running pre-PR fixer job,
+// or 0 when none is active (Audit #7034.2).
+func (s *Service) fixerRunning(ctx context.Context, round int64) (int64, error) {
+	bp := roundBeforePR(ctx, s.db.R, round)
+	if bp == nil || bp.FixJobID == 0 {
+		return 0, nil
+	}
+	job, err := s.lookupPrePRFixJob(ctx, bp.FixJobID)
+	if errors.Is(err, ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if job == nil || (job.State != "queued" && job.State != "running") {
+		return 0, nil
+	}
+	return job.ID, nil
+}
+
 // branchRound is the newest review round before a pull request of the task's
 // branch (with no task: of the project's), whichever session or run it was in.
-func (s *Service) branchRound(ctx context.Context, issueID, projectID int64, branch string) (id int64, state string, started bool, err error) {
+func (s *Service) branchRound(ctx context.Context, issueID, projectID int64, repo, branch string) (id int64, state string, started bool, err error) {
 	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, w.state, w.started_at IS NOT NULL FROM work_log w
 		WHERE w.kind = 'review' AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?
+			AND (? = '' OR json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE)
 			AND (w.issue_id = ? OR (? = 0 AND w.issue_id IS NULL AND w.project_id = ?))
-		ORDER BY w.id DESC LIMIT 1`, branch, issueID, issueID, projectID).Scan(&id, &state, &started)
+		ORDER BY w.id DESC LIMIT 1`, branch, repo, repo, issueID, issueID, projectID).Scan(&id, &state, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", false, nil
 	}
@@ -365,8 +386,8 @@ func (s *Service) branchRound(ctx context.Context, issueID, projectID int64, bra
 
 // unreviewedRound says why the branch's newest pre-PR round has no review a
 // pull request may open on yet: "" when it doesn't say so.
-func (s *Service) unreviewedRound(ctx context.Context, issueID, projectID int64, branch string) (string, error) {
-	id, state, started, err := s.branchRound(ctx, issueID, projectID, branch)
+func (s *Service) unreviewedRound(ctx context.Context, issueID, projectID int64, repo, branch string) (string, error) {
+	id, state, started, err := s.branchRound(ctx, issueID, projectID, repo, branch)
 	if err != nil || id == 0 {
 		return "", err
 	}
@@ -377,18 +398,25 @@ func (s *Service) unreviewedRound(ctx context.Context, issueID, projectID int64,
 	if audit != 0 {
 		return fmt.Sprintf("its recovery audit #%d is still going", audit), nil
 	}
+	fixJob, err := s.fixerRunning(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if fixJob != 0 {
+		return fmt.Sprintf("its pre-PR review fixer (job #%d) is still running", fixJob), nil
+	}
 	bp := roundBeforePR(ctx, s.db.R, id)
-	if state == RoundFailed && (!started || (bp != nil && bp.ShipStop != "")) {
+	if (bp != nil && bp.ShipStop != "") || (state == RoundFailed && !started) {
 		return "its pre-PR adversarial review did not settle", nil
 	}
 	return "", nil
 }
 
 // liftEscalationHold takes off the hold Waypoint put on the task when it
-// escalated the branch's pre-PR review, when a session runs wp ship of that
-// branch again as the escalation asks: held, the task couldn't be taken for
-// the review and the ship would go on without one. Any other hold stays.
-func (s *Service) liftEscalationHold(ctx context.Context, actor *Actor, task, branch string) error {
+// escalated the branch's pre-PR review, when a live session with an online
+// review runner runs wp ship of that branch again as the escalation asks: held,
+// the task couldn't be taken for the review. Any other hold stays (Audit #7034.5).
+func (s *Service) liftEscalationHold(ctx context.Context, actor *Actor, task, repo, branch string) error {
 	if task == "" || actor == nil || actor.Session == 0 {
 		return nil
 	}
@@ -399,7 +427,7 @@ func (s *Service) liftEscalationHold(ctx context.Context, actor *Actor, task, br
 	if err != nil {
 		return err
 	}
-	round, _, _, err := s.branchRound(ctx, issueID, 0, branch)
+	round, _, _, err := s.branchRound(ctx, issueID, 0, repo, branch)
 	if err != nil || round == 0 {
 		return err
 	}
@@ -479,12 +507,12 @@ func (g *reviewGate) userID() int64 {
 // request (WP-803). Without take, no run open is a no. asked: the ship asked
 // for the review (wp ship --review), so the review setting doesn't decide.
 func (s *Service) gateFor(ctx context.Context, actor *Actor, task string, take, asked bool) (*reviewGate, error) {
-	return s.gateForBranch(ctx, actor, 0, task, "", take, asked)
+	return s.gateForBranch(ctx, actor, 0, task, "", "", take, asked)
 }
 
 // gateForBranch is gateFor that also allows taskless pre-PR reviews when
 // projectID and branch are supplied (WP-2158).
-func (s *Service) gateForBranch(ctx context.Context, actor *Actor, projectID int64, task, branch string, take, asked bool) (*reviewGate, error) {
+func (s *Service) gateForBranch(ctx context.Context, actor *Actor, projectID int64, task, repo, branch string, take, asked bool) (*reviewGate, error) {
 	g := &reviewGate{branch: strings.TrimSpace(branch)}
 	task = strings.TrimSpace(task)
 	if actor == nil || actor.User == nil {
@@ -598,6 +626,14 @@ func (s *Service) gateForBranch(ctx context.Context, actor *Actor, projectID int
 	if !take {
 		g.no = g.key + " isn't under way in this session (wp next takes it)"
 		return g, nil
+	}
+	// Audit #7034.5: lift Waypoint's own escalation hold only after verifying
+	// the session is live, review is enabled, a review runner is online, and
+	// no other session holds the task, right before retaking it for a review.
+	if g.branch != "" && actor.AgentName() != "" && s.heldElsewhere(ctx, actor, g.issueID, actor.AgentName()) == "" {
+		if err := s.liftEscalationHold(ctx, actor, g.key, repo, g.branch); err != nil {
+			return nil, err
+		}
 	}
 	if g.no, err = s.retakeForReview(ctx, actor, g); err != nil || g.no != "" {
 		return g, err
@@ -900,12 +936,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			}
 		}
 	}
-	if intent != ShipSkip && !in.byWaypoint {
-		if err := s.liftEscalationHold(ctx, actor, kernel.FirstNonEmpty(in.For, in.Issue), head); err != nil {
-			return false, "", "", err
-		}
-	}
-	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), repo, head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -933,7 +964,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		case g.wanted && g.issueID != 0 && s.ownReviewed(ctx, g, in.HeadTime):
 			return true, "", "", nil
 		case g.wanted && intent == ShipAuto && !in.byWaypoint:
-			why, err := s.unreviewedRound(ctx, g.issueID, g.pid, head)
+			why, err := s.unreviewedRound(ctx, g.issueID, g.pid, repo, head)
 			if err != nil {
 				return false, "", "", err
 			}
@@ -1089,30 +1120,43 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		return err == nil, "", notice, err
 	case ShipAuto:
 		reasked := false
+		// Audit #7034.2: guard active recovery audits and pre-PR fixers on both
+		// this session's round and the branch's newest round (another session
+		// may have started it) so no competing review or unreviewed PR opens.
+		checkIDs := []int64{}
 		if id != 0 {
-			audit, err := s.recoveryRunning(ctx, id)
+			checkIDs = append(checkIDs, id)
+		}
+		if brID, _, _, berr := s.branchRound(ctx, g.issueID, g.pid, repo, head); berr != nil {
+			return false, "", "", berr
+		} else if brID != 0 && brID != id {
+			checkIDs = append(checkIDs, brID)
+		}
+		for _, rid := range checkIDs {
+			audit, err := s.recoveryRunning(ctx, rid)
 			if err != nil {
 				return false, "", "", err
 			}
 			if audit != 0 {
-				if !in.byWaypoint {
+				if !in.byWaypoint && rid == id {
 					s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 				}
 				bp.facts.idleHeld()
 				return false, fmt.Sprintf("Pushed %s. Waypoint's recovery audit #%d of %s's adversarial review is still going, and Waypoint opens the pull request itself when it leaves nothing for you to do. Nothing more to run: end your turn.", head, audit, g.label()), "", nil
 			}
-			if curBP := roundBeforePR(ctx, s.db.R, id); curBP != nil && curBP.FixJobID != 0 {
-				job, jerr := s.lookupPrePRFixJob(ctx, curBP.FixJobID)
-				if jerr != nil && !errors.Is(jerr, ErrNotFound) && !errors.Is(jerr, sql.ErrNoRows) {
-					return false, "", "", jerr
-				}
-				if jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
-					bp.facts.idleHeld()
-					return false, fmt.Sprintf("Pushed %s. Waypoint's pre-PR review fixer (job #%d) is still working on %s's findings, and Waypoint opens the pull request itself once it settles. Nothing more to run: end your turn.", head, job.ID, g.label()), "", nil
-				}
+			fixJob, err := s.fixerRunning(ctx, rid)
+			if err != nil {
+				return false, "", "", err
+			}
+			if fixJob != 0 {
+				bp.facts.idleHeld()
+				return false, fmt.Sprintf("Pushed %s. Waypoint's pre-PR review fixer (job #%d) is still working on %s's findings, and Waypoint opens the pull request itself once it settles. Nothing more to run: end your turn.", head, fixJob, g.label()), "", nil
 			}
 		}
 		if state == RoundSkipped {
+			// Audit #7034.2: only an explicit --skip-review ("the agent skipped
+			// it: ...") may bypass review; system skips (endOf, triage rules,
+			// quota deferrals) re-enter review cleanly.
 			byRule, err := s.skippedByRule(ctx, id)
 			if err != nil {
 				return false, "", "", err
@@ -1121,7 +1165,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			if err != nil {
 				return false, "", "", err
 			}
-			if byRule || deferred {
+			var skipReason string
+			if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(reason, '') FROM work_log WHERE id = ?`, id).Scan(&skipReason); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, "", "", err
+			}
+			if byRule || deferred || !strings.HasPrefix(skipReason, "the agent skipped it:") {
 				state = ""
 			}
 		}
@@ -1142,7 +1190,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				return false, "", "", err
 			}
 			if !again {
-				return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
+				// Audit #7034.2 (WP:R-677): never open an unreviewed PR once
+				// reviewInterruptsMax is reached; keep the branch pushed and
+				// ask the caller to run --review or an explicit --skip-review.
+				bp.facts.idleHeld()
+				return false, fmt.Sprintf("No pull request yet: %s's adversarial review was interrupted %d times before it reported, so Waypoint did not open an unreviewed pull request. The branch stays pushed; run `wp ship --review` to review it again, or `wp ship --skip-review WHY` to open without a review.", g.label(), reviewInterruptsMax), "", nil
 			}
 			state, reasked = "", true
 		}
