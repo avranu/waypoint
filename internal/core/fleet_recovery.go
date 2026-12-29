@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,6 +12,8 @@ import (
 )
 
 const fleetRecoveryEvery = 2 * time.Minute
+
+var errAuditJobAlreadyClaimed = errors.New("audit runner job is no longer queued")
 
 // FleetRecoveryReport summarizes one tick of Layer 2's independent fleet stall
 // detector and bounded self-recovery loop (WP-2999).
@@ -103,7 +106,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 
 	// 1. Stuck queued audits (Detector A).
 	arows, err := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.job_id, 0), coalesce(a.owner_id, 0), coalesce(a.project_id, 0),
-			a.repo, a.models, a.author_model, coalesce(j.cli, ''), coalesce(j.created_at, a.created_at),
+			a.repo, a.models, a.slot, a.author_model, coalesce(j.cli, ''), coalesce(j.input, ''), coalesce(j.created_at, a.created_at),
 			coalesce(a.pr_id, 0), coalesce(a.fix_issue_id, 0)
 		FROM code_audits a
 		JOIN runner_jobs j ON j.id = a.job_id
@@ -120,9 +123,10 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	var rawAudits []rawAudit
 	for arows.Next() {
 		var ra rawAudit
-		var modelsRaw, authorModel, jobCLI string
+		var modelsRaw, authorModel, jobCLI, jobInput string
+		var slot int
 		var queuedMS int64
-		if arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &authorModel, &jobCLI, &queuedMS, &ra.prID, &ra.fixIssueID) != nil {
+		if arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &slot, &authorModel, &jobCLI, &jobInput, &queuedMS, &ra.prID, &ra.fixIssueID) != nil {
 			continue
 		}
 		ra.item.QueuedSince = msTime(queuedMS)
@@ -133,10 +137,23 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 				ra.item.ChainModels = append(ra.item.ChainModels, auditModelName(m))
 			}
 		}
-		if strings.EqualFold(jobCLI, claudeCLI) {
-			ra.item.BlockedPool = QuotaPoolClaude
-		} else if jobCLI != "" {
-			ra.item.BlockedPool = strings.ToLower(jobCLI)
+		jobModel := ""
+		if slot >= 0 && slot < len(parsedModels) {
+			jobModel = parsedModels[slot].Model
+		}
+		if jobModel == "" && jobInput != "" {
+			var parsedIn struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal([]byte(jobInput), &parsedIn) == nil {
+				jobModel = parsedIn.Model
+			}
+		}
+		if jobCLI != "" {
+			ra.item.BlockedPool = quotaPoolForCLI(strings.ToLower(jobCLI), jobModel)
+			if ra.item.BlockedPool == "" {
+				ra.item.BlockedPool = strings.ToLower(jobCLI)
+			}
 		}
 		if ra.item.BlockedPool != "" {
 			rawAudits = append(rawAudits, ra)
@@ -149,8 +166,11 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		snap.StuckAudits = append(snap.StuckAudits, ra.item)
 	}
 
-	// 2. Stranded post-reset deferred "Resume review and ship" tasks (Detector B).
-	drows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, coalesce(e.user_id, 0), p.key || '-' || i.number,
+	// 2. Stranded post-reset deferred "Resume review and ship:" tasks (Detector B).
+	// Strictly excludes WP-1081 "Retrospective adversarial review:" tasks, and
+	// also detects In Progress deferred tasks whose prior automated continuation
+	// job failed/cancelled/expired without shipping.
+	drows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, coalesce(e.user_id, 0), coalesce(e.pr_id, 0), p.key || '-' || i.number,
 			e.repo, e.branch, e.head_sha, coalesce(e.reset_at, coalesce(i.hold_until, 0)),
 			(coalesce(i.hold_person, 0) != 0 OR EXISTS(SELECT 1 FROM requests rq WHERE rq.issue_id = i.id AND rq.state = 'open'))
 		FROM review_quota_events e
@@ -159,20 +179,27 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		JOIN statuses st ON st.id = i.status_id
 		WHERE e.retro_issue_id IS NOT NULL
 			AND e.strategy = ?
-			AND st.category = ?
+			AND i.title LIKE ?
+			AND (
+				st.category = ?
+				OR (
+					st.category = ?
+					AND EXISTS (SELECT 1 FROM runner_jobs prev WHERE prev.source IN ('quota_followup_resume', 'fleet_recovery') AND prev.source_id = i.id AND prev.state IN ('failed', 'cancelled', 'expired'))
+				)
+			)
 			AND coalesce(i.claimed_by, '') = ''
 			AND NOT EXISTS (SELECT 1 FROM agent_runs ar WHERE ar.issue_id = i.id AND ar.ended_at IS NULL)
 			AND NOT EXISTS (SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running'))
 		GROUP BY e.retro_issue_id
 		ORDER BY coalesce(e.reset_at, e.created_at) ASC LIMIT 30`,
-		QuotaStrategySkipped, CatTodo)
+		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, CatInProgress)
 	if err != nil {
 		return snap, err
 	}
 	for drows.Next() {
 		var item fleetrecovery.DeferredItem
-		var resetMS int64
-		if drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &item.IssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &item.HumanBlocked) != nil {
+		var eventPRID, resetMS int64
+		if drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &eventPRID, &item.IssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &item.HumanBlocked) != nil {
 			continue
 		}
 		if resetMS > 0 {
@@ -184,9 +211,11 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 			if perr := s.db.R.QueryRowContext(ctx, `SELECT id, state FROM pull_requests
 				WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft', 'merged') AND outside = 0
 				ORDER BY id DESC LIMIT 1`, item.Repo, item.Branch).Scan(&prID, &prState); perr == nil && prID != 0 {
-				item.HasOpenPR = true
-				item.OpenPRID = prID
-				item.OpenPRState = prState
+				if prState == "merged" || eventPRID == 0 || eventPRID != prID {
+					item.HasOpenPR = true
+					item.OpenPRID = prID
+					item.OpenPRState = prState
+				}
 			}
 		}
 		if item.OwnerID > 0 {
@@ -197,10 +226,12 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	_ = drows.Close()
 
 	// 3. Unarmed WipAuto drafts with dead owning sessions (Detector C).
-	urows, err := s.db.R.QueryContext(ctx, `SELECT p.id, coalesce(p.session_id, 0), coalesce(pr_proj.project_id, 0),
-			p.repo, p.number, p.head_sha, p.wip_auto, coalesce(p.arm_declined, 0), p.ci_state, p.updated_at,
+	urows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.forge_id, coalesce(p.session_id, 0), coalesce(pr_proj.project_id, 0),
+			p.repo, p.head_ref, p.number, p.head_sha, p.wip_auto, coalesce(p.arm_declined, 0), p.ci_state, p.updated_at,
 			EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL),
-			EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium'))
+			EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium')),
+			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND ca.status IN ('queued', 'running', 'failed')),
+			EXISTS(SELECT 1 FROM review_comments rc WHERE rc.pr_id = p.id AND rc.resolved = 0 AND rc.outdated = 0 AND rc.verdict IN ('new', 'seen', 'accepted', 'partial', 'needs_person', 'fixing'))
 		FROM pull_requests p
 		LEFT JOIN project_repos pr_proj ON pr_proj.forge_id = p.forge_id AND lower(pr_proj.repo) = lower(p.repo)
 		WHERE p.state = 'draft' AND p.armed_at IS NULL AND p.outside = 0 AND p.superseded_at IS NULL AND p.wip_auto = 1
@@ -208,24 +239,47 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	if err != nil {
 		return snap, err
 	}
+	type rawUnarmedDraft struct {
+		item             fleetrecovery.UnarmedDraftItem
+		forgeID          int64
+		headRef          string
+		sessID           int64
+		hasPendingAudits bool
+		hasNewComments   bool
+	}
+	var rawDrafts []rawUnarmedDraft
 	for urows.Next() {
-		var item fleetrecovery.UnarmedDraftItem
-		var sessID, updatedMS int64
+		var rd rawUnarmedDraft
+		var updatedMS int64
 		var ciState string
-		if urows.Scan(&item.PRID, &sessID, &item.ProjectID, &item.Repo, &item.Number, &item.HeadSHA, &item.WipAuto, &item.ArmDeclined, &ciState, &updatedMS, &item.HasBabysit, &item.HasFindings) != nil {
+		if urows.Scan(&rd.item.PRID, &rd.forgeID, &rd.sessID, &rd.item.ProjectID, &rd.item.Repo, &rd.headRef, &rd.item.Number, &rd.item.HeadSHA, &rd.item.WipAuto, &rd.item.ArmDeclined, &ciState, &updatedMS, &rd.item.HasBabysit, &rd.item.HasFindings, &rd.hasPendingAudits, &rd.hasNewComments) != nil {
 			continue
 		}
+		rd.item.HasFailedCI = ciState == CIFailed
+		rd.item.GreenClean = ciState == CIPassed && !rd.item.HasFindings && !rd.hasPendingAudits && !rd.hasNewComments
+		rd.item.StalledSince = msTime(updatedMS)
+		rawDrafts = append(rawDrafts, rd)
+	}
+	_ = urows.Close()
+	for _, rd := range rawDrafts {
+		item := rd.item
 		item.HumanBlocked = s.hasOpenHumanRequest(ctx, 0, item.PRID)
-		item.HasFailedCI = ciState == CIFailed
-		item.GreenClean = (ciState == CIPassed || ciState == CINone) && !item.HasFindings
-		item.StalledSince = msTime(updatedMS)
-		if sessID == 0 {
+		if item.GreenClean {
+			// Respect manual-merge repo policies and branch-level human review holds:
+			// a PR legitimately gated on a person is not stalled.
+			if pol, ok, perr := s.repoMergePolicy(ctx, rd.forgeID, item.Repo); perr != nil || (ok && !pol.AutoMerge) {
+				item.GreenClean = false
+			} else if _, _, why, berr := s.branchUnarmedBlock(ctx, item.Repo, rd.headRef, item.PRID); berr != nil || why != "" {
+				item.GreenClean = false
+			}
+		}
+		if rd.sessID == 0 {
 			item.SessionEnded = true
 		} else {
 			var endedAt *int64
 			var lastSeen int64
 			var uid int64
-			if serr := s.db.R.QueryRowContext(ctx, `SELECT user_id, ended_at, last_seen_at FROM agent_sessions WHERE id = ?`, sessID).Scan(&uid, &endedAt, &lastSeen); serr == nil {
+			if serr := s.db.R.QueryRowContext(ctx, `SELECT user_id, ended_at, last_seen_at FROM agent_sessions WHERE id = ?`, rd.sessID).Scan(&uid, &endedAt, &lastSeen); serr == nil {
 				item.OwnerID = uid
 				item.SessionEnded = endedAt != nil || now.Sub(msTime(lastSeen)) > 20*time.Minute
 			} else {
@@ -237,7 +291,6 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		}
 		snap.UnarmedDrafts = append(snap.UnarmedDrafts, item)
 	}
-	_ = urows.Close()
 
 	// 4. Resting babysitters parked on quota/opencode (Detector D).
 	brows, err := s.db.R.QueryContext(ctx, `SELECT b.id, b.pr_id, b.owner_id, coalesce(b.owner_project_id, 0),
@@ -535,18 +588,38 @@ func (s *Service) recoverStuckAudit(ctx context.Context, act fleetrecovery.PlanA
 	newSlot := len(models)
 	models = append(models, alt)
 	newModelsRaw, _ := json.Marshal(models)
-	nowMS := now.UnixMilli()
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if oldJobID != 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET state = 'canceled', error = ?, finished_at = ? WHERE id = ? AND state = 'queued'`,
-				"Layer 2 fleet recovery re-routed held audit to "+altModel, nowMS, oldJobID); err != nil {
+			var curState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, oldJobID).Scan(&curState); err != nil {
 				return err
 			}
+			if curState != "queued" {
+				return errAuditJobAlreadyClaimed
+			}
+			ended, err := t.endRunnerJob(ctx, oldJobID, "cancelled", nil, nil, "Layer 2 fleet recovery re-routed held audit to "+altModel)
+			if err != nil {
+				return err
+			}
+			if !ended {
+				return errAuditJobAlreadyClaimed
+			}
 		}
-		_, err := t.ExecContext(ctx, `UPDATE code_audits SET models = ?, slot = ?, job_id = NULL, status = 'queued', retry_at = NULL WHERE id = ?`,
-			string(newModelsRaw), newSlot, act.TargetID)
-		return err
+		res, err := t.ExecContext(ctx, `UPDATE code_audits SET models = ?, slot = ?, job_id = NULL, status = 'queued', retry_at = NULL WHERE id = ? AND coalesce(job_id, 0) = ? AND status IN ('queued', 'running')`,
+			string(newModelsRaw), newSlot, act.TargetID, oldJobID)
+		if err != nil {
+			return err
+		}
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			return rerr
+		} else if n == 0 {
+			return errAuditJobAlreadyClaimed
+		}
+		return nil
 	})
+	if errors.Is(err, errAuditJobAlreadyClaimed) {
+		return "already_claimed", err.Error()
+	}
 	if err != nil {
 		return "error", err.Error()
 	}
@@ -569,6 +642,32 @@ func (s *Service) recoverStrandedDeferred(ctx context.Context, act fleetrecovery
 	if err != nil || u == nil {
 		return "error", "owner lookup failed"
 	}
+	prompt := fmt.Sprintf("Layer 2 fleet recovery: resume stranded deferred task %s on branch `%s` in `%s` (commit `%s`) and ship via `wp ship %s`.",
+		act.IssueKey, act.Branch, act.Repo, short(act.HeadSHA), act.IssueKey)
+	raw, _ := json.Marshal(AgentJob{
+		CLI:        act.TargetCLI,
+		Model:      act.TargetModel,
+		Repo:       (&stepRepo{Forge: f, Repo: act.Repo}).cloneURL(),
+		Base:       act.Branch,
+		Branch:     act.Branch,
+		Push:       true,
+		Prompt:     prompt,
+		Permission: AgentEditRun,
+	})
+	// Enqueue continuation job BEFORE mutating issue status so a failed enqueue
+	// never strands the issue in In Progress invisible to future retries.
+	// Use SystemActor (as babysit dispatchRound does) because EnqueueRunnerJob
+	// restricts runner dispatch to owners and system automation.
+	if _, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+		OwnerID:   act.OwnerID,
+		Kind:      JobAgent,
+		Source:    "fleet_recovery",
+		SourceID:  act.TargetID,
+		ProjectID: act.ProjectID,
+		Input:     raw,
+	}); err != nil {
+		return "error", err.Error()
+	}
 	inProgID, cerr := s.categoryStatusID(ctx, act.ProjectID, CatInProgress)
 	if cerr != nil {
 		s.log.WarnContext(ctx, "fleet recovery: read in-progress status", "issue", act.IssueKey, "err", cerr)
@@ -583,36 +682,18 @@ func (s *Service) recoverStrandedDeferred(ctx context.Context, act fleetrecovery
 	}); werr != nil {
 		s.log.WarnContext(ctx, "fleet recovery: clear expired hold on stranded deferred task", "issue", act.IssueKey, "err", werr)
 	}
-	prompt := fmt.Sprintf("Layer 2 fleet recovery: resume stranded deferred task %s on branch `%s` in `%s` (commit `%s`) and ship via `wp ship %s`.",
-		act.IssueKey, act.Branch, act.Repo, short(act.HeadSHA), act.IssueKey)
-	raw, _ := json.Marshal(AgentJob{
-		CLI:        act.TargetCLI,
-		Model:      act.TargetModel,
-		Repo:       (&stepRepo{Forge: f, Repo: act.Repo}).cloneURL(),
-		Base:       act.Branch,
-		Branch:     act.Branch,
-		Push:       true,
-		Prompt:     prompt,
-		Permission: AgentEditRun,
-	})
-	if _, err := s.EnqueueRunnerJob(ctx, &Actor{User: u}, RunnerJobInput{
-		OwnerID:   act.OwnerID,
-		Kind:      JobAgent,
-		Source:    "fleet_recovery",
-		SourceID:  act.TargetID,
-		ProjectID: act.ProjectID,
-		Input:     raw,
-	}); err != nil {
-		return "error", err.Error()
-	}
 	s.log.InfoContext(ctx, "fleet recovery: dispatched continuation for stranded deferred task", "issue", act.IssueKey, "cli", act.TargetCLI, "model", act.TargetModel)
 	return "dispatched", act.TargetCLI + "/" + act.TargetModel
 }
 
-func (s *Service) projectOwnerActor(ctx context.Context, projectID, ownerID int64) *Actor {
+// fleetRecoveryAgentActor returns an agent-attributed actor for project/owner
+// so every Layer 2 action respects all actor.IsAgent() merge safety guards,
+// repo manual-merge policies, and audit attribution (never impersonating a
+// human owner; WP-2999).
+func (s *Service) fleetRecoveryAgentActor(ctx context.Context, projectID, ownerID int64) *Actor {
 	if ownerID > 0 {
 		if u, err := s.userByID(ctx, s.db.R, ownerID); err == nil && u != nil && !u.Disabled {
-			return &Actor{User: u}
+			return &Actor{User: u, Agent: "waypoint-fleet-recovery"}
 		}
 	}
 	if projectID > 0 {
@@ -621,15 +702,17 @@ func (s *Service) projectOwnerActor(ctx context.Context, projectID, ownerID int6
 			WHERE m.project_id = ? AND m.role IN ('owner', 'editor') AND u.disabled = 0
 			ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, u.id ASC LIMIT 1`, projectID).Scan(&uid); err == nil && uid > 0 {
 			if u, err := s.userByID(ctx, s.db.R, uid); err == nil && u != nil {
-				return &Actor{User: u}
+				return &Actor{User: u, Agent: "waypoint-fleet-recovery"}
 			}
 		}
 	}
-	return SystemActor()
+	sys := *SystemActor()
+	sys.Agent = "waypoint-fleet-recovery"
+	return &sys
 }
 
 func (s *Service) recoverUnarmedDraft(ctx context.Context, act fleetrecovery.PlanAction) (string, string) {
-	actor := s.projectOwnerActor(ctx, act.ProjectID, act.OwnerID)
+	actor := s.fleetRecoveryAgentActor(ctx, act.ProjectID, act.OwnerID)
 	if _, err := s.StartBabysit(ctx, actor, act.TargetID, BabysitInput{Via: "automation"}); err != nil {
 		return "error", err.Error()
 	}
@@ -643,9 +726,17 @@ func (s *Service) recoverGreenDraft(ctx context.Context, act fleetrecovery.PlanA
 	if err != nil || pr == nil {
 		return "gone", "pr not found"
 	}
-	actor := s.projectOwnerActor(ctx, act.ProjectID, act.OwnerID)
-	if _, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true}); err != nil {
+	actor := s.fleetRecoveryAgentActor(ctx, act.ProjectID, act.OwnerID)
+	res, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true})
+	if err != nil {
 		return "error", err.Error()
+	}
+	if res == nil || res.ByHand || !res.Armed {
+		why := "merge policy requires human arm/merge"
+		if res != nil && len(res.Reasons) > 0 {
+			why = strings.Join(res.Reasons, "; ")
+		}
+		return "by_hand", why
 	}
 	s.log.InfoContext(ctx, "fleet recovery: armed idle green WipAuto draft", "pr", pr.ID)
 	return "armed", act.Reason

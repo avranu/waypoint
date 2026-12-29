@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/modelselect"
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -153,12 +154,14 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	now := s.now()
 	ownerName := cmp(b.Owner.DisplayName, "its owner")
 	runners, err := s.ownerRunners(ctx, b.ownerID)
-	// Layer 2 fleet recovery can inject a one-shot pool override when a resting
-	// babysit has an idle healthy alternate pool (WP-2999).
+	// Layer 2 fleet recovery can inject a bounded pool override when a resting
+	// babysit has an idle healthy alternate pool (WP-2999). Leave it intact
+	// across multiple resolveRoundFallbackInfo calls within dispatchRound (e.g.
+	// if raiseForLedger raises the rung); dispatchRound clears it once the job
+	// is actually enqueued.
 	if rawOv, ok := s.fleetRecoveryOverrides.Load(b.PRID); ok {
 		if ov, _ := rawOv.(fleetRecoveryPoolOverride); ov.cli != "" && ov.expires.After(now) && err == nil {
 			if slices.ContainsFunc(runners, cliReady(ov.cli)) {
-				s.fleetRecoveryOverrides.Delete(b.PRID)
 				return roundFallback{cli: ov.cli, model: ov.model, fellBack: true, runners: runners, hasRunners: true}
 			}
 		} else {
@@ -311,16 +314,20 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 			}
 		}
 		agSonnet := s.antigravitySonnetAuditModelFor(ctx, b.ownerID).Model
-		candidates := []string{assessorModel, agSonnet}
+		agPrimary := quota.PoolCandidate{CLI: assessorCLI, Model: assessorModel, Pool: quotaPoolForCLI(assessorCLI, assessorModel), Family: "gemini"}
+		agSecondary := quota.PoolCandidate{CLI: assessorCLI, Model: agSonnet, Pool: quotaPoolForCLI(assessorCLI, agSonnet), Family: "claude"}
 		if r == rungBase {
-			candidates = []string{agSonnet, assessorModel}
+			agPrimary, agSecondary = agSecondary, agPrimary
 		}
-		for _, m := range candidates {
-			pool := quotaPoolForCLI(assessorCLI, m)
-			avail := s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, projectID, pool, assessorCLI, m, b, runners, true, now)
-			if avail.Usable() {
-				return roundFallback{cli: assessorCLI, model: m, fellBack: true, runners: runners, hasRunners: true}
-			}
+		availMap := map[string]quota.PoolAvailability{
+			agPrimary.Pool:   s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, projectID, agPrimary.Pool, agPrimary.CLI, agPrimary.Model, b, runners, true, now),
+			agSecondary.Pool: s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, projectID, agSecondary.Pool, agSecondary.CLI, agSecondary.Model, b, runners, true, now),
+		}
+		if dec := quota.SelectAvailablePool(now, agPrimary, []quota.PoolCandidate{agSecondary}, availMap, quota.FallbackOptions{}); dec.Chosen != nil {
+			return roundFallback{cli: dec.Chosen.CLI, model: dec.Chosen.Model, fellBack: true, runners: runners, hasRunners: true}
+		}
+		for _, cand := range []quota.PoolCandidate{agPrimary, agSecondary} {
+			avail := availMap[cand.Pool]
 			if avail.Blocked() {
 				reason := avail.Reason
 				if avail.HoldKind == "full" && hasClaude {

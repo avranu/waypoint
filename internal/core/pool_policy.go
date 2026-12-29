@@ -216,10 +216,37 @@ func (s *Service) poolAvailabilityAt(ctx context.Context, q queryer, ownerID, pr
 	return out
 }
 
+// selectAvailablePool evaluates primary and ordered fallback candidates through
+// the canonical quota.SelectAvailablePool domain policy (WP-2999, WP-ADR151).
+func (s *Service) selectAvailablePool(ctx context.Context, q queryer, ownerID, projectID int64, primary quota.PoolCandidate, fallbacks []quota.PoolCandidate, b *Babysit, runners []*Runner, jobKind string, opts quota.FallbackOptions, now time.Time) quota.FallbackDecision {
+	avail := make(map[string]quota.PoolAvailability, 1+len(fallbacks))
+	eval := func(c quota.PoolCandidate) {
+		if c.Pool == "" || c.CLI == "" {
+			return
+		}
+		if _, seen := avail[c.Pool]; seen {
+			return
+		}
+		needs := jobNeeds{kind: jobKind, cli: c.CLI}
+		if c.CLI == "opencode" && c.Model != "" {
+			needs.feature = FeatureOpenLLMs
+		}
+		ready := slices.ContainsFunc(runners, func(r *Runner) bool {
+			return r.Online && !s.runnerDraining(r) && runnerCanTake(r, needs)
+		})
+		avail[c.Pool] = s.poolAvailabilityAt(ctx, q, ownerID, projectID, c.Pool, c.CLI, c.Model, b, runners, ready, now)
+	}
+	eval(primary)
+	for _, c := range fallbacks {
+		eval(c)
+	}
+	return quota.SelectAvailablePool(now, primary, fallbacks, avail, opts)
+}
+
 // antigravityFallbackAuditModels returns ownerID's eligible high-capability
 // Antigravity audit models (Gemini Neon first for cross-family diversity with
-// Claude, then Antigravity Claude Sonnet) that are currently usable according
-// to the unified pool availability policy (WP-2999).
+// Claude, then Antigravity Claude Sonnet) selected via quota.SelectAvailablePool
+// (WP-2999, WP-ADR151).
 func (s *Service) antigravityFallbackAuditModels(ctx context.Context, ownerID, projectID int64, authorModel string, now time.Time) []AgentModel {
 	if ownerID == 0 {
 		return nil
@@ -228,30 +255,32 @@ func (s *Service) antigravityFallbackAuditModels(ctx context.Context, ownerID, p
 	if err != nil {
 		return nil
 	}
-	agReady := slices.ContainsFunc(runners, func(r *Runner) bool {
-		return r.Online && !s.runnerDraining(r) && runnerCanTake(r, jobNeeds{kind: JobAudit, cli: assessorCLI})
-	})
-	if !agReady {
-		return nil
-	}
 	authorFam := modelFamilyOf(authorModel)
-	candidates := []AgentModel{
-		antigravityAuditModel,
-		s.antigravitySonnetAuditModelFor(ctx, ownerID),
+	var exclude []string
+	if authorFam != "" {
+		exclude = []string{authorFam}
+	}
+	agSonnet := s.antigravitySonnetAuditModelFor(ctx, ownerID)
+	poolCands := []quota.PoolCandidate{
+		{CLI: antigravityAuditModel.CLI, Model: antigravityAuditModel.Model, Pool: auditQuotaPool(antigravityAuditModel), Family: modelFamilyOf(auditModelName(antigravityAuditModel))},
+		{CLI: agSonnet.CLI, Model: agSonnet.Model, Pool: auditQuotaPool(agSonnet), Family: modelFamilyOf(auditModelName(agSonnet))},
 	}
 	var out []AgentModel
-	for _, m := range candidates {
-		if m.CLI == "" || m.Model == "" {
-			continue
+	remaining := poolCands
+	for len(remaining) > 0 {
+		dec := s.selectAvailablePool(ctx, s.db.R, ownerID, projectID, remaining[0], remaining[1:], nil, runners, JobAudit, quota.FallbackOptions{ExcludeFamilies: exclude}, now)
+		if dec.Chosen == nil {
+			break
 		}
-		if authorFam != "" && strings.EqualFold(modelFamilyOf(auditModelName(m)), authorFam) {
-			continue
+		out = append(out, AgentModel{CLI: dec.Chosen.CLI, Model: dec.Chosen.Model})
+		var next []quota.PoolCandidate
+		for _, c := range remaining {
+			if c.Pool == dec.Chosen.Pool && c.Model == dec.Chosen.Model {
+				continue
+			}
+			next = append(next, c)
 		}
-		pool := auditQuotaPool(m)
-		avail := s.poolAvailabilityAt(ctx, s.db.R, ownerID, projectID, pool, m.CLI, m.Model, nil, runners, true, now)
-		if avail.Usable() {
-			out = append(out, m)
-		}
+		remaining = next
 	}
 	return out
 }

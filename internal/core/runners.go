@@ -95,6 +95,11 @@ type RunnerRegistration struct {
 // Features a runner's wp may report at registration.
 const FeatureConfine = "confine"
 
+// FeatureConfineAntigravity: the runner's wp enforces checkout-path confinement
+// for read-only Antigravity jobs via WAYPOINT_RUNNER_CONFINE_ROOT and has
+// up-to-date Antigravity hooks installed (WP-2999).
+const FeatureConfineAntigravity = "confine-antigravity"
+
 // FeatureAutopilot: the runner's wp runs autopilot jobs (WP-ADR9).
 const FeatureAutopilot = "autopilot"
 
@@ -190,7 +195,7 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureConfineAntigravity, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1078,6 +1083,9 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 			return false
 		}
 		if !slices.Contains(reviewCLIs, n.cli) {
+			return false
+		}
+		if n.cli == assessorCLI && !slices.Contains(r.Features, FeatureConfineAntigravity) {
 			return false
 		}
 	}

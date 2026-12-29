@@ -254,10 +254,14 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 		out = append(out, act)
 	}
 
-	// Detector A: Queued audits stuck past threshold on a blocked pool with a
-	// healthy cross-family alternate pool available.
+	// Detector A: Queued audits stuck past threshold on a genuinely unhealthy
+	// or offline pool with a healthy cross-family alternate pool available.
+	// Healthy queued audits waiting in normal runner backlog are left alone.
 	for _, a := range snap.StuckAudits {
 		if a.HumanBlocked || a.QueuedSince.IsZero() || now.Sub(a.QueuedSince) < cfg.AuditStuckAfter {
+			continue
+		}
+		if !poolUnhealthy(snap.Pools[a.OwnerID], a.BlockedPool) {
 			continue
 		}
 		alt := pickHealthyAlternate(snap.Pools[a.OwnerID], a.BlockedPool, a.AuthorFamily, "audit", a.ChainModels)
@@ -419,6 +423,19 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 	}
 
 	return out
+}
+
+func poolUnhealthy(pools []PoolHealth, pool string) bool {
+	if strings.TrimSpace(pool) == "" {
+		return false
+	}
+	for i := range pools {
+		if strings.EqualFold(pools[i].Pool, pool) {
+			return !pools[i].Healthy || !pools[i].RunnerOnline
+		}
+	}
+	// Pool absent from online runner snapshot (e.g. runner offline/missing).
+	return true
 }
 
 func pickHealthyAlternate(pools []PoolHealth, blockedPool, excludeFamily, jobKind string, excludeModels []string) *PoolHealth {

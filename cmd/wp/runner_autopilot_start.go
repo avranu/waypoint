@@ -133,6 +133,9 @@ func runnerFeatureList() []string {
 	if _, err := resolveOpenLLMsConfig(); err == nil {
 		out = append(out, core.FeatureOpenLLMs)
 	}
+	if agyReadGuard() == nil {
+		out = append(out, core.FeatureConfineAntigravity)
+	}
 	return out
 }
 

@@ -3535,6 +3535,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	// Mutate round metadata only after EnqueueRunnerJob succeeds so a failed
 	// enqueue never hands a session round tagged with a model that never ran.
+	s.fleetRecoveryOverrides.Delete(pr.ID)
 	round.CLI, round.Effort = cli, effort
 	switch plan.rung {
 	case rungAssessor:

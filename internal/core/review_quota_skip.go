@@ -36,6 +36,7 @@ const (
 
 	// review_quota_events.strategy values.
 	QuotaStrategySkipped          = "skipped_low_quota"
+	quotaFollowupTitlePrefix      = "Resume review and ship:"
 	QuotaStrategyNotEmployed      = "not_employed_repo_off"
 	QuotaStrategyMidTurnExhausted = "mid_turn_exhausted"
 
@@ -964,9 +965,10 @@ func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectI
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, "", err
 		}
-		// Branch-level deduplication: if an open follow-up already exists for
-		// (project_id, repo, branch) from an earlier commit on the same branch,
-		// reuse it instead of filing a duplicate task (WP-2999).
+		// Branch-level deduplication: if an open pre-PR follow-up already exists
+		// for (project_id, repo, branch) from an earlier commit on the same
+		// branch, reuse it instead of filing a duplicate task (WP-2999). Never
+		// conflate with post-PR WP-1081 retrospective review tasks.
 		if strings.TrimSpace(headSHA) != "" {
 			err = q.QueryRowContext(ctx, `SELECT i.id, p.key || '-' || i.number
 				FROM review_quota_events e
@@ -975,11 +977,12 @@ func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectI
 				JOIN statuses st ON st.id = i.status_id
 				WHERE i.project_id = ?
 					AND e.retro_issue_id IS NOT NULL
+					AND i.title LIKE ?
 					AND (? = 0 OR i.id != ?)
 					AND st.category NOT IN (?, ?)
 					AND lower(e.repo) = lower(?)
 					AND e.branch = ?
-				ORDER BY e.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, strings.TrimSpace(repo), strings.TrimSpace(branch)).Scan(&id, &key)
+				ORDER BY e.id DESC LIMIT 1`, projectID, quotaFollowupTitlePrefix+"%", excludeIssueID, excludeIssueID, CatDone, CatCanceled, strings.TrimSpace(repo), strings.TrimSpace(branch)).Scan(&id, &key)
 			if err == nil && id != 0 {
 				return id, key, nil
 			}
@@ -1129,7 +1132,7 @@ func (s *Service) quotaFollowupTaskInput(ctx context.Context, projectID, userID 
 	} else if branch != "" && allPlain([]string{branch}) {
 		titleTarget = branch
 	}
-	title := clipText("Resume review and ship: "+titleTarget, 70)
+	title := clipText(quotaFollowupTitlePrefix+" "+titleTarget, 70)
 
 	prio := "medium"
 	if stakesTier == StakesHigh {
@@ -2561,15 +2564,23 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 	if pr == nil || pr.Repo == "" || pr.HeadRef == "" {
 		return 0
 	}
+	// Only reconcile pre-PR WP-2393 "Resume review and ship:" follow-up tasks;
+	// never auto-close post-PR WP-1081 "Retrospective adversarial review:" tasks.
+	// If a deferral was created for an already-open PR (e.pr_id == pr.ID), only
+	// auto-close it once that PR actually merges.
+	isMerged := pr.State == "merged"
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT i.id, i.project_id, p.key || '-' || i.number
 		FROM review_quota_events e
 		JOIN issues i ON i.id = e.retro_issue_id
 		JOIN projects p ON p.id = i.project_id
 		JOIN statuses st ON st.id = i.status_id
 		WHERE e.retro_issue_id IS NOT NULL
+			AND i.title LIKE ?
+			AND (? OR e.pr_id IS NULL OR e.pr_id = 0 OR e.pr_id != ?)
 			AND st.category NOT IN (?, ?)
 			AND lower(e.repo) = lower(?)
 			AND e.branch = ?`,
+		quotaFollowupTitlePrefix+"%", isMerged, pr.ID,
 		CatDone, CatCanceled, strings.TrimSpace(pr.Repo), strings.TrimSpace(pr.HeadRef))
 	if err != nil {
 		if readFault(err) {

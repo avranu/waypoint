@@ -3,10 +3,18 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
@@ -31,6 +39,15 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 	oldGuard := agyReadGuard
 	agyReadGuard = func() error { return nil }
 	t.Cleanup(func() { agyReadGuard = oldGuard })
+
+	if !slices.Contains(runnerFeatureList(), core.FeatureConfineAntigravity) {
+		t.Fatalf("runnerFeatureList missing %q when agyReadGuard succeeds", core.FeatureConfineAntigravity)
+	}
+	agyReadGuard = func() error { return errors.New("hooks not installed") }
+	if slices.Contains(runnerFeatureList(), core.FeatureConfineAntigravity) {
+		t.Fatalf("runnerFeatureList advertised %q when agyReadGuard failed", core.FeatureConfineAntigravity)
+	}
+	agyReadGuard = func() error { return nil }
 
 	d, err := (&runnerProc{}).buildDriver(t.Context(), agentJob{
 		CLI:        "antigravity",
@@ -68,20 +85,139 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		return r.Decision
 	}
 
+	// Legitimate in-checkout calls allowed.
 	if got := decide("view_file", map[string]any{"AbsolutePath": inside}); got == "deny" {
 		t.Fatalf("inside checkout read denied: %q", got)
 	}
-	if got := decide("view_file", map[string]any{"AbsolutePath": outside}); got != "deny" {
-		t.Fatalf("outside checkout read = %q, want deny", got)
+	if got := decide("grep_search", map[string]any{"SearchPath": work, "Query": "../foo"}); got == "deny" {
+		t.Fatalf("legitimate in-checkout grep_search denied: %q", got)
 	}
-	if got := decide("view_file", map[string]any{"AbsolutePath": filepath.Join(work, "..", "secret.txt")}); got != "deny" {
-		t.Fatalf("traversal read = %q, want deny", got)
-	}
-	if got := decide("find_by_name", map[string]any{"SearchDirectory": base}); got != "deny" {
-		t.Fatalf("outside directory search = %q, want deny", got)
+	if got := decide("find_by_name", map[string]any{"SearchDirectory": work, "Pattern": "*.go"}); got == "deny" {
+		t.Fatalf("legitimate in-checkout find_by_name denied: %q", got)
 	}
 	if got := decide("finish", map[string]any{"summary": "ok"}); got == "deny" {
 		t.Fatalf("structured output finish denied: %q", got)
+	}
+
+	// Fail-closed security checks: every traversal, missing path, pattern/include
+	// escape, unlisted path key, slice escape, or FollowSymlinks must be denied.
+	denyCases := []struct {
+		name string
+		tool string
+		args map[string]any
+	}{
+		{"outside view_file", "view_file", map[string]any{"AbsolutePath": outside}},
+		{"traversal view_file", "view_file", map[string]any{"AbsolutePath": filepath.Join(work, "..", "secret.txt")}},
+		{"outside find_by_name", "find_by_name", map[string]any{"SearchDirectory": base}},
+		{"grep_search missing path", "grep_search", map[string]any{"Query": "secret"}},
+		{"find_by_name missing path with traversal Pattern", "find_by_name", map[string]any{"Pattern": "../../secret.txt"}},
+		{"find_by_name absolute Pattern", "find_by_name", map[string]any{"SearchDirectory": work, "Pattern": "/etc/passwd"}},
+		{"grep_search traversal Includes", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "Includes": []any{"../../secret.txt"}}},
+		{"grep_search outside Paths slice", "grep_search", map[string]any{"Paths": []any{outside}, "Query": "x"}},
+		{"read_file unlisted File key", "read_file", map[string]any{"File": outside}},
+		{"glob FollowSymlinks true", "find_by_name", map[string]any{"SearchDirectory": work, "FollowSymlinks": true}},
+		{"grep unknown key outside path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": outside}},
+	}
+	for _, tc := range denyCases {
+		if got := decide(tc.tool, tc.args); got != "deny" {
+			t.Errorf("%s (%s): decision = %q, want deny", tc.name, tc.tool, got)
+		}
+	}
+}
+
+func TestPROpenUnarmedMergeInvariants(t *testing.T) {
+	// Exercise shipWork end-to-end against a mock server to verify ByHand
+	// branch holds, manual-merge repos, and Armed=false responses (WP-2999).
+	runCase := func(t *testing.T, prState string, wipAuto bool, openUnarmed string, mergeResp map[string]any) string {
+		t.Helper()
+		dir := t.TempDir()
+		for _, a := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
+			cmd := exec.Command("git", a...)
+			cmd.Dir = dir
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", a, err, b)
+			}
+		}
+		t.Chdir(dir)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == "POST" && r.URL.Path == "/api/v1/pulls/42/merge":
+				_ = json.NewEncoder(w).Encode(mergeResp)
+			case r.Method == "POST" && r.URL.Path == "/api/v1/pulls/42/babysit":
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 9, "state": "watching"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		old := reopenPR
+		reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
+			return &openedPR{
+				key:           "WP-9",
+				UnarmedReason: openUnarmed,
+				Pull: &prDetail{
+					ID:      42,
+					Number:  42,
+					Repo:    "org/app",
+					URL:     "https://git.example/org/app/pulls/42",
+					State:   prState,
+					HeadRef: "wp/test",
+					WipAuto: wipAuto,
+				},
+			}, []byte(`{}`), nil
+		}
+		t.Cleanup(func() { reopenPR = old })
+
+		var out, errBuf bytes.Buffer
+		c := &cli{
+			dir: t.TempDir(),
+			cfg: Config{Server: srv.URL, Token: "tok"},
+			out: &out,
+			err: &errBuf,
+		}
+		fs := flag.NewFlagSet("ship", flag.ContinueOnError)
+		f := addPROpenFlags(fs)
+		so := addShipFlags(fs)
+		if err := fs.Parse([]string{"--no-move", "--no-wait"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.shipWork(f, so, "", false, []string{"WP-9"}, true); err != nil {
+			t.Fatalf("shipWork error: %v", err)
+		}
+		return out.String()
+	}
+
+	// 1. Non-draft PR blocked by branchUnarmedBlock -> must warn pull request is unarmed.
+	out1 := runCase(t, "open", false, "", map[string]any{
+		"by_hand": true,
+		"reasons": []string{"pre-PR review skipped for low quota: a person reviews and arms or merges it"},
+	})
+	if !strings.Contains(out1, "Warning: pull request is unarmed:") {
+		t.Fatalf("non-draft branchUnarmedBlock missing unarmed warning:\n%s", out1)
+	}
+
+	// 2. WipAuto draft in a legitimate manual-merge repo -> must NOT emit spurious warning.
+	out2 := runCase(t, "draft", true, "", map[string]any{
+		"by_hand": true,
+		"reasons": []string{"org/app merges by hand (Merge automatically is off): a person merges it"},
+	})
+	if strings.Contains(out2, "Warning: pull request is unarmed:") {
+		t.Fatalf("manual-merge repo WipAuto draft emitted spurious unarmed warning:\n%s", out2)
+	}
+	if !strings.Contains(out2, "not armed: org/app merges by hand") {
+		t.Fatalf("expected manual-merge note, got:\n%s", out2)
+	}
+
+	// 3. Merge endpoint returns neither armed nor by_hand -> must NOT report armed, must warn.
+	out3 := runCase(t, "open", false, "", map[string]any{
+		"armed":   false,
+		"by_hand": false,
+	})
+	if !strings.Contains(out3, "Warning: pull request is unarmed:") {
+		t.Fatalf("merge armed=false/by_hand=false missing unarmed warning:\n%s", out3)
 	}
 }
 

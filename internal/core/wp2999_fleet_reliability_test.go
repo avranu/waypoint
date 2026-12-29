@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -10,6 +11,24 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/fleetrecovery"
 )
 
+type wp2999UpToDateForge struct {
+	ForgeClient
+	updated int
+}
+
+func (f *wp2999UpToDateForge) BehindBase(context.Context, *Forge, string, string, string) (string, bool, error) {
+	return "new-base", true, nil
+}
+
+func (f *wp2999UpToDateForge) UpdateBranch(context.Context, *Forge, string, int) error {
+	f.updated++
+	return nil
+}
+
+func (f *wp2999UpToDateForge) Contains(context.Context, *Forge, string, string, string) (bool, error) {
+	return false, nil
+}
+
 func seedOnlineRunnerWithCLIs(t *testing.T, e *env, u *Actor, name string, clis ...string) *Runner {
 	t.Helper()
 	yes := true
@@ -17,13 +36,20 @@ func seedOnlineRunnerWithCLIs(t *testing.T, e *env, u *Actor, name string, clis 
 	for _, c := range clis {
 		cliList = append(cliList, RunnerCLI{Name: c, Version: "1.0", SignedIn: &yes})
 	}
+	features := []string{FeatureConfine, FeatureAudit}
+	for _, c := range clis {
+		if c == assessorCLI {
+			features = append(features, FeatureConfineAntigravity)
+			break
+		}
+	}
 	r, err := e.s.RegisterRunner(e.ctx, u, RunnerRegistration{
 		Name:     name,
 		Hostname: name,
 		OS:       "linux",
 		Arch:     "amd64",
 		MaxJobs:  4,
-		Features: []string{FeatureConfine, FeatureAudit},
+		Features: features,
 		CLIs:     cliList,
 	})
 	if err != nil {
@@ -406,13 +432,13 @@ func TestWP2999_L2_RecoversStuckSingleModelClaudeAuditAndRespectsNeedsPerson(t *
 		t.Fatalf("expected Layer 2 to recover stuck audit, got rep=%+v", rep)
 	}
 
-	// Blocked Claude job on aRecover must be canceled and replaced with Antigravity.
+	// Blocked Claude job on aRecover must be cancelled and replaced with Antigravity.
 	var oldState string
 	if err := be.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, oldJob).Scan(&oldState); err != nil {
 		t.Fatal(err)
 	}
-	if oldState != "canceled" {
-		t.Fatalf("old stuck Claude job state = %q, want canceled", oldState)
+	if oldState != "cancelled" {
+		t.Fatalf("old stuck Claude job state = %q, want cancelled", oldState)
 	}
 	got, err := be.s.GetAudit(be.ctx, be.admin, aRecover)
 	if err != nil {
@@ -628,5 +654,252 @@ func TestWP2999_L2_ObsoleteCandidateRecoveryAndSingleEscalationCap(t *testing.T)
 	r4 := be.s.RunFleetRecoveryWithConfig(be.ctx, cfg)
 	if r4.Planned != 0 || r4.Escalated != 0 {
 		t.Fatalf("tick 4: got %+v, want 0 after escalation already sent", r4)
+	}
+}
+
+func TestWP2999_PreservesWP1081PostPRRetroTasks(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	be.setClock(now)
+
+	pr := be.open()
+	retro := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Retrospective adversarial review: WP-1"})
+	pastReset := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, pr_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'openllms_timeout', ?, ?)`,
+		be.p.ID, pr.ID, retro.ID, be.admin.User.ID, pr.Repo, pr.HeadRef, pr.HeadSHA, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+
+	// Neither Layer 1 reconciliation, Layer 1 post-reset resume, nor Layer 2
+	// fleet recovery may auto-close or hijack a post-PR WP-1081 retrospective
+	// adversarial review task.
+	if n := be.s.reconcileQuotaFollowupsOnPR(be.ctx, pr.ID); n != 0 {
+		t.Fatalf("reconcileQuotaFollowupsOnPR closed %d WP-1081 retro tasks, want 0", n)
+	}
+	if n := be.s.resumeDueQuotaFollowups(be.ctx); n != 0 {
+		t.Fatalf("resumeDueQuotaFollowups touched %d WP-1081 retro tasks, want 0", n)
+	}
+	rep := be.s.RunFleetRecoveryOnce(be.ctx)
+	if rep.Executed != 0 {
+		t.Fatalf("RunFleetRecoveryOnce executed %+v on WP-1081 retro task, want 0", rep)
+	}
+	got, err := be.s.GetIssue(be.ctx, be.admin, retro.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Category != CatTodo {
+		t.Fatalf("WP-1081 retro task status = %q, want %q untouched", got.Status.Category, CatTodo)
+	}
+}
+
+func TestWP2999_L2_GreenDraftRespectsManualMergeAndUsesAgentActor(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	be.setClock(now)
+
+	pr := be.open()
+	oldAt := now.Add(-30 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = NULL, ci_state = ?, updated_at = ? WHERE id = ?`,
+		CIPassed, oldAt, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Manual-merge repo policy (AutoMerge=false) -> Layer 2 MUST NOT arm it.
+	if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 0 WHERE forge_id = ? AND repo = ? COLLATE NOCASE`, pr.ForgeID, pr.Repo); err != nil {
+		t.Fatal(err)
+	}
+	repManual := be.s.RunFleetRecoveryOnce(be.ctx)
+	if repManual.Executed != 0 {
+		t.Fatalf("Layer 2 armed a manual-merge repo draft: rep=%+v", repManual)
+	}
+	if cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID); cur.ArmedAt != nil {
+		t.Fatalf("manual-merge repo draft was armed")
+	}
+
+	// 2. Enable AutoMerge, add an unresolved review comment -> still MUST NOT arm.
+	if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1 WHERE forge_id = ? AND repo = ? COLLATE NOCASE`, pr.ForgeID, pr.Repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_comments(pr_id, kind, ext_id, author, body, verdict, seen_at, created_at, updated_at)
+		VALUES (?, 'inline', 'rc-open-1', 'reviewer', 'Please fix this', 'new', ?, ?, ?)`, pr.ID, oldAt, oldAt, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	if repComment := be.s.RunFleetRecoveryOnce(be.ctx); repComment.Executed != 0 {
+		t.Fatalf("Layer 2 armed a draft with unresolved review comment: rep=%+v", repComment)
+	}
+
+	// 3. Resolve comment -> genuinely green clean WipAuto draft -> Layer 2 arms
+	// using an agent actor (ArmedAgent != ""), never impersonating a human.
+	if _, err := be.s.db.W.Exec(`UPDATE review_comments SET verdict = 'verified', resolved = 1 WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	repGreen := be.s.RunFleetRecoveryOnce(be.ctx)
+	if repGreen.Executed != 1 {
+		t.Fatalf("expected Layer 2 to arm green clean draft, got rep=%+v", repGreen)
+	}
+	cur, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur.ArmedAt == nil {
+		t.Fatalf("expected green clean WipAuto draft to be armed")
+	}
+	if cur.ArmedAgent != "waypoint-fleet-recovery" {
+		t.Fatalf("ArmedAgent = %q, want waypoint-fleet-recovery (must not impersonate human)", cur.ArmedAgent)
+	}
+}
+
+func TestWP2999_L2_HealthyAuditUntouchedAndClaimRaceSafe(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	be.setClock(now)
+
+	// Both Claude and Antigravity healthy (NO pace hold on Claude).
+	be.runnerOnline()
+	oldAt := now.Add(-20 * time.Minute).UnixMilli()
+	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: "claude", Model: "sonnet"}})
+	jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, source, cli, state, input, timeout, created_at)
+		VALUES (?, ?, 'audit', 'claude', 'queued', '{}', 600, ?)`, be.admin.User.ID, JobAudit, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jres.LastInsertId()
+	ares, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, prompt, author_model, models, slot, status, job_id, owner_id, created_at)
+		VALUES (?, ?, ?, 'commit', 'head1', 'base1', 'Review', 'claude-sonnet-5-5', ?, 0, 'queued', ?, ?, ?)`,
+		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), jobID, be.admin.User.ID, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditID, _ := ares.LastInsertId()
+
+	// 1. Healthy Claude backlog >10m MUST NOT be cancelled/rerouted.
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 {
+		t.Fatalf("Layer 2 planned reroute for healthy queued audit: %+v", rep)
+	}
+
+	// 2. Simulate concurrent claim (state='running') before recoverStuckAudit runs:
+	// CAS check must abort without clearing code_audits.job_id or cancelling running job.
+	if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET state = 'running' WHERE id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	outcome, _ := be.s.recoverStuckAudit(be.ctx, fleetrecovery.PlanAction{
+		TargetID:    auditID,
+		TargetCLI:   assessorCLI,
+		TargetModel: assessorModel,
+	}, now)
+	if outcome != "already_claimed" {
+		t.Fatalf("recoverStuckAudit on running job = %q, want already_claimed", outcome)
+	}
+	var stillJob int64
+	if err := be.s.db.R.QueryRow(`SELECT coalesce(job_id, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&stillJob); err != nil {
+		t.Fatal(err)
+	}
+	if stillJob != jobID {
+		t.Fatalf("code_audits.job_id = %d after CAS abort, want %d preserved", stillJob, jobID)
+	}
+}
+
+func TestWP2999_DeferredFailedJobRecoveredByLayer2(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	e.setClock(now)
+
+	proj := e.project(e.admin, "WP", "kanban")
+	seedOnlineRunnerWithCLIs(t, e, e.admin, "box1", "antigravity")
+	f := e.forge("forgejo", "https://git.example", true)
+	attachWP2999Repo(t, e, proj.ID, f.ID, "org/repo")
+
+	iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: "Resume review and ship: wp/retry-after-fail"})
+	pastReset := now.Add(-2 * time.Hour).UnixMilli()
+	if _, err := e.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, 'org/repo', 'wp/retry-after-fail', 'abc1234', ?, 'pre_pr', ?, ?)`,
+		proj.ID, iss.ID, e.admin.User.ID, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+
+	// Layer 1 dispatches and moves to In Progress.
+	if n := e.s.resumeDueQuotaFollowups(e.ctx); n != 1 {
+		t.Fatalf("Layer 1 resumeDueQuotaFollowups = %d, want 1", n)
+	}
+	// Simulate the dispatched continuation job failing.
+	if _, err := e.s.db.W.Exec(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE source = 'quota_followup_resume' AND source_id = ?`, now.UnixMilli(), iss.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Layer 2 Detector B must detect the abandoned In Progress deferred task and dispatch a recovery retry.
+	rep := e.s.RunFleetRecoveryOnce(e.ctx)
+	if rep.Executed != 1 {
+		t.Fatalf("Layer 2 failed to recover abandoned In Progress deferred task: %+v", rep)
+	}
+	var cnt int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = 'fleet_recovery' AND source_id = ? AND state = 'queued'`, iss.ID).Scan(&cnt)
+	if cnt != 1 {
+		t.Fatalf("expected 1 queued fleet_recovery retry job, got %d", cnt)
+	}
+}
+
+func TestWP2999_L2_ObsoleteCandidateHappyPathAndOverrideSurvival(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+
+	// 1. Verify fleetRecoveryOverrides survives multiple resolveRoundFallbackInfo
+	// calls within dispatchRound until EnqueueRunnerJob succeeds.
+	pr := be.open()
+	be.arm(pr.Number)
+	be.start(pr)
+	b := be.babysit()
+	be.s.fleetRecoveryOverrides.Store(pr.ID, fleetRecoveryPoolOverride{
+		cli:     assessorCLI,
+		model:   assessorModel,
+		expires: now.Add(15 * time.Minute),
+	})
+	fb1 := be.s.resolveRoundFallbackInfo(be.ctx, b, pr, rungBase)
+	fb2 := be.s.resolveRoundFallbackInfo(be.ctx, b, pr, rungStrong)
+	if fb1.cli != assessorCLI || fb2.cli != assessorCLI {
+		t.Fatalf("Layer 2 override dropped before dispatch: fb1=%+v fb2=%+v", fb1, fb2)
+	}
+	be.s.fleetRecoveryOverrides.Delete(pr.ID)
+
+	// 2. Verify Detector E happy path (syncUpdated) when forge merges base cleanly.
+	oldAt := now.Add(-30 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET base_ref = 'main' WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	pr.BaseRef = "main"
+	if _, err := be.s.db.W.Exec(`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at)
+		VALUES (?, ?, 'main', 'new-base', 'old-base', ?)
+		ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, pushed_at = excluded.pushed_at`,
+		pr.ForgeID, pr.Repo, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	var hid int64
+	if err := be.s.db.W.QueryRow(`INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, checked_at) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = excluded.state, checked_at = excluded.checked_at
+		RETURNING id`,
+		pr.ForgeID, pr.Repo, pr.HeadSHA, CIFailed, oldAt, oldAt).Scan(&hid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO ci_checks(head_id, name, state, description, updated_at) VALUES (?, 'ci / lint (push)', 'failed', ?, ?)
+		ON CONFLICT(head_id, name) DO UPDATE SET state = excluded.state, description = excluded.description, updated_at = excluded.updated_at`,
+		hid, candFailDescPrefix+"wp-queue/main/910-abc", oldAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_state = ?, updated_at = ? WHERE id = ?`, CIFailed, oldAt, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	headsRaw, _ := json.Marshal([]stackHead{{PRID: pr.ID, SHA: pr.HeadSHA}})
+	if _, err := be.s.db.W.Exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, base_sha, heads, branch, state, pr_id, created_at, ended_at)
+		VALUES (?, ?, ?, 'old-base', ?, 'wp-queue/main/7-abc', ?, ?, ?, ?)`,
+		pr.ForgeID, pr.Repo, pr.BaseRef, string(headsRaw), stackFailed, pr.ID, oldAt, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	// Wrap forge with ForgeUpToDate so UpdateBranch (plumbing base merge) succeeds.
+	utd := &wp2999UpToDateForge{ForgeClient: be.s.Forges}
+	be.s.Forges = utd
+	outcome, detail := be.s.recoverObsoleteCandidatePR(be.ctx, fleetrecovery.PlanAction{TargetID: pr.ID})
+	if outcome != "merged_base" || utd.updated != 1 {
+		t.Fatalf("recoverObsoleteCandidatePR happy path = (%q, %q, updated=%d), want merged_base/updated=1", outcome, detail, utd.updated)
 	}
 }

@@ -37,25 +37,37 @@ func readJobTool(name string) bool {
 	return name == harness.ToolRead || name == harness.ToolGrep || name == harness.ToolGlob || name == harness.ToolStructuredOutput
 }
 
-// confineReadPathAllowed verifies that every path referenced by a read/search
-// tool call resolves within confineRoot (after symlink resolution), denying
-// traversal or external reads on confined read-only runner jobs (WP-2999).
+// confineReadPathAllowed verifies fail-closed that every path and pattern
+// referenced by a Read/Grep/Glob tool call resolves strictly within
+// confineRoot (after symlink resolution), denying traversal, external reads,
+// missing path arguments, FollowSymlinks escapes, or unparseable payloads on
+// confined read-only runner jobs (WP-2999).
 func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessage) (bool, string) {
 	if toolName == harness.ToolStructuredOutput {
 		return true, ""
+	}
+	if toolName != harness.ToolRead && toolName != harness.ToolGrep && toolName != harness.ToolGlob {
+		return false, "This is a confined read-only job: only read and search tools inside the checkout are allowed."
 	}
 	root, err := filepath.EvalSymlinks(confineRoot)
 	if err != nil {
 		return false, "This is a confined read-only job and its checkout root could not be resolved."
 	}
 	root = filepath.Clean(root)
+	if len(bytes.TrimSpace(rawInput)) == 0 {
+		return false, "This is a confined read-only job: tool arguments must specify a path inside the checkout."
+	}
 	var m map[string]any
-	if len(rawInput) > 0 && json.Unmarshal(rawInput, &m) != nil {
+	if json.Unmarshal(rawInput, &m) != nil || m == nil {
 		return false, "This is a confined read-only job and its tool arguments could not be parsed."
 	}
-	checkPath := func(p string) (bool, string) {
+	checkPath := func(raw string) (bool, string) {
+		p := strings.TrimSpace(raw)
 		if p == "" {
-			return true, ""
+			return false, "This is a confined read-only job: path arguments cannot be empty."
+		}
+		if strings.HasPrefix(p, "~") {
+			return false, "This is a confined read-only job: reading outside the checkout is not allowed."
 		}
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(root, p)
@@ -67,20 +79,154 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 		}
 		return true, ""
 	}
-	keys := []string{"file_path", "path", "Path", "directory", "DirectoryPath", "SearchPath", "search_path", "SearchDirectory", "search_directory", "AbsolutePath", "absolute_path", "TargetFile", "target_file"}
-	sawPath := false
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				sawPath = true
-				if ok, why := checkPath(strings.TrimSpace(s)); !ok {
+	checkPattern := func(raw string) (bool, string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return true, ""
+		}
+		if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "~") || filepath.VolumeName(s) != "" {
+			return false, "This is a confined read-only job: search patterns cannot target absolute or home paths."
+		}
+		for _, seg := range strings.FieldsFunc(s, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if seg == ".." {
+				return false, "This is a confined read-only job: search patterns cannot traverse parent directories."
+			}
+		}
+		return true, ""
+	}
+
+	pathKeys := map[string]bool{
+		"file_path": true, "path": true, "Path": true, "paths": true, "Paths": true,
+		"file": true, "File": true, "files": true, "Files": true,
+		"directory": true, "Directory": true, "DirectoryPath": true, "directory_path": true,
+		"dir": true, "Dir": true, "root": true, "Root": true,
+		"SearchPath": true, "search_path": true, "SearchDirectory": true, "search_directory": true,
+		"AbsolutePath": true, "absolute_path": true, "TargetFile": true, "target_file": true,
+		"TargetDir": true, "target_dir": true, "cwd": true, "Cwd": true,
+		"WorkingDirectory": true, "working_directory": true, "base": true, "Base": true,
+		"BaseDir": true, "base_dir": true,
+	}
+	patternKeys := map[string]bool{
+		"pattern": true, "Pattern": true, "glob": true, "Glob": true,
+		"includes": true, "Includes": true, "include": true, "Include": true,
+		"excludes": true, "Excludes": true, "exclude": true, "Exclude": true,
+	}
+	safeTextKeys := map[string]bool{
+		"query": true, "Query": true, "match_per_line": true, "MatchPerLine": true,
+		"fixed_strings": true, "FixedStrings": true, "case_insensitive": true, "CaseInsensitive": true,
+		"case_sensitive": true, "CaseSensitive": true, "is_regex": true, "IsRegex": true,
+		"max_depth": true, "MaxDepth": true, "type": true, "Type": true,
+		"full_path": true, "FullPath": true, "start_line": true, "StartLine": true,
+		"end_line": true, "EndLine": true, "offset": true, "limit": true,
+		"byte_offset": true, "ByteOffset": true, "context_lines": true, "ContextLines": true,
+		"before_context": true, "BeforeContext": true, "after_context": true, "AfterContext": true,
+		"head_limit": true, "HeadLimit": true, "multiline": true, "Multiline": true,
+		"output_mode": true, "OutputMode": true, "ignore_case": true, "IgnoreCase": true,
+		"include_hidden": true, "IncludeHidden": true, "extensions": true, "Extensions": true,
+		"DocumentOptions": true, "ImageOptions": true, "SpreadsheetOptions": true,
+		"AudioOptions": true, "VideoOptions": true,
+	}
+
+	var checkUnknownValue func(v any) (bool, string)
+	checkUnknownValue = func(v any) (bool, string) {
+		switch x := v.(type) {
+		case nil, bool, float64:
+			return true, ""
+		case string:
+			s := strings.TrimSpace(x)
+			if s == "" {
+				return true, ""
+			}
+			if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "~") || strings.Contains(s, "..") {
+				return checkPath(s)
+			}
+			return true, ""
+		case []any:
+			for _, elem := range x {
+				if ok, why := checkUnknownValue(elem); !ok {
 					return false, why
 				}
 			}
+			return true, ""
+		case map[string]any:
+			for _, elem := range x {
+				if ok, why := checkUnknownValue(elem); !ok {
+					return false, why
+				}
+			}
+			return true, ""
+		default:
+			return false, "This is a confined read-only job: unsupported tool argument type."
 		}
 	}
-	if toolName == harness.ToolRead && !sawPath {
-		return false, "This is a confined read-only job: read calls must specify a path inside the checkout."
+
+	sawPath := false
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		if strings.EqualFold(k, "FollowSymlinks") || strings.EqualFold(k, "follow_symlinks") {
+			if b, ok := v.(bool); ok && b {
+				return false, "This is a confined read-only job: following symlinks is not allowed."
+			}
+			continue
+		}
+		if pathKeys[k] {
+			switch x := v.(type) {
+			case string:
+				sawPath = true
+				if ok, why := checkPath(x); !ok {
+					return false, why
+				}
+			case []any:
+				if len(x) == 0 {
+					return false, "This is a confined read-only job: path list cannot be empty."
+				}
+				sawPath = true
+				for _, elem := range x {
+					s, ok := elem.(string)
+					if !ok {
+						return false, "This is a confined read-only job: path list elements must be strings."
+					}
+					if ok, why := checkPath(s); !ok {
+						return false, why
+					}
+				}
+			default:
+				return false, "This is a confined read-only job: path arguments must be strings inside the checkout."
+			}
+			continue
+		}
+		if patternKeys[k] {
+			switch x := v.(type) {
+			case string:
+				if ok, why := checkPattern(x); !ok {
+					return false, why
+				}
+			case []any:
+				for _, elem := range x {
+					s, ok := elem.(string)
+					if !ok {
+						return false, "This is a confined read-only job: pattern list elements must be strings."
+					}
+					if ok, why := checkPattern(s); !ok {
+						return false, why
+					}
+				}
+			default:
+				return false, "This is a confined read-only job: pattern arguments must be strings."
+			}
+			continue
+		}
+		if safeTextKeys[k] {
+			continue
+		}
+		if ok, why := checkUnknownValue(v); !ok {
+			return false, why
+		}
+	}
+	if !sawPath {
+		return false, "This is a confined read-only job: read and search calls must specify an explicit path inside the checkout."
 	}
 	return true, ""
 }

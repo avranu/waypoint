@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -213,18 +214,11 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		ChainModel{CLI: assessorCLI, Model: assessorModel},
 		ChainModel{CLI: assessorCLI, Model: agSonnet.Model},
 	)
+	avail := make(map[string]quota.PoolAvailability, len(fallbacks))
+	var poolCands []quota.PoolCandidate
+	candByPool := make(map[string]ChainModel, len(fallbacks))
 	var claudeHeldFallback *ChainModel
 	for _, candidate := range fallbacks {
-		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, now) {
-			continue
-		}
-		if candidate.CLI == assessorCLI {
-			pool := quotaPoolForCLI(assessorCLI, candidate.Model)
-			avail := s.poolAvailabilityAt(ctx, s.db.R, owner, sc.projectID, pool, assessorCLI, candidate.Model, nil, runners, true, now)
-			if avail.Blocked() {
-				continue
-			}
-		}
 		needs := jobNeeds{kind: JobReview, cli: candidate.CLI}
 		if candidate.CLI == "opencode" && opencode.IsOpenLLMs(candidate.Model) {
 			needs.feature = FeatureOpenLLMs
@@ -241,21 +235,45 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 			ready = true
 			break
 		}
-		if ready {
-			// When Claude is under a WP-2460 pace/guard hold, demote it behind
-			// any ready healthy non-Claude confined runner so bot_runs don't
-			// stall on single-candidate claude/sonnet holds (WP-2999).
-			if candidate.CLI == claudeCLI {
-				if hold, herr := s.claudeQuotaHoldFor(ctx, s.db.R, owner, sc.projectID); herr == nil && hold != nil {
-					cp := candidate
-					claudeHeldFallback = &cp
-					continue
-				}
+		if !ready {
+			if sawDraining {
+				draining = true
 			}
-			candidates = append(candidates, candidate)
-		} else if sawDraining {
-			draining = true
+			continue
 		}
+		pool := quotaPoolForCLI(candidate.CLI, candidate.Model)
+		if pool == "" {
+			pool = candidate.CLI
+		}
+		pa := s.poolAvailabilityAt(ctx, s.db.R, owner, sc.projectID, pool, candidate.CLI, candidate.Model, nil, runners, true, now)
+		if candidate.CLI == claudeCLI && pa.State == quota.PoolPaceHeld {
+			cp := candidate
+			claudeHeldFallback = &cp
+		}
+		if _, exists := avail[pool]; !exists {
+			avail[pool] = pa
+			candByPool[pool] = candidate
+			poolCands = append(poolCands, quota.PoolCandidate{CLI: candidate.CLI, Model: candidate.Model, Pool: pool})
+		}
+	}
+	// Select usable candidates in canonical priority order via
+	// quota.SelectAvailablePool so pace-held Claude is automatically demoted
+	// behind healthy confined non-Claude runners (WP-2999, WP-ADR151).
+	remaining := poolCands
+	for len(remaining) > 0 {
+		dec := quota.SelectAvailablePool(now, remaining[0], remaining[1:], avail, quota.FallbackOptions{})
+		if dec.Chosen == nil {
+			break
+		}
+		candidates = append(candidates, candByPool[dec.Chosen.Pool])
+		var next []quota.PoolCandidate
+		for _, c := range remaining {
+			if c.Pool == dec.Chosen.Pool {
+				continue
+			}
+			next = append(next, c)
+		}
+		remaining = next
 	}
 	if len(candidates) == 0 && claudeHeldFallback != nil {
 		candidates = append(candidates, *claudeHeldFallback)

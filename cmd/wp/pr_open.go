@@ -432,6 +432,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		note(fmt.Sprintf("pushed to %s's pull request, so not armed or babysat again", strings.Join(o.Other, ", ")))
 	}
 	c.shipAlso(so, o, d, msg, f.also, note, problem)
+	var unexpectedUnarmed string
 	switch {
 	case theirs:
 	case *so.noArm:
@@ -449,19 +450,28 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			return false, fmt.Errorf("opened %s but couldn't arm it: %w", d.URL, err)
 		}
 		var res struct {
+			Armed   bool     `json:"armed"`
+			Merged  bool     `json:"merged"`
 			ByHand  bool     `json:"by_hand"`
 			Reasons []string `json:"reasons"`
 		}
 		_ = jsonInto(raw, &res)
-		if res.ByHand {
+		switch {
+		case res.ByHand:
 			why := d.Repo + " merges by hand"
 			if len(res.Reasons) > 0 {
 				why = strings.Join(res.Reasons, "; ")
 			}
 			note("not armed: " + why)
-		} else {
+			if !isRepoManualMergePolicy(res.Reasons) {
+				unexpectedUnarmed = why
+			}
+		case res.Armed || res.Merged:
 			note("armed")
 			armed = true
+		default:
+			unexpectedUnarmed = "merge endpoint returned neither armed nor by_hand"
+			note("not armed: " + unexpectedUnarmed)
 		}
 	}
 	if d.Urgent {
@@ -492,11 +502,13 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		problem(o.Warning)
 	}
 	// Surface unexpected unarmed state loudly so wp ship never reports a clean
-	// turn end claiming armed/babysitting when the PR was actually left unarmed
-	// without explicit --no-arm / --draft (WP-2999).
-	if !theirs && !*so.noArm && !*f.draft && !armed && (o.UnarmedReason != "" || d.WipAuto) {
-		reason := cmpStr(o.UnarmedReason, "pull request was left unarmed")
-		problem("pull request is unarmed: " + reason)
+	// turn end claiming armed/babysitting when the PR was unexpectedly left
+	// unarmed (o.UnarmedReason, branchUnarmedBlock ByHand, or !res.Armed),
+	// without warning on legitimate manual-merge repositories (WP-2999).
+	if !theirs && !*so.noArm && !*f.draft && !armed {
+		if reason := cmpStr(o.UnarmedReason, unexpectedUnarmed); reason != "" {
+			problem("pull request is unarmed: " + reason)
+		}
 	}
 	if c.asJSON {
 		out, _ := json.Marshal(map[string]any{"existing": o.Existing, "warning": o.Warning, "claim_warning": o.ClaimWarning, "quality_warnings": o.QualityWarnings, "quality_checks": o.QualityChecks, "pull": o.Pull, "issue": o.key, "issue_from": o.why, "armed": armed, "moved": moved, "babysat": babysat, "notes": bits, "put_off": o.PutOff, "notice": o.Notice, "tested": o.tested})
@@ -1796,6 +1808,21 @@ func jsonStrings(v any) []string {
 // factAsks reads a needs-the-agent fact from the server: unsaid (a server from
 // before the facts) is asking, the safe answer (WP-1370).
 func factAsks(b *bool) bool { return b == nil || *b }
+
+// isRepoManualMergePolicy reports whether ByHand reasons describe an intended
+// repository manual-merge setting (Merge automatically off or base-branch scope)
+// rather than an unexpected branch/review hold (WP-2999).
+func isRepoManualMergePolicy(reasons []string) bool {
+	if len(reasons) == 0 {
+		return true
+	}
+	for _, r := range reasons {
+		if !strings.Contains(r, "merges by hand") && !strings.Contains(r, "Merge automatically") {
+			return false
+		}
+	}
+	return true
+}
 
 // moveShipped puts a task the pull request is linked to In Review with the
 // ship's message as a comment, and lets its claim and session hold go; the
