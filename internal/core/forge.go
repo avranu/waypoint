@@ -1247,9 +1247,15 @@ func (s *Service) handleForgeEvent(ctx context.Context, f *Forge, ev *forgeEvent
 		} else if ev.item != nil {
 			// Settled dependency-bot PR recorded its state transition during a
 			// transient screen outage while retaining its screened title:
-			// update existing link state without scanning unscreened body text.
+			// update existing link state using the retained screened title
+			// without scanning unscreened body text (c12205).
 			safeItem := *ev.item
 			safeItem.Body = ""
+			safeItem.Title = ""
+			var storedTitle string
+			if err := s.db.R.QueryRowContext(ctx, `SELECT title FROM pull_requests WHERE forge_id = ? AND url = ?`, f.ID, safeItem.URL).Scan(&storedTitle); err == nil {
+				safeItem.Title = storedTitle
+			}
 			s.applyLinkState(ctx, safeItem.URL, s.linkItem(ctx, f, &safeItem))
 		}
 		s.onPRActivity(ctx, f, ev.repo, ev.review)

@@ -378,6 +378,12 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	prevPR, prevErr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
 	if isDependencyBotPR(prevPR, fp) {
 		reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
+		if transient {
+			// Never fall through into mention/link scanning on unscreened
+			// dependency-bot text during a transient screen outage, whether the
+			// PR is already recorded, first-seen, or already held (audit 5940.2, 5947.1).
+			fp.botSkippedText = true
+		}
 		if transient && prevErr == nil && prevPR != nil && !prevPR.Outside {
 			if live {
 				// Transient safety-screen failure on an already-recorded,
@@ -393,7 +399,6 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			keepOldTitleOnTransient = true
 			fp.botChecked = true
 			fp.botHold = false
-			fp.botSkippedText = true
 		} else {
 			fp.botChecked = true
 			fp.botHold = len(reasons) > 0

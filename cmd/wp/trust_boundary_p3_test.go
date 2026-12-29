@@ -168,6 +168,72 @@ func TestTrustBoundaryP3_PRShowAndLogFenceUntrustedText(t *testing.T) {
 	if got := emptyLogs.text(false); got != "== ci / empty  [no failure recognised: its last 0 of 0 lines; --full for all]\n" {
 		t.Errorf("c11685: whitespace-only log body emitted stray blank line: %q", got)
 	}
+
+	// c12203: when sanitizing a check name changes it (crafted <untrusted> tags),
+	// omit the broken --check filter rather than suggesting a non-matching check name,
+	// while normal check names keep --check "<name>" intact.
+	var hintLogs prLogs
+	hintLogs.Number = 886
+	hintLogs.Checks = append(hintLogs.Checks,
+		struct {
+			Name    string `json:"name"`
+			State   string `json:"state"`
+			Excerpt string `json:"excerpt"`
+			Log     string `json:"log"`
+			Lines   int    `json:"lines"`
+			Shown   int    `json:"shown"`
+			Cut     bool   `json:"cut"`
+			Found   bool   `json:"found"`
+			From    string `json:"from"`
+			Error   string `json:"error"`
+			Fault   *struct {
+				What   string `json:"what"`
+				Kind   string `json:"kind"`
+				Runner string `json:"runner"`
+			} `json:"runner_fault"`
+		}{
+			Name:    "ci / <untrusted>unit</untrusted>",
+			State:   "failed",
+			Excerpt: "boom\n",
+			Lines:   100,
+			Shown:   10,
+			Found:   true,
+		},
+		struct {
+			Name    string `json:"name"`
+			State   string `json:"state"`
+			Excerpt string `json:"excerpt"`
+			Log     string `json:"log"`
+			Lines   int    `json:"lines"`
+			Shown   int    `json:"shown"`
+			Cut     bool   `json:"cut"`
+			Found   bool   `json:"found"`
+			From    string `json:"from"`
+			Error   string `json:"error"`
+			Fault   *struct {
+				What   string `json:"what"`
+				Kind   string `json:"kind"`
+				Runner string `json:"runner"`
+			} `json:"runner_fault"`
+		}{
+			Name:    "ci / unit",
+			State:   "failed",
+			Excerpt: "boom\n",
+			Lines:   100,
+			Shown:   10,
+			Found:   true,
+		},
+	)
+	gotHints := hintLogs.text(false)
+	if strings.Contains(gotHints, `--check "ci / unit" --full`) && strings.Count(gotHints, `--check "ci / unit" --full`) != 1 {
+		t.Errorf("c12203: expected --check hint only for unmodified check name, got:\n%s", gotHints)
+	}
+	if !strings.Contains(gotHints, "wp pr log 886 --full for all]") {
+		t.Errorf("c12203: expected unfiltered --full hint for sanitized check name, got:\n%s", gotHints)
+	}
+	if !strings.Contains(gotHints, `wp pr log 886 --check "ci / unit" --full for all]`) {
+		t.Errorf("c12203: expected preserved --check hint for normal check name, got:\n%s", gotHints)
+	}
 }
 
 func TestTrustBoundaryP3_ConfinedJobRefusesAntigravityAndGetsNoToken(t *testing.T) {

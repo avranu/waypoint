@@ -105,7 +105,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 
 	var p strings.Builder
 	fmt.Fprintf(&p, "Your finding (%s %s) at %s:\n%s\n\nThe thread:\n",
-		priority(fnd.Severity), fnd.Severity, sanitizeInlineHeader(findingPlace(fnd)), kernel.UntrustedBlock(fnd.Claim))
+		priority(fnd.Severity), fnd.Severity, sanitizeInlineHeader(findingPlace(fnd)), kernel.UntrustedEscapedBlock(fnd.Claim))
 	var threadBuf strings.Builder
 	for n, c := range th.Comments {
 		if n == 0 {
@@ -118,7 +118,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
 		fmt.Fprintf(&threadBuf, "- %s: %s\n", who, excerpt(body, 1500))
 	}
-	if tb := kernel.UntrustedBlock(threadBuf.String()); tb != "" {
+	if tb := kernel.UntrustedEscapedBlock(threadBuf.String()); tb != "" {
 		p.WriteString(tb + "\n")
 	}
 	if code, err := prc.FileAt(ctx, f, pr.Repo, fnd.Path, fp.HeadSHA); err == nil {
@@ -126,7 +126,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		if fnd.Line != nil && *fnd.Line > 0 {
 			line = *fnd.Line
 		}
-		fmt.Fprintf(&p, "\nThe code now (commit %s), around the line:\n%s\n", short(fp.HeadSHA), kernel.UntrustedBlock(numbered(code, line, 40)))
+		fmt.Fprintf(&p, "\nThe code now (commit %s), around the line:\n%s\n", short(fp.HeadSHA), kernel.UntrustedEscapedBlock(numbered(code, line, 40)))
 	}
 	var ans struct {
 		Action string `json:"action"`

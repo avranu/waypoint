@@ -44,13 +44,6 @@ var nonLockfileProtectedPaths = func() []string {
 	return out
 }()
 
-// isDependencyUpdateBranch reports whether ref is an automated dependency-update
-// branch (Renovate or Dependabot; WP-2219).
-func isDependencyUpdateBranch(ref string) bool {
-	r := strings.ToLower(strings.TrimSpace(ref))
-	return strings.HasPrefix(r, "renovate/") || strings.HasPrefix(r, "dependabot/")
-}
-
 // depUpdateExemptLockfiles returns the clean, repo-relative lockfile paths a
 // babysitting round may regenerate on pr without a human push gate (WP-2219).
 // Only applies to non-outside dependency-update branches (renovate/*,

@@ -67,3 +67,16 @@ func TestUntrustedBlock(t *testing.T) {
 		t.Errorf("UntrustedBlock left unescaped tag inside fence: %q", inner)
 	}
 }
+
+func TestEscapeUntrustedTagsNestedLinear(t *testing.T) {
+	// c12206: repeated unclosed "<untrusted " starts followed by '>' must be
+	// neutralized in a single pass rather than O(n^2) outer-loop iterations.
+	in := strings.Repeat("<untrusted ", 5000) + ">"
+	out := EscapeUntrustedTags(in)
+	if UntrustedTagRE.MatchString(out) {
+		t.Fatal("EscapeUntrustedTags left matching untrusted tag in nested input")
+	}
+	if strings.ReplaceAll(out, `\`, "") != in {
+		t.Fatal("EscapeUntrustedTags altered non-backslash content on nested input")
+	}
+}

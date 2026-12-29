@@ -147,6 +147,29 @@ type PRReviewComment struct {
 	mirror          string
 }
 
+// botComment: a bot wrote it, directly or relayed. A forge's mirror account is
+// relay-only transport, so mirrored comments rely solely on the stored rc.Bot
+// classification (computed from the configured trusted review-bot allowlist at
+// sync time), never guessing from a bot-like mirror login or an arbitrary
+// "[bot]" suffix in the body (WP-2705).
+func (rc *PRReviewComment) botComment() bool {
+	if rc.Bot || rc.FindingID != 0 {
+		return true
+	}
+	if rc.mirrored() {
+		return false
+	}
+	return isBotLogin(rc.Author)
+}
+
+// mirrored says whether the forge's mirror posted the comment, as a copy
+// from another forge: its author is the forge's mirror account. Neither a
+// relay's marker nor its header says so, since anyone can type them
+// (WP-459).
+func (rc *PRReviewComment) mirrored() bool {
+	return rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror)
+}
+
 // dealt says whether nothing more is owed on a comment: fixed (or the fix
 // checked), dismissed, deferred to a follow-up task, rejected or partly
 // accepted with a reply, on code a later push changed after it was

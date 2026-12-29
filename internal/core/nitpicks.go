@@ -438,16 +438,23 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 		return 0, err
 	}
 	var found []*PRReviewComment
+	var transientSkipped bool
 	for _, rc := range comments {
 		if pass[rc.Ref] && rc.FindingID == 0 && s.nitpickBot(ctx, s.db.R, rc) {
-			if flagged, why := s.botCommentFlagged(ctx, s.db.R, pr.ID, rc); flagged {
-				s.log.WarnContext(ctx, "nitpick skipped: bot comment flagged by safety screen", "pr", pr.ID, "comment", rc.Ref, "reason", why)
+			if flagged, transient, why := s.botCommentScreen(ctx, s.db.R, pr.ID, rc); flagged {
+				if transient {
+					transientSkipped = true
+				}
+				s.log.WarnContext(ctx, "nitpick skipped: bot comment flagged by safety screen", "pr", pr.ID, "comment", rc.Ref, "reason", why, "transient", transient)
 				continue
 			}
 			found = append(found, rc)
 		}
 	}
 	if len(found) == 0 {
+		if transientSkipped {
+			return 0, nil
+		}
 		_, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID)
 		return 0, err
 	}
@@ -473,8 +480,10 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 				open = append(open, rc)
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID); err != nil {
-			return err
+		if !transientSkipped {
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID); err != nil {
+				return err
+			}
 		}
 		if len(open) == 0 {
 			return nil

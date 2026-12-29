@@ -154,12 +154,12 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		var p strings.Builder
 		fmt.Fprintf(&p, "Finding (%s %s) at %s:\n%s\n\nThe file when the finding was raised (commit %s):\n%s\n",
 			priority(fnd.Severity), fnd.Severity, sanitizeInlineHeader(findingPlace(fnd)),
-			kernel.UntrustedBlock(fnd.Claim), short(fnd.headSHA),
-			kernel.UntrustedBlock(numbered(then.text, line, radius)))
+			kernel.UntrustedEscapedBlock(fnd.Claim), short(fnd.headSHA),
+			kernel.UntrustedEscapedBlock(numbered(then.text, line, radius)))
 		if now.err != nil {
 			fmt.Fprintf(&p, "\nThe file no longer exists at the current head (commit %s).\n", short(head))
 		} else {
-			fmt.Fprintf(&p, "\nThe file now (commit %s):\n%s\n", short(head), kernel.UntrustedBlock(numbered(now.text, line, radius+20)))
+			fmt.Fprintf(&p, "\nThe file now (commit %s):\n%s\n", short(head), kernel.UntrustedEscapedBlock(numbered(now.text, line, radius+20)))
 		}
 		var ans struct {
 			Verdict string `json:"verdict"`

@@ -180,20 +180,27 @@ type PrepDueTask struct {
 // prepText is the text a prep reads: title, description and comments.
 // Unreviewed agent/relayed comments are excluded unless the issue's current
 // unreviewed text has been cleared or released by the safety screen (WP-2711,
-// audit 5796.8). Its hash says when a prep is out of date.
+// audit 5796.8). All reads run in a single read-only snapshot so an agent
+// comment committed mid-read can never slip past the safety check (c12210).
+// Its hash says when a prep is out of date.
 func (s *Service) prepText(ctx context.Context, issueID int64) (title, desc string, comments []string, hash string, err error) {
-	if err = s.db.R.QueryRowContext(ctx, `SELECT title, description FROM issues WHERE id = ?`, issueID).Scan(&title, &desc); err != nil {
+	rtx, err := s.db.R.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return
+	}
+	defer func() { _ = rtx.Rollback() }()
+	if err = rtx.QueryRowContext(ctx, `SELECT title, description FROM issues WHERE id = ?`, issueID).Scan(&title, &desc); err != nil {
 		return
 	}
 	includeUnreviewedAgent := false
-	if ts, serr := s.IssueSafety(ctx, s.db.R, issueID); serr == nil && (ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased) {
+	if ts, serr := s.IssueSafety(ctx, rtx, issueID); serr == nil && (ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased) {
 		includeUnreviewedAgent = true
 	}
 	q := `SELECT body FROM comments WHERE issue_id = ? AND (coalesce(agent, '') = '' OR reviewed_at IS NOT NULL) ORDER BY created_at, id`
 	if includeUnreviewedAgent {
 		q = `SELECT body FROM comments WHERE issue_id = ? ORDER BY created_at, id`
 	}
-	rows, err := s.db.R.QueryContext(ctx, q, issueID)
+	rows, err := rtx.QueryContext(ctx, q, issueID)
 	if err != nil {
 		return
 	}
