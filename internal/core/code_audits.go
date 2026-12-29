@@ -1373,16 +1373,19 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		in := auditJobForSlot(a, repo, m)
 		if in.Helpers != nil && in.Helpers.CLI == claudeCLI {
-			claudeBlocked := s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now())
-			if !claudeBlocked {
-				held, qerr := s.claudeHelpersQuotaHeldQ(ctx, s.db.R, a.ownerID, a.projectID)
+			omitKind := ""
+			if s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
+				omitKind = "exhausted"
+			} else {
+				holdKind, qerr := s.claudeHelpersQuotaHoldKindCachedQ(ctx, s.db.R, nil, a.ownerID, a.projectID)
 				if readFault(qerr) {
 					s.log.WarnContext(ctx, "read Claude quota hold for audit helper dispatch", "audit", a.ID, "owner", a.ownerID, "project", a.projectID, "err", qerr)
 				}
-				claudeBlocked = held
+				omitKind = holdKind
 			}
-			if claudeBlocked && (!helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in)) {
-				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota held or exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
+			if omitKind != "" && (!helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in)) {
+				claudeQuotaHoldActionsTotal.WithLabelValues("helper_omit_dispatch", omitKind).Inc()
+				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota held or exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m), "kind", omitKind)
 				in.Helpers = nil
 				in.HelpersOmitted = "quota"
 			}

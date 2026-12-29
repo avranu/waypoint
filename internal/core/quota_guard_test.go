@@ -335,7 +335,10 @@ func TestQuotaGuardBoundaryHourNotFalseBreach(t *testing.T) {
 	g3.reading(-time.Hour, 100.0)
 	g3.reading(0, 100.0)
 	c3 := g3.check()
-	if len(c3.Hours) == 0 || c3.Hours[0].Phase != GuardPhaseAhead {
+	if len(c3.Hours) == 0 {
+		t.Fatalf("final hour clamped to w.Reset: got 0 hours, want at least 1 with phase %q", GuardPhaseAhead)
+	}
+	if c3.Hours[0].Phase != GuardPhaseAhead {
 		t.Fatalf("final hour clamped to w.Reset: hours[0]=%+v, want phase %q", c3.Hours[0], GuardPhaseAhead)
 	}
 }

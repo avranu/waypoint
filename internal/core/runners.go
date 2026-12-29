@@ -1286,6 +1286,11 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, qHold, r, c.id, c.projectID, c.needs, openLLMsRunners) {
 				continue
 			}
+			if c.isAudit {
+				if _, def := s.auditHelperDeferredByInFlightQ(ctx, s.db.R, qHold, r, c.id, c.projectID, c.needs.cli); def {
+					continue
+				}
+			}
 			if c.isBabysit {
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, c.id); deferring {
 					if !slices.Contains(deferredPRs, prID) {
@@ -1484,6 +1489,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var claimAuditID int64
 		var claimProjectID int64
 		var claimStrippedPanel bool
+		var claimOmittedHelpers bool
 		deferred := false
 		var txNudgePRs []int64
 		err = s.write(ctx, actor, func(t *tx) error {
@@ -1493,12 +1499,19 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			claimAuditID = 0
 			claimProjectID = 0
 			claimStrippedPanel = false
+			claimOmittedHelpers = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
 			inTxOpenLLMs := s.openLLMsHelperRunnersForCachedQ(ctx, t, inTxHold, r)
 			for _, id := range ids {
-				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
+				if hold, err := s.jobQuotaHoldInfoQ(ctx, t, inTxHold, id); err == nil && hold != nil {
 					deferred = true
-					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota", "job", id, "owner", r.Owner.ID)
+					metricKind := hold.Kind
+					if hold.InFlight {
+						metricKind = "in_flight"
+					}
+					claudeQuotaHoldActionsTotal.WithLabelValues("claim_defer", cmp(metricKind, "limit")).Inc()
+					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota",
+						"job", id, "owner", r.Owner.ID, "kind", hold.Kind, "in_flight", hold.InFlight, "in_flight_count", hold.InFlightCount, "reason", hold.Reason)
 					continue
 				}
 				if s.jobPanelDeferredQ(ctx, t, id) {
@@ -1509,6 +1522,13 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, inTxHold, r, id, inTxOpenLLMs) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring audit claim to online OpenLLMs helper runner", "job", id, "runner", r.ID)
+					continue
+				}
+				if hold, def := s.auditHelperDeferredByInFlightByID(ctx, t, inTxHold, r, id); def {
+					deferred = true
+					claudeQuotaHoldActionsTotal.WithLabelValues("helper_in_flight_defer", "in_flight").Inc()
+					s.log.InfoContext(ctx, "deferring non-Claude audit with Claude helpers while Claude job is in flight",
+						"job", id, "owner", r.Owner.ID, "runner", r.ID, "in_flight_count", hold.InFlightCount, "reason", hold.Reason)
 					continue
 				}
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, t, id); deferring {
@@ -1570,14 +1590,30 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 							c.Input = updated
 						}
 					}
-					if updated, omitted := s.omitQuotaHeldClaudeHelpersQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, r, c.Input); omitted {
-						claimStrippedPanel = true
+					if updated, omitKind, omitted := s.omitQuotaHeldClaudeHelpersQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, r, c.Input); omitted {
+						claimOmittedHelpers = true
+						claudeQuotaHoldActionsTotal.WithLabelValues("helper_omit_claim", cmp(omitKind, "limit")).Inc()
+						s.log.InfoContext(ctx, "omitting Claude audit helpers at claim: Claude quota held or exhausted and runner lacks OpenLLMs helpers",
+							"job", c.ID, "audit", sid, "owner", r.Owner.ID, "project", claimProjectID, "kind", omitKind)
 						// Persist the truthful helper omission so ranWithoutPanel
 						// does not assume this job ran the panel under a Claude hold.
 						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
 							return err
 						}
 						c.Input = updated
+					} else if updated, changed, divertReason := s.applyAuditHelpersForRunnerCachedQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, c.ID, r, c.Input); changed {
+						// Persist rewritten helper CLI so in-flight Claude-helper
+						// accounting and quota_guard know truthfully whether this
+						// job ran Claude helpers or Gateway/OpenLLMs helpers.
+						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+							return err
+						}
+						c.Input = updated
+						if divertReason != "" {
+							claudeQuotaHoldActionsTotal.WithLabelValues("helper_reroute", divertReason).Inc()
+							s.log.InfoContext(ctx, "rerouted audit helpers off Claude at claim",
+								"job", c.ID, "audit", sid, "owner", r.Owner.ID, "project", claimProjectID, "reason", divertReason)
+						}
 					}
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {
@@ -1634,13 +1670,12 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		}
 		if err == nil && claim != nil && claimIsAudit {
 			updated := claim.Input
-			if !claimStrippedPanel {
+			if !claimStrippedPanel && !claimOmittedHelpers {
 				updated = s.attachPriorPanel(ctx, updated, claimAuditID)
 			}
 			if !slices.Contains(r.Features, FeatureTieredHelpers) {
 				updated = stripTieredJudgeChecks(updated)
 			}
-			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, claimProjectID, r, updated)
 			claim.Input = updated
 		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {

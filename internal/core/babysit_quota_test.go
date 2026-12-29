@@ -1954,12 +1954,12 @@ func TestClaudeInFlightPaceHoldFiveHourLagAndExclusions(t *testing.T) {
 		WeekEven:     &weekEven,
 		QuotaSampled: &preResetSample,
 	}
-	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, mNoReset, lim, resetNow); err != nil || hold == nil {
+	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, mNoReset, lim, resetNow, 0); err != nil || hold == nil {
 		t.Fatalf("without WeekReset, recent finished job j1 should hold: hold=%+v, err=%v", hold, err)
 	}
 	mWithReset := *mNoReset
 	mWithReset.WeekReset = &midPeriodReset
-	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, &mWithReset, lim, resetNow); err != nil || hold != nil {
+	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, &mWithReset, lim, resetNow, 0); err != nil || hold != nil {
 		t.Fatalf("with WeekReset after j1 finished, pre-reset job should not hold: hold=%+v, err=%v", hold, err)
 	}
 
@@ -1973,4 +1973,500 @@ func TestClaudeInFlightPaceHoldFiveHourLagAndExclusions(t *testing.T) {
 	if err != nil || wExpired.Job == nil || wExpired.Job.ID != j2.ID {
 		t.Fatalf("poll after 3m lag expiry = %+v, %v; want j2 (#%d)", wExpired, err, j2.ID)
 	}
+}
+
+// TestInFlightReservationIsolatedToClaimPath proves Audit #7230 findings
+// 7230.1, 7230.2, 7230.3, 7230.5, 7230.7, 7230.8, 7230.9, 7230.10, and 7230.16:
+// the momentary in-flight Claude reservation serializes runner claims only and
+// never leaks into shared claudeQuotaHoldFor/poolQuotaHoldFor decisions (audit
+// chain advancement, dispatch-time helper omission, warm-session resume, bot
+// attempts, or babysitter OpenLLMs diversion), never causes a just-claimed
+// Claude audit to count itself as in flight, and leaves Until zero rather than
+// a sliding timestamp.
+func TestInFlightReservationIsolatedToClaimPath(t *testing.T) {
+	t.Run("in-flight Claude job does not skip Claude slot or omit helpers at dispatch", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		yes := true
+		r, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-cursor-box",
+			Version:  "test",
+			MaxJobs:  6,
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}, {Name: "cursor", SignedIn: &yes}},
+			Features: []string{FeatureConfine, FeatureAudit},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 89.5% of 90% FiveHourMax -> real quota has 0.5 pts headroom (NOT held),
+		// while 1 running Claude job triggers the 1-pt in-flight claim guard.
+		fiveReset := now.Add(3 * time.Hour)
+		weekReset := now.Add(4 * 24 * time.Hour)
+		sampleAt := now.Add(-time.Minute)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, sampleAt.UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+			be.admin.User.ID, sampleAt.UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		rawRunning, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Model: "sonnet", Prompt: "work", Repo: "https://git.example/me/app.git",
+			Base: "main", Permission: AgentEditRun,
+		})
+		jRun, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: rawRunning, Source: babysitSource, SourceID: 1, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0.0
+		wRun, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || wRun.Job == nil || wRun.Job.ID != jRun.ID {
+			t.Fatalf("claim running claude job = %+v, %v; want #%d", wRun, err, jRun.ID)
+		}
+
+		// 7230.3 / 7230.5 / 7230.7 / 7230.9 / 7230.10: shared claudeQuotaHoldFor
+		// must report nil when real quota is under the ceiling (only in-flight).
+		if hold, err := be.s.claudeQuotaHoldFor(be.ctx, be.s.db.R, be.admin.User.ID, be.p.ID); err != nil || hold != nil {
+			t.Fatalf("claudeQuotaHoldFor under momentary in-flight wait = %+v, %v; want nil, nil", hold, err)
+		}
+
+		// 7230.1: audit chain [claude, cursor] must keep slot 0 (claude) queued
+		// instead of permanently skipping claude to cursor.
+		aClaude, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project: be.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-chain", Base: "main",
+			Instructions: "Audit change", purpose: AuditReview,
+			chain: []AgentModel{{CLI: claudeCLI, Model: "sonnet"}, {CLI: "cursor", Model: "grok-4.7"}},
+			owner: be.admin.User.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		gotClaude, err := be.s.GetAudit(be.ctx, be.admin, aClaude.ID)
+		if err != nil || gotClaude.JobID == nil {
+			t.Fatalf("GetAudit claude chain = %+v, %v", gotClaude, err)
+		}
+		if gotClaude.Slot != 0 || agentJobForID(t, be.s, *gotClaude.JobID).CLI != claudeCLI {
+			t.Fatalf("audit chain skipped Claude on momentary in-flight wait: slot=%d cli=%q attempts=%+v",
+				gotClaude.Slot, agentJobForID(t, be.s, *gotClaude.JobID).CLI, gotClaude.Attempts)
+		}
+
+		// 7230.16: queued Claude job's hold explains the in-flight wait without a
+		// misleading sliding "next check at" timestamp.
+		info, err := be.s.GetRunnerJob(be.ctx, be.admin, *gotClaude.JobID, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(info.Waiting, "in-flight Claude job") || strings.Contains(info.Waiting, "next check at ") {
+			t.Fatalf("queued job Waiting = %q, want in-flight reason without sliding next check time", info.Waiting)
+		}
+
+		// 7230.2: cursor audit with Claude helpers dispatched while one Claude job
+		// is running must NOT permanently strip helpers at dispatch time.
+		aCursor, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project: be.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-helpers", Base: "main",
+			Instructions: "Audit change", purpose: AuditReview,
+			chain:   []AgentModel{{CLI: "cursor", Model: "grok-4.7"}},
+			owner:   be.admin.User.ID,
+			helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		gotCursor, err := be.s.GetAudit(be.ctx, be.admin, aCursor.ID)
+		if err != nil || gotCursor.JobID == nil {
+			t.Fatalf("GetAudit cursor = %+v, %v", gotCursor, err)
+		}
+		storedCursor := agentJobForID(t, be.s, *gotCursor.JobID)
+		if storedCursor.Helpers == nil || storedCursor.HelpersOmitted != "" {
+			t.Fatalf("cursor audit helpers stripped at dispatch on momentary in-flight wait: helpers=%+v omitted=%q",
+				storedCursor.Helpers, storedCursor.HelpersOmitted)
+		}
+	})
+
+	t.Run("just-claimed Claude audit does not count itself as in flight (7230.8)", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+		}))
+		defer gw.Close()
+		setupHelperGateway(t, be.s, gw.URL, "olm_secret", GatewayExtensions)
+
+		yes := true
+		r, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "gw-self-box",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureGatewayHelpers},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 89.5% of 90% FiveHourMax, 0 other Claude jobs in flight.
+		fiveReset := now.Add(3 * time.Hour)
+		weekReset := now.Add(4 * 24 * time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+		raw, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Model: "sonnet", Prompt: "Audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+		})
+		job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0.0
+		w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w.Job == nil || w.Job.ID != job.ID {
+			t.Fatalf("poll = %+v, %v; want #%d", w, err, job.ID)
+		}
+		if h := agentJobOf(t, w.Job).Helpers; h == nil || h.CLI != claudeCLI {
+			t.Fatalf("just-claimed Claude audit helpers = %+v, want CLI=%q (must not count itself as in flight)", h, claudeCLI)
+		}
+	})
+}
+
+// TestNonClaudeAuditWithClaudeHelpersReservesHeadroom proves Audit #7230.4:
+// non-Claude audit jobs running Claude Haiku helpers reserve in-flight Claude
+// headroom near the limit so a queued burst cannot stampede Claude Haiku. On a
+// Claude-only runner, additional non-Claude audits defer in queue with helpers
+// intact; on a gateway-helper runner, additional non-Claude audits claim with
+// helpers diverted to GatewayCLI (persisted in runner_jobs.input).
+func TestNonClaudeAuditWithClaudeHelpersReservesHeadroom(t *testing.T) {
+	t.Run("claude-only runner serializes cursor audits with Claude helpers without stripping them", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		yes := true
+		r, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "cursor-claude-only",
+			Version:  "test",
+			MaxJobs:  4,
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}, {Name: "cursor", SignedIn: &yes}},
+			Features: []string{FeatureAudit},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fiveReset := now.Add(3 * time.Hour)
+		weekReset := now.Add(4 * 24 * time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+			be.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+		raw, _ := json.Marshal(AgentJob{
+			CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+		})
+		j1, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: 1, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: 2, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		zero := 0.0
+		w1, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w1.Job == nil || w1.Job.ID != j1.ID {
+			t.Fatalf("poll 1 = %+v, %v; want j1 (#%d)", w1, err, j1.ID)
+		}
+		if h := agentJobOf(t, w1.Job).Helpers; h == nil || h.CLI != claudeCLI {
+			t.Fatalf("j1 helpers = %+v, want claude intact", h)
+		}
+		// Poll 2 must NOT stampede j2 while j1 is running Claude helpers at 0.5 pts headroom.
+		w2, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w2.Job != nil {
+			t.Fatalf("poll 2 stampeded cursor audit #%d with Claude helpers while j1 is in flight", w2.Job.ID)
+		}
+		if stored2 := agentJobForID(t, be.s, j2.ID); stored2.Helpers == nil || stored2.Helpers.CLI != claudeCLI {
+			t.Fatalf("deferred j2 helpers mutated = %+v, want claude preserved", stored2.Helpers)
+		}
+	})
+
+	t.Run("gateway-helper runner diverts 2nd cursor audit helpers to GatewayCLI while 1st runs Claude helpers", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+		}))
+		defer gw.Close()
+		setupHelperGateway(t, be.s, gw.URL, "olm_secret", GatewayExtensions)
+
+		yes := true
+		r, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "cursor-gw-helpers",
+			Version:  "test",
+			MaxJobs:  4,
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}, {Name: "cursor", SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureGatewayHelpers},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fiveReset := now.Add(3 * time.Hour)
+		weekReset := now.Add(4 * 24 * time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+			be.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+		raw, _ := json.Marshal(AgentJob{
+			CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+		})
+		j1, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: 1, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: 2, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		zero := 0.0
+		w1, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w1.Job == nil || w1.Job.ID != j1.ID {
+			t.Fatalf("poll 1 = %+v, %v; want j1 (#%d)", w1, err, j1.ID)
+		}
+		if h := agentJobOf(t, w1.Job).Helpers; h == nil || h.CLI != claudeCLI {
+			t.Fatalf("j1 helpers = %+v, want claude", h)
+		}
+		w2, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w2.Job == nil || w2.Job.ID != j2.ID {
+			t.Fatalf("poll 2 = %+v, %v; want j2 (#%d)", w2, err, j2.ID)
+		}
+		if h := agentJobOf(t, w2.Job).Helpers; h == nil || h.CLI != GatewayCLI {
+			t.Fatalf("j2 helpers = %+v, want GatewayCLI diverted while j1 runs Claude helpers", h)
+		}
+		if persisted2 := agentJobForID(t, be.s, j2.ID); persisted2.Helpers == nil || persisted2.Helpers.CLI != GatewayCLI {
+			t.Fatalf("persisted j2 helpers = %+v, want GatewayCLI", persisted2.Helpers)
+		}
+	})
+}
+
+// TestCancelledStartedClaudeJobReservedAndKickVerified proves Audit #7230.11,
+// #7230.13, #7230.14, and #7230.25:
+//   - a Claude job cancelled mid-run (started_at IS NOT NULL) stays reserved
+//     during the unmeasured lag window until a fresh quota sample arrives;
+//   - a Claude-only runner defers a strict-project gateway audit to an OpenLLMs
+//     peer while still claiming a healthy default-project audit itself;
+//   - finishing a Claude JobAgent wakes runners via kickRunners;
+//   - the finished-job and running-job in-flight SQL queries use indexes.
+func TestCancelledStartedClaudeJobReservedAndKickVerified(t *testing.T) {
+	t.Run("mid-run cancelled Claude job stays reserved in lag window (7230.11) and finish kicks runners (7230.14)", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		proj := e.project(e.admin, "App", "")
+
+		yes := true
+		r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+			Name:     "box",
+			Version:  "test",
+			MaxJobs:  4,
+			Features: []string{FeatureConfine, FeatureAudit},
+			CLIs:     []RunnerCLI{{Name: claudeCLI, Version: "2.1", SignedIn: &yes}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fiveReset := now.Add(3 * time.Hour)
+		weekReset := now.Add(4 * 24 * time.Hour)
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+			e.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+			e.admin.User.ID, now.Add(-time.Minute).UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		rawAgent, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Model: "sonnet", Prompt: "fix", Repo: "https://git.example/me/app.git",
+			Base: "main", Permission: AgentEditRun,
+		})
+		j1, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: e.admin.User.ID, ProjectID: proj.ID, Input: rawAgent, Source: babysitSource, SourceID: 1, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAgent, OwnerID: e.admin.User.ID, ProjectID: proj.ID, Input: rawAgent, Source: babysitSource, SourceID: 2, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0.0
+		w1, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w1.Job == nil || w1.Job.ID != j1.ID {
+			t.Fatalf("poll 1 = %+v, %v; want j1 (#%d)", w1, err, j1.ID)
+		}
+
+		// Cancel j1 mid-run via FinishRunnerJob(state="cancelled"): must kick runners (7230.14)
+		// AND keep j1 reserved during the lag window because started_at IS NOT NULL (7230.11).
+		e.setClock(now.Add(time.Minute))
+		wake := e.s.runnerWake()
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, j1.ID, RunnerFinish{State: "cancelled", Error: "stopped mid-run"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-wake:
+		default:
+			t.Fatal("FinishRunnerJob for Claude JobAgent did not kick runners")
+		}
+		wLag, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wLag.Job != nil {
+			t.Fatalf("mid-run cancelled Claude job dropped reservation immediately; stampeded j2 (#%d)", wLag.Job.ID)
+		}
+
+		// Fresh sample clears the lag reservation cleanly.
+		e.setClock(e.clockNow().Add(5 * time.Second))
+		if err := e.s.RecordQuota(e.ctx, e.admin, UsageQuotaInput{
+			Machine:  "eshu",
+			Pool:     QuotaPoolClaude,
+			Session:  "after-cancel",
+			FiveHour: &QuotaWindow{Percent: 89.5, ResetsAt: fiveReset.UnixMilli()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w2, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w2.Job == nil || w2.Job.ID != j2.ID {
+			t.Fatalf("poll after fresh sample = %+v, %v; want j2 (#%d)", w2, err, j2.ID)
+		}
+	})
+
+	t.Run("project-scoped deferral on claude-only runner defers strict project only (7230.13)", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		strictProj := be.project(be.admin, "StrictDefer", "")
+		if _, err := be.s.db.W.Exec(`INSERT INTO autopilot_settings(user_id, project_id, enabled, limits, updated_at) VALUES (?,?,1,?,?)`,
+			be.admin.User.ID, strictProj.ID, `{"week_ahead":5}`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		yes := true
+		claudeOnly, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-only-proj",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureGatewayAudit},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		openLLMsBox := registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-proj-peer")
+
+		// 28% at ~18% even (+10 ahead): over strictProj (+5) but under owner default (+15).
+		resetsAt := now.Add(5*24*time.Hour + 18*time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 28.0, resetsAt.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true}}, "PR")
+		raw, _ := json.Marshal(AgentJob{
+			CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "Audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+		})
+		jStrict, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: strictProj.ID, Input: raw, Source: auditSource, SourceID: 1, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jDefault, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: 2, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// claudeOnly MUST skip jStrict (strictProj over pace) and claim jDefault (healthy)!
+		zero := 0.0
+		wClaude, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeOnly.ID, Wait: &zero})
+		if err != nil || wClaude.Job == nil || wClaude.Job.ID != jDefault.ID {
+			t.Fatalf("claudeOnly poll = %+v, %v; want jDefault (#%d), must defer jStrict (#%d)", wClaude, err, jDefault.ID, jStrict.ID)
+		}
+		wClaude2, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeOnly.ID, Wait: &zero})
+		if err != nil || wClaude2.Job != nil {
+			t.Fatalf("claudeOnly second poll = %+v, %v; want nil (jStrict deferred)", wClaude2, err)
+		}
+		wOpen, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: openLLMsBox.ID, Wait: &zero})
+		if err != nil || wOpen.Job == nil || wOpen.Job.ID != jStrict.ID {
+			t.Fatalf("openLLMsBox poll = %+v, %v; want jStrict (#%d)", wOpen, err, jStrict.ID)
+		}
+		if h := agentJobOf(t, wOpen.Job).Helpers; h == nil || h.CLI != helperFallbackCLI {
+			t.Fatalf("openLLMsBox helpers = %+v, want %q", h, helperFallbackCLI)
+		}
+	})
+
+	t.Run("in-flight SQL queries use indexes (7230.25)", func(t *testing.T) {
+		e := newEnv(t)
+		planOf := func(query string, args ...any) string {
+			rows, err := e.s.db.R.Query("EXPLAIN QUERY PLAN "+query, args...)
+			if err != nil {
+				t.Fatalf("EXPLAIN %s: %v", query, err)
+			}
+			defer rows.Close()
+			var lines []string
+			for rows.Next() {
+				var id, parent, notused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				lines = append(lines, detail)
+			}
+			return strings.Join(lines, "\n")
+		}
+		runPlan := planOf(sqlClaudeInFlightRunning, e.admin.User.ID, int64(0), JobAgent, JobReview, JobAudit)
+		if !strings.Contains(runPlan, "USING INDEX runner_jobs_queue") {
+			t.Fatalf("running in-flight query plan missing runner_jobs_queue index:\n%s", runPlan)
+		}
+		finPlan := planOf(sqlClaudeInFlightFinished, int64(1000), e.admin.User.ID, int64(0), JobAgent, JobReview, JobAudit)
+		if !strings.Contains(finPlan, "USING INDEX runner_jobs_prune") {
+			t.Fatalf("finished in-flight query plan missing runner_jobs_prune index:\n%s", finPlan)
+		}
+	})
 }

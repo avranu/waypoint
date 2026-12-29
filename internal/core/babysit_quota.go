@@ -7,7 +7,15 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+var claudeQuotaHoldActionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "waypoint_claude_quota_hold_actions_total",
+	Help: "Claude quota hold enforcement actions by action and hold kind.",
+}, []string{"action", "kind"})
 
 // babysitQuotaWaitPrefix starts the wait text of a babysit resting because its
 // owner's Claude quota is paused (quotaPaused) or held by the live quota guard
@@ -21,9 +29,11 @@ const jobQuotaWaitPrefix = "Held for Claude quota: "
 // claudeQuotaHold describes an active Claude quota pause or live quota guard
 // hold that defers automated Claude babysitter rounds and runner jobs (WP-2460).
 type claudeQuotaHold struct {
-	Kind   string    // PauseGuard, PauseFiveHour, PauseWeekMax, PauseWeek
-	Reason string    // human-readable explanation for operators and logs
-	Until  time.Time // when the hold is expected to clear (zero if unknown)
+	Kind          string    // PauseGuard, PauseFiveHour, PauseWeekMax, PauseWeek
+	Reason        string    // human-readable explanation for operators and logs
+	Until         time.Time // when the hold is expected to clear (zero if unknown)
+	InFlight      bool      // true when held only by in-flight claim-time reservation
+	InFlightCount int       // number of in-flight/unmeasured jobs reserving headroom
 }
 
 // isBabysitQuotaWait reports whether wait is a Claude quota hold wait text.
@@ -124,9 +134,20 @@ func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, pr
 // QuotaPoolClaude, QuotaPoolAntigravityGemini, QuotaPoolAntigravity3P) for
 // ownerID (in projectID, or owner saved defaults when 0) should be held due to
 // an active live quota guard hold or a quotaPaused pace/ceiling hold (WP-2617).
+// This predicate evaluates recorded quota readings only; transient claim-time
+// in-flight job serialization lives separately in claudeClaimQuotaHoldFor so
+// non-claim callers (audit chain routing, helper omission, bot attempts,
+// babysitter fallbacks, warm-session resume) never react permanently to a
+// momentary in-flight wait.
 func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64, pool string) (*claudeQuotaHold, error) {
+	hold, _, _, err := s.poolQuotaHoldWithMeterQ(ctx, q, ownerID, projectID, pool)
+	return hold, err
+}
+
+func (s *Service) poolQuotaHoldWithMeterQ(ctx context.Context, q queryer, ownerID, projectID int64, pool string) (*claudeQuotaHold, *AutopilotMeter, AutopilotLimits, error) {
+	var zeroLim AutopilotLimits
 	if ownerID == 0 || pool == "" {
-		return nil, nil
+		return nil, nil, zeroLim, nil
 	}
 	now := s.now()
 	// The live quota guard tracks Claude Code spend/burst only (WP-2403), so
@@ -134,22 +155,22 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 	if pool == QuotaPoolClaude {
 		h, err := s.guardHoldForQ(ctx, q, ownerID)
 		if err != nil {
-			return nil, err
+			return nil, nil, zeroLim, err
 		}
 		if h != nil && h.Until.After(now) {
 			return &claudeQuotaHold{
 				Kind:   PauseGuard,
 				Reason: guardPausePrefix + h.Reason,
 				Until:  h.Until,
-			}, nil
+			}, nil, zeroLim, nil
 		}
 	}
 	rows, err := s.autopilotRows(ctx, q, ownerID)
 	if err != nil {
-		return nil, err
+		return nil, nil, zeroLim, err
 	}
 	if rows[0].quotaOffUntil > now.UnixMilli() {
-		return nil, nil
+		return nil, nil, zeroLim, nil
 	}
 	lim := waypointAutopilotDefaults().over(rows[0].limits)
 	if projectID != 0 {
@@ -159,7 +180,7 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 	}
 	p, err := s.readQuotaPoolQ(ctx, q, ownerID, pool, now)
 	if err != nil {
-		return nil, err
+		return nil, nil, zeroLim, err
 	}
 	m := &AutopilotMeter{
 		MeasuredAt:   now,
@@ -181,12 +202,21 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 			Kind:   pauseReason(why),
 			Reason: why,
 			Until:  recheck,
-		}, nil
+		}, m, lim, nil
 	}
-	if pool == QuotaPoolClaude {
-		return s.claudeInFlightPaceHoldQ(ctx, q, ownerID, m, lim, now)
+	return nil, m, lim, nil
+}
+
+// claudeClaimQuotaHoldFor evaluates both recorded Claude quota holds and the
+// claim-time in-flight reservation (excluding excludeJobID when checking a
+// job's own claim) so queued automated Claude jobs and Claude-helper audits do
+// not stampede past the pace/ceiling boundary before fresh quota readings land.
+func (s *Service) claudeClaimQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID, excludeJobID int64) (*claudeQuotaHold, error) {
+	hold, m, lim, err := s.poolQuotaHoldWithMeterQ(ctx, q, ownerID, projectID, QuotaPoolClaude)
+	if err != nil || hold != nil || m == nil {
+		return hold, err
 	}
-	return nil, nil
+	return s.claudeInFlightPaceHoldQ(ctx, q, ownerID, m, lim, s.now(), excludeJobID)
 }
 
 // claudeInFlightReserve is the quota percentage reserved per in-flight (or
@@ -199,13 +229,34 @@ func (s *Service) poolQuotaHoldFor(ctx context.Context, q queryer, ownerID, proj
 const (
 	claudeInFlightReserve = 1.0
 	claudeInFlightLag     = 3 * time.Minute
+
+	// sqlClaudeInFlightRunning uses runner_jobs_queue(owner_id, state, id) and
+	// counts both cli='claude' jobs and non-Claude audit jobs running Claude
+	// Haiku helpers (persisted in input.helpers.cli).
+	sqlClaudeInFlightRunning = `SELECT count(*) FROM runner_jobs
+		WHERE owner_id = ? AND state = 'running' AND id != ?
+		  AND source != 'manual' AND kind IN (?,?,?)
+		  AND (cli = 'claude' OR (kind = 'audit' AND json_valid(input) AND json_extract(input, '$.helpers.cli') = 'claude'))`
+
+	// sqlClaudeInFlightFinished uses partial index runner_jobs_prune(finished_at)
+	// WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL
+	// (0297_sqlite_contention_and_doctor_indexes.sql); +owner_id keeps SQLite on
+	// that index. Includes mid-run cancelled/expired jobs (started_at IS NOT NULL)
+	// and non-Claude audits whose persisted input ran Claude helpers.
+	sqlClaudeInFlightFinished = `SELECT finished_at FROM runner_jobs
+		WHERE state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at > ?
+		  AND +owner_id = ? AND id != ? AND started_at IS NOT NULL
+		  AND source != 'manual' AND kind IN (?,?,?)
+		  AND (cli = 'claude' OR (kind = 'audit' AND json_valid(input) AND json_extract(input, '$.helpers.cli') = 'claude'))`
 )
 
 // claudeInFlightPaceHoldQ reports whether starting another automated Claude
 // runner job right now would push the owner's Claude quota past an active
 // pace/ceiling limit once currently running (and recently finished, not yet
-// sampled) automated Claude runner jobs are accounted for.
-func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerID int64, m *AutopilotMeter, lim AutopilotLimits, now time.Time) (*claudeQuotaHold, error) {
+// sampled) automated Claude runner jobs and Claude-helper audits are accounted
+// for. excludeJobID omits a job from counting itself when inspecting helpers
+// after marking it running.
+func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerID int64, m *AutopilotMeter, lim AutopilotLimits, now time.Time, excludeJobID int64) (*claudeQuotaHold, error) {
 	if m == nil || (m.WeekPercent == nil && m.FiveHour == nil) {
 		return nil, nil
 	}
@@ -213,9 +264,8 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 		return nil, nil
 	}
 	var running int
-	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
-		WHERE owner_id = ? AND state = 'running' AND cli = ? AND source != 'manual' AND kind IN (?,?,?)`,
-		ownerID, claudeCLI, JobAgent, JobReview, JobAudit).Scan(&running); err != nil {
+	if err := q.QueryRowContext(ctx, sqlClaudeInFlightRunning,
+		ownerID, excludeJobID, JobAgent, JobReview, JobAudit).Scan(&running); err != nil {
 		return nil, err
 	}
 	lagFloor := now.Add(-claudeInFlightLag).UnixMilli()
@@ -239,13 +289,8 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 	default:
 		minCutoff = fiveCutoff
 	}
-	// Literal cli = 'claude' matches partial index runner_jobs_claude_finished(finished_at)
-	// WHERE cli = 'claude' (0159_quota_guard.sql); +owner_id keeps SQLite on that index.
-	rows, err := q.QueryContext(ctx, `SELECT finished_at FROM runner_jobs
-		WHERE cli = 'claude' AND finished_at > ? AND +owner_id = ?
-		  AND started_at IS NOT NULL AND state NOT IN ('queued', 'running', 'cancelled', 'expired')
-		  AND source != 'manual' AND kind IN (?,?,?)`,
-		minCutoff, ownerID, JobAgent, JobReview, JobAudit)
+	rows, err := q.QueryContext(ctx, sqlClaudeInFlightFinished,
+		minCutoff, ownerID, excludeJobID, JobAgent, JobReview, JobAudit)
 	if err != nil {
 		return nil, err
 	}
@@ -287,10 +332,12 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 	if why == "" {
 		return nil, nil
 	}
+	count := max(weekInFlight, fiveInFlight)
 	return &claudeQuotaHold{
-		Kind:   pauseReason(why),
-		Reason: fmt.Sprintf("waiting for %s to report quota near the Claude limit", plural1(max(weekInFlight, fiveInFlight), "in-flight Claude job")),
-		Until:  now.Add(time.Minute),
+		Kind:          pauseReason(why),
+		Reason:        fmt.Sprintf("waiting for %s to report quota near the Claude limit", plural1(count, "in-flight Claude job")),
+		InFlight:      true,
+		InFlightCount: count,
 	}, nil
 }
 
@@ -369,15 +416,19 @@ func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
 	}
 }
 
-// claudeQuotaCache memoizes claudeQuotaHoldFor by projectID for one owner
-// across a single runner claim poll, jobsAhead scan or CheckRunners sweep, so
-// every job in it agrees without repeated DB queries. A failed read is kept
-// as one: what "unknown" means is the caller's to decide.
+// claudeQuotaCache memoizes Claude quota hold lookups by projectID for one
+// owner across a single runner claim poll, jobsAhead scan or CheckRunners
+// sweep, keeping recorded quota holds (byProj) separate from claim-time
+// in-flight reservations (claimByProj) and caching claudeQuotaUnavailableQ /
+// auditSpentClaudeActive once per cache.
 type claudeQuotaCache struct {
-	s       *Service
-	q       queryer
-	ownerID int64
-	byProj  map[int64]claudeQuotaRead
+	s           *Service
+	q           queryer
+	ownerID     int64
+	unavailSet  bool
+	unavail     bool
+	byProj      map[int64]claudeQuotaRead
+	claimByProj map[int64]claudeQuotaRead
 }
 
 type claudeQuotaRead struct {
@@ -386,14 +437,31 @@ type claudeQuotaRead struct {
 }
 
 func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCache {
-	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]claudeQuotaRead{}}
+	return &claudeQuotaCache{
+		s:           s,
+		q:           q,
+		ownerID:     ownerID,
+		byProj:      map[int64]claudeQuotaRead{},
+		claimByProj: map[int64]claudeQuotaRead{},
+	}
 }
 
-// projectHeld reports whether Claude quota holds automated jobs for projectID
-// (0 for owner defaults), caching the lookup for the life of the cache.
-func (c *claudeQuotaCache) projectHeld(ctx context.Context, projectID int64) (bool, error) {
+func (c *claudeQuotaCache) quotaUnavailable(ctx context.Context) bool {
 	if c.ownerID == 0 {
-		return false, nil
+		return false
+	}
+	if !c.unavailSet {
+		c.unavail = c.s.claudeQuotaUnavailableQ(ctx, c.q, c.ownerID) || c.s.auditSpentClaudeActive(ctx, c.ownerID, c.s.now())
+		c.unavailSet = true
+	}
+	return c.unavail
+}
+
+// projectHold returns the recorded Claude quota hold for projectID (0 for owner
+// defaults), excluding transient in-flight reservations.
+func (c *claudeQuotaCache) projectHold(ctx context.Context, projectID int64) (*claudeQuotaHold, error) {
+	if c.ownerID == 0 {
+		return nil, nil
 	}
 	r, ok := c.byProj[projectID]
 	if !ok {
@@ -403,18 +471,44 @@ func (c *claudeQuotaCache) projectHeld(ctx context.Context, projectID int64) (bo
 		}
 		c.byProj[projectID] = r
 	}
-	return r.hold != nil, r.err
+	return r.hold, r.err
 }
 
-// held is whether Claude quota holds such a job now. An error (logged here)
-// means it can't be told. Claiming then fails open: a fault that lasts mustn't
-// freeze the runners, and one that doesn't is read again at the next poll.
-// Expiry, which can't be undone, waits (sweepQueued).
+// projectHeld reports whether recorded Claude quota holds automated jobs for
+// projectID (0 for owner defaults), caching the lookup for the life of the cache.
+func (c *claudeQuotaCache) projectHeld(ctx context.Context, projectID int64) (bool, error) {
+	h, err := c.projectHold(ctx, projectID)
+	return h != nil, err
+}
+
+// claimHold returns the claim-time Claude quota hold for projectID, including
+// in-flight job serialization near the pace/ceiling limit.
+func (c *claudeQuotaCache) claimHold(ctx context.Context, projectID int64) (*claudeQuotaHold, error) {
+	if c.ownerID == 0 {
+		return nil, nil
+	}
+	r, ok := c.claimByProj[projectID]
+	if !ok {
+		r.hold, r.err = c.s.claudeClaimQuotaHoldFor(ctx, c.q, c.ownerID, projectID, 0)
+		if readFault(r.err) {
+			c.s.log.WarnContext(ctx, "read claim-time Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", r.err)
+		}
+		c.claimByProj[projectID] = r
+	}
+	return r.hold, r.err
+}
+
+// held is whether Claude quota (including in-flight claim serialization) holds
+// such a job now. An error (logged here) means it can't be told. Claiming then
+// fails open: a fault that lasts mustn't freeze the runners, and one that
+// doesn't is read again at the next poll. Expiry, which can't be undone, waits
+// (sweepQueued).
 func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
 	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
 		return false, nil
 	}
-	return c.projectHeld(ctx, projectID)
+	h, err := c.claimHold(ctx, projectID)
+	return h != nil, err
 }
 
 // The errors of a queued job that expired while Claude quota held it, or when
@@ -516,22 +610,24 @@ func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
 	return ok, err
 }
 
-// jobQuotaHeldQ re-checks whether queued job id is an automated Claude job
-// currently held by Claude quota inside queryer q (used inside claimRunnerJob's
-// write transaction so a newly arrived quota sample or guard hold cannot race
-// claimable).
-func (s *Service) jobQuotaHeldQ(ctx context.Context, q queryer, cache *claudeQuotaCache, jobID int64) (bool, error) {
+// jobQuotaHoldInfoQ re-checks whether queued job id is an automated Claude job
+// currently held by Claude quota (including in-flight serialization) inside
+// queryer q, returning the hold details for logging and telemetry.
+func (s *Service) jobQuotaHoldInfoQ(ctx context.Context, q queryer, cache *claudeQuotaCache, jobID int64) (*claudeQuotaHold, error) {
 	var kind, source, cli string
 	var projectID int64
 	err := q.QueryRowContext(ctx, `SELECT kind, source, cli, coalesce(project_id, 0) FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).
 		Scan(&kind, &source, &cli, &projectID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return cache.held(ctx, kind, source, cli, projectID)
+	if !isAutomatedClaudeJob(kind, source, cli) {
+		return nil, nil
+	}
+	return cache.claimHold(ctx, projectID)
 }
 
 // jobQuotaHold returns the active Claude quota hold for a queued runner job
@@ -547,7 +643,7 @@ func (s *Service) jobQuotaHold(ctx context.Context, jobID, ownerID int64, kind, 
 		}
 		return nil
 	}
-	h, err := s.claudeQuotaHoldFor(ctx, s.db.R, ownerID, projectID)
+	h, err := s.claudeClaimQuotaHoldFor(ctx, s.db.R, ownerID, projectID, 0)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read Claude quota hold for queued job", "job", jobID, "owner", ownerID, "err", err)
