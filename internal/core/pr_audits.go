@@ -653,10 +653,10 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 	aCopy.chain = slices.Clone(in.chain)
 	aCopy.Weakest = in.weakest
 	if slices.Contains(aCopy.chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
-		if aCopy.Weakest == "" {
+		if aCopy.Weakest == "" || isReviewFloorBar(aCopy.Weakest) {
 			aCopy.Weakest = reviewFloorBar
 		}
-	} else if aCopy.Weakest == reviewFloorBar {
+	} else if isReviewFloorBar(aCopy.Weakest) {
 		aCopy.Weakest = ""
 	}
 	models, _ := json.Marshal(aCopy.chain)
@@ -1050,17 +1050,79 @@ type prAuditPeerInfo struct {
 	extraExclude   []string // exclude glob when peer served_by isn't in gatewayFamilies (Audit #2850.6)
 }
 
-// unknownModelExcludeGlob returns a gateway exclude glob for a model name whose
-// family is outside gatewayFamilies (e.g. "qwen/qwen3-max" -> "*qwen*").
-func unknownModelExcludeGlob(name string) string {
-	s := strings.ToLower(strings.TrimSpace(name))
-	if s == "" {
-		return ""
+// isGatewayRouteOrPurposeName reports whether low (already lowercased and
+// stripped of display/gateway prefixes) is a known OpenLLMs route or purpose
+// name rather than a concrete served model ID.
+func isGatewayRouteOrPurposeName(low string) bool {
+	switch low {
+	case "free", "audit", "review", "review-verify", "verify", "code", "prep",
+		"extract", "extract/safety", "extract/judge",
+		"auto", "fast", "best", "smart", "cheap", "reasoning", "default":
+		return true
 	}
-	if prefix, _, ok := strings.Cut(s, "/"); ok && prefix != "" {
-		return "*" + prefix + "*"
+	return false
+}
+
+// filterValidGatewayGlobs keeps only patterns accepted by cleanGatewayExclude
+// (matching gatewayGlobRE, deduplicated, capped at maxExcludes).
+func filterValidGatewayGlobs(globs []string) []string {
+	var out []string
+	for _, g := range globs {
+		if !gatewayGlobRE.MatchString(g) || slices.Contains(out, g) {
+			continue
+		}
+		out = append(out, g)
+		if len(out) >= maxExcludes {
+			break
+		}
 	}
-	return "*" + s + "*"
+	return out
+}
+
+// unknownModelExcludeGlobs returns gateway exclude globs for a model name whose
+// family is outside gatewayFamilies. When safetyExtraFamilies recognizes the
+// model leaf (e.g. "nvidia/qwen/qwen4-35b-a3b", "ollama-eshu/.../Qwen4-...",
+// "nvidia/z-ai/glm-5.3-flash", "nvidia/minimaxai/minimax-m3.1-flash",
+// "nvidia/inkling-2-mini"), it returns that model family's globs (e.g. "*qwen*",
+// "*glm*", "*minimax*", "*inkling*") so paired audits exclude the same model
+// family across providers without blocking unrelated families on the same host
+// (WP-2977). For truly unrecognized concrete model names, it falls back to the
+// vendor/model glob ("qwen/qwen3-max" -> "*qwen*"). Every returned glob passes
+// gatewayGlobRE so cleanGatewayExclude never rejects the job, and unresolved
+// OpenLLMs route/purpose names return nil rather than emitting route-wide globs
+// like "*free*".
+func unknownModelExcludeGlobs(name string) []string {
+	raw := stripSafetyModelPrefix(name)
+	low := strings.ToLower(raw)
+	for _, pfx := range []string{GatewayCLI + "/", "openllms/"} {
+		if strings.HasPrefix(low, pfx) {
+			raw = raw[len(pfx):]
+			low = low[len(pfx):]
+			break
+		}
+	}
+	if low == "" || isGatewayRouteOrPurposeName(low) {
+		return nil
+	}
+	if globs, ok := safetyCrossFamilyExcludes(raw); ok && len(globs) > 0 {
+		return filterValidGatewayGlobs(globs)
+	}
+	// If safetyModelFamilies recognized the model but safetyCrossFamilyExcludes
+	// refused (e.g. combined globs exceeded maxExcludes), do not fall back to a
+	// host-wide prefix glob like "*nvidia*".
+	if len(safetyModelFamilies(raw)) > 0 {
+		return nil
+	}
+	if prefix, _, ok := strings.Cut(low, "/"); ok && prefix != "" {
+		if globs := filterValidGatewayGlobs([]string{"*" + prefix + "*"}); len(globs) > 0 {
+			return globs
+		}
+		return filterValidGatewayGlobs([]string{prefix})
+	}
+	if globs := filterValidGatewayGlobs([]string{"*" + low + "*"}); len(globs) > 0 {
+		return globs
+	}
+	return filterValidGatewayGlobs([]string{low})
 }
 
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so
@@ -1102,17 +1164,18 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) prAuditPee
 				return prAuditPeerInfo{fam: fam}
 			}
 			// Peer was served by a model outside gatewayFamilies (e.g. qwen,
-			// kimi, glm, llama): stop deferring and exclude its vendor/model
-			// glob on untargeted gateway retries (Audit #2850.6).
-			if g := unknownModelExcludeGlob(served); g != "" {
-				return prAuditPeerInfo{extraExclude: []string{g}}
+			// kimi, glm, minimax, mimo, inkling, llama): stop deferring and
+			// exclude its model family globs on untargeted gateway retries
+			// (Audit #2850.6, WP-2977).
+			if globs := unknownModelExcludeGlobs(served); len(globs) > 0 {
+				return prAuditPeerInfo{extraExclude: globs}
 			}
 			return prAuditPeerInfo{}
 		}
 	}
 	if status == AuditDone {
-		if g := unknownModelExcludeGlob(model); g != "" && model != "" && model != gatewayAuditModel && !strings.HasPrefix(model, GatewayCLI+"/") {
-			return prAuditPeerInfo{extraExclude: []string{g}}
+		if globs := unknownModelExcludeGlobs(model); len(globs) > 0 && model != "" && model != gatewayAuditModel && !strings.HasPrefix(model, GatewayCLI+"/") {
+			return prAuditPeerInfo{extraExclude: globs}
 		}
 		return prAuditPeerInfo{}
 	}
