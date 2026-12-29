@@ -428,6 +428,63 @@ func TestClassifierDenyDoesNotConsumeSearchChainNudge(t *testing.T) {
 	if !strings.Contains(postOut, "wp code find") {
 		t.Errorf("expected deferred search-chain nudge after allowed search, got %q", postOut)
 	}
+
+	// OpenCode KindPermission (cache-miss) must likewise run the classifier
+	// before evalHookNudge so a denied native Grep never consumes the chain.
+	t.Run("opencode_permission", func(t *testing.T) {
+		cOC := &cli{dir: t.TempDir()}
+		const sess = "s-oc-cls-deny"
+		perm := func(action, tool string, resources []string, input map[string]any) string {
+			return runHarnessHook(t, cOC, "opencode", "permission", map[string]any{
+				"hook_event_name":      "PermissionEvaluate",
+				"session_id":           sess,
+				"cwd":                  repo,
+				"tool_use_id":          "call-oc-perm",
+				"permission_action":    action,
+				"permission_resources": resources,
+				"permission_effect":    "allow",
+				"tool_name":            tool,
+				"tool_input":           input,
+				"from_cache":           false,
+			}, false)
+		}
+		t.Setenv("ALLOW_NEXT", "1")
+		perm("bash", "bash", []string{"grep -rn MergeReady internal/"}, map[string]any{"command": "grep -rn MergeReady internal/"})
+		for _, f := range []string{"a.go", "b.go", "c.go"} {
+			p := filepath.Join(repo, f)
+			perm("read", "read", []string{p}, map[string]any{"filePath": p})
+		}
+		// 5th call denied by classifier: must NOT mark Done=true.
+		t.Setenv("ALLOW_NEXT", "0")
+		denied := perm("grep", "grep", []string{repo}, map[string]any{"pattern": "claimFor", "path": repo})
+		if !strings.Contains(denied, `"decision":"deny"`) {
+			t.Fatalf("expected opencode permission classifier deny, got %q", denied)
+		}
+		var stOC chainState
+		if err := readJSON(cOC.chainPath(sess, ""), &stOC); err != nil {
+			t.Fatalf("read opencode chain state after deny: %v", err)
+		}
+		if stOC.Done {
+			t.Fatalf("denied opencode Grep marked chain Done=true: %+v", stOC)
+		}
+		// Next allowed search completes the chain and queues the deferred note for PostToolUse.
+		t.Setenv("ALLOW_NEXT", "1")
+		allowed := perm("grep", "grep", []string{repo}, map[string]any{"pattern": "claimFor", "path": repo})
+		if !strings.Contains(allowed, `"decision":"allow"`) {
+			t.Fatalf("expected opencode permission classifier allow, got %q", allowed)
+		}
+		postOC := runHarnessHook(t, cOC, "opencode", "post-tool", map[string]any{
+			"session_id":      sess,
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "grep",
+			"tool_use_id":     "call-oc-perm",
+			"cwd":             repo,
+			"tool_response":   "ok",
+		}, false)
+		if !strings.Contains(postOC, "wp code find") {
+			t.Errorf("expected deferred search-chain nudge on opencode PostToolUse, got %q", postOC)
+		}
+	})
 }
 
 func TestOpenCodePermissionCacheMissCountsNativeGrep(t *testing.T) {
