@@ -2282,38 +2282,48 @@ func (s *Service) lineChangedAsync(ref lineRef) {
 // sweepLines has every line with a member or a live candidate look again,
 // which follows the candidates' runs and takes up what no event announced.
 func (s *Service) sweepLines(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM pull_requests WHERE state IN ('open','draft') AND armed_at IS NOT NULL AND queued_at IS NOT NULL
-		UNION SELECT DISTINCT forge_id, repo, base_ref FROM queue_stacks WHERE ended_at IS NULL`)
-	if err != nil {
-		return
-	}
+	hasLive := map[string]bool{}
 	var refs []lineRef
-	for rows.Next() {
-		var r lineRef
-		if rows.Scan(&r.forge, &r.repo, &r.base) == nil {
+	seen := map[string]bool{}
+	addRef := func(r lineRef, live bool) {
+		k := r.key()
+		if live {
+			hasLive[k] = true
+		}
+		if !seen[k] {
+			seen[k] = true
 			refs = append(refs, r)
 		}
 	}
+	if lrows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM queue_stacks WHERE ended_at IS NULL`); err == nil {
+		for lrows.Next() {
+			var r lineRef
+			if lrows.Scan(&r.forge, &r.repo, &r.base) == nil {
+				addRef(r, true)
+			}
+		}
+		lrows.Close()
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM pull_requests WHERE state IN ('open','draft') AND armed_at IS NOT NULL AND queued_at IS NOT NULL`)
+	if err != nil {
+		return
+	}
+	for rows.Next() {
+		var r lineRef
+		if rows.Scan(&r.forge, &r.repo, &r.base) == nil {
+			addRef(r, false)
+		}
+	}
 	rows.Close()
-	seen := map[string]bool{}
 	for _, r := range refs {
 		if ctx.Err() != nil {
 			return
 		}
 		// Skip ephemeral stacked parent branches unless they still own a live
 		// queue_stacks row (children ride the root base's line, WP-ADR153 pt 3).
-		if s.isEphemeralStackBranch(ctx, r) {
-			var live int
-			if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL`,
-				r.forge, r.repo, r.base).Scan(&live); err == nil && live == 0 {
-				continue
-			}
-		}
-		k := r.key()
-		if seen[k] {
+		if !hasLive[r.key()] && s.isEphemeralStackBranch(ctx, r) {
 			continue
 		}
-		seen[k] = true
 		s.lineChanged(ctx, r)
 	}
 }
