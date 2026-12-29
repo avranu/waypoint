@@ -303,6 +303,36 @@ func (s *Service) resolveAuditHelpersForRunnerQ(ctx context.Context, q queryer, 
 	return &c
 }
 
+// omitQuotaHeldClaudeHelpersQ omits Claude Code helpers at claim time when a
+// runner without server-gateway or local OpenLLMs helper capability claims an
+// audit job while Claude helpers are quota-held or exhausted (e.g. an OpenLLMs
+// peer went offline after dispatch or target_runner_id pinned the job to a
+// Claude-only runner). Persisting the omission keeps ranWithoutPanel truthful
+// while avoiding both runner starvation and Claude quota breaches.
+func (s *Service) omitQuotaHeldClaudeHelpersQ(ctx context.Context, q queryer, cache *claudeQuotaCache, ownerID, projectID int64, r *Runner, raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 || r == nil || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
+		return raw, false
+	}
+	var in AgentJob
+	if json.Unmarshal(raw, &in) != nil || in.Helpers == nil || in.Helpers.CLI != helperCLI {
+		return raw, false
+	}
+	held, err := s.claudeHelpersQuotaHeldCachedQ(ctx, q, cache, ownerID, projectID)
+	if readFault(err) {
+		s.log.WarnContext(ctx, "read Claude quota hold for claim-time helper omission", "owner", ownerID, "project", projectID, "err", err)
+	}
+	if !held {
+		return raw, false
+	}
+	in.Helpers = nil
+	in.HelpersOmitted = "quota"
+	updated, err := json.Marshal(in)
+	if err != nil {
+		return raw, false
+	}
+	return updated, true
+}
+
 // applyAuditHelpersForRunnerQ rewrites the helpers block of a claimed JobAudit
 // input JSON for runner r when resolveAuditHelpersForRunnerQ switches helpers
 // onto the server gateway proxy or local OpenLLMs (WP-2538, WP-2742).

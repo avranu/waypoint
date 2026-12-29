@@ -1503,6 +1503,185 @@ func TestGatewayAuditHelpersRouteOffClaudeDuringPaceHold(t *testing.T) {
 			t.Fatalf("default project helpers = %+v, want claude", h)
 		}
 	})
+
+	t.Run("RequestAudit propagates project_id so strict project pace hold routes helpers off Claude", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}]}`))
+		}))
+		defer gw.Close()
+		setupHelperGateway(t, be.s, gw.URL, "olm_secret", GatewayExtensions)
+
+		strictProj := be.project(be.admin, "StrictReq", "")
+		if _, err := be.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, ?)`,
+			strictProj.ID, be.f.ID, "me/strict", now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.Exec(`INSERT INTO autopilot_settings(user_id, project_id, enabled, limits, updated_at) VALUES (?,?,1,?,?)`,
+			be.admin.User.ID, strictProj.ID, `{"week_ahead":5}`, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+
+		yes := true
+		r, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "gw-req-box",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}, {Name: "cursor", SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureGatewayHelpers},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Even pace ≈ 17.86%; week = 28% (+10.14 pts ahead): held under strictProj (5), healthy under default (15).
+		resetsAt := now.Add(5*24*time.Hour + 18*time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 28.0, resetsAt.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		aStrict, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project: strictProj.Key, Repo: "me/strict", Target: "branch", Ref: "feat-strict", Base: "main",
+			Instructions: "Audit change", purpose: AuditReview,
+			chain:   []AgentModel{{CLI: "cursor", Model: "grok-4.7"}},
+			owner:   be.admin.User.ID,
+			helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatalf("RequestAudit strict: %v", err)
+		}
+		aDefault, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project: be.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-default", Base: "main",
+			Instructions: "Audit change", purpose: AuditReview,
+			chain:   []AgentModel{{CLI: "cursor", Model: "grok-4.7"}},
+			owner:   be.admin.User.ID,
+			helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatalf("RequestAudit default: %v", err)
+		}
+		be.s.Wait()
+
+		gotStrict, err := be.s.GetAudit(be.ctx, be.admin, aStrict.ID)
+		if err != nil || gotStrict.JobID == nil {
+			t.Fatalf("GetAudit strict = %+v, %v", gotStrict, err)
+		}
+		var storedProjID int64
+		if err := be.s.db.R.QueryRow(`SELECT coalesce(project_id, 0) FROM runner_jobs WHERE id = ?`, *gotStrict.JobID).Scan(&storedProjID); err != nil {
+			t.Fatal(err)
+		}
+		if storedProjID != strictProj.ID {
+			t.Fatalf("runner_jobs.project_id = %d, want %d", storedProjID, strictProj.ID)
+		}
+
+		zero := 0.0
+		gotDefault, err := be.s.GetAudit(be.ctx, be.admin, aDefault.ID)
+		if err != nil || gotDefault.JobID == nil {
+			t.Fatalf("GetAudit default = %+v, %v", gotDefault, err)
+		}
+		seen := map[int64]*AuditHelpers{}
+		for range 2 {
+			w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+			if err != nil || w.Job == nil {
+				t.Fatalf("poll = %+v, %v", w, err)
+			}
+			seen[w.Job.ID] = agentJobOf(t, w.Job).Helpers
+		}
+		if h := seen[*gotStrict.JobID]; h == nil || h.CLI != GatewayCLI {
+			t.Fatalf("RequestAudit strict project helpers = %+v, want GatewayCLI", h)
+		}
+		if h := seen[*gotDefault.JobID]; h == nil || h.CLI != claudeCLI {
+			t.Fatalf("RequestAudit default project helpers = %+v, want claude", h)
+		}
+	})
+
+	t.Run("Claude-only runner omits Claude helpers under pace hold at dispatch and claim time", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		yes := true
+		claudeOnly, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-only-omit",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}, {Name: "cursor", SignedIn: &yes}},
+			Features: []string{FeatureAudit, FeatureGatewayAudit},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pace-held (week=38% vs even≈17.86%, week_ahead=15), NOT exhausted (<99%).
+		resetsAt := now.Add(5*24*time.Hour + 18*time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 38.0, resetsAt.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Dispatch-time omission when no OpenLLMs/gateway-helper runner is online.
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project: be.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-omit", Base: "main",
+			Instructions: "Audit change", purpose: AuditReview,
+			chain:   []AgentModel{{CLI: "cursor", Model: "grok-4.7"}},
+			owner:   be.admin.User.ID,
+			helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatalf("RequestAudit: %v", err)
+		}
+		be.s.Wait()
+		got, err := be.s.GetAudit(be.ctx, be.admin, a.ID)
+		if err != nil || got.JobID == nil {
+			t.Fatalf("GetAudit = %+v, %v", got, err)
+		}
+		stored := agentJobForID(t, be.s, *got.JobID)
+		if stored.Helpers != nil || stored.HelpersOmitted != "quota" {
+			t.Fatalf("dispatch-time under pace hold: helpers=%+v omitted=%q, want nil and \"quota\"", stored.Helpers, stored.HelpersOmitted)
+		}
+		if stripped, err := be.s.ranWithoutPanel(be.ctx, got); err != nil || !stripped {
+			t.Fatalf("ranWithoutPanel = %v, %v; want true, nil", stripped, err)
+		}
+
+		// 2. Claim-time omission when a job with Claude helpers (e.g. pinned to
+		//    claudeOnly or OpenLLMs peer went offline after dispatch) is claimed
+		//    by claudeOnly during an active Claude pace hold.
+		helpers := auditHelpersFor(AuditInput{purpose: AuditReview, helpers: &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}}}, "PR")
+		rawPinned, _ := json.Marshal(AgentJob{
+			CLI: "cursor", Model: "grok-4.7", Prompt: "Audit", Repo: "https://git.example.com/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead, Helpers: helpers,
+		})
+		pinned, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, RunnerID: claudeOnly.ID,
+			Input: rawPinned, Source: auditSource, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0.0
+		var claimedPinned *AgentJob
+		for range 2 {
+			w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeOnly.ID, Wait: &zero})
+			if err != nil || w.Job == nil {
+				t.Fatalf("poll = %+v, %v", w, err)
+			}
+			if w.Job.ID == pinned.ID {
+				aj := agentJobOf(t, w.Job)
+				claimedPinned = &aj
+			}
+		}
+		if claimedPinned == nil {
+			t.Fatalf("claudeOnly did not claim pinned job #%d", pinned.ID)
+		}
+		if claimedPinned.Helpers != nil || claimedPinned.HelpersOmitted != "quota" {
+			t.Fatalf("claim-time under pace hold: helpers=%+v omitted=%q, want nil and \"quota\"", claimedPinned.Helpers, claimedPinned.HelpersOmitted)
+		}
+		persisted := agentJobForID(t, be.s, pinned.ID)
+		if persisted.Helpers != nil || persisted.HelpersOmitted != "quota" {
+			t.Fatalf("persisted input under pace hold: helpers=%+v omitted=%q, want nil and \"quota\"", persisted.Helpers, persisted.HelpersOmitted)
+		}
+	})
 }
 
 // TestRunnerClaimPreventsClaudePaceBoundaryStampede proves that when Claude

@@ -1570,6 +1570,15 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 							c.Input = updated
 						}
 					}
+					if updated, omitted := s.omitQuotaHeldClaudeHelpersQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, r, c.Input); omitted {
+						claimStrippedPanel = true
+						// Persist the truthful helper omission so ranWithoutPanel
+						// does not assume this job ran the panel under a Claude hold.
+						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+							return err
+						}
+						c.Input = updated
+					}
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {
 					var in struct {

@@ -1372,9 +1372,17 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 		}
 		in := auditJobForSlot(a, repo, m)
-		if in.Helpers != nil && in.Helpers.CLI == claudeCLI && s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
-			if !helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in) {
-				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
+		if in.Helpers != nil && in.Helpers.CLI == claudeCLI {
+			claudeBlocked := s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now())
+			if !claudeBlocked {
+				held, qerr := s.claudeHelpersQuotaHeldQ(ctx, s.db.R, a.ownerID, a.projectID)
+				if readFault(qerr) {
+					s.log.WarnContext(ctx, "read Claude quota hold for audit helper dispatch", "audit", a.ID, "owner", a.ownerID, "project", a.projectID, "err", qerr)
+				}
+				claudeBlocked = held
+			}
+			if claudeBlocked && (!helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in)) {
+				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota held or exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m))
 				in.Helpers = nil
 				in.HelpersOmitted = "quota"
 			}
@@ -1620,10 +1628,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		if warmRunnerID != 0 && in.ResumeSession != "" && s.runnerCanTakeOnline(ctx, a.ownerID, warmRunnerID, JobAudit, raw) {
 			targetRunnerID = warmRunnerID
 		}
-		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, RunnerID: targetRunnerID, Input: raw, Source: auditSource, SourceID: a.ID,
+		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, ProjectID: a.projectID, RunnerID: targetRunnerID, Input: raw, Source: auditSource, SourceID: a.ID,
 			Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		if err != nil && targetRunnerID != 0 && (errors.Is(err, ErrNoRunner) || errors.Is(err, ErrNotFound)) {
-			job, err = s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, Input: raw, Source: auditSource, SourceID: a.ID,
+			job, err = s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, ProjectID: a.projectID, Input: raw, Source: auditSource, SourceID: a.ID,
 				Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		}
 		if err == nil {
