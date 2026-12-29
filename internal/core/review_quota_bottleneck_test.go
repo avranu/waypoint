@@ -339,6 +339,152 @@ func TestLowClaudeQuotaHighStakesFallsBackToAntigravityGeminiWithParallelCompani
 			t.Fatalf("PR opened after clean Gemini + companion review was NOT armed")
 		}
 	})
+
+	t.Run("companion failure after clean Gemini primary settles cleanly and ships armed PR", func(t *testing.T) {
+		a, box, g := firstEnv(t)
+		g.heads["wp-gemini-companion-fail"] = shippedHead
+		a.s.Forges = sameRepoForge{g}
+
+		a.exec2(`UPDATE runners SET clis = '[{"name":"claude"},{"name":"antigravity"}]' WHERE id = ?`, box.ID)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 88.0, now.Add(2*time.Hour).UnixMilli(), "box")
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 12.0, now.Add(5*24*time.Hour).UnixMilli(), "box")
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Clean Gemini + failing companion", Agent: "claude", Priority: "urgent"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.Head = "wp-gemini-companion-fail"
+			in.Title = task.Title
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.stopWith("Ready.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE review_triage SET rule = 'floor:sensitive_path', features = '{"files":1,"added":45,"sensitive":["internal/auth/login.go"]}' WHERE round_id = ?`, roundID)
+
+		// Primary gateway fails -> swaps to :other (Gemini) + parallel companion.
+		a.tick(61 * time.Second)
+		a.endAudit(box, "failed")
+		a.tick(time.Second)
+
+		jA := a.poll(a.admin, box, RunnerPoll{})
+		jB := a.poll(a.admin, box, RunnerPoll{})
+		if jA.Job == nil || jB.Job == nil {
+			t.Fatalf("expected 2 parallel jobs, got jA=%+v jB=%+v", jA.Job, jB.Job)
+		}
+		var gemJob, compJob *RunnerClaim
+		if agentJobOf(t, jA.Job).CLI == assessorCLI {
+			gemJob, compJob = jA.Job, jB.Job
+		} else {
+			gemJob, compJob = jB.Job, jA.Job
+		}
+
+		// Gemini primary finishes clean first while companion is still running.
+		a.finishAudit(gemJob, "done")
+		a.s.Wait()
+		a.tick(reviewAuditRecheck + time.Second)
+		if st := a.step(); st.state != StepWaiting {
+			t.Fatalf("step = %+v while companion still running, want StepWaiting", st)
+		}
+
+		// Companion fails (e.g. OpenLLMs 503 no_matching_family).
+		if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, compJob.ID, RunnerFinish{
+			State:  "failed",
+			Result: json.RawMessage(`{"gateway_error":"` + gatewayNoMatchingFamily + `"}`),
+			Error:  "HTTP 503: no matching family",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("opened %d PRs after clean Gemini primary + failed companion, want 1", len(created))
+		}
+		var armedAt *int64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt == nil {
+			t.Fatalf("PR was NOT armed after clean Gemini primary settled past failed companion")
+		}
+	})
+
+	t.Run("companion timeout past patience after clean Gemini primary cancels companion and ships armed PR", func(t *testing.T) {
+		a, box, g := firstEnv(t)
+		g.heads["wp-gemini-companion-timeout"] = shippedHead
+		a.s.Forges = sameRepoForge{g}
+
+		a.exec2(`UPDATE runners SET clis = '[{"name":"claude"},{"name":"antigravity"}]' WHERE id = ?`, box.ID)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 88.0, now.Add(2*time.Hour).UnixMilli(), "box")
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 12.0, now.Add(5*24*time.Hour).UnixMilli(), "box")
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Clean Gemini + timed-out companion", Agent: "claude", Priority: "urgent"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.Head = "wp-gemini-companion-timeout"
+			in.Title = task.Title
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.stopWith("Ready.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE review_triage SET rule = 'floor:sensitive_path', features = '{"files":1,"added":45,"sensitive":["internal/auth/login.go"]}' WHERE round_id = ?`, roundID)
+
+		// Primary gateway fails -> swaps to :other (Gemini) + parallel companion.
+		a.tick(61 * time.Second)
+		a.endAudit(box, "failed")
+		a.tick(time.Second)
+
+		jA := a.poll(a.admin, box, RunnerPoll{})
+		jB := a.poll(a.admin, box, RunnerPoll{})
+		if jA.Job == nil || jB.Job == nil {
+			t.Fatalf("expected 2 parallel jobs, got jA=%+v jB=%+v", jA.Job, jB.Job)
+		}
+		var gemJob *RunnerClaim
+		if agentJobOf(t, jA.Job).CLI == assessorCLI {
+			gemJob = jA.Job
+		} else {
+			gemJob = jB.Job
+		}
+
+		// Gemini primary finishes clean first; companion stays running and never reports back.
+		a.finishAudit(gemJob, "done")
+		a.s.Wait()
+		a.tick(reviewAuditRecheck + time.Second)
+		if st := a.step(); st.state != StepWaiting {
+			t.Fatalf("step = %+v while companion still within patience, want StepWaiting", st)
+		}
+
+		// Advance past councilSettlePatience (reviewAuditPatience + post-primary grace):
+		// settleCouncilSiblings must cancel the stalled companion and ship/arm the PR.
+		a.tick(reviewAuditPatience + councilSettleGrace + time.Minute)
+		a.s.Wait()
+
+		var compStatus string
+		if err := a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":family:cross").Scan(&compStatus); err != nil {
+			t.Fatalf("query companion status: %v", err)
+		}
+		if compStatus != AuditCancelled {
+			t.Fatalf("timed-out companion status = %q, want %q", compStatus, AuditCancelled)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("opened %d PRs after companion timed out past patience, want 1", len(created))
+		}
+		var armedAt *int64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt == nil {
+			t.Fatalf("PR was NOT armed after timed-out companion was cancelled")
+		}
+	})
 }
 
 // TestLowClaudeQuotaHighStakesFailsClosedWhenStandardsCannotBeUpheld proves
@@ -492,15 +638,38 @@ func TestLowClaudeQuotaHighStakesFailsClosedWhenStandardsCannotBeUpheld(t *testi
 // qwen/helium family recognition, fail-closed post-checks in gatewayView, and
 // structured 503 no_matching_family handling (outcome "model", not retry loop).
 func TestGatewayTaskRoutingFamiliesAndNoMatchingFamilyWireContract(t *testing.T) {
-	if got := modelFamilyOf("ollama-eshu/qwen4-35b-a3b"); got != "qwen" {
-		t.Fatalf("modelFamilyOf(qwen4) = %q, want qwen", got)
-	}
-	if got := modelFamilyOf("antigravity-gemini/gemini-helium-high"); got != "gemini" {
-		t.Fatalf("modelFamilyOf(gemini-helium) = %q, want gemini", got)
-	}
-	if got := modelFamilyOf("helium"); got != "gemini" {
-		t.Fatalf("modelFamilyOf(helium) = %q, want gemini", got)
-	}
+	t.Run("modelFamilyOf short-token and qwen/gemini boundary table", func(t *testing.T) {
+		for _, tc := range []struct {
+			model string
+			want  string
+		}{
+			{"ollama-eshu/qwen4-35b-a3b", "qwen"},
+			{"openrouter/qwen/qwq-32b", "qwen"},
+			{"vendor/qvq-72b-preview", "qwen"},
+			{"antigravity-gemini/gemini-helium-high", "gemini"},
+			{"helium", "gemini"},
+			{"google/neon-pro", "gemini"},
+			{"google/hydrogen-4-medium", "gemini"},
+			{"google/carbon-4-medium", "gemini"},
+			{"google/argon-4-high", "gemini"},
+			{"openai/o3-mini", "gpt"},
+			{"openai/o4-mini", "gpt"},
+			// Short-token false-positive guards: substrings embedded in other words must not match.
+			{"vendor/carbonate-7b", ""},
+			{"vendor/neonic-v1", ""},
+			{"vendor/heliumx-8b", ""},
+			{"vendor/hydrogens-pro", ""},
+			{"vendor/argonaut-12b", ""},
+			{"vendor/nemo3-large", ""},
+			{"vendor/qwqer-7b", ""},
+			{"vendor/qvq2-7b", ""},
+			{"gateway/acme/mystery-model-1", ""},
+		} {
+			if got := modelFamilyOf(tc.model); got != tc.want {
+				t.Errorf("modelFamilyOf(%q) = %q, want %q", tc.model, got, tc.want)
+			}
+		}
+	})
 
 	// Verify 503 no_matching_family maps cleanly to gatewayNoMatchingFamily and outcome "model".
 	ref := &gatewayRefusal{status: http.StatusServiceUnavailable, code: gatewayNoMatchingFamily, msg: "no model in family qwen"}
