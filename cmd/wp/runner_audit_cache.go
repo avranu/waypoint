@@ -18,8 +18,12 @@ import (
 const (
 	// Provider-aware default TTLs for warm audit worktrees and CLI sessions
 	// when a job specifies WarmKey with WarmTTLSecs == 0 (WP-2571, WP-ADR178).
-	warmAuditDefaultCursorTTL      = 20 * time.Minute
-	warmAuditDefaultClaudeTTL      = 5 * time.Minute
+	warmAuditDefaultCursorTTL = 20 * time.Minute
+	warmAuditDefaultClaudeTTL = 5 * time.Minute
+	// Antigravity (the only non-cursor/claude CLI warm audits accept) and any
+	// other CLI use 10 minutes, mirroring core.WarmAuditDefaultTTLSecs (the
+	// single source; TestWarmAuditRetentionNegativeGates pins the match). It was
+	// 15 minutes before the TTLs were unified there.
 	warmAuditDefaultAntigravityTTL = 10 * time.Minute
 	warmAuditDefaultOtherTTL       = 10 * time.Minute
 	warmAuditMaxTTL                = 2 * time.Hour
