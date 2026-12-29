@@ -239,6 +239,7 @@ func TestKnowledgeBackfillAndPRs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	u.forgePeople(f, "robin")
 	if _, err := u.s.db.W.ExecContext(u.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'robin/pilot', 0)`, u.p.ID, f.ID); err != nil {
 		t.Fatal(err)
 	}

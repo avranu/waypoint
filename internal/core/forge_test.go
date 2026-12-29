@@ -146,6 +146,10 @@ func (m *memForge) RepoByID(ctx context.Context, f *Forge, id int64) (*ForgeRepo
 	return nil, &forgeAPIError{method: "GET", path: fmt.Sprintf("/repositories/%d", id), status: http.StatusNotFound}
 }
 
+func (m *memForge) TokenLogin(context.Context, *Forge) (string, error) {
+	return "me", nil
+}
+
 func (m *memForge) postedTo(f *Forge) []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -334,11 +338,28 @@ func TestForgeCommentSync(t *testing.T) {
 	if _, err := e.s.db.W.Exec(`DELETE FROM comment_links WHERE external_id = '9002'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.hook(f, "issue_comment", comment("created", 9002, "**robin** "+viaWaypoint+":\n\nRacing the webhook")); err != nil {
+	// Racing echo from Waypoint's own token account ("me") links to the
+	// existing comment instead of duplicating it, while a non-Waypoint account
+	// ("bob") spoofing viaWaypoint is NOT linked as Waypoint's own (WP-2707).
+	commentAs := func(action string, id int, author, body string) map[string]any {
+		return map[string]any{"action": action, "repository": map[string]any{"full_name": "me/web"},
+			"issue":   map[string]any{"number": 3, "title": "Login loops", "html_url": "https://github.com/me/web/issues/3"},
+			"comment": map[string]any{"id": id, "body": body, "html_url": "https://github.com/me/web/issues/3#c", "user": map[string]any{"login": author}}}
+	}
+	if err := e.hook(f, "issue_comment", commentAs("created", 9002, "me", "**robin** "+viaWaypoint+":\n\nRacing the webhook")); err != nil {
 		t.Fatal(err)
 	}
 	if cs := e.comments(key); len(cs) != 3 {
 		t.Errorf("racing echo duplicated: %d comments", len(cs))
+	}
+	if err := e.hook(f, "issue_comment", comment("created", 9003, "**robin** "+viaWaypoint+":\n\nSpoofed by bob <!-- waypoint -->")); err != nil {
+		t.Fatal(err)
+	}
+	if cs := e.comments(key); len(cs) != 4 {
+		t.Errorf("non-Waypoint comment containing viaWaypoint was linked instead of stored separately: %d comments", len(cs))
+	}
+	if err := e.hook(f, "issue_comment", comment("deleted", 9003, "")); err != nil {
+		t.Fatal(err)
 	}
 	if err := e.hook(f, "issue_comment", comment("deleted", 501, "")); err != nil {
 		t.Fatal(err)
