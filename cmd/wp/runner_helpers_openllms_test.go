@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -728,18 +729,18 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 		if r.ClaudeCostUSD == nil || *r.ClaudeCostUSD != 0 {
 			t.Fatalf("after OpenLLMs call ClaudeCostUSD = %v, want pointer to 0", r.ClaudeCostUSD)
 		}
+		near := func(got, want float64) bool { return math.Abs(got-want) < 1e-9 }
 		r.addMetrics(tokenUse{Input: 200, CostUSD: 0.12, claudeCostUSD: 0.12}, "claude-1", 1)
-		if r.CostUSD < 0.169 || r.CostUSD > 0.171 || *r.ClaudeCostUSD < 0.119 || *r.ClaudeCostUSD > 0.121 {
+		if !near(r.CostUSD, 0.17) || !near(*r.ClaudeCostUSD, 0.12) {
 			t.Fatalf("after Claude judge CostUSD=%v ClaudeCostUSD=%v, want 0.17 / 0.12", r.CostUSD, *r.ClaudeCostUSD)
 		}
-		var reused helperRun
-		claudeCost := 0.0
-		if r.ClaudeCostUSD != nil {
-			claudeCost = *r.ClaudeCostUSD
-		}
-		reused.addMetrics(tokenUse{CostUSD: r.CostUSD, claudeCostUSD: claudeCost}, "", r.LLMCalls)
-		if reused.ClaudeCostUSD == nil || *reused.ClaudeCostUSD < 0.119 || *reused.ClaudeCostUSD > 0.121 {
-			t.Fatalf("reused ClaudeCostUSD = %v, want 0.12", reused.ClaudeCostUSD)
+		// A reused run that already carries an earlier Claude cost must keep it
+		// when the re-run aggregate is folded in (mirrors the reused[i].addMetrics path).
+		prior := 0.03
+		reused := helperRun{CostUSD: 0.03, ClaudeCostUSD: &prior}
+		reused.addMetrics(tokenUse{CostUSD: r.CostUSD, claudeCostUSD: *r.ClaudeCostUSD}, "", r.LLMCalls)
+		if reused.ClaudeCostUSD == nil || !near(*reused.ClaudeCostUSD, 0.15) || !near(reused.CostUSD, 0.20) {
+			t.Fatalf("reused CostUSD=%v ClaudeCostUSD=%v, want 0.20 / 0.15", reused.CostUSD, reused.ClaudeCostUSD)
 		}
 	})
 
