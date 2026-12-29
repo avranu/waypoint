@@ -58,17 +58,35 @@ func extractReviewDiffSection(prompt string) string {
 	return ""
 }
 
-// parseDiffNewRanges parses unified diff headers ("diff --git ..." + "@@ -a,b +c,d @@")
+// parseDiffNewRanges parses unified diff headers ("diff --git ..." / "+++ ..." + "@@ -a,b +c,d @@")
 // into new-file line ranges touched per relative path. Pure deletions (+c,0) are
 // anchored at line max(c,1) so removed guards/checks still surface their
 // enclosing symbol and callers.
 func parseDiffNewRanges(diff string) map[string][]diffLineRange {
 	out := map[string][]diffLineRange{}
 	var cur string
+	inHeader := false
 	for line := range strings.SplitSeq(diff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
 			cur = parseDiffGitPath(line)
+			inHeader = true
 			continue
+		}
+		if inHeader {
+			if strings.HasPrefix(line, "+++ ") {
+				rest := strings.TrimRight(line[4:], "\r")
+				if strings.TrimSpace(rest) == "/dev/null" {
+					cur = ""
+				} else if p := parseDiffPlusPath(rest); p != "" {
+					cur = p
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "@@ ") {
+				inHeader = false
+			} else {
+				continue
+			}
 		}
 		if cur == "" || !strings.HasPrefix(line, "@@ ") {
 			continue
@@ -88,6 +106,28 @@ func parseDiffNewRanges(diff string) map[string][]diffLineRange {
 		out[cur] = append(out[cur], diffLineRange{start: start, end: start + count - 1})
 	}
 	return out
+}
+
+func parseDiffPlusPath(rest string) string {
+	p := strings.TrimRight(rest, "\r")
+	if strings.HasPrefix(p, `"`) {
+		if end := strings.LastIndexByte(p, '"'); end > 0 {
+			if un, err := strconv.Unquote(p[:end+1]); err == nil {
+				p = un
+			}
+		}
+	} else if i := strings.IndexByte(p, '\t'); i >= 0 {
+		p = p[:i]
+	}
+	if p == "" || p == "/dev/null" {
+		return ""
+	}
+	p = strings.TrimPrefix(p, "b/")
+	p = filepath.ToSlash(p)
+	if p == "" || strings.HasPrefix(p, "/") || slices.Contains(strings.Split(p, "/"), "..") {
+		return ""
+	}
+	return p
 }
 
 func parseDiffGitPath(line string) string {
@@ -399,8 +439,10 @@ func findSymbolTextRefs(ctx context.Context, work, defFile string, sym codeindex
 	gctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	// Exclude test files in git grep itself so test matches cannot fill the
-	// 64 KiB output cap and crowd out production callers.
-	cmd := exec.CommandContext(gctx, "git", "grep", "-n", "-I", "-F", "-w", "--", sym.Name,
+	// 64 KiB output cap and crowd out production callers. Use -z so filenames
+	// containing colons or non-ASCII bytes are emitted unquoted and NUL-framed
+	// (<file>\x00<line>\x00<snippet>\n) (c12610).
+	cmd := exec.CommandContext(gctx, "git", "grep", "-z", "-n", "-I", "-F", "-w", "--", sym.Name,
 		":(exclude)*_test.go", ":(exclude)*.test.*", ":(exclude)*.spec.*", ":(exclude)test_*.py") // #nosec G204 -- fixed git grep args with -- terminator
 	cmd.Dir = work
 	cmd.WaitDelay = 500 * time.Millisecond
@@ -414,11 +456,11 @@ func findSymbolTextRefs(ctx context.Context, work, defFile string, sym codeindex
 		if line == "" {
 			continue
 		}
-		file, rest, ok := strings.Cut(line, ":")
+		file, rest, ok := strings.Cut(line, "\x00")
 		if !ok {
 			continue
 		}
-		lineStr, snippet, ok := strings.Cut(rest, ":")
+		lineStr, snippet, ok := strings.Cut(rest, "\x00")
 		if !ok {
 			continue
 		}

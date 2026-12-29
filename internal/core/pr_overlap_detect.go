@@ -657,16 +657,17 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 				return nil
 			}
 			// While an overlap job is already queued or running, do not
-			// overwrite prod_diff_hash, severity, or shared_files_json: if the
-			// base branch tip moved under the same base name, stamping the new
-			// hash here would let finalizeReconciliationCAS tag the old-diff
-			// keep_separate decision with the newer base's hash.
+			// overwrite prod_diff_hash, severity, shared_files_json, or
+			// relations_json: if the base branch tip moved or a new relation
+			// arrived mid-assessment, stamping those fields here would let
+			// finalizeReconciliationCAS tag the old-snapshot keep_separate
+			// decision as already covering the newer state (c12606).
 			if cur.RunnerJobID != 0 && (cur.Status == proverlap.StatusRunning || cur.Status == proverlap.StatusQueued || cur.Status == proverlap.StatusApplying) {
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-					SET reasons_json = ?, conflict_files_json = ?, relations_json = ?,
+					SET reasons_json = ?, conflict_files_json = ?,
 					    suggested_parent_pr_id = ?, updated_at = ?
 					WHERE id = ?`,
-					string(reasonsJSON), string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+					string(reasonsJSON), string(conflictJSON), sugParent, now, cur.ID)
 				return err
 			}
 			_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
@@ -733,15 +734,15 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					}
 				}
 				// Let the running job finish; keep low_head_sha/high_head_sha,
-				// base_ref, severity, shared_files_json, and prod_diff_hash at
-				// the snapshot the in-flight job started on so
-				// finalizeReconciliationCAS cannot persist a keep_separate row
-				// stamped with the newer commit's prod_diff_hash and swallow it.
+				// base_ref, severity, shared_files_json, relations_json, and
+				// prod_diff_hash at the snapshot the in-flight job started on
+				// so finalizeReconciliationCAS cannot persist a keep_separate
+				// row stamped with newer commits or relations and swallow them.
 				_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
-					SET reasons_json = ?, conflict_files_json = ?, relations_json = ?,
+					SET reasons_json = ?, conflict_files_json = ?,
 					    suggested_parent_pr_id = ?, updated_at = ?
 					WHERE id = ?`,
-					string(reasonsJSON), string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+					string(reasonsJSON), string(conflictJSON), sugParent, now, cur.ID)
 				return err
 			}
 		case proverlap.StatusResolved:

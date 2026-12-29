@@ -1470,6 +1470,7 @@ func (p *runnerProc) refreshCLIsOnce(ctx context.Context) {
 	changed := !slices.EqualFunc(next, prev, func(a, b runnerCLI) bool {
 		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn) &&
 			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown &&
+			a.disableSlash == b.disableSlash && a.disableSlashKnown == b.disableSlashKnown &&
 			slices.Equal(a.Models, b.Models)
 	})
 	if changed {

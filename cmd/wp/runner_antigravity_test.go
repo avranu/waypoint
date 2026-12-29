@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestAntigravityDriver(t *testing.T) {
@@ -310,5 +312,46 @@ func TestAntigravityDriverEmptyResultFails(t *testing.T) {
 	_, structured, _, err := d.finish(nil)
 	if err != nil || string(structured) != `{"summary":"ok"}` {
 		t.Fatalf("structured-only result: structured=%s err=%v, want {\"summary\":\"ok\"}", structured, err)
+	}
+}
+
+// c12596: refreshCLIsOnce must store capability-only updates when disableSlash
+// and disableSlashKnown become known on a later probe without a version change.
+func TestRefreshCLIsOnceStoresDisableSlashCapabilityChange(t *testing.T) {
+	yes := true
+	p := newTestProc(t)
+	p.setCLIs([]runnerCLI{{
+		Name:     "antigravity",
+		Version:  "1.5.18",
+		SignedIn: &yes,
+		Detail:   "2 models available",
+	}})
+
+	origDetect := detectCLIsFn
+	origT3 := detectT3ModelsFn
+	origRates := detectT3ModelRatesFn
+	t.Cleanup(func() {
+		detectCLIsFn = origDetect
+		detectT3ModelsFn = origT3
+		detectT3ModelRatesFn = origRates
+	})
+	detectCLIsFn = func(context.Context) []runnerCLI {
+		return []runnerCLI{{
+			Name:              "antigravity",
+			Version:           "1.5.18",
+			SignedIn:          &yes,
+			Detail:            "2 models available",
+			disableSlash:      true,
+			disableSlashKnown: true,
+		}}
+	}
+	detectT3ModelsFn = func() []core.RunnerT3Model { return nil }
+	detectT3ModelRatesFn = func() []core.ModelPrice { return nil }
+
+	p.refreshCLIsOnce(context.Background())
+
+	got := p.cliInfo("antigravity")
+	if got == nil || !got.disableSlashKnown || !got.disableSlash {
+		t.Fatalf("after capability-only refresh, cliInfo(antigravity) = %+v, want disableSlash=true disableSlashKnown=true", got)
 	}
 }

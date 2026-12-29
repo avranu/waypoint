@@ -387,8 +387,8 @@ func (e *helperEnv) restoreLimit(hit bool, msg string) {
 	if e == nil || !hit {
 		return
 	}
+	e.claudeExhausted.Store(true)
 	if _, ok := e.activateOpenLLMsFallback(); ok {
-		e.claudeExhausted.Store(true)
 		return
 	}
 	e.mu.Lock()
@@ -397,6 +397,26 @@ func (e *helperEnv) restoreLimit(hit bool, msg string) {
 	}
 	e.mu.Unlock()
 	e.limitHit.Store(true)
+}
+
+// applyStartupClaudeFallback rewrites an OpenLLMs/gateway-primary helper config
+// onto Claude at startup, mapping non-Claude panel and judge overrides to valid
+// Claude models while preserving valid Claude overrides (c12599).
+func (e *helperEnv) applyStartupClaudeFallback() {
+	e.h.CLI = "claude"
+	e.h.Model = orStr(e.h.FallbackModel, "haiku")
+	if len(e.h.Panel) > 0 {
+		panel := slices.Clone(e.h.Panel)
+		for i := range panel {
+			if m := strings.TrimSpace(panel[i].Model); m != "" && !isClaudeHelperModelName(m) {
+				panel[i].Model = e.claudeFallbackModelFor(m)
+			}
+			if jm := strings.TrimSpace(panel[i].JudgeModel); jm != "" && !isClaudeHelperModelName(jm) {
+				panel[i].JudgeModel = core.PipelineDefaultJudgmentModel
+			}
+		}
+		e.h.Panel = panel
+	}
 }
 
 // newHelpers gets a job's helpers ready: they run on Claude Code (when
@@ -454,8 +474,7 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 		if e.gatewayProxyReady {
 			e.useGatewayProxy.Store(true)
 		} else if e.bin != "" {
-			e.h.CLI = "claude"
-			e.h.Model = orStr(e.h.FallbackModel, "haiku")
+			e.applyStartupClaudeFallback()
 			e.logWarning("Helpers: Waypoint server gateway proxy isn't available on this runner; using claude fallback\n")
 		} else {
 			e.skip = "Waypoint server gateway proxy isn't available on this runner"
@@ -464,16 +483,14 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 		switch {
 		case e.openLLMsBin == "":
 			if e.bin != "" {
-				e.h.CLI = "claude"
-				e.h.Model = orStr(e.h.FallbackModel, "haiku")
+				e.applyStartupClaudeFallback()
 				e.logWarning("Helpers: opencode isn't installed on this runner; using claude fallback\n")
 			} else {
 				e.skip = "opencode isn't installed on this runner"
 			}
 		case !e.openLLMsConfigured:
 			if e.bin != "" {
-				e.h.CLI = "claude"
-				e.h.Model = orStr(e.h.FallbackModel, "haiku")
+				e.applyStartupClaudeFallback()
 				e.logWarning("Helpers: OpenLLMs isn't configured on this runner; using claude fallback\n")
 			} else {
 				e.skip = "OpenLLMs isn't configured on this runner"
@@ -2407,6 +2424,7 @@ func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, 
 		fbRes   helperCallResult
 		fbErr   error
 	)
+	localReady := e.canFallbackToOpenLLMs()
 	if e.canFallbackToGateway() {
 		backend = "gateway/openllms"
 		fbRes, fbErr = e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, rem, noTools)
@@ -2415,14 +2433,17 @@ func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, 
 				excerpt(origErr.Error(), 120), backend))
 			return fbRes, true
 		}
-		if (!errors.Is(fbErr, errGatewayNoGateway) && !errors.Is(fbErr, errGatewayCallLimit)) || !e.canFallbackToOpenLLMs() {
+		if (!errors.Is(fbErr, errGatewayNoGateway) && !errors.Is(fbErr, errGatewayCallLimit)) || !e.hasLocalOpenLLMs() {
 			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescue via %s also failed (%s)\n",
 				excerpt(origErr.Error(), 100), backend, excerpt(fbErr.Error(), 100)))
 			return fbRes, false
 		}
 		// Server reported no gateway or hit proxy call limit: fall through to local opencode/openllms.
+		localReady = true
+	} else if e.h != nil && e.h.FallbackCLI == core.GatewayCLI && e.gatewayUnavailable.Load() && e.hasLocalOpenLLMs() {
+		localReady = true
 	}
-	if e.canFallbackToOpenLLMs() {
+	if localReady {
 		backend = "opencode/openllms"
 		localRes, localErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, rem, noTools)
 		localRes.tokens.add(fbRes.tokens)

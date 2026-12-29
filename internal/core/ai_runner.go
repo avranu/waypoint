@@ -548,6 +548,9 @@ func sanitizeRunnerGatewayExclude(raw []string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(cand []string) {
+		if len(out) >= maxExcludes {
+			return
+		}
 		cleaned, err := cleanGatewayExclude(cand)
 		if err != nil {
 			return
@@ -556,6 +559,9 @@ func sanitizeRunnerGatewayExclude(raw []string) []string {
 			if !seen[c] {
 				seen[c] = true
 				out = append(out, c)
+				if len(out) >= maxExcludes {
+					return
+				}
 			}
 		}
 	}

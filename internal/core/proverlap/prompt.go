@@ -1038,14 +1038,14 @@ func splitDiffSections(diff string) []diffSection {
 		} else if inHeader {
 			switch {
 			case strings.HasPrefix(line, "rename from "):
-				if p := strings.TrimSpace(line[len("rename from "):]); p != "" {
+				if p := diffSidePath(line[len("rename from "):], ""); p != "" {
 					curOld = p
 					if curPath == "" {
 						curPath = p
 					}
 				}
 			case strings.HasPrefix(line, "rename to "):
-				if p := strings.TrimSpace(line[len("rename to "):]); p != "" {
+				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
 					curNew = p
 					curPath = p
 				}

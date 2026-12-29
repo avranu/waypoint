@@ -3270,3 +3270,90 @@ func TestPROverlapRunningDoesNotClobberProdDiffHashAndPreflightAuth(t *testing.T
 		t.Fatalf("same-heads sweep with live RunnerJobID clobbered prod_diff_hash: before=%q after=%q", beforeHash, afterSameHeadsHash)
 	}
 }
+
+// c12606: a relation added while Stage-1 assessment is already StatusRunning
+// must NOT be stamped onto the running row's relations_json; otherwise, when
+// the pre-relation assessment resolves as keep_separate and a later test-only
+// commit arrives, !newRels would falsely treat the new relation as assessed.
+func TestPROverlapMidRunRelationTriggersReassessmentAfterKeepSeparate(t *testing.T) {
+	be := newOverlapEnv(t)
+	yes := true
+	box := be.runner(be.admin, "overlap-rel-runner", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+	})
+	be.online = true
+
+	issA := be.issue(be.admin, IssueInput{Project: be.p.Key, Type: "story", Title: "Task A"})
+	issB := be.issue(be.admin, IssueInput{Project: be.p.Key, Type: "story", Title: "Task B"})
+
+	// Three shared production files so severity is already high before the relation.
+	diffA := "diff --git a/f1.go b/f1.go\nindex 111..222 100644\n--- a/f1.go\n+++ b/f1.go\n@@ -1,2 +1,3 @@\n+var a1 = 1\n" +
+		"diff --git a/f2.go b/f2.go\nindex 111..222 100644\n--- a/f2.go\n+++ b/f2.go\n@@ -1,2 +1,3 @@\n+var a2 = 1\n" +
+		"diff --git a/f3.go b/f3.go\nindex 111..222 100644\n--- a/f3.go\n+++ b/f3.go\n@@ -1,2 +1,3 @@\n+var a3 = 1\n"
+	diffB := "diff --git a/f1.go b/f1.go\nindex 111..333 100644\n--- a/f1.go\n+++ b/f1.go\n@@ -30,2 +30,3 @@\n+var b1 = 2\n" +
+		"diff --git a/f2.go b/f2.go\nindex 111..333 100644\n--- a/f2.go\n+++ b/f2.go\n@@ -30,2 +30,3 @@\n+var b2 = 2\n" +
+		"diff --git a/f3.go b/f3.go\nindex 111..333 100644\n--- a/f3.go\n+++ b/f3.go\n@@ -30,2 +30,3 @@\n+var b3 = 2\n"
+	setOverlapDiff(be, "280aaa", diffA)
+	setOverlapDiff(be, "281bbb", diffB)
+
+	be.pullHook("opened", ForgePR{
+		Number: 280, Title: "PR 280", Author: "claude",
+		Body:    "Closes " + issA.Key + "\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-280", HeadRepo: "me/app", HeadSHA: "280aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 281, Title: "PR 281", Author: "claude",
+		Body:    "Closes " + issB.Key + "\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-281", HeadRepo: "me/app", HeadSHA: "281bbb", State: "open",
+	})
+	be.s.Wait()
+
+	jobs1 := overlapReconcileJobs(t, be)
+	if len(jobs1) != 1 {
+		t.Fatalf("expected 1 initial reconcile job, got %d", len(jobs1))
+	}
+	zero := 0.0
+	claimed, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: box.ID, Wait: &zero})
+	if err != nil || claimed == nil || claimed.Job == nil || claimed.Job.ID != jobs1[0] {
+		t.Fatalf("expected runner to claim job %d, got %+v err=%v", jobs1[0], claimed, err)
+	}
+	be.s.Wait()
+
+	// Add a follows relation while Stage 1 is running and re-run detection.
+	if err := be.s.AddRelation(be.ctx, be.admin, issB.Key, "follows", issA.Key); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.pullHook("synchronize", ForgePR{
+		Number: 280, Title: "PR 280", Author: "claude",
+		Body:    "Closes " + issA.Key + "\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-280", HeadRepo: "me/app", HeadSHA: "280aaa", State: "open",
+	})
+	be.s.Wait()
+
+	// Running Stage-1 job completes with keep_separate (having never seen the follows relation).
+	be.endRound(jobs1[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionKeepSeparate,
+			GoalAlignment:    "Disjoint edits.",
+			ArchitecturePlan: "Keep separate.",
+			Summary:          "Independent.",
+		},
+		"pushed": false,
+	})
+
+	// Push a test-only commit on PR 280: because the follows relation was never
+	// assessed, the keep_separate prod_diff_hash shortcut MUST NOT skip reassessment.
+	setOverlapDiff(be, "280ccc", diffA+"diff --git a/f1_test.go b/f1_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/f1_test.go\n@@ -0,0 +1,2 @@\n+package demo\n+func TestF1() {}\n")
+	be.pullHook("synchronize", ForgePR{
+		Number: 280, Title: "PR 280", Author: "claude",
+		Body:    "Closes " + issA.Key + "\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-280", HeadRepo: "me/app", HeadSHA: "280ccc", State: "open",
+	})
+	be.s.Wait()
+
+	if jobs2 := overlapReconcileJobs(t, be); len(jobs2) != 2 {
+		t.Fatalf("mid-run follows relation was swallowed by test-only shortcut: jobs=%d, want 2", len(jobs2))
+	}
+}

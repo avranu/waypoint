@@ -1934,6 +1934,14 @@ func TestProductionDiffHashStabilityAndSensitivity(t *testing.T) {
 		t.Fatalf("rename prod->test did not change ProductionDiffHash: h1=%q h5=%q", h1, h5)
 	}
 
+	// c12608: Git-quoted pure rename between two test files must decode both paths
+	// so ProductionDiffHash preserves the production-only hash.
+	quotedTestRename := "diff --git \"a/caf\\303\\251_test.go\" \"b/r\\303\\251sum\\303\\251_test.go\"\nsimilarity index 100%\nrename from \"caf\\303\\251_test.go\"\nrename to \"r\\303\\251sum\\303\\251_test.go\"\n"
+	hQuotedRename := ProductionDiffHash(sharedFiles, sharedA+"\n"+quotedTestRename, sharedB)
+	if hQuotedRename != h1 {
+		t.Fatalf("Git-quoted pure test rename changed ProductionDiffHash: h1=%q got=%q", h1, hQuotedRename)
+	}
+
 	// Editing a shared test file MUST change the hash (shared files are never ignored).
 	sharedTestA := "diff --git a/suite_test.go b/suite_test.go\n--- a/suite_test.go\n+++ b/suite_test.go\n@@ -1,2 +1,3 @@\n+func TestA(t *testing.T) {}\n"
 	sharedTestB := "diff --git a/suite_test.go b/suite_test.go\n--- a/suite_test.go\n+++ b/suite_test.go\n@@ -10,2 +10,3 @@\n+func TestB(t *testing.T) {}\n"

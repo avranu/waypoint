@@ -315,6 +315,22 @@ func TestCompetenceGatedMultiFamilyAlternationIrrespectiveOfQuota(t *testing.T) 
 	if !gatewayExcludes(san, "anthropic/claude-sonnet-5-6") {
 		t.Fatalf("sanitized exclude %v failed to match anthropic/claude-sonnet-5-6", san)
 	}
+	// c12611: expanding runner labels + many cooled models must never exceed
+	// maxExcludes (32) and must preserve earlier reviewer exclusions first.
+	manyRaw := []string{"opencode mistral/large (runner)"}
+	for i := 0; i < 40; i++ {
+		manyRaw = append(manyRaw, "provider/cooled-model-"+string(rune('a'+i/26))+string(rune('a'+i%26)))
+	}
+	sanCapped := sanitizeRunnerGatewayExclude(manyRaw)
+	if len(sanCapped) != maxExcludes {
+		t.Fatalf("sanitizeRunnerGatewayExclude len = %d, want capped at %d", len(sanCapped), maxExcludes)
+	}
+	if _, err := cleanGatewayExclude(sanCapped); err != nil {
+		t.Fatalf("cleanGatewayExclude(sanCapped) failed: %v", err)
+	}
+	if !slices.Contains(sanCapped, "*mistral*") {
+		t.Fatalf("sanitizeRunnerGatewayExclude dropped reviewer exclusion *mistral*: %v", sanCapped)
+	}
 
 	// Untargeted gateway/audit primary inherits job.GatewayExclude onto Helpers.Exclude.
 	rawUntargetedGW, _ := json.Marshal(AgentJob{

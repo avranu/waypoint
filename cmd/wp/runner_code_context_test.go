@@ -164,4 +164,55 @@ diff --git "a/sub dir/my file.go" "b/sub dir/my file.go"
 	if !appendSymbolContextToJob(&claudeJob, sym3K) || !strings.HasSuffix(claudeJob.Prompt, sym3K) {
 		t.Errorf("non-cursor CLI should append symbol context even above 92 KiB")
 	}
+
+	// c12609 & c12610: paths with " b/" in their name, mixed-quote renames,
+	// non-ASCII filenames (no self-ref leak), and colon filenames in git grep -z.
+	abDir := filepath.Join(dir, "a b")
+	if err := os.MkdirAll(abDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"a b/file.go": "package ab\n\nfunc SpaceBSlashFunc() int {\n\treturn 7\n}\n",
+		"new name.go": "package demo\n\nfunc MixedRenameFunc() int {\n\treturn 8\n}\n",
+		"café.go":     "package demo\n\nfunc CafeSymbol() int {\n\treturn 9\n}\n",
+		"a:caller.go": "package demo\n\nfunc CallCafe() int {\n\treturn CafeSymbol()\n}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "special filenames")
+
+	specialDiff := `diff --git a/a b/file.go b/a b/file.go
+--- a/a b/file.go	
++++ b/a b/file.go	
+@@ -3,3 +3,3 @@ func SpaceBSlashFunc() int {
+-	return 1
++	return 7
+diff --git "a/caf\303\251.go" b/new name.go
+similarity index 80%
+rename from "caf\303\251.go"
+rename to new name.go
+--- "a/caf\303\251.go"
++++ b/new name.go	
+@@ -3,3 +3,3 @@ func MixedRenameFunc() int {
+-	return 1
++	return 8
+diff --git "a/caf\303\251.go" "b/caf\303\251.go"
+--- "a/caf\303\251.go"
++++ "b/caf\303\251.go"
+@@ -3,3 +3,3 @@ func CafeSymbol() int {
+-	return 1
++	return 9
+`
+	gotSpecial := buildDiffSymbolContext(context.Background(), dir, specialDiff)
+	for _, want := range []string{"SpaceBSlashFunc", "MixedRenameFunc", "CafeSymbol", "a:caller.go:4"} {
+		if !strings.Contains(gotSpecial, want) {
+			t.Errorf("special filename symbol context missing %q:\n%s", want, gotSpecial)
+		}
+	}
+	if strings.Contains(gotSpecial, "café.go:3") || strings.Contains(gotSpecial, `caf\303\251.go`) {
+		t.Errorf("non-ASCII definition leaked into its own references:\n%s", gotSpecial)
+	}
 }

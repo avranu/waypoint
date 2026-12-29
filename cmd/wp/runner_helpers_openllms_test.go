@@ -496,6 +496,10 @@ func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) 
 		FallbackCLI:   "claude",
 		FallbackModel: "haiku",
 		Weakest:       core.ReviewFloorBar,
+		Panel: []panelCheck{
+			{Name: "openllms_check", Ask: "a", Model: "openllms/review-verify", JudgeModel: "openllms/review"},
+			{Name: "claude_check", Ask: "b", Model: "sonnet", JudgeModel: "opus"},
+		},
 	}
 	e := p.newHelpers(newRun(time.Minute), h, t.TempDir())
 	if e.skip != "" {
@@ -504,8 +508,16 @@ func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) 
 	if e.h.CLI != "claude" || e.h.Model != "haiku" {
 		t.Fatalf("startup Claude fallback helper = CLI=%q Model=%q, want claude/haiku", e.h.CLI, e.h.Model)
 	}
-	// Original caller struct must not be mutated.
-	if h.CLI != "opencode" || h.Model != "openllms/review-verify" {
+	// c12599: startup Claude fallback maps non-Claude panel and judge overrides
+	// while preserving valid Claude overrides and leaving the caller slice untouched.
+	if e.h.Panel[0].Model != "haiku" || e.h.Panel[0].JudgeModel != core.PipelineDefaultJudgmentModel {
+		t.Fatalf("panel[0] after startup fallback = %+v, want Model=haiku JudgeModel=%q", e.h.Panel[0], core.PipelineDefaultJudgmentModel)
+	}
+	if e.h.Panel[1].Model != "sonnet" || e.h.Panel[1].JudgeModel != "opus" {
+		t.Fatalf("panel[1] valid Claude overrides clobbered = %+v, want sonnet/opus", e.h.Panel[1])
+	}
+	// Original caller struct and slice must not be mutated.
+	if h.CLI != "opencode" || h.Model != "openllms/review-verify" || h.Panel[0].Model != "openllms/review-verify" || h.Panel[0].JudgeModel != "openllms/review" {
 		t.Fatalf("caller auditHelpers was mutated: %+v", h)
 	}
 
@@ -531,11 +543,15 @@ func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) 
 		}
 	}
 
-	// Audit 6989.7: openLLMsRouteAndBar must give fable/mythos JudgeWeakest (ElevatedAuditBar), not floor bar.
+	// Audit 6989.7 & 7119.4: openLLMsRouteAndBar and helperGatewayRole must both
+	// treat fable/mythos/sonnet/opus panel checks as elevated judge-tier.
 	for _, m := range []string{"fable", "mythos", "sonnet", "opus"} {
 		_, bar := e.openLLMsRouteAndBar(m, panelLeadSchema)
 		if bar != core.ElevatedAuditBar {
 			t.Errorf("openLLMsRouteAndBar(%q, panelLeadSchema) bar = %q, want %q", m, bar, core.ElevatedAuditBar)
+		}
+		if role := helperGatewayRole(m, panelLeadSchema); role != "judge" {
+			t.Errorf("helperGatewayRole(%q, panelLeadSchema) = %q, want judge", m, role)
 		}
 	}
 }
@@ -726,4 +742,77 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 			t.Fatalf("reused ClaudeCostUSD = %v, want 0.12", reused.ClaudeCostUSD)
 		}
 	})
+
+	// c12600 / Audit 7119.6: restoreLimit restores claudeExhausted independently
+	// of activateOpenLLMsFallback so OpenLLMs-primary jobs with FallbackCLI=="claude"
+	// stay off Claude after a checkpoint restart.
+	t.Run("restoreLimit_restores_claudeExhausted_when_openllms_primary_with_claude_fallback", func(t *testing.T) {
+		mk := func() *helperEnv {
+			e := &helperEnv{
+				h:                 &auditHelpers{CLI: core.GatewayCLI, Model: "openllms/review", FallbackCLI: "claude", FallbackModel: "haiku"},
+				bin:               "/usr/bin/claude",
+				gatewayProxyReady: true,
+			}
+			e.useGatewayProxy.Store(true)
+			return e
+		}
+		before := mk()
+		before.noteClaudeFallbackLimit(errors.New("account quota exceeded: upgrade your plan"))
+		hit, msg := before.snapshotLimit()
+		if !hit {
+			t.Fatal("expected snapshotLimit hit=true after noteClaudeFallbackLimit")
+		}
+		after := mk()
+		after.restoreLimit(hit, msg)
+		if !after.claudeExhausted.Load() || after.canFallbackToClaude() {
+			t.Fatalf("after restoreLimit: claudeExhausted=%v canFallbackToClaude=%v, want true/false", after.claudeExhausted.Load(), after.canFallbackToClaude())
+		}
+	})
+
+	// c12601 / Audit 7119.3: tryTransientOpenLLMsFallback falls through from
+	// server gateway (no_gateway/call_limit) to local opencode/openllms even
+	// though FallbackCLI=="gateway" (not "opencode").
+	for _, kind := range []string{"no_gateway", "call_limit"} {
+		t.Run("transient_fallback_gateway_"+kind+"_rescues_via_local_openllms", func(t *testing.T) {
+			var gwCalls, localCalls atomic.Int32
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gwCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+					HTTPStatus: http.StatusServiceUnavailable,
+					ErrorKind:  kind,
+					Error:      kind,
+				})
+			}))
+			defer apiSrv.Close()
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				localCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+				_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}]}`))
+			}))
+			defer upstream.Close()
+			t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+			t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+			fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+			p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+			e := p.newHelpers(&jobRun{id: 109, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+				CLI: "claude", Model: "haiku",
+				FallbackCLI: core.GatewayCLI, FallbackModel: "openllms/review",
+				Weakest: core.ReviewFloorBar,
+			}, t.TempDir())
+			e.gatewayProxyReady = true
+			e.openLLMsConfigured = true
+
+			res, rescued := e.tryTransientOpenLLMsFallback(context.Background(), "haiku", "prompt", panelLeadSchema, 15*time.Second, true, errors.New("transient claude crash"))
+			if !rescued || len(res.out) == 0 {
+				t.Fatalf("%s: expected local OpenLLMs rescue, got rescued=%v res=%+v", kind, rescued, res)
+			}
+			if gwCalls.Load() != 1 {
+				t.Errorf("%s: gateway calls = %d, want 1", kind, gwCalls.Load())
+			}
+		})
+	}
 }
