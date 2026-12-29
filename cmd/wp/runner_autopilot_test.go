@@ -581,6 +581,11 @@ func TestSplitClosing(t *testing.T) {
 	if body != "WP-1 \"x\"\nA warning\n" || got != closing {
 		t.Errorf("body %q closing %q", body, got)
 	}
+	const oldClosing = legacyTaskClosing + " When done, run `wp ship`."
+	body, got = splitClosing("WP-1 \"x\"\n\n" + oldClosing + "\nA warning\n")
+	if body != "WP-1 \"x\"\nA warning\n" || got != oldClosing {
+		t.Errorf("legacy closing: body %q closing %q", body, got)
+	}
 	if body, got := splitClosing("WP-1 \"x\"\n"); body != "WP-1 \"x\"\n" || got != "" {
 		t.Errorf("an old server's answer: body %q closing %q", body, got)
 	}

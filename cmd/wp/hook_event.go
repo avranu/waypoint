@@ -368,8 +368,14 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
 		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
-	cwd, _ := os.Getwd()
-	id, hcli := c.resolveSession(cwd, true)
+	cwd := c.hookCwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	id, hcli := c.hookSessionID, c.hookHarness
+	if id == "" {
+		id, hcli = c.resolveSession(cwd, true)
+	}
 	if id == "" {
 		return
 	}
@@ -720,7 +726,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			if cmd == "review" {
 				slashArg = wpReviewKey(rest)
 			}
-		} else if strings.EqualFold(strings.TrimSpace(in.Prompt), "/keep") {
+		} else if isKeepCommand(in.Prompt) {
 			slash = "keep"
 		}
 	}
@@ -829,7 +835,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Key = newHookKey()
 		if slash != "" {
 			ev.Prompt = strings.TrimSpace("/wp " + slash + " " + slashArg)
-			if slash == "keep" && strings.EqualFold(p, "/keep") {
+			if slash == "keep" && isKeepCommand(p) {
 				ev.Prompt = "/keep"
 			}
 		} else if key, ok := c.pastedPromptKey(in.SessionID, p); ok {

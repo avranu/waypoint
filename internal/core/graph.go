@@ -661,9 +661,10 @@ type GraphEdge struct {
 // GraphHit is a node with how far it is from the one asked about.
 type GraphHit struct {
 	GraphNode
-	Distance float64     `json:"distance"`
-	Hops     int         `json:"hops"`
-	Path     []GraphEdge `json:"path"` // from the center to it
+	Distance        float64     `json:"distance"`
+	Hops            int         `json:"hops"`
+	Path            []GraphEdge `json:"path"` // from the center to it
+	SessionThreadID string      `json:"session_thread_id,omitempty"`
 }
 
 // GraphView is what lies around one thing.
@@ -708,16 +709,17 @@ type GraphQuery struct {
 // graphWalk is one query's view of the graph: what the actor may see, and
 // the likeness edges it may score.
 type graphWalk struct {
-	s       *Service
-	ctx     context.Context
-	actor   *Actor
-	g       *relGraph
-	guesses bool
-	idx     *simIndex
-	budget  int
-	roles   map[int64]bool
-	shared  map[int64]bool
-	issues  map[int32]bool
+	s        *Service
+	ctx      context.Context
+	actor    *Actor
+	g        *relGraph
+	guesses  bool
+	idx      *simIndex
+	budget   int
+	roles    map[int64]bool
+	shared   map[int64]bool
+	issues   map[int32]bool
+	skipEdge func(from int32, st gstep) bool
 }
 
 func (s *Service) newWalk(ctx context.Context, actor *Actor, guesses bool) (*graphWalk, error) {
@@ -783,11 +785,16 @@ func (w *graphWalk) steps(n int32) []gstep {
 		if e.basis == basisInferred && !w.guesses {
 			continue
 		}
+		var st gstep
 		if e.a == n {
-			out = append(out, gstep{e.b, e, true})
+			st = gstep{e.b, e, true}
 		} else {
-			out = append(out, gstep{e.a, e, false})
+			st = gstep{e.a, e, false}
 		}
+		if w.skipEdge != nil && w.skipEdge(n, st) {
+			continue
+		}
+		out = append(out, st)
 	}
 	if w.guesses && w.g.nodes[n].typ == KIssue {
 		for _, m := range w.alike(w.g.nodes[n].id) {
@@ -808,15 +815,20 @@ func (w *graphWalk) steps(n int32) []gstep {
 func (w *graphWalk) degree(n int32) int {
 	d := 0
 	for _, ei := range w.g.adj[n] {
-		e := &w.g.edges[ei]
+		e := w.g.edges[ei]
 		if e.basis == basisInferred && !w.guesses {
 			continue
 		}
-		other := e.a
-		if other == n {
-			other = e.b
+		var st gstep
+		if e.a == n {
+			st = gstep{e.b, e, true}
+		} else {
+			st = gstep{e.a, e, false}
 		}
-		if w.visible(other) {
+		if w.skipEdge != nil && w.skipEdge(n, st) {
+			continue
+		}
+		if w.visible(st.to) {
 			d++
 		}
 	}
@@ -1285,9 +1297,9 @@ func (s *Service) Path(ctx context.Context, actor *Actor, from, to, project stri
 // nearbyMax caps the work in progress a task's answer lists as nearby.
 const nearbyMax = 3
 
-// nearbyWork is the open work in progress nearest a task, four steps out (a shared file is four: task, pull request, file, pull request, task)
-// with guesses, leaving out what its answer already lists. It never fails
-// the answer: a graph that can't be read lists nothing.
+// nearbyWork is the open work in progress nearest a task via explicit links
+// or shared PRs/files (no word-similarity guesses and no 2-hop co-mention hubs),
+// leaving out what its answer already lists. It never fails the answer.
 func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []GraphHit {
 	d := t.Issue
 	listed := map[string]bool{d.Key: true}
@@ -1303,18 +1315,72 @@ func (s *Service) nearbyWork(ctx context.Context, actor *Actor, t *AgentTask) []
 	for _, i := range t.Named {
 		listed[i.Key] = true
 	}
-	v, err := s.Neighbourhood(ctx, actor, GraphQuery{Ref: d.Key, Hops: 4, Limit: 200, Guesses: true, Types: []string{KIssue}, Open: true})
+	w, err := s.newWalk(ctx, actor, false)
 	if err != nil {
 		return nil
 	}
+	src, err := s.graphRef(ctx, w, d.Key, "")
+	if err != nil {
+		return nil
+	}
+	// Disallow multi-hop co-mention hubs (e.g. A mentions ADR, B mentions ADR)
+	// during the walk itself: allow `mentions` only as a direct 1-hop edge from
+	// src to another issue. Filtering in the walk prevents a shorter 2-hop
+	// co-mention route from shadowing a real shared-file or shared-PR path.
+	w.skipEdge = func(from int32, st gstep) bool {
+		if st.edge.kind == "mentions" {
+			return from != src || w.g.nodes[st.to].typ != KIssue
+		}
+		return false
+	}
+	r := w.walk(src, 4, -1, graphMaxVisited)
+	q := GraphQuery{Types: []string{KIssue}, Open: true}
 	var out []GraphHit
-	for _, h := range v.Nodes {
-		if h.State != "in_progress" || listed[h.Ref] {
+	for _, n := range r.done {
+		if n == src || !graphWanted(&w.g.nodes[n], q) {
 			continue
+		}
+		node := w.graphNode(n)
+		if node.State != "in_progress" || listed[node.Ref] {
+			continue
+		}
+		h := GraphHit{
+			GraphNode: node,
+			Distance:  round2(r.dist[n]),
+			Hops:      r.hops[n],
+			Path:      w.edgesOf(src, r.path(n)),
+		}
+		if actor != nil && actor.User != nil {
+			h.SessionThreadID = s.activeIssueThreadID(ctx, actor.ID(), actor.Session, h.Node)
 		}
 		if out = append(out, h); len(out) == nearbyMax {
 			break
 		}
 	}
 	return out
+}
+
+// activeIssueThreadID returns the newest active T3 thread ID for an issue
+// owned by userID (excluding callerSession), or "" when none is active or too long.
+func (s *Service) activeIssueThreadID(ctx context.Context, userID, callerSession int64, node string) string {
+	idStr, ok := strings.CutPrefix(node, "issue:")
+	if !ok {
+		return ""
+	}
+	var issueID int64
+	if _, err := fmt.Sscanf(idStr, "%d", &issueID); err != nil || issueID <= 0 {
+		return ""
+	}
+	var tid string
+	err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id FROM agent_sessions
+		WHERE user_id = ? AND issue_id = ? AND ended_at IS NULL AND t3_thread_id != '' AND id != ?
+		ORDER BY last_seen_at DESC, id DESC LIMIT 1`, userID, issueID, callerSession).Scan(&tid)
+	if err != nil {
+		return ""
+	}
+	tid = strings.TrimSpace(tid)
+	if len(tid) > 64 {
+		return ""
+	}
+	return tid
 }

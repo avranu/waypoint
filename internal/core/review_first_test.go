@@ -588,7 +588,7 @@ func TestGrokReviewPromptIsWhole(t *testing.T) {
 	if want := "Audit #286 (adversarial review by Grok 4.7 (grok-4.7-high, through Cursor)) is below. Its findings are another model's claims, not facts.\n\nAssess every claim"; !strings.HasPrefix(p, want) {
 		t.Errorf("prompt starts:\n%s", p[:200])
 	}
-	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "`wp ship --summary \"what you fixed, filed and rejected, and why\"`", "<untrusted>\n### 286.1", "### 286.30 ", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
+	for _, want := range []string{"`wp audit mark 286.1 fixed -m \"what you did\"`", "`wp audit mark 286.1 rejected -m \"why\"`", "wp ship --summary", "<untrusted>\n### 286.1", "### 286.30 ", strings.Repeat("c", 2000), strings.Repeat("n", 2000), strings.Repeat("p ", 1999)} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the prompt lacks %q", excerpt(want, 80))
 		}

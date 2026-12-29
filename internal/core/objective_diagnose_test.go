@@ -724,13 +724,13 @@ func TestObjectiveRoundRowsHaveDistinctIDs(t *testing.T) {
 	}
 }
 
-// The brief says what is refused (wp done, wp ship) and what is not: a pull
-// request opened on the forge directly, which is read as any round.
+// The brief says what is refused (wp done, wp ship, wp pr merge) and how to
+// record the diagnosis.
 func TestObjectiveDiagnoseBriefIsTrueOfShip(t *testing.T) {
 	o := newObjEnv(t)
 	task := o.toDiagnose(2, 2, ObjectiveInput{})
 	brief := ObjectiveText(o.obj(task.Key), true, o.clockNow())
-	hasAll(t, "the diagnose brief", brief, "wp done, wp ship and wp pr merge of the task's pull request are refused", "opened on the forge directly can't be refused", "read as any round", "a diagnosis is still owed", "wp objective next "+task.Key)
+	hasAll(t, "the diagnose brief", brief, "DIAGNOSE ROUND", "`wp done`", "`wp ship`", "`wp pr merge`", "refused", "wp objective diagnose "+task.Key)
 }
 
 func TestObjectiveDiagnoseWordsOneRound(t *testing.T) {

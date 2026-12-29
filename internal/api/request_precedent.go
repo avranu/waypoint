@@ -58,9 +58,13 @@ func (s *Server) requestReport(w http.ResponseWriter, r *http.Request) (any, err
 // answeredRequestsNote builds the compact answered-request lines appended to
 // wp next / agentTake and agentTakeKey responses, keeping strict token bounds
 // while preserving the existing "<N> answered request(s)" header line (WP-2515).
-func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t *core.AgentTask, answeredCount int) (note string, undelivered []core.AnsweredSummary, relevant []core.AnsweredSummary) {
+func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t *core.AgentTask, answeredCount int, sameCheckoutProject bool) (note string, undelivered []core.AnsweredSummary, relevant []core.AnsweredSummary) {
 	var b strings.Builder
 	seen := map[string]bool{}
+	projKey := ""
+	if sameCheckoutProject && t != nil && t.Issue != nil {
+		projKey = t.Issue.ProjectKey
+	}
 	if answeredCount > 0 {
 		fmt.Fprintf(&b, "\n%d answered request%s: wp request ls --answered\n",
 			answeredCount, map[bool]string{true: "", false: "s"}[answeredCount == 1])
@@ -75,7 +79,7 @@ func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t 
 			for _, it := range list {
 				seen[it.Ref] = true
 			}
-			b.WriteString(core.FormatAnsweredBlock("", list, 3, 420))
+			b.WriteString(core.FormatAnsweredBlockForProject("", projKey, list, 3, 420))
 		}
 	}
 	if t != nil && t.Issue != nil {
@@ -97,7 +101,7 @@ func (s *Server) answeredRequestsNote(ctx context.Context, actor *core.Actor, t 
 			}
 			if len(filtered) > 0 {
 				relevant = filtered
-				if block := core.FormatAnsweredBlock("Relevant answered requests (check before asking):", filtered, 3, 500); block != "" {
+				if block := core.FormatAnsweredBlockForProject("Related requests:", projKey, filtered, 3, 500); block != "" {
 					b.WriteByte('\n')
 					b.WriteString(block)
 				}

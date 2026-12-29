@@ -4,9 +4,37 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
+
+// preferCanonicalConfigPath returns canonical when saved is empty or resolves
+// to the same file as canonical (for example when pre-PR wp setup persisted a
+// dotfiles symlink target in State instead of ~/.codex/hooks.json or
+// ~/.gemini/settings.json). Using the harness's symlink path ensures generated
+// slash-command/skill files land inside the harness directory rather than a
+// dotfiles repository (WP-2795).
+func preferCanonicalConfigPath(saved, canonical string) string {
+	if saved == "" {
+		return canonical
+	}
+	if canonical == "" || saved == canonical {
+		return saved
+	}
+	canonTarget, err := filepath.EvalSymlinks(canonical)
+	if err != nil {
+		return saved
+	}
+	savedTarget := saved
+	if r, err := filepath.EvalSymlinks(saved); err == nil {
+		savedTarget = r
+	}
+	if filepath.Clean(canonTarget) == filepath.Clean(savedTarget) {
+		return canonical
+	}
+	return saved
+}
 
 func (c *cli) recordHarnessHooks(name, path string, res harness.InstallResult, exe string, uninstall bool) {
 	_ = c.updateState(func(s *State) {
@@ -34,11 +62,6 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		c.refreshHooks()
 		return
 	}
-	// Never silently rewrite hooks for harnesses that require explicit user
-	// trust (e.g. Codex /hooks), as modifying commands would disable them.
-	if adapter.Caps().RequiresHookTrust {
-		return
-	}
 	exe := hookExe()
 	name := adapter.Name()
 	path, ok := c.claimHookRefresh(
@@ -62,12 +85,44 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 	if !ok {
 		return
 	}
+	// Never silently rewrite hook commands for harnesses that require explicit
+	// user trust (e.g. Codex /hooks), as modifying hooks.json disables them.
+	// Still sync Codex's non-hook prompt/skill files when hooks are present so
+	// existing installs receive slash commands without invalidating /hooks trust.
+	if adapter.Caps().RequiresHookTrust {
+		if name == "codex" {
+			dry, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
+			if err == nil && dry.Present {
+				if _, err := harness.SyncCodexSlashFiles(path, false, false); err != nil {
+					return
+				}
+				// Re-check whether hooks.json itself still needs user-approved
+				// `wp hook codex`. If only slash files were missing, record the
+				// refreshed schema; otherwise heal any dotfiles target path in
+				// state without advancing Schema so doctor/refresh still know
+				// hooks.json needs attention.
+				after, aErr := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
+				if aErr == nil && after.Present && !after.Changed {
+					c.recordHarnessHooks(name, path, after, exe, false)
+				} else {
+					_ = c.updateState(func(s *State) {
+						if s.HarnessHooks != nil && s.HarnessHooks[name] != nil && s.HarnessHooks[name].Settings != path {
+							s.HarnessHooks[name].Settings = path
+						}
+					})
+				}
+			}
+		}
+		return
+	}
 	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
 	if err != nil || !res.Present {
 		return
 	}
-	if name == "antigravity" && res.Changed {
-		_, _ = syncAntigravityHookSkills(false, false)
+	if name == "antigravity" && !res.Disabled {
+		if _, err := syncAntigravityHookSkills(false, false); err != nil {
+			return
+		}
 	}
 	c.recordHarnessHooks(name, path, res, exe, false)
 }
@@ -76,6 +131,7 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -92,7 +148,12 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
-	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	var res harness.InstallResult
+	if *force {
+		res, err = adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	} else {
+		res, err = installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	}
 	if err != nil {
 		return err
 	}
@@ -136,6 +197,7 @@ func hookAllCmd(c *cli, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -145,6 +207,9 @@ func hookAllCmd(c *cli, args []string) error {
 	}
 	if *noPrompts {
 		pass = append(pass, "--no-prompts")
+	}
+	if *force {
+		pass = append(pass, "--force")
 	}
 	found := 0
 	var errs []error

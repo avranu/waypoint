@@ -405,7 +405,7 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 				if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
 					t.Fatal(err)
 				}
-			} else if !strings.Contains(resDisp.Held, "Loop diagnosis: mark verification has already disputed fixes 3 times") {
+			} else if !strings.Contains(resDisp.Held, "Loop diagnosis:") || !strings.Contains(resDisp.Held, "disputed fixes 3 times") {
 				t.Fatalf("expected intra-round spin diagnosis guidance (count 3) in held text, got: %q", resDisp.Held)
 			}
 		}

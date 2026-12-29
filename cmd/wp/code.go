@@ -68,9 +68,6 @@ func (c *cli) codeIndex(dbPath string, update bool) (*codeindex.Index, codeindex
 	if !update {
 		return ix, codeindex.UpdateStats{}, nil
 	}
-	if ix.Status().Files == 0 {
-		_, _ = fmt.Fprintln(c.err, "wp: building the code index for this checkout (first use; later runs take a moment)")
-	}
 	st, err := ix.Update(context.Background())
 	if err != nil {
 		_ = ix.Close()

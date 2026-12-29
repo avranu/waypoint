@@ -314,10 +314,93 @@ func TestGraphNearbyWork(t *testing.T) {
 	if len(task.Nearby) != 1 || task.Nearby[0].Ref != f.prB.Key || task.Nearby[0].Hops != 4 {
 		t.Fatalf("nearby: %+v", task.Nearby)
 	}
+	// Co-mentioning a shared ADR must NOT surface an unrelated task, and must
+	// NOT hide a concurrent task (prB) that also shares a file via a longer path (c11726).
+	adrTitle, adrKind, adrBody := "Tile caching conventions", "decision", "Shared ADR."
+	adr, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &adrTitle, Kind: &adrKind, Body: &adrBody, Project: &f.project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coMentionOnly := e.issue(e.admin, IssueInput{Project: f.project, Title: "Unrelated task mentioning same ADR", Description: "Follows " + adr.Code})
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, coMentionOnly.Key, IssuePatch{Status: ptr("In Progress")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{f.prA.Key, f.prB.Key} {
+		if _, err := e.s.UpdateIssue(e.ctx, e.admin, key, IssuePatch{Description: ptr("Follows " + adr.Code)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.s.Wait()
+	// Sanity check: the raw shortest path in the graph IS the 2-hop mentions route through the ADR.
+	rawPath, err := e.s.Path(e.ctx, e.admin, f.prA.Key, f.prB.Key, "", false)
+	if err != nil || !rawPath.Found || rawPath.Hops != 2 || rawPath.Path[0].Kind != "mentions" {
+		t.Fatalf("expected raw shortest path via 2-hop mentions through %s, got %+v %v", adr.Code, rawPath, err)
+	}
+	task, err = e.s.agentTask(e.ctx, e.admin, e.issueID(f.prA.Key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.Nearby) != 1 || task.Nearby[0].Ref != f.prB.Key || task.Nearby[0].Hops != 4 {
+		t.Fatalf("nearby with shared ADR co-mention = %+v, want only %s via 4-hop shared file", task.Nearby, f.prB.Key)
+	}
+
 	if err := e.s.AddRelation(e.ctx, e.admin, f.prA.Key, "relates", f.prB.Key); err != nil {
 		t.Fatal(err)
 	}
 	if task, _ = e.s.agentTask(e.ctx, e.admin, e.issueID(f.prA.Key)); len(task.Nearby) != 0 {
 		t.Errorf("listed a related task again: %+v", task.Nearby)
+	}
+
+	// Verify activeIssueThreadID filters by owner, excludes caller session & ended sessions,
+	// trims whitespace, and drops overly long (>64 char) thread IDs (5732.13, c11734).
+	prBID := e.issueID(f.prB.Key)
+	now := e.s.now().UnixMilli()
+	// Ended session for admin (must be ignored on its own).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, ended_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c1', '/tmp', ?, ?, ?, 'ended-tid')`,
+		e.admin.ID(), prBID, now, now+10, now+20); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("expected ended session to be ignored, got %q", got)
+	}
+	// Another user's active session (must be ignored for admin on its own).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c2', '/tmp', ?, ?, 'other-user-tid')`,
+		f.member.ID(), prBID, now, now+30); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("expected other user's session to be ignored, got %q", got)
+	}
+	// Active session with >64-char thread ID (must be ignored).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c3', '/tmp', ?, ?, ?)`,
+		e.admin.ID(), prBID, now, now+40, strings.Repeat("x", 65)); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("expected empty thread ID for >64 char newest session, got %q", got)
+	}
+	// Active session for admin with valid trimmed thread ID.
+	res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c4', '/tmp', ?, ?, '  tid-abc123  ')`,
+		e.admin.ID(), prBID, now, now+50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownSessID, _ := res.LastInsertId()
+	// Newer ended session for admin and newer active session for another user
+	// must NOT shadow admin's valid active session (proves ended_at IS NULL and user_id = ?).
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, ended_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c5', '/tmp', ?, ?, ?, 'newer-ended-tid')`,
+		e.admin.ID(), prBID, now, now+60, now+61); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, issue_id, agent, machine, cli_id, cwd, started_at, last_seen_at, t3_thread_id) VALUES (?, ?, 'a', 'box', 'c6', '/tmp', ?, ?, 'newer-other-user-tid')`,
+		f.member.ID(), prBID, now, now+70); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), 0, fmt.Sprintf("issue:%d", prBID)); got != "tid-abc123" {
+		t.Fatalf("activeIssueThreadID = %q, want tid-abc123", got)
+	}
+	// Caller's own session must be excluded.
+	if got := e.s.activeIssueThreadID(e.ctx, e.admin.ID(), ownSessID, fmt.Sprintf("issue:%d", prBID)); got != "" {
+		t.Fatalf("own session should be excluded, got %q", got)
 	}
 }

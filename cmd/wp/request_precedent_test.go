@@ -73,10 +73,40 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		t.Fatalf("--new should override precedent deflection:\n%s", overrideOut)
 	}
 
-	// 3. wp brief KEY surfaces compact relevant answered requests.
+	// 3. wp brief KEY surfaces compact related requests.
 	briefOut := s.wp("brief", iss.Key)
-	if !strings.Contains(briefOut, "Relevant answered requests") || !strings.Contains(briefOut, req1.Ref) || !strings.Contains(briefOut, "LRU") {
-		t.Fatalf("wp brief missing relevant answered requests:\n%s", briefOut)
+	if !strings.Contains(briefOut, "Related requests:") || !strings.Contains(briefOut, "R-1 for "+iss.Key+":") || !strings.Contains(briefOut, "LRU") {
+		t.Fatalf("wp brief missing related requests:\n%s", briefOut)
+	}
+
+	// Cross-project wp brief from another project's checkout must keep OTH:R-1 qualified in footer (5732.2).
+	otherProj, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Key: ptr("OTH"), Name: ptr("Other")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherIss, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{Project: otherProj.Key, Title: "Other cache eviction"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherReq, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   otherProj.Key,
+		Issue:     otherIss.Key,
+		Title:     "Other eviction strategy?",
+		Questions: []core.Question{{Question: "Other eviction strategy?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.DecideRequest(ctx, s.me, otherReq.Ref, core.RequestDecision{
+		Decision: "answer",
+		Answers:  []core.Answer{{Text: "Use FIFO."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crossBrief := s.wp("brief", otherIss.Key)
+	if !strings.Contains(crossBrief, "OTH:R-1") || !strings.Contains(crossBrief, "wp request show OTH:R-1") {
+		t.Fatalf("cross-project wp brief must keep OTH:R-1 qualified:\n%s", crossBrief)
 	}
 
 	// 4. wp request promote R-N --to decision|glossary|instruction (bare numeric ref + personal me:R-1 promoted into -p project)

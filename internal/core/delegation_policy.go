@@ -56,14 +56,7 @@ type delegArmDef struct {
 	Key, Label, Text, Round string
 }
 
-const (
-	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
-	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
-	delegAgyNeon   = "antigravity/gemini-4-neon"
-)
-
-const delegClaims = "A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
-	"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+const delegClaims = "A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 
 const delegScout = "`wp scout` (omit `--models`; Waypoint routes automatically) for parallel read-only searching, reading, log and test-output summarization, claim verification, and diff-slice checks. "
 
@@ -103,15 +96,11 @@ var delegArmDefs = []delegArmDef{
 // that already has one is still told it in the same words.
 var legacyDelegArmDefs = []delegArmDef{
 	{Key: delegArmScouts, Label: "Haiku scouts",
-		Text: "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims,
-		Round: "Delegation (arm scouts): Haiku workers may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."},
+		Text:  "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel to search, verify, or summarize. This allows wide investigations while you stay focused. " + delegClaims,
+		Round: "Haiku workers (`haiku-worker`) can check findings against the code; decide each verdict and make the fixes yourself."},
 	{Key: delegArmManager, Label: "Haiku scouts, Sonnet implements",
-		Text: "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku) do the searching, reading and summarizing of files, logs and test output, and review slices of the diff. " +
-			"One Sonnet subagent (sonnet-worker, or the Agent tool with model sonnet) implements: give it the plan, the files, and the tests to write first, and send what tests and reviews find back to the same worker (SendMessage) rather than fixing it yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims,
-		Round: "Delegation (arm manager): hand the findings you judge real to your Sonnet worker (or a new sonnet-worker) to write the failing test and the fix, read its diff, and record each verdict yourself."},
+		Text:  "Delegate searching, verifying, and summarizing to Haiku subagents (`haiku-worker` or `Agent` with model `haiku`), and delegate code changes and fixes to a Sonnet subagent (`sonnet-worker` or `Agent` with model `sonnet`, reusing it via `SendMessage`). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims,
+		Round: "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."},
 }
 
 func delegArmIn(defs []delegArmDef, key string) (delegArmDef, bool) {
@@ -181,13 +170,9 @@ func classifyDelegAgent(agent string) string {
 func delegGenericArmText(arm, subagentTool string) string {
 	switch arm {
 	case delegArmScouts:
-		return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (" + subagentTool + "): " +
-			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+		return "Instead of reading lengthy text into context, use lightweight read-only subagents (" + subagentTool + ") in parallel to search, verify, or summarize. This allows wide investigations while you stay focused. " + delegClaims
 	case delegArmManager:
-		return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (" + subagentTool + ") for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
-			"Use a dedicated implementation subagent (" + subagentTool + ") for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
-			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+		return "Delegate searching, verifying, and summarizing to lightweight read-only subagents (" + subagentTool + "), and delegate code changes and fixes to an implementation subagent (" + subagentTool + "). Take over directly if a change is tiny or the worker gets stuck, and review the final diff before shipping. " + delegClaims
 	}
 	return ""
 }
@@ -199,9 +184,9 @@ func delegGenericArmRound(arm, subagentHint string) string {
 	}
 	switch arm {
 	case delegArmScouts:
-		return "Delegation (arm scouts): lightweight read-only subagents" + via + " may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+		return "Lightweight read-only subagents" + via + " can check findings against the code; decide each verdict and make the fixes yourself."
 	case delegArmManager:
-		return "Delegation (arm manager): hand the findings you judge real to an implementation subagent" + via + " to write the failing test and the fix, read its diff, and record each verdict yourself."
+		return "Hand findings you judge real to an implementation subagent" + via + " to write tests and fixes, review its diff, and record each verdict yourself."
 	}
 	return ""
 }
@@ -243,6 +228,12 @@ type delegModels struct {
 	neon   string
 }
 
+const (
+	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
+	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
+	delegAgyNeon   = "antigravity/gemini-4-neon"
+)
+
 func defaultDelegModels() delegModels {
 	return delegModels{sonnet: delegAgySonnet, haiku: delegAgyHaiku, neon: delegAgyNeon}
 }
@@ -265,8 +256,7 @@ func (s *Service) currentDelegModels(ctx context.Context) delegModels {
 }
 
 // delegArmText returns the initial take delegation instructions for arm,
-// adapted to harness while preserving Claude Code's exact text and arm keys
-// (WP-2260).
+// adapted to harness while keeping arm keys continuous (WP-2260).
 func delegArmText(arm, h string) string {
 	return delegArmTextWith(arm, h, defaultDelegModels())
 }
@@ -286,17 +276,10 @@ func delegArmTextWith(arm, h string, m delegModels) string {
 	case "antigravity":
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to scouts instead of reading everything into your main context: " +
-				"use delegate_task to " + m.sonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
-				"for multi-file searching, reading, log/test summarization, claim verification, and diff-slice checks, " +
-				"or use direct delegate_task to " + m.haiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
-				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+			return "Instead of reading lengthy text into context, use fanout-coordinator (via delegate_task to sonnet) to search, verify, or summarize. This allows wide investigations while you stay focused. " + delegClaims
 		case delegArmManager:
-			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
-				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + m.sonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
-				"or direct delegate_task to " + m.haiku + " (or native invoke_subagent for same-provider checks); reserve " + m.sonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
-				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + m.neon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + m.neon + " (not t3_thread_send) rather than fixing them yourself. " +
-				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+			return "Instead of reading lengthy text into context, use fanout-coordinator (via delegate_task to sonnet) to search, verify, or summarize. " +
+				`Delegate code changes and fixes to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send), taking over directly if a change is tiny or the worker gets stuck. Review the final diff before shipping. ` + delegClaims
 		}
 	case "codex":
 		if s := delegGenericArmText(arm, "via spawn_agent"); s != "" {
@@ -311,7 +294,7 @@ func delegArmTextWith(arm, h string, m delegModels) string {
 }
 
 // delegArmRound returns the review-round delegation line for arm, adapted to
-// harness while preserving Claude Code's exact text (WP-2260).
+// harness (WP-2260).
 func delegArmRound(arm, h string) string {
 	return delegArmRoundWith(arm, h, defaultDelegModels())
 }
@@ -331,9 +314,9 @@ func delegArmRoundWith(arm, h string, m delegModels) string {
 	case "antigravity":
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + m.sonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + m.haiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+			return "Use fanout-coordinator (via delegate_task to sonnet) to check findings against the code; decide each verdict and make the fixes yourself."
 		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + m.neon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+			return `Hand findings you judge real to an implementer (invoke_subagent with model: "inherit", or a fresh delegate_task, not t3_thread_send) to write tests and fixes, review the diff, and record each verdict yourself.`
 		}
 	case "codex":
 		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {

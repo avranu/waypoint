@@ -641,6 +641,9 @@ type cli struct {
 	legacy           string       // an old name's note, led into the next help shown
 	sawVersion       atomic.Value // string: the X-Waypoint-Version of the latest answer
 	session          string
+	hookSessionID    string // transient override during hook API calls (e.g. /do claim)
+	hookCwd          string
+	hookHarness      string
 	hookTimeout      time.Duration
 	hookLimit        time.Duration
 	longPoll         time.Duration
@@ -984,7 +987,7 @@ No arguments shows them all.`,
 func init() {
 	configCmd.subs = []*command{
 		{name: "get", args: "KEY", summary: "print one local CLI setting", examples: []string{"wp config get project"}, run: configGet},
-		{name: "set", args: "KEY [VALUE]", summary: "change a local CLI setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
+		{name: "set", args: "KEY [VALUE]", summary: "change a local CLI setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus"}, run: configSet},
 		{name: "server", args: "URL", summary: "set the server (same as set server URL)", examples: []string{"wp config server https://waypoint.example.com"}, hidden: true,
 			run: func(c *cli, args []string) error { return configSet(c, append([]string{"server"}, args...)) }},
 		{name: "doctor", summary: "the same as wp setup doctor", hidden: true, run: setupDoctorCmd.run},

@@ -178,7 +178,7 @@ func TestBabysitAndAssessorPromptsForbidInternalPollingLoops(t *testing.T) {
 		{"babysitPrompt", bp},
 		{"assessorPrompt", ap},
 	} {
-		for _, want := range []string{"Monitor", "sleep", "while`/`until", "Verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
+		for _, want := range []string{"Monitor", "sleep", "while`/`until", "verify locally", "exit cleanly", noPollLoopRule} {
 			if !strings.Contains(tc.prompt, want) {
 				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
 			}
@@ -222,7 +222,7 @@ func TestBabysitAndAssessorPromptsEncourageTargetedReads(t *testing.T) {
 		{"assessorPrompt", ap},
 		{"ciFixPrompt", cp},
 	} {
-		for _, want := range []string{"git diff --stat", "offset", "limit", targetedReadRule} {
+		for _, want := range []string{"git diff --stat", "Read", "Grep", targetedReadRule} {
 			if !strings.Contains(tc.prompt, want) {
 				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
 			}

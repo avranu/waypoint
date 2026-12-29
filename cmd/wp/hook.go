@@ -320,6 +320,7 @@ func hookClaude(c *cli, args []string) error {
 	fs := c.flags()
 	uninstall := fs.Bool("uninstall", false, "remove the hooks")
 	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports (no digest of it either; the session title is still sent: wp hook claude -h)")
+	force := fs.Bool("force", false, "allow installing hooks pointing at a temporary or worktree wp binary")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -328,7 +329,7 @@ func hookClaude(c *cli, args []string) error {
 		return err
 	}
 	exe := hookExe()
-	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: *noPrompts, uninstall: *uninstall})
+	res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: *noPrompts, uninstall: *uninstall, force: *force})
 	if err != nil {
 		return err
 	}
@@ -362,7 +363,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 21
+const hookSchema = 23
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -381,6 +382,7 @@ type hookInstallOpts struct {
 	exe                            string
 	noPrompts                      bool
 	uninstall                      bool
+	force                          bool
 	keepNoPrompts, onlyIfInstalled bool
 	dryRun                         bool
 }
@@ -405,6 +407,10 @@ var hookExe = func() string {
 	return exe
 }
 
+// hookEvalSymlinks resolves symlinks for ephemeralHookExe (tests swap it to
+// exercise non-ephemeral symlink paths without writing outside t.TempDir()).
+var hookEvalSymlinks = filepath.EvalSymlinks
+
 // runningTests is set by TestMain in wp_test.go so isTestBinary also catches
 // renamed test binaries (e.g. `go test -c -o /tmp/runner`) without importing
 // package testing into the production binary.
@@ -421,10 +427,16 @@ func isTestBinary(exe string) bool {
 			if r, err := filepath.EvalSymlinks(cur); err == nil {
 				cur = r
 			}
-			if r, err := filepath.EvalSymlinks(exe); err == nil {
-				exe = r
+			cand := exe
+			if strings.ContainsAny(cand, `/\`) && !filepath.IsAbs(cand) {
+				if abs, err := filepath.Abs(cand); err == nil {
+					cand = abs
+				}
 			}
-			if exe == cur {
+			if r, err := filepath.EvalSymlinks(cand); err == nil {
+				cand = r
+			}
+			if cand == cur {
 				return true
 			}
 		}
@@ -435,6 +447,93 @@ func isTestBinary(exe string) bool {
 // throwawayBuild is a binary that won't be there tomorrow: go run, go test.
 func throwawayBuild(exe string) bool {
 	return strings.Contains(exe, "go-build") || isTestBinary(exe)
+}
+
+// ephemeralHookExe reports whether exe lives in a temporary, test, build,
+// worktree, or runner scratch location that must not be persisted into user
+// harness hook configs (WP-2795). Unlike throwawayBuild (which only gates
+// detached self-spawns where tests intentionally run scripts in t.TempDir()),
+// this protects ~/.claude/settings.json and other harness hook configs from
+// being poisoned by repro/dev binaries that get deleted shortly after.
+func ephemeralHookExe(exe string) bool {
+	exe = strings.TrimSpace(exe)
+	if exe == "" || throwawayBuild(exe) {
+		return true
+	}
+	// Bare PATH-resolved command names (e.g. "wp") have no path separator and
+	// are not ephemeral build paths on disk; callers that resolve PATH or skip
+	// fallback "wp" handle them explicitly.
+	if !strings.ContainsAny(exe, `/\`) {
+		return false
+	}
+	check := func(p string) bool {
+		p = filepath.ToSlash(filepath.Clean(p))
+		lower := strings.ToLower(p)
+		for _, seg := range []string{
+			"/go-build",
+			"/antigravity-tmp/",
+			"/.t3/worktrees/",
+			"/.claude/worktrees/",
+			"/.worktrees/",
+			"/waypoint/runner/work/",
+			"/waypoint/runner-work/",
+		} {
+			if strings.Contains(lower, seg) {
+				return true
+			}
+		}
+		for _, pref := range []string{
+			"/tmp/",
+			"/var/tmp/",
+			"/private/tmp/",
+			"/private/var/tmp/",
+			"/var/folders/",
+			"/private/var/folders/",
+		} {
+			if strings.HasPrefix(lower, pref) {
+				return true
+			}
+		}
+		roots := []string{os.TempDir(), os.Getenv("TMPDIR"), os.Getenv("TEMP"), os.Getenv("TMP")}
+		if rc := strings.TrimSpace(os.Getenv("WAYPOINT_RUNNER_CACHE")); rc != "" {
+			roots = append(roots, filepath.Join(rc, "work"))
+		}
+		for _, td := range roots {
+			td = strings.TrimSpace(td)
+			if td == "" {
+				continue
+			}
+			if resolved, err := filepath.EvalSymlinks(td); err == nil && resolved != td {
+				tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(resolved)), "/"))
+				if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+					return true
+				}
+			}
+			tdSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(td)), "/"))
+			if tdSlash != "" && (lower == tdSlash || strings.HasPrefix(lower, tdSlash+"/")) {
+				return true
+			}
+		}
+		return false
+	}
+	if check(exe) {
+		return true
+	}
+	cand := exe
+	if !filepath.IsAbs(cand) {
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+			if throwawayBuild(cand) || check(cand) {
+				return true
+			}
+		}
+	}
+	if resolved, err := hookEvalSymlinks(cand); err == nil && resolved != cand {
+		if throwawayBuild(resolved) || check(resolved) {
+			return true
+		}
+	}
+	return false
 }
 
 // startDetached starts cmd, a run of this wp's own binary, in a session of its
@@ -469,7 +568,7 @@ func selfToRun() (string, error) {
 // there. Installing again brings an older install up to date.
 func installClaudeHooks(path string, o hookInstallOpts) (hookInstallResult, error) {
 	res := hookInstallResult{path: path, noPrompts: o.noPrompts}
-	if !o.uninstall && !o.dryRun {
+	if !o.uninstall && !o.dryRun && !o.force {
 		if err := lastingInstall(o.exe, path); err != nil {
 			return res, err
 		}
@@ -556,7 +655,7 @@ const keepCommand = `---
 description: Keep this session from Waypoint autopilot (installed by wp hook claude)
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer.", and do nothing else.
+Waypoint's hooks didn't answer /keep, so autopilot wasn't told. Reply with one line, "Nothing kept: Waypoint's hooks didn't answer /keep (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
 // wpCommand is /wp (WP-562), the same way: its hooks answer every /wp
@@ -566,29 +665,30 @@ description: Waypoint session commands, answered by its hooks (installed by wp h
 argument-hint: next | stop | continue | status | review [KEY] | keep | btw MESSAGE | exe "COMMAND" | help
 disable-model-invocation: true
 ---
-Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp.", and do nothing else.
+Waypoint's hooks didn't answer this /wp command, so nothing was done. Reply with one line, "Nothing done: Waypoint's hooks didn't answer /wp (run ` + "`wp doctor`" + ` or ` + "`wp hook claude`" + ` to repair).", and do nothing else.
 `
 
-// ralphCommand is /ralph (WP-2537): arms a progressive-disclosure verification
-// loop via UserPromptSubmit (or tells the agent to run `wp loop start` when
-// hooks are inactive).
+// ralphCommand is /ralph (WP-2537, WP-2795): UserPromptSubmit silently arms
+// the verification loop without exposing loop mechanics or skills to the model,
+// so the agent treats `$ARGUMENTS` as a direct one-shot request and Stop hooks
+// verify/re-prompt afterwards.
 const ralphCommand = `---
 description: Run a progressive-disclosure self-verifying loop until genuinely done (installed by wp hook claude)
 argument-hint: "[--check CMD] [--deploy-url URL] <PROMPT> | status | stop"
+disable-model-invocation: true
 ---
-If a Waypoint loop is not already active for this prompt, run ` + "`wp loop start`" + ` passing any leading flags from ` + "`$ARGUMENTS`" + ` and the remaining goal text (or ` + "`wp loop status`" + ` / ` + "`wp loop stop`" + ` for control subcommands).
-Own the goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.
+$ARGUMENTS
 `
 
-// doCommand is /do (WP-2537): claims a Waypoint task and runs the
-// progressive-disclosure verification loop through independent verification and
-// shipping.
+// doCommand is /do (WP-2537, WP-2795): UserPromptSubmit deterministically
+// claims the named task, injects its brief, and silently arms the verification
+// loop without exposing loop mechanics or skills to the model.
 const doCommand = `---
 description: Claim a Waypoint task, implement, independently verify, and ship end-to-end (installed by wp hook claude)
 argument-hint: "TASK-KEY [extra guidance] | status | stop"
+disable-model-invocation: true
 ---
-If ` + "`$ARGUMENTS`" + ` is ` + "`status`" + ` or ` + "`stop`" + `, run ` + "`wp loop status`" + ` or ` + "`wp loop stop`" + ` and stop. Otherwise, if a Waypoint loop is not already active for this task, run ` + "`wp loop start --task <TASK-KEY> --require-ship`" + ` with the task key and any optional guidance from ` + "`$ARGUMENTS`" + `.
-Claim the task (` + "`wp next <TASK-KEY> --no-worktree`" + ` if already in a worktree, otherwise ` + "`wp next <TASK-KEY>`" + `), own the full problem end-to-end, prove fixes with behavioral tests and real verification, and finish only when the task author would genuinely be satisfied.
+Complete task $ARGUMENTS
 `
 
 // slashCommands are the command files wp installs beside the settings
@@ -1126,7 +1226,7 @@ func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) string {
 	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
 		return ""
 	}
-	prompt = core.UnwrapPasted(prompt)
+	prompt = unwrapHookPrompt(prompt)
 	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
 		return ""
 	}

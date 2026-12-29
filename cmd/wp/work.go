@@ -197,14 +197,21 @@ func take(c *cli, which string, args []string) error {
 }
 
 // taskClosing opens the paragraph of the server's answer that says what to
-// do with the task (internal/api.taskClosing).
-const taskClosing = "Assess and complete the task as appropriate."
+// do with the task (internal/api.taskClosing). legacyTaskClosing matches older
+// servers that send the previous wording.
+const (
+	taskClosing       = "Assess the task and complete it as you see fit."
+	legacyTaskClosing = "Assess and complete the task as appropriate."
+)
 
 // splitClosing takes the what-to-do paragraph out of a task's answer, so it
 // can come last, after the checkout and the brief (WP-770). A server that
 // doesn't send one leaves the answer whole.
 func splitClosing(text string) (body, closing string) {
 	at := strings.LastIndex(text, "\n\n"+taskClosing)
+	if at < 0 {
+		at = strings.LastIndex(text, "\n\n"+legacyTaskClosing)
+	}
 	if at < 0 {
 		return text, ""
 	}
@@ -222,16 +229,22 @@ func (c *cli) printTask(raw []byte, key string, fetched func() error, brief bool
 	return c.compileAndPrintTask(raw, key, fetched, brief)
 }
 
-// heldKeys are what wp done without a KEY could mean: the tasks taken in
-// this directory and the ones this session took (WP-242).
-func (c *cli) heldKeys() []string {
+// heldKeysIn returns the tasks currently claimed in dir or by sessionID.
+func (c *cli) heldKeysIn(dir, sessionID string) []string {
 	var keys []string
-	if dir, err := os.Getwd(); err == nil {
+	if dir != "" {
 		if _, cl := c.state.claimFor(dir); cl != nil {
 			keys = cl.keys()
 		}
 	}
-	return addKeys(keys, c.state.sessionClaims(c.sessionID())...)
+	return addKeys(keys, c.state.sessionClaims(sessionID)...)
+}
+
+// heldKeys are what wp done without a KEY could mean: the tasks taken in
+// this directory and the ones this session took (WP-242).
+func (c *cli) heldKeys() []string {
+	dir, _ := os.Getwd()
+	return c.heldKeysIn(dir, c.sessionID())
 }
 
 // heldHere is heldKeys before a take, for the X-Waypoint-Claims header:
@@ -255,34 +268,43 @@ func (c *cli) rememberClaim(keys ...string) {
 		return
 	}
 	if dir, err := os.Getwd(); err == nil {
-		branch := ""
-		if b, err := localGit("rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "" && b != "HEAD" {
-			branch = b
-		}
-		now := time.Now().UTC()
-		cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: now, Checked: true, Top: checkoutOf(dir), Session: c.sessionID()}
-		_ = c.updateState(func(s *State) {
-			if s.Claims == nil {
-				s.Claims = map[string]*claim{}
-			}
-			also := keys[1:]
-			if old := s.Claims[dir]; old != nil {
-				also = addKeys(also, old.keys()...)
-				cl.keepTaken(old, old.keys()...)
-			}
-			if cl.Taken == nil {
-				cl.Taken = map[string]claimTake{}
-			}
-			for _, k := range keys {
-				if k = strings.ToUpper(strings.TrimSpace(k)); k != "" {
-					cl.Taken[k] = claimTake{Branch: branch, At: now}
-				}
-			}
-			cl.Also = slices.DeleteFunc(also, func(k string) bool { return sameKey(k, cl.Key) })
-			s.Claims[dir] = cl
-		})
+		c.rememberClaimIn(dir, c.sessionID(), keys...)
 		c.bindClaimedTaskToLoop(keys[0])
 	}
+}
+
+// rememberClaimIn records claimed keys against an explicit checkout dir and
+// sessionID (used by both `wp next` and deterministic `/do` hook claiming).
+func (c *cli) rememberClaimIn(dir, sessionID string, keys ...string) {
+	if len(keys) == 0 || keys[0] == "" || dir == "" {
+		return
+	}
+	branch := ""
+	if b, err := gitIn(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "" && b != "HEAD" {
+		branch = b
+	}
+	now := time.Now().UTC()
+	cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: now, Checked: true, Top: checkoutOf(dir), Session: sessionID}
+	_ = c.updateState(func(s *State) {
+		if s.Claims == nil {
+			s.Claims = map[string]*claim{}
+		}
+		also := keys[1:]
+		if old := s.Claims[dir]; old != nil {
+			also = addKeys(also, old.keys()...)
+			cl.keepTaken(old, old.keys()...)
+		}
+		if cl.Taken == nil {
+			cl.Taken = map[string]claimTake{}
+		}
+		for _, k := range keys {
+			if k = strings.ToUpper(strings.TrimSpace(k)); k != "" {
+				cl.Taken[k] = claimTake{Branch: branch, At: now}
+			}
+		}
+		cl.Also = slices.DeleteFunc(also, func(k string) bool { return sameKey(k, cl.Key) })
+		s.Claims[dir] = cl
+	})
 }
 
 // issueHome is a task's own key spelling and the project it's in.

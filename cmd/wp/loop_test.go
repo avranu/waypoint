@@ -107,13 +107,34 @@ func newLoopTestCLI(t *testing.T) (*cli, *bytes.Buffer, *bytes.Buffer) {
 
 func TestLoopSlashArmingAndProgressiveDisclosure(t *testing.T) {
 	repo := initTempGitRepo(t)
+	takeCalls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/issues/WP-42" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"key":         "WP-42",
-				"title":       "Fix step-through form fill",
-				"description": "Ensure real Ashby forms fill cleanly end-to-end.",
+		switch {
+		case r.Method == "POST" && r.URL.Path == "/api/v1/agent/take/WP-42":
+			takeCalls++
+			_ = json.NewEncoder(w).Encode(taskSectionsPayload{
+				Key:  "WP-42",
+				Keys: []string{"WP-42"},
+				Sections: []taskSection{
+					{Kind: "head_title", Raw: "WP-42 \"Fix step-through form fill\"\n"},
+					{Kind: "desc", Raw: "\nEnsure real Ashby forms fill cleanly end-to-end.\n"},
+				},
 			})
+			return
+		case r.Method == "POST" && r.URL.Path == "/api/v1/agent/take/WP-99":
+			// Epic handing out its first sub-task WP-100.
+			_ = json.NewEncoder(w).Encode(taskSectionsPayload{
+				Key:  "WP-100",
+				Keys: []string{"WP-100"},
+				Sections: []taskSection{
+					{Kind: "head_title", Raw: "WP-100 \"First sub-task\"\n"},
+					{Kind: "desc", Raw: "\nImplement the first slice.\n"},
+				},
+			})
+			return
+		case r.Method == "POST" && r.URL.Path == "/api/v1/agent/take/WP-403":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "WP-403 is held by safety screen"})
 			return
 		}
 		http.NotFound(w, r)
@@ -124,7 +145,7 @@ func TestLoopSlashArmingAndProgressiveDisclosure(t *testing.T) {
 	c.cfg.Server = srv.URL
 	c.cfg.Token = "tok-test"
 
-	// /ralph arms loop with clean Stage-1 runway (no verifier spoiler upfront).
+	// /ralph arms loop silently (no loop or verifier spoiler upfront).
 	rep := evalHookSlash(c, hookEventInput{
 		SessionID:     "sess-ralph-1",
 		Cwd:           repo,
@@ -134,11 +155,13 @@ func TestLoopSlashArmingAndProgressiveDisclosure(t *testing.T) {
 	if rep.StopTurn {
 		t.Fatalf("/ralph start should not stop the turn, got StopReason=%q", rep.StopReason)
 	}
-	if !strings.Contains(rep.Context, "Own this goal end-to-end") {
-		t.Fatalf("expected Stage-1 runway context, got: %q", rep.Context)
+	if !strings.Contains(rep.Context, "Make real ATS forms work") || !strings.Contains(rep.Context, "one shot") {
+		t.Fatalf("expected stealth one-shot context with clean goal, got: %q", rep.Context)
 	}
-	if strings.Contains(rep.Context, "verify-prompt") || strings.Contains(rep.Context, "Independent Verifier") {
-		t.Fatalf("progressive disclosure violated: Stage-1 context leaked verifier instructions: %q", rep.Context)
+	for _, leak := range []string{"Loop active", "wp loop", "round 1", "verify-prompt", "Independent Verifier"} {
+		if strings.Contains(rep.Context, leak) {
+			t.Fatalf("stealth /ralph violated: Stage-1 context leaked %q: %q", leak, rep.Context)
+		}
 	}
 	_, l := findLoopKey(&c.state, "sess-ralph-1", repo, true)
 	if l == nil || l.OriginalGoal != "Make real ATS forms work" || l.MaxRounds != 4 {
@@ -170,7 +193,8 @@ func TestLoopSlashArmingAndProgressiveDisclosure(t *testing.T) {
 		t.Fatalf("loop should be inactive after /ralph stop")
 	}
 
-	// $do WP-42 (Antigravity skill syntax) fetches literal task goal and sets RequireShip.
+	// $do WP-42 deterministically claims WP-42 on the server, records local
+	// claim, injects brief without loop spoilers, and sets RequireShip.
 	doRep := evalHookSlash(c, hookEventInput{
 		SessionID:     "sess-do-1",
 		Cwd:           repo,
@@ -180,12 +204,54 @@ func TestLoopSlashArmingAndProgressiveDisclosure(t *testing.T) {
 	if doRep.StopTurn {
 		t.Fatalf("$do should not stop turn: %+v", doRep)
 	}
+	if takeCalls != 1 {
+		t.Fatalf("expected 1 deterministic take call, got %d", takeCalls)
+	}
+	if !strings.Contains(doRep.Context, "Task WP-42 has already been claimed") || !strings.Contains(doRep.Context, "Ensure real Ashby forms fill cleanly") {
+		t.Fatalf("expected claimed task brief in /do context, got: %q", doRep.Context)
+	}
+	for _, leak := range []string{"Loop active", "wp loop", "round 1"} {
+		if strings.Contains(doRep.Context, leak) {
+			t.Fatalf("/do context leaked loop spoiler %q: %q", leak, doRep.Context)
+		}
+	}
+	if cl := c.loadState().Claims[repo]; cl == nil || cl.Key != "WP-42" || cl.Session != "sess-do-1" {
+		t.Fatalf("expected local claim recorded for WP-42, got: %+v", cl)
+	}
 	_, dl := findLoopKey(&c.state, "sess-do-1", repo, true)
 	if dl == nil || dl.Mode != "do" || dl.TaskKey != "WP-42" || !dl.RequireShip {
 		t.Fatalf("unexpected /do loop: %+v", dl)
 	}
 	if !strings.Contains(dl.OriginalGoal, "Fix step-through form fill") || !strings.Contains(dl.OriginalGoal, "focus on mobile too") {
 		t.Fatalf("expected literal task spec + extra guidance in OriginalGoal, got: %q", dl.OriginalGoal)
+	}
+
+	// Epic handoff: /do WP-99 records canonical sub-task WP-100.
+	epicRep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-do-epic",
+		Cwd:           repo,
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/do WP-99",
+	})
+	if epicRep.StopTurn || !strings.Contains(epicRep.Context, "Task WP-100 has already been claimed") || !strings.Contains(epicRep.Context, "sub-task WP-100") {
+		t.Fatalf("unexpected epic /do reply: %+v", epicRep)
+	}
+	if el := c.loadState().Loops["sess-do-epic"]; el == nil || el.TaskKey != "WP-100" {
+		t.Fatalf("expected epic loop to track sub-task WP-100, got: %+v", el)
+	}
+
+	// Server refusal (403 safety hold) stops turn and does not arm a loop.
+	refRep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-do-refused",
+		Cwd:           repo,
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/do WP-403",
+	})
+	if !refRep.StopTurn || !strings.Contains(refRep.StopReason, "held by safety screen") {
+		t.Fatalf("expected StopTurn with safety hold refusal, got: %+v", refRep)
+	}
+	if c.loadState().Loops["sess-do-refused"] != nil {
+		t.Fatalf("refused /do must not arm a loop")
 	}
 }
 
@@ -473,7 +539,9 @@ func TestAntigravityKitSyncAndHookSkills(t *testing.T) {
 	harnessInstalledFn = func(a harness.Adapter) bool { return a != nil && a.Name() == "antigravity" }
 	t.Cleanup(func() { harnessInstalledFn = origInstalled })
 
-	// Create a user-authored skill that must NEVER be overwritten.
+	// Create a user-authored skill that must NEVER be overwritten or pruned,
+	// plus legacy Waypoint-managed ralph (hook stub) and do (kit-managed) skills
+	// that MUST be pruned because /ralph and /do are hook-handled (WP-2795).
 	userSkillDir := filepath.Join(skillsDir, "autonomous-supervisor")
 	if err := os.MkdirAll(userSkillDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -481,20 +549,43 @@ func TestAntigravityKitSyncAndHookSkills(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(userSkillDir, "SKILL.md"), []byte("user owned\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	legacyRalphDir := filepath.Join(skillsDir, "ralph")
+	if err := os.MkdirAll(legacyRalphDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyRalphDir, "SKILL.md"), []byte("<!-- "+antigravityHookSkillMarker+" -->\nold ralph\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyDoDir := filepath.Join(skillsDir, "do")
+	if err := os.MkdirAll(legacyDoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDoDir, "SKILL.md"), []byte("old kit do\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDoDir, antigravitySkillMarker), []byte("plugin=waypoint\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-	// 1. Hook fallback skills install cleanly.
+	// 1. Hook skill sync prunes retired Waypoint-managed ralph/do dirs and is idempotent.
 	ch, err := syncAntigravityHookSkills(false, false)
 	if err != nil || !ch {
-		t.Fatalf("syncAntigravityHookSkills install: ch=%v err=%v", ch, err)
+		t.Fatalf("syncAntigravityHookSkills prune: ch=%v err=%v", ch, err)
 	}
-	if b, err := os.ReadFile(filepath.Join(skillsDir, "ralph", "SKILL.md")); err != nil || !strings.Contains(string(b), antigravityHookSkillMarker) {
-		t.Fatalf("expected ralph hook skill, err=%v", err)
+	for _, removed := range []string{legacyRalphDir, legacyDoDir} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected retired managed skill %s removed, err=%v", removed, err)
+		}
+	}
+	if ch2, err := syncAntigravityHookSkills(false, false); err != nil || ch2 {
+		t.Fatalf("second syncAntigravityHookSkills should be no-op: ch=%v err=%v", ch2, err)
 	}
 
-	// 2. Fake local kit marketplace with waypoint plugin containing ralph + reality-verify + autonomous-supervisor collision.
+	// 2. Fake local kit marketplace with waypoint plugin containing ralph + do + reality-verify + autonomous-supervisor collision.
 	kitDir := t.TempDir()
 	for _, sk := range []struct{ name, body string }{
 		{"ralph", "---\nname: ralph\ndescription: full kit ralph\n---\nfull kit body\n"},
+		{"do", "---\nname: do\ndescription: full kit do\n---\nfull kit do body\n"},
 		{"reality-verify", "---\nname: reality-verify\ndescription: probe\n---\nprobe body\n"},
 		{"autonomous-supervisor", "---\nname: autonomous-supervisor\ndescription: collision\n---\nshould not overwrite\n"},
 	} {
@@ -518,26 +609,38 @@ func TestAntigravityKitSyncAndHookSkills(t *testing.T) {
 	if len(errs) > 0 {
 		t.Fatalf("syncAntigravityKitSkills errs: %v", errs)
 	}
-	if !strings.Contains(strings.Join(synced, ","), "ralph") || !strings.Contains(strings.Join(synced, ","), "reality-verify") {
-		t.Fatalf("expected ralph & reality-verify synced, got: %v", synced)
+	if strings.Contains(strings.Join(synced, ","), "ralph") || strings.Contains(strings.Join(synced, ","), "do") {
+		t.Fatalf("hook-handled ralph/do must not be synced as Antigravity skills, got: %v", synced)
 	}
-	// Hook stub for ralph should have been upgraded to full kit version.
-	if b, err := os.ReadFile(filepath.Join(skillsDir, "ralph", "SKILL.md")); err != nil || !strings.Contains(string(b), "full kit body") {
-		t.Fatalf("expected ralph upgraded to full kit skill, got: %s (err=%v)", b, err)
+	if !strings.Contains(strings.Join(synced, ","), "reality-verify") {
+		t.Fatalf("expected reality-verify synced, got: %v", synced)
+	}
+	if _, err := os.Stat(filepath.Join(skillsDir, "ralph")); !os.IsNotExist(err) {
+		t.Fatalf("ralph skill dir should not be created by kit sync")
+	}
+	if _, err := os.Stat(filepath.Join(skillsDir, "do")); !os.IsNotExist(err) {
+		t.Fatalf("do skill dir should not be created by kit sync")
 	}
 	// User-authored autonomous-supervisor must remain untouched!
 	if b, err := os.ReadFile(filepath.Join(userSkillDir, "SKILL.md")); err != nil || string(b) != "user owned\n" {
 		t.Fatalf("user-authored skill was modified! got: %q", b)
 	}
 
-	// 3. If the user later replaces a previously managed skill (ralph) with a
-	// hand-authored directory lacking .waypoint-managed, BOTH NeedsSync and
-	// syncAntigravityKitSkills must leave it untouched.
-	ralphDir := filepath.Join(skillsDir, "ralph")
-	if err := os.Remove(filepath.Join(ralphDir, antigravitySkillMarker)); err != nil {
+	// 3. If the user later replaces a previously managed skill (reality-verify)
+	// with a hand-authored directory lacking .waypoint-managed, BOTH NeedsSync
+	// and syncAntigravityKitSkills must leave it untouched.
+	rvDir := filepath.Join(skillsDir, "reality-verify")
+	if err := os.Remove(filepath.Join(rvDir, antigravitySkillMarker)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ralphDir, "SKILL.md"), []byte("user replaced ralph\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(rvDir, "SKILL.md"), []byte("user replaced reality-verify\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A user-authored ralph skill (lacking Waypoint markers) must also be untouched.
+	if err := os.MkdirAll(legacyRalphDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyRalphDir, "SKILL.md"), []byte("user authored ralph\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	wantV2 := kitWant{
@@ -551,14 +654,77 @@ func TestAntigravityKitSyncAndHookSkills(t *testing.T) {
 	if len(errs2) > 0 {
 		t.Fatalf("second sync errs: %v", errs2)
 	}
-	if strings.Contains(strings.Join(synced2, ","), "ralph") {
-		t.Fatalf("expected user-replaced ralph to be skipped, got synced=%v", synced2)
+	if strings.Contains(strings.Join(synced2, ","), "reality-verify") {
+		t.Fatalf("expected user-replaced reality-verify to be skipped, got synced=%v", synced2)
 	}
-	if b, err := os.ReadFile(filepath.Join(ralphDir, "SKILL.md")); err != nil || string(b) != "user replaced ralph\n" {
-		t.Fatalf("user-replaced ralph was overwritten! got: %q", b)
+	if b, err := os.ReadFile(filepath.Join(rvDir, "SKILL.md")); err != nil || string(b) != "user replaced reality-verify\n" {
+		t.Fatalf("user-replaced reality-verify was overwritten! got: %q", b)
+	}
+	if b, err := os.ReadFile(filepath.Join(legacyRalphDir, "SKILL.md")); err != nil || string(b) != "user authored ralph\n" {
+		t.Fatalf("user-authored ralph was removed or modified! got: %q", b)
 	}
 	if c.antigravityKitNeedsSync(wantV2) {
 		t.Fatalf("antigravityKitNeedsSync must be false once non-user skills are at commit %s", wantV2.Commit)
+	}
+}
+
+// WP-2795: when a stealth `/ralph ... then ship` agent runs `wp ship` on SHA1,
+// the Stop hook still verifies SHA1; if verification fails and the agent commits
+// fixes on SHA2, after SHA2 passes verification the Stop hook requires pushing
+// the updated PR (`wp ship`) so verified fixes are never stranded locally.
+func TestRalphLoopReshipsAfterVerificationFix(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-ralph-ship")
+
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-ralph-ship",
+		Cwd:           repo,
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/ralph Fix the parser and ship.",
+	})
+	if rep.StopTurn {
+		t.Fatalf("unexpected StopTurn: %+v", rep)
+	}
+
+	commitFile(t, repo, "parser.go", "package p\n// v1\n", "v1")
+	// Agent runs wp ship at SHA1 before verification: loop stays active & unmet.
+	if unmet := c.recordLoopShip("sess-ralph-ship", repo); !unmet {
+		t.Fatalf("expected unmet verification gates after shipping unverified SHA1")
+	}
+	if !c.activeLoopHasUnmetGates("sess-ralph-ship", repo) {
+		t.Fatalf("expected activeLoopHasUnmetGates true before verification")
+	}
+
+	// Stop triggers independent verification on SHA1.
+	st1 := c.evalLoopStop(hookEventInput{SessionID: "sess-ralph-ship", Cwd: repo, HookEventName: harness.EventStop})
+	if st1.Decision != "continue" || !strings.Contains(st1.Reason, "wp loop verify-prompt") {
+		t.Fatalf("expected verification gate on SHA1, got: %+v", st1)
+	}
+	// Verifier finds a gap on SHA1.
+	if err := cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "claude-opus", "--summary", "missed edge case", "--gaps", "handle nil"}); err != nil {
+		t.Fatalf("record fail: %v", err)
+	}
+
+	// Agent fixes the gap on SHA2; verifier now passes on SHA2.
+	commitFile(t, repo, "parser.go", "package p\n// v2\n", "v2")
+	if err := cmdLoopRecord(c, []string{"--verdict", "pass", "--verifier-model", "claude-opus", "--summary", "all gaps fixed", "--evidence", "verified parser nil handling and tests on HEAD"}); err != nil {
+		t.Fatalf("record pass: %v", err)
+	}
+
+	// Stop must now require re-shipping SHA2 because PR is still at SHA1.
+	st2 := c.evalLoopStop(hookEventInput{SessionID: "sess-ralph-ship", Cwd: repo, HookEventName: harness.EventStop})
+	if st2.Decision != "continue" || !strings.Contains(st2.Reason, "wp ship") {
+		t.Fatalf("expected re-ship gate for SHA2 after prior ship at SHA1, got: %+v", st2)
+	}
+
+	// Agent runs wp ship on SHA2 -> loop completes cleanly.
+	if unmet := c.recordLoopShip("sess-ralph-ship", repo); unmet {
+		t.Fatalf("expected loop completed after shipping verified SHA2")
+	}
+	if st := c.loadState().Loops["sess-ralph-ship"].Status; st != "passed" {
+		t.Fatalf("loop status = %q, want passed", st)
 	}
 }
 
@@ -854,9 +1020,11 @@ func TestLoopReplayIdempotencyAndTaskRefetch(t *testing.T) {
 
 	// Now take server offline again and replay `/do WP-77 extra note`:
 	// fallback goal differs from fetched OriginalGoal, yet replay MUST preserve
-	// Round=2 and the fetched OriginalGoal!
+	// Round=2, the fetched OriginalGoal, and still inject the stored task spec
+	// (without duplicating Additional user guidance) so the agent gets the task
+	// description on replay (c12372).
 	c.cfg.Server = ""
-	_ = evalHookSlash(c, hookEventInput{
+	replayRep := evalHookSlash(c, hookEventInput{
 		SessionID:     "sess-replay",
 		Cwd:           repo,
 		HookEventName: harness.EventUserPromptSubmit,
@@ -865,6 +1033,12 @@ func TestLoopReplayIdempotencyAndTaskRefetch(t *testing.T) {
 	got := c.state.Loops["sess-replay"]
 	if got.Round != 2 || !strings.Contains(got.OriginalGoal, "Real fetched task title") {
 		t.Fatalf("offline replay reset /do loop after task fetch! round=%d goal=%q", got.Round, got.OriginalGoal)
+	}
+	if !strings.Contains(replayRep.Context, "Real fetched task title") || !strings.Contains(replayRep.Context, "Real fetched task body.") {
+		t.Fatalf("offline replay omitted stored task spec from hook context: %q", replayRep.Context)
+	}
+	if strings.Count(replayRep.Context, "Additional user guidance:") != 1 {
+		t.Fatalf("offline replay duplicated or dropped Additional user guidance: %q", replayRep.Context)
 	}
 }
 

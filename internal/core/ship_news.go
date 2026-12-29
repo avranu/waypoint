@@ -581,13 +581,13 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 			if p.live() {
 				return &ShipNews{Outcome: ShipNewsPull, Pull: p, Text: fmt.Sprintf("The review ended and Waypoint shipped the pull request: PR %d (%s): %s", p.Number, p.State, p.URL)}, nil
 			}
-			text := fmt.Sprintf("Waypoint's review round for %s is over, and its pull request, PR %d, is %s: %s Nothing more is waiting on you here.", what, p.Number, p.State, p.URL)
+			text := fmt.Sprintf("Waypoint's review round for %s is over, and its pull request, PR %d, is %s: %s", what, p.Number, p.State, p.URL)
 			if p.State != "merged" {
 				p = nil // closed without merging: the agent's to read
 			}
 			return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: text}, nil
 		default:
-			return &ShipNews{Outcome: ShipNewsEnded, Text: fmt.Sprintf("Waypoint's review round for %s is over and it shipped the round, but no pull request from %s in %s is recorded. Nothing more is waiting on you here.", what, bp.Branch, bp.Repo)}, nil
+			return &ShipNews{Outcome: ShipNewsEnded, Text: fmt.Sprintf("Waypoint's review round for %s is over and it shipped the round, but no pull request from %s in %s is recorded.", what, bp.Branch, bp.Repo)}, nil
 		}
 	}
 	in, err := s.roundInOf(ctx, r.id)
@@ -616,7 +616,7 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 		if bp.ShipStop != "" || (p != nil && !p.live()) {
 			p = nil
 		}
-		return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: fmt.Sprintf("Waypoint's review round for %s is over (%s)%s.%s Nothing more is waiting on you here.", what, in.State, colonIf(why), line)}, nil
+		return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: fmt.Sprintf("Waypoint's review round for %s is over (%s)%s.%s", what, in.State, colonIf(why), line)}, nil
 	}
 	if bp.ShipStop != "" {
 		return ended(bp.ShipStop)

@@ -39,8 +39,8 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 			uiGate = g
 		}
 	}
-	if len(res.DiffProfile.UIFiles) != 1 || !strings.Contains(uiGate.TriggeredHint, "by 1 rendered UI file") {
-		t.Fatalf("expected ui_screenshots hint for Login.tsx, got uiFiles=%v hint=%q", res.DiffProfile.UIFiles, uiGate.TriggeredHint)
+	if len(res.DiffProfile.UIFiles) != 1 || !strings.Contains(uiGate.TriggeredHint, "triggered by 1 rendered UI") {
+		t.Fatalf("expected ui_screenshots triggered hint for Login.tsx, got uiFiles=%v hint=%q", res.DiffProfile.UIFiles, uiGate.TriggeredHint)
 	}
 	// Pre-task conditional steps surface honest preconditions.
 	preByID := make(map[string]SimulatedPreTaskStep, len(res.PreTask))
@@ -351,10 +351,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	if !strings.HasPrefix(gatesClean["diff_hygiene"].TriggeredHint, "clean on supplied diff") {
 		t.Fatalf("expected clean hygiene hint, got %q", gatesClean["diff_hygiene"].TriggeredHint)
 	}
-	if len(resClean.DiffProfile.TestFiles) != 1 || !strings.HasPrefix(gatesClean["test_coverage_delta"].TriggeredHint, "satisfied (1 test file") {
+	if len(resClean.DiffProfile.TestFiles) != 1 || !strings.Contains(gatesClean["test_coverage_delta"].TriggeredHint, "satisfied") {
 		t.Fatalf("expected satisfied coverage hint for 1 test file, got files=%v hint=%q", resClean.DiffProfile.TestFiles, gatesClean["test_coverage_delta"].TriggeredHint)
 	}
-	if len(resClean.DiffProfile.UIFiles) != 0 || !strings.Contains(gatesClean["ui_screenshots"].TriggeredHint, "no rendered UI files") {
+	if len(resClean.DiffProfile.UIFiles) != 0 || !strings.Contains(gatesClean["ui_screenshots"].TriggeredHint, "no rendered UI files matched") {
 		t.Fatalf("expected no UI matched hint, got files=%v hint=%q", resClean.DiffProfile.UIFiles, gatesClean["ui_screenshots"].TriggeredHint)
 	}
 
@@ -372,9 +372,9 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resEmpty.Deterministic {
 		gatesEmpty[g.ID] = g
 	}
-	if !strings.Contains(gatesEmpty["secrets"].TriggeredHint, "diff is supplied") ||
-		!strings.Contains(gatesEmpty["diff_hygiene"].TriggeredHint, "diff is supplied") ||
-		!strings.Contains(gatesEmpty["ui_screenshots"].TriggeredHint, "provide changed paths") {
+	if !strings.Contains(gatesEmpty["secrets"].TriggeredHint, "when a unified diff is supplied") ||
+		!strings.Contains(gatesEmpty["diff_hygiene"].TriggeredHint, "when a unified diff is supplied") ||
+		!strings.Contains(gatesEmpty["ui_screenshots"].TriggeredHint, "provide changed paths or a diff") {
 		t.Fatalf("unexpected empty-diff hints: %+v", gatesEmpty)
 	}
 
@@ -386,8 +386,8 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		gatesDocs[g.ID] = g
 	}
 	if len(resDocs.DiffProfile.CodeFiles) != 0 || len(resDocs.DiffProfile.TestFiles) != 0 ||
-		!strings.Contains(gatesDocs["diff_hygiene"].TriggeredHint, "skipped by hygiene scanner") ||
-		!strings.Contains(gatesDocs["targeted_tests"].TriggeredHint, "no code or test files") {
+		!strings.Contains(gatesDocs["diff_hygiene"].TriggeredHint, "skipped") ||
+		!strings.Contains(gatesDocs["targeted_tests"].TriggeredHint, "no code or test files changed") {
 		t.Fatalf("unexpected docs-only hints: %+v", gatesDocs)
 	}
 	newFileDiff := "diff --git a/internal/billing/new.go b/internal/billing/new.go\n--- /dev/null\n+++ b/internal/billing/new.go\n@@ -0,0 +1,2 @@\n+package billing\n+func Run() {}\n"

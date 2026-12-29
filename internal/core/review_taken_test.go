@@ -195,13 +195,13 @@ func TestOtherSessionOpenRunTakesTheTask(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("shipNewsNow = %+v, %v", got, err)
 	}
-	for _, want := range []string{"/work/other on otherbox", "wp ship " + e.task.Key + " --review"} {
+	for _, want := range []string{"/work/other on otherbox", "opens no pull request for this round", "wp ship " + e.task.Key + " --review"} {
 		if !strings.Contains(got.Text, want) {
 			t.Errorf("ship news %q: want %q in it", got.Text, want)
 		}
 	}
-	if strings.Contains(got.Text, "Nothing more is waiting on you") {
-		t.Errorf("ship news %q: the caller has something it can do", got.Text)
+	if strings.Contains(got.Text, takenWhy) {
+		t.Errorf("ship news %q: fell back to generic ended text instead of naming holder and next action", got.Text)
 	}
 }
 

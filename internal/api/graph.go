@@ -123,23 +123,54 @@ func graphNearText(g *core.GraphView, q core.GraphQuery) string {
 	return b.String()
 }
 
-// nearbyText lists work in progress near a task in its answer (WP-385),
-// with the route that joins them, so the agent checks before changing the
-// same thing.
-func nearbyText(hits []core.GraphHit) string {
+// nearbyText lists concurrent in-progress work near a task (WP-385).
+func nearbyText(key string, hits []core.GraphHit) string {
 	if len(hits) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\nIn progress nearby (another session may be changing the same code; `wp graph KEY` shows more):\n")
+	b.WriteString("\nConcurrent sessions:\n")
 	for _, h := range hits {
-		var route []string
-		for _, e := range h.Path {
-			route = append(route, graphStepText(e))
+		meta := nearbyReason(h.Path)
+		if tid := oneLine(h.SessionThreadID); tid != "" {
+			if meta != "" {
+				meta += "; thread " + tid
+			} else {
+				meta = "thread " + tid
+			}
 		}
-		fmt.Fprintf(&b, "  %s %s (%s)\n", oneLine(h.Ref), graphTitle(h.Title), strings.Join(route, " → "))
+		if meta != "" {
+			fmt.Fprintf(&b, "  %s %s (%s)\n", oneLine(h.Ref), graphTitle(h.Title), meta)
+		} else {
+			fmt.Fprintf(&b, "  %s %s\n", oneLine(h.Ref), graphTitle(h.Title))
+		}
+	}
+	if key != "" {
+		fmt.Fprintf(&b, "More detail: `wp graph %s`\n", oneLine(key))
 	}
 	return b.String()
+}
+
+func nearbyReason(path []core.GraphEdge) string {
+	for _, e := range path {
+		if e.Kind == "changes" || strings.HasPrefix(e.From, "file:") || strings.HasPrefix(e.To, "file:") {
+			return "shared file"
+		}
+	}
+	for _, e := range path {
+		if e.Kind == "worked_in" || e.Kind == "named_by" || strings.HasPrefix(e.From, "pull:") || strings.HasPrefix(e.To, "pull:") {
+			return "shared PR"
+		}
+	}
+	if len(path) == 1 {
+		switch path[0].Kind {
+		case "blocks", "follows", "subtask_of":
+			if lbl := oneLine(path[0].Label); lbl != "" {
+				return lbl
+			}
+		}
+	}
+	return "linked task"
 }
 
 func graphPathText(p *core.GraphPath) string {

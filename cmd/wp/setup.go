@@ -198,6 +198,7 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		}
 	}
 
+	setupExe := hookExe()
 	switch {
 	case f.noHooks:
 		p.hooksSkip = "--no-hooks"
@@ -208,11 +209,11 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		if err != nil {
 			return nil, err
 		}
-		res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), noPrompts: f.noPrompts, keepNoPrompts: true, dryRun: true})
+		res, err := installClaudeHooks(path, hookInstallOpts{exe: setupExe, noPrompts: f.noPrompts, keepNoPrompts: true, dryRun: true})
 		if err != nil {
 			return nil, err
 		}
-		if err := lastingInstall(hookExe(), res.path); err != nil {
+		if err := lastingInstall(setupExe, res.path); err != nil {
 			p.hooksSkip = err.Error()
 			break
 		}
@@ -237,13 +238,18 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 			if path == "" {
 				continue
 			}
-			res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
+			res, err := a.Install(path, harness.InstallOpts{Exe: setupExe, NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
 			if err == nil {
-				err = lastingInstall(hookExe(), res.Path)
+				err = lastingInstall(setupExe, res.Path)
 			}
 			if err != nil {
 				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
 				continue
+			}
+			if a.Name() == "antigravity" {
+				if skillCh, sErr := syncAntigravityHookSkills(false, true); sErr == nil && skillCh {
+					res.Changed = true
+				}
 			}
 			state := "install"
 			switch {
@@ -254,7 +260,7 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 			case res.Present:
 				state = "update"
 			}
-			p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: res.Path, state: state, noPrompts: res.NoPrompts})
+			p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: state, noPrompts: res.NoPrompts})
 		}
 	}
 
@@ -395,23 +401,27 @@ func (c *cli) runSetup(p *setupPlan) error {
 			return err
 		}
 		exe := hookExe()
-		res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: p.noPrompts, keepNoPrompts: true})
-		if err != nil {
-			return err
-		}
-		c.recordHooks(path, res, exe, false)
-		switch {
-		case !res.changed:
-			summary = append(summary, "Claude Code hooks: up to date in "+tildePath(res.path, home)+".")
-		default:
-			s := "Claude Code hooks: installed in " + tildePath(res.path, home)
-			if res.backup != "" {
-				s += " (the old file is " + tildePath(res.backup, home) + ")"
+		if err := lastingInstall(exe, path); err != nil {
+			summary = append(summary, "Claude Code hooks: skipped ("+err.Error()+").")
+		} else {
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: p.noPrompts, keepNoPrompts: true})
+			if err != nil {
+				return err
 			}
-			summary = append(summary, s+"; they update themselves when wp does.")
-		}
-		for _, n := range res.notes {
-			summary = append(summary, "  Also: "+n+".")
+			c.recordHooks(path, res, exe, false)
+			switch {
+			case !res.changed:
+				summary = append(summary, "Claude Code hooks: up to date in "+tildePath(res.path, home)+".")
+			default:
+				s := "Claude Code hooks: installed in " + tildePath(res.path, home)
+				if res.backup != "" {
+					s += " (the old file is " + tildePath(res.backup, home) + ")"
+				}
+				summary = append(summary, s+"; they update themselves when wp does.")
+			}
+			for _, n := range res.notes {
+				summary = append(summary, "  Also: "+n+".")
+			}
 		}
 	} else {
 		summary = append(summary, "Claude Code hooks: skipped ("+p.hooksSkip+").")
@@ -431,6 +441,16 @@ func (c *cli) runSetup(p *setupPlan) error {
 		if err != nil {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue
+		}
+		if eh.adapter.Name() == "antigravity" {
+			skillCh, sErr := syncAntigravityHookSkills(false, false)
+			if sErr != nil {
+				summary = append(summary, eh.adapter.Label()+" hooks: skills sync failed ("+sErr.Error()+").")
+				continue
+			}
+			if skillCh {
+				res.Changed = true
+			}
 		}
 		c.recordHarnessHooks(eh.adapter.Name(), eh.path, res, exe, false)
 		if !res.Changed {

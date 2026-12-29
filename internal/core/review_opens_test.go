@@ -527,7 +527,7 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 			return opens
 		case strings.Contains(res.Held, "No pull request yet"), strings.Contains(res.Held, "still to decide"):
 			return session
-		case strings.Contains(res.Held, "still going"):
+		case strings.Contains(res.Held, "still running") || strings.Contains(res.Held, "still going"):
 			return wait
 		}
 		return "other: " + clipText(res.Held, 80)
@@ -622,7 +622,7 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 		{"the reviewer's audit is still going", func(e *loopEnv, r int64) {
 			_, au := e.roundAuditRow(r)
 			e.exec(`UPDATE code_audits SET status = 'running' WHERE id = ?`, au.ID)
-		}, "Waypoint carries the round on", doWait},
+		}, "Waypoint will open the PR or deliver findings when done", doWait},
 		{"no review was recorded", func(e *loopEnv, r int64) { e.readNothing(r) }, "wp audit report", doTell},
 		{"findings still to decide", func(e *loopEnv, r int64) {}, "still to decide", doTell},
 		{"the check of the marks", func(e *loopEnv, r int64) { e.mark(r, "fixed") }, "checking your marks", doWait},

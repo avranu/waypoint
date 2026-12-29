@@ -20,10 +20,22 @@ import (
 
 // disposableBuild says why the wp binary at exe won't last, or "": it is a
 // go run / go test binary, or lives in a scratch directory, cache directory,
-// or linked git worktree.
+// linked git worktree, or known temporary/runner build path.
 func disposableBuild(exe string) string {
-	p := realPath(exe)
-	if throwawayBuild(exe) || throwawayBuild(p) {
+	cand := strings.TrimSpace(exe)
+	if cand == "" {
+		return "a temporary/worktree binary"
+	}
+	if strings.ContainsAny(cand, `/\`) && !filepath.IsAbs(cand) {
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+		}
+	}
+	p := realPath(cand)
+	if resolved, err := hookEvalSymlinks(cand); err == nil && resolved != cand {
+		p = realPath(resolved)
+	}
+	if throwawayBuild(exe) || throwawayBuild(cand) || throwawayBuild(p) {
 		return "a go run or go test build"
 	}
 	if scratchDir(p) != "" {
@@ -35,7 +47,44 @@ func disposableBuild(exe string) string {
 	if inLinkedWorktree(p) {
 		return "in a linked git worktree"
 	}
+	if ephemeralBuildPattern(cand) || ephemeralBuildPattern(p) {
+		return "a temporary/worktree binary"
+	}
 	return ""
+}
+
+// ephemeralBuildPattern recognizes known temporary, worktree, and runner build
+// locations even when the path does not exist on disk (WP-2795).
+func ephemeralBuildPattern(p string) bool {
+	s := strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+	for _, seg := range []string{
+		"/go-build",
+		"/antigravity-tmp/",
+		"/.t3/worktrees/",
+		"/.claude/worktrees/",
+		"/.worktrees/",
+		"/waypoint/runner/work/",
+		"/waypoint/runner-work/",
+	} {
+		if strings.Contains(s, seg) {
+			return true
+		}
+	}
+	for _, pref := range []string{
+		"/var/folders/",
+		"/private/var/folders/",
+	} {
+		if strings.HasPrefix(s, pref) {
+			return true
+		}
+	}
+	if rc := strings.TrimSpace(os.Getenv("WAYPOINT_RUNNER_CACHE")); rc != "" {
+		work := strings.ToLower(strings.TrimRight(filepath.ToSlash(filepath.Clean(filepath.Join(rc, "work"))), "/"))
+		if work != "" && (s == work || strings.HasPrefix(s, work+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // ephemeralSettings reports whether settingsPath itself lives in a scratch /
@@ -100,14 +149,14 @@ func isLinkedWorktreeGitFile(dir, gitFile string) bool {
 
 // lastingInstall refuses to put a wp that won't last into hooks that will.
 func lastingInstall(exe, settingsPath string) error {
-	if !filepath.IsAbs(exe) {
+	if !filepath.IsAbs(exe) && !strings.ContainsAny(exe, `/\`) {
 		return nil
 	}
 	why := disposableBuild(exe)
 	if why == "" || ephemeralSettings(settingsPath) {
 		return nil
 	}
-	return fmt.Errorf("won't install hooks that run %s: it is %s, while %s is meant to last. Run the installed wp instead", exe, why, settingsPath)
+	return fmt.Errorf("won't install hooks that run %s: it is %s, while %s is meant to last. Run the installed wp instead (or pass --force)", exe, why, settingsPath)
 }
 
 // works reports whether there is a program to run at path.
@@ -196,14 +245,15 @@ func (c *cli) claimHookRefresh(
 		return "", false
 	}
 	due := func(h *hooksInstalled) bool {
-		stale := h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
+		stale := h == nil || (h.Exe != "" && ephemeralHookExe(h.Exe)) || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
 		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
 	}
 	resolvePath := func(h *hooksInstalled) string {
-		if h != nil && h.Settings != "" {
-			return h.Settings
+		saved := ""
+		if h != nil {
+			saved = h.Settings
 		}
-		return defaultPath()
+		return preferCanonicalConfigPath(saved, defaultPath())
 	}
 	// Fast path on fresh state: skip locking or writing state.json when no
 	// refresh is due or our guards refuse the target settings.

@@ -530,6 +530,7 @@ func TestCLIAgainstServer(t *testing.T) {
 }
 
 func TestHookInstall(t *testing.T) {
+	swapHookExe(t, "/usr/local/bin/wp")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "settings.json")
 	t.Setenv("WP_CLAUDE_SETTINGS", path)
@@ -1164,7 +1165,7 @@ func TestCLIKnowledge(t *testing.T) {
 
 	asAgent()
 	out = e.wp("take", task.Key)
-	if !strings.Contains(out, "Assess and complete") || !strings.Contains(out, "Design: #1 Map page") {
+	if !strings.Contains(out, taskClosing) || !strings.Contains(out, "Design: #1 Map page") {
 		t.Errorf("take:\n%s", out)
 	}
 	if out = e.wp("release", "-m", "Need the colours"); !strings.Contains(out, "Released") {

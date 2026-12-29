@@ -411,7 +411,7 @@ func TestGateNotes(t *testing.T) {
 		g.start("s1", "unk", "general-purpose")
 		g.startMode("s1", "fgboss", "general-purpose", false)
 		call := `{"session_id":"s1","agent_id":"fgboss","tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","model":"haiku","run_in_background":true}}`
-		if out := g.run(call); !strings.Contains(out, "wp agents wait` in the foreground") || !strings.Contains(out, "600000") || strings.Contains(out, "run_in_background: true") {
+		if out := g.run(call); !strings.Contains(out, "wp agents wait") || !strings.Contains(out, "foreground") || !strings.Contains(out, "600000") || strings.Contains(out, "run_in_background: true") {
 			t.Errorf("foreground: %q", out)
 		}
 		if out := g.run(strings.Replace(call, "fgboss", "unk", 1)); !strings.Contains(out, "600000") || strings.Contains(out, "run_in_background: true") {

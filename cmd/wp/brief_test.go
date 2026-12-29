@@ -274,12 +274,12 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		prepEnabled.Store(false)
 		largePrep.Store(false)
 		var o, e strings.Builder
-		if code := run([]string{"brief", "WP-1", "--budget", "1500"}, &o, &e); code != 0 {
+		if code := run([]string{"brief", "WP-1", "--budget", "900"}, &o, &e); code != 0 {
 			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, o.String(), e.String())
 		}
 		out := o.String()
-		if got := codeindex.Tokens(out); got > 1500 {
-			t.Fatalf("tokens = %d, want <= 1500\n%s", got, out)
+		if got := codeindex.Tokens(out); got > 900 {
+			t.Fatalf("tokens = %d, want <= 900\n%s", got, out)
 		}
 		if !strings.Contains(out, "core/merge.go") {
 			t.Fatalf("expected code section to appear:\n%s", out)
@@ -288,7 +288,7 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 			t.Fatalf("expected nitpick tail section to render (not be starved):\n%s", out)
 		}
 		if strings.Contains(out, "- AUDIT-1.6 ") {
-			t.Fatalf("expected excess nitpicks to be dropped within 1500 budget:\n%s", out)
+			t.Fatalf("expected excess nitpicks to be dropped within 900 budget:\n%s", out)
 		}
 	})
 
@@ -383,15 +383,15 @@ func TestBriefTailBudgetEnforced(t *testing.T) {
 		prepEnabled.Store(false)
 		largePrep.Store(false)
 		var o, e strings.Builder
-		if code := run([]string{"brief", "WP-1", "--budget", "300"}, &o, &e); code != 0 {
+		if code := run([]string{"brief", "WP-1", "--budget", "200"}, &o, &e); code != 0 {
 			t.Fatalf("exit %d\n%s%s", code, o.String(), e.String())
 		}
 		out := o.String()
-		if got := codeindex.Tokens(out); got > 300 {
-			t.Fatalf("tokens = %d, want <= 300\n%s", got, out)
+		if got := codeindex.Tokens(out); got > 200 {
+			t.Fatalf("tokens = %d, want <= 200\n%s", got, out)
 		}
 		if strings.Contains(out, "\nNitpicks ") {
-			t.Fatalf("expected nitpicks to be skipped cleanly under tight 300 budget:\n%s", out)
+			t.Fatalf("expected nitpicks to be skipped cleanly under tight 200 budget:\n%s", out)
 		}
 	})
 
@@ -573,7 +573,7 @@ func TestAppendTailSectionBudgetAndThreshold(t *testing.T) {
 			wantNitpicks bool
 		}{
 			{budget: 1500, prefixTokens: 900, wantBugs: true, wantNitpicks: true},
-			{budget: 350, prefixTokens: 200, wantBugs: true, wantNitpicks: false},
+			{budget: 310, prefixTokens: 200, wantBugs: true, wantNitpicks: false},
 			{budget: 250, prefixTokens: 180, wantBugs: false, wantNitpicks: false},
 		} {
 			var sb strings.Builder
@@ -824,8 +824,8 @@ func TestFormatNitpickSectionDropsExcessAndAvoidsOrphanHeader(t *testing.T) {
 		t.Fatalf("expected the title cut to 120 runes:\n%s", wideOut)
 	}
 
-	// Too small for header (~139 tokens) + 1 item (~48 tokens): must return "".
-	for _, maxTok := range []int{0, 80, 140, 160} {
+	// Too small for header (~55 tokens) + 1 item (~48 tokens): must return "".
+	for _, maxTok := range []int{0, 40, 60, 80} {
 		if out := formatNitpickSection(list, maxTok); out != "" {
 			t.Errorf("maxTokens=%d: expected empty output without orphan header, got:\n%s", maxTok, out)
 		}

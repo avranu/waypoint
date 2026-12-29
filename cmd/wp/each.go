@@ -32,11 +32,11 @@ func listArgs(pos []string) []string {
 	return out
 }
 
-// numberPrefix is what comes before a code's number (R- of R-12), or ""
-// when it isn't KEY-N shaped.
+// numberPrefix is what comes before a code's number (R- of R-12, WP: of WP:123,
+// WP:R- of WP:R-12), or "" when it isn't a numbered code prefix.
 func numberPrefix(s string) string {
 	p := strings.TrimRight(s, "0123456789")
-	if p == s || !strings.HasSuffix(p, "-") {
+	if p == s || (!strings.HasSuffix(p, "-") && !strings.HasSuffix(p, ":")) {
 		return ""
 	}
 	return p

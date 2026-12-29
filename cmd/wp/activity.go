@@ -23,7 +23,7 @@ func cmdActivity(c *cli, args []string) error {
 		return err
 	}
 	if len(pos) > 1 {
-		return c.usage("give one agent spec (quote one with spaces: \"haiku 5.5\")")
+		return c.usage("give one agent spec (quote one with spaces: \"claude haiku\")")
 	}
 	if *days < 1 || *days > 365 {
 		return c.usage("--days must be 1 to 365")

@@ -1151,7 +1151,7 @@ func (c *cli) offerDeferred(f prOpenFlags, so shipOpts, keys []string) (held, co
 		// The session is large: Waypoint compacts it once it idles, and then
 		// lists the tasks. The turn ends here, as a held ship's does, with the
 		// summary kept for the ship that follows.
-		text := "Not shipped yet: Waypoint will compact this session and then list the tasks it filed meanwhile. Stop now; nothing else is needed from you."
+		text := "Not shipped yet: Waypoint will compact this session and list deferred tasks. End your turn."
 		if err := c.emit(raw, func() string { return text }); err != nil {
 			return false, false, err
 		}

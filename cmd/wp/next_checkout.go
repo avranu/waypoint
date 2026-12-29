@@ -134,9 +134,9 @@ func (c *cli) collectCheckout(key string, wait func() error) nextCheckout {
 		}
 		out.baselineNotes = append(out.baselineNotes, plan.BaselineNotes...)
 		if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
-			n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
+			n := fmt.Sprintf("Warning: git is off (--no-git/WP_NO_GIT); verify this checkout is based on origin/%s (%s).", plan.RecommendedBase, plan.StackReason)
 			if hasBlockingStackBase(plan) {
-				n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
+				n += fmt.Sprintf(" Blocking: confirm branch is based on origin/%s before editing.", plan.RecommendedBase)
 			}
 			out.criticalNotes = append(out.criticalNotes, n)
 		}
@@ -359,27 +359,25 @@ func checkoutReportPair(dir, key string, fetchErr error) (core, full string) {
 		cb.WriteString(s)
 		fb.WriteString(s)
 	}
-	writeBoth("Checkout")
-	if fetchErr != nil {
-		writeBoth(fmt.Sprintf(" (fetch failed: %s; remote branches as of the last fetch)", fetchErr))
-	} else if fetchRemote(top) != "" {
-		writeBoth(" (just fetched)")
-	}
-	writeBoth(":\n")
-
 	remote := fetchRemote(top)
+	switch {
+	case fetchErr != nil:
+		writeBoth(fmt.Sprintf("Checkout (fetch failed: %s; remote branches as of last fetch):\n", fetchErr))
+	case remote != "":
+		writeBoth("Fetched checkout:\n")
+	default:
+		writeBoth("Checkout:\n")
+	}
+
 	base := checkoutBase(top, remote)
 	branch := git("symbolic-ref", "--short", "-q", "HEAD")
-	where := "on " + branch
+	where := "(branch " + branch + ")"
 	if branch == "" {
-		where = "detached at " + git("rev-parse", "--short", "HEAD")
-	}
-	if _, _, wt := gitInfo(top); wt {
-		where += " (a linked worktree)"
+		where = "(detached at " + git("rev-parse", "--short", "HEAD") + ")"
 	}
 	line := fmt.Sprintf("  %s %s", top, where)
 	if base != "" && base != branch {
-		line += ", " + aheadBehind(top, base, "HEAD")
+		line += " " + aheadBehind(top, base, "HEAD")
 	}
 	if up := git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"); up != "" && up != base {
 		if n, _ := strconv.Atoi(git("rev-list", "--count", up+"..HEAD")); n > 0 {
@@ -459,7 +457,7 @@ func checkoutBase(top, remote string) string {
 	return ""
 }
 
-// aheadBehind says where ref stands against base: "even with origin/main",
+// aheadBehind says where ref stands against base: "up to date with origin/main",
 // "3 behind origin/main", "2 ahead of and 3 behind origin/main".
 func aheadBehind(top, base, ref string) string {
 	out, err := gitIn(top, "rev-list", "--left-right", "--count", base+"..."+ref)
@@ -473,7 +471,7 @@ func aheadBehind(top, base, ref string) string {
 	behind, ahead := f[0], f[1]
 	switch {
 	case ahead == "0" && behind == "0":
-		return "even with " + base
+		return "up to date with " + base
 	case ahead == "0":
 		return behind + " behind " + base
 	case behind == "0":
