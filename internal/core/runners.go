@@ -1173,6 +1173,8 @@ const jobFeatureCol = `trim(` +
 	`WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = '` + assessorCLI + `' AND coalesce(json_extract(input, '$.confine'), 0) != 0 ` +
+	`THEN '` + FeatureConfineAntigravity + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`
 
@@ -1184,6 +1186,8 @@ const jobFeatureColJ = `trim(` +
 	`WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = '` + assessorCLI + `' AND coalesce(json_extract(j.input, '$.confine'), 0) != 0 ` +
+	`THEN '` + FeatureConfineAntigravity + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`
 

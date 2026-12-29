@@ -4,24 +4,142 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
+const deferredResumeJobTimeout = 5400 // 90m: matches shipWaitDefault so headless audit + ship does not time out (Audit 7269.1)
+
 type dueQuotaFollowup struct {
-	issueID     int64
-	projectID   int64
-	issueKey    string
-	userID      int64
-	eventPRID   int64
-	repo        string
-	branch      string
-	headSHA     string
-	roundID     int64
-	resetAtMS   int64
-	holdUntil   int64
-	createdAtMS int64
+	issueID      int64
+	projectID    int64
+	issueKey     string
+	origIssueKey string
+	userID       int64
+	eventPRID    int64
+	repo         string
+	branch       string
+	headSHA      string
+	roundID      int64
+	resetAtMS    int64
+	holdUntil    int64
+	createdAtMS  int64
+}
+
+func deferredResumePrompt(prefix, origKey, followUpKey, branch, repo, headSHA string) string {
+	shipCmd := "wp ship"
+	targetLabel := fmt.Sprintf("branch `%s` (follow-up %s)", branch, followUpKey)
+	if strings.TrimSpace(origKey) != "" {
+		shipCmd = "wp ship " + strings.TrimSpace(origKey)
+		targetLabel = fmt.Sprintf("%s (follow-up %s)", strings.TrimSpace(origKey), followUpKey)
+	}
+	return fmt.Sprintf("%sresume deferred review and ship for %s on branch `%s` in `%s` (pushed commit `%s`).\n"+
+		"Quota reset has passed. Check out the existing branch, run tests, run a pre-PR adversarial audit (`wp audit --branch %s --wait`) and address any legitimate findings, then ship via `%s`.",
+		prefix, targetLabel, branch, repo, short(headSHA), branch, shipCmd)
+}
+
+// dispatchDeferredResumeJob enqueues a continuation for a due deferred follow-up
+// (preferring an interactive JobSession when a TaskSessionPlace is online on the
+// owner's runner, falling back to a 90-minute headless JobAgent otherwise)
+// atomically under deferredResumeMu (Audit 7213.20, 7269.1).
+func (s *Service) dispatchDeferredResumeJob(ctx context.Context, ownerID, projectID, issueID int64, origKey, followUpKey, repo, branch, headSHA, cli, model, source, prefix string) (bool, error) {
+	var forgeID int64
+	var projKey string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT pr.forge_id, p.key FROM project_repos pr JOIN projects p ON p.id = pr.project_id WHERE pr.project_id = ? AND pr.repo = ? COLLATE NOCASE LIMIT 1`, projectID, repo).Scan(&forgeID, &projKey); err != nil {
+		return false, err
+	}
+	f, err := s.forgeByID(ctx, forgeID)
+	if err != nil {
+		return false, err
+	}
+	u, err := s.userByID(ctx, s.db.R, ownerID)
+	if err != nil || u == nil {
+		return false, fmt.Errorf("owner %d not found", ownerID)
+	}
+	prompt := deferredResumePrompt(prefix, origKey, followUpKey, branch, repo, headSHA)
+
+	// Prefer a real interactive JobSession when the owner has an online
+	// TaskSessionPlace for this project so pre-PR review holds natively on a
+	// persistent session (Audit 7269.1).
+	if places, perr := s.sessionPlaces(ctx, ownerID, jobNeeds{kind: JobSession, cli: cli, feature: FeatureTaskKickoff}); perr == nil {
+		for _, pl := range places {
+			if pl.Online && strings.EqualFold(pl.ProjectKey, projKey) {
+				taskKey := cmp(strings.TrimSpace(origKey), followUpKey)
+				rawSess, merr := json.Marshal(SessionJob{
+					Dir:     pl.Dir,
+					Kickoff: prompt,
+					Task:    taskKey,
+					Title:   excerpt("Resume review and ship: "+branch, 200),
+					Name:    strings.TrimSpace(taskKey + " " + excerpt(branch, 60)),
+				})
+				if merr == nil {
+					return s.enqueueDeferredResumeJob(ctx, issueID, RunnerJobInput{
+						OwnerID:   ownerID,
+						RunnerID:  pl.RunnerID,
+						Kind:      JobSession,
+						Source:    source,
+						SourceID:  issueID,
+						ProjectID: projectID,
+						Input:     rawSess,
+					})
+				}
+			}
+		}
+	}
+
+	raw, err := json.Marshal(AgentJob{
+		CLI:        cli,
+		Model:      model,
+		Repo:       (&stepRepo{Forge: f, Repo: repo}).cloneURL(),
+		Base:       branch,
+		Branch:     branch,
+		Push:       true,
+		Prompt:     prompt,
+		Permission: AgentEditRun,
+	})
+	if err != nil {
+		return false, err
+	}
+	return s.enqueueDeferredResumeJob(ctx, issueID, RunnerJobInput{
+		OwnerID:   ownerID,
+		Kind:      JobAgent,
+		Source:    source,
+		SourceID:  issueID,
+		ProjectID: projectID,
+		Input:     raw,
+		Timeout:   deferredResumeJobTimeout,
+	})
+}
+
+// moveDeferredFollowupInProgress transitions an auto-resumed deferred follow-up
+// to In Progress via setStatus (emitting EvIssueStatus and clearing expired
+// holds) rather than raw SQL UPDATE (Audit 7269.6).
+func (s *Service) moveDeferredFollowupInProgress(ctx context.Context, issueKey string, issueID, projectID int64) error {
+	inProgID, err := s.categoryStatusID(ctx, projectID, CatInProgress)
+	if err != nil {
+		return err
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		iss, _, err := s.getIssueFor(ctx, t, SystemActor(), issueKey, RoleEditor, false)
+		if err != nil {
+			return err
+		}
+		var sets []string
+		var args []any
+		if inProgID != 0 && iss.Status.Category != CatInProgress && iss.Status.Category != CatDone && iss.Status.Category != CatCanceled {
+			if st, serr := s.statusByID(ctx, t, inProgID); serr == nil && st != nil {
+				if err := s.setStatus(ctx, t, iss, st, &sets, &args); err != nil {
+					return err
+				}
+			}
+		}
+		sets = append(sets, "hold_at = NULL", "hold_until = NULL", "hold_note = ''", "hold_when = ''", "updated_at = ?")
+		args = append(args, s.nowMS(), issueID)
+		_, err = t.ExecContext(ctx, `UPDATE issues SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+		return err
+	})
 }
 
 // enqueueDeferredResumeJob serializes deferred continuation job creation across
@@ -54,13 +172,17 @@ func (s *Service) enqueueDeferredResumeJob(ctx context.Context, issueID int64, i
 func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]dueQuotaFollowup, error) {
 	nowMS := now.UnixMilli()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, p.key || '-' || i.number,
+			coalesce(op.key || '-' || oi.number, ''),
 			coalesce(e.user_id, 0), coalesce(e.pr_id, 0), e.repo, e.branch, e.head_sha, coalesce(e.round_id, 0),
 			coalesce(e.reset_at, 0), coalesce(i.hold_until, 0), coalesce(e.created_at, 0)
 		FROM review_quota_events e
 		JOIN issues i ON i.id = e.retro_issue_id
 		JOIN projects p ON p.id = i.project_id
 		JOIN statuses st ON st.id = i.status_id
+		LEFT JOIN issues oi ON oi.id = e.issue_id
+		LEFT JOIN projects op ON op.id = oi.project_id
 		WHERE e.retro_issue_id IS NOT NULL
+			AND e.id = (SELECT MAX(e2.id) FROM review_quota_events e2 WHERE e2.retro_issue_id = e.retro_issue_id)
 			AND e.strategy = ?
 			AND i.title LIKE ?
 			AND st.category = ?
@@ -77,7 +199,6 @@ func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]d
 			AND NOT EXISTS (
 				SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running')
 			)
-		GROUP BY e.retro_issue_id
 		ORDER BY coalesce(i.hold_until, e.reset_at, e.created_at) ASC
 		LIMIT 20`,
 		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, nowMS, nowMS)
@@ -88,7 +209,7 @@ func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]d
 	var out []dueQuotaFollowup
 	for rows.Next() {
 		var d dueQuotaFollowup
-		if err := rows.Scan(&d.issueID, &d.projectID, &d.issueKey, &d.userID, &d.eventPRID, &d.repo, &d.branch, &d.headSHA, &d.roundID, &d.resetAtMS, &d.holdUntil, &d.createdAtMS); err != nil {
+		if err := rows.Scan(&d.issueID, &d.projectID, &d.issueKey, &d.origIssueKey, &d.userID, &d.eventPRID, &d.repo, &d.branch, &d.headSHA, &d.roundID, &d.resetAtMS, &d.holdUntil, &d.createdAtMS); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -144,46 +265,7 @@ func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup
 	if cli == "" {
 		return false
 	}
-	var forgeID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT forge_id FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE LIMIT 1`, d.projectID, d.repo).Scan(&forgeID); err != nil {
-		return false
-	}
-	f, err := s.forgeByID(ctx, forgeID)
-	if err != nil {
-		return false
-	}
-	u, err := s.userByID(ctx, s.db.R, d.userID)
-	if err != nil || u == nil {
-		return false
-	}
-	prompt := fmt.Sprintf("Resume deferred review and ship for %s on branch `%s` in `%s` (pushed commit `%s`).\n"+
-		"Quota reset has passed. Check out the existing branch, verify tests and any open audit findings, and ship via `wp ship %s`.",
-		d.issueKey, d.branch, d.repo, short(d.headSHA), d.issueKey)
-	jobIn := AgentJob{
-		CLI:        cli,
-		Model:      model,
-		Repo:       (&stepRepo{Forge: f, Repo: d.repo}).cloneURL(),
-		Base:       d.branch,
-		Branch:     d.branch,
-		Push:       true,
-		Prompt:     prompt,
-		Permission: AgentEditRun,
-	}
-	raw, err := json.Marshal(jobIn)
-	if err != nil {
-		return false
-	}
-	// Enqueue the continuation job atomically under deferredResumeMu BEFORE
-	// mutating issue status so concurrent L1/L2 ticks never double-enqueue and
-	// a failed enqueue never strands the task in In Progress (WP-2999, Audit 7213.20).
-	enqueued, err := s.enqueueDeferredResumeJob(ctx, d.issueID, RunnerJobInput{
-		OwnerID:   d.userID,
-		Kind:      JobAgent,
-		Source:    source,
-		SourceID:  d.issueID,
-		ProjectID: d.projectID,
-		Input:     raw,
-	})
+	enqueued, err := s.dispatchDeferredResumeJob(ctx, d.userID, d.projectID, d.issueID, d.origIssueKey, d.issueKey, d.repo, d.branch, d.headSHA, cli, model, source, "")
 	if err != nil {
 		s.log.WarnContext(ctx, "enqueue deferred quota follow-up resume job", "issue", d.issueKey, "cli", cli, "model", model, "err", err)
 		return false
@@ -191,21 +273,10 @@ func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup
 	if !enqueued {
 		return false
 	}
-	inProgID, cerr := s.categoryStatusID(ctx, d.projectID, CatInProgress)
-	if cerr != nil {
-		s.log.WarnContext(ctx, "read in-progress status after resuming deferred follow-up", "issue", d.issueKey, "err", cerr)
+	if werr := s.moveDeferredFollowupInProgress(ctx, d.issueKey, d.issueID, d.projectID); werr != nil {
+		s.log.WarnContext(ctx, "transition deferred quota follow-up to In Progress", "issue", d.issueKey, "err", werr)
 	}
-	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-		if inProgID != 0 {
-			_, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, inProgID, s.nowMS(), d.issueID)
-			return err
-		}
-		_, err := t.ExecContext(ctx, `UPDATE issues SET hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, s.nowMS(), d.issueID)
-		return err
-	}); werr != nil {
-		s.log.WarnContext(ctx, "clear expired hold on deferred quota follow-up", "issue", d.issueKey, "err", werr)
-	}
-	s.log.InfoContext(ctx, "resumed deferred quota follow-up after reset", "issue", d.issueKey, "branch", d.branch, "cli", cli, "model", model, "source", source)
+	s.log.InfoContext(ctx, "resumed deferred quota follow-up after reset", "issue", d.issueKey, "orig_issue", d.origIssueKey, "branch", d.branch, "cli", cli, "model", model, "source", source)
 	return true
 }
 

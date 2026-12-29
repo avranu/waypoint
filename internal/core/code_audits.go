@@ -1582,15 +1582,31 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				continue
 			}
 			// If this is a single-slot or trailing Claude audit held on a
-			// temporary quota/pace hold, append a healthy cross-pool Antigravity
-			// fallback instead of enqueuing a doomed held Claude job (WP-2964, WP-2999).
-			if poolHold != nil && m.CLI == claudeCLI && a.Slot == len(a.chain)-1 {
+			// temporary quota/pace hold (never live PauseGuard or explicit-model
+			// requests), append a healthy cross-pool Antigravity fallback while
+			// respecting targetFamily and sibling/peer family dedupe (WP-2964,
+			// WP-2999, Audit 7269.2).
+			if poolHold != nil && poolHold.Kind != PauseGuard && m.CLI == claudeCLI && a.Slot == len(a.chain)-1 && !a.explicitModels {
 				if agCands := s.antigravityFallbackAuditModels(ctx, a.ownerID, a.projectID, a.authorModel, now); len(agCands) > 0 {
 					rerouted := false
 					for _, ag := range agCands {
+						agName := auditModelName(ag)
+						agFam := modelFamilyOf(agName)
+						if a.targetFamily != "" && !strings.EqualFold(agFam, a.targetFamily) {
+							continue
+						}
+						if s.roundHasSiblingModelAudit(ctx, a, agName) {
+							continue
+						}
+						if a.Purpose == "" {
+							peer := s.prAuditPeerState(ctx, a)
+							if peer.fam == agFam || (peer.deferWait && !gatewayExcludes(peer.peerJobExclude, agName)) {
+								continue
+							}
+						}
 						if s.localAuditCandidateReady(ctx, a, &repo, ag, now) {
-							s.log.InfoContext(ctx, "routing pace-held Claude audit to healthy Antigravity pool", "audit", a.ID, "from", name, "to", auditModelName(ag), "kind", poolHold.Kind)
-							a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); failing over to " + auditModelName(ag), Outage: true, FellBackTo: auditModelName(ag), At: s.nowMS()})
+							s.log.InfoContext(ctx, "routing pace-held Claude audit to healthy Antigravity pool", "audit", a.ID, "from", name, "to", agName, "kind", poolHold.Kind)
+							a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); failing over to " + agName, Outage: true, FellBackTo: agName, At: s.nowMS()})
 							a.chain = append(a.chain, ag)
 							a.Slot++
 							rerouted = true

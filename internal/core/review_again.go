@@ -2250,7 +2250,8 @@ func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool
 					AND e.repo = p.repo COLLATE NOCASE AND e.branch = p.head_ref)
 			)
 			AND NOT EXISTS (SELECT 1 FROM code_audits a
-				WHERE a.pr_id = p.id AND a.status = ? AND lower(a.ref) = lower(p.head_sha)
+				WHERE a.pr_id = p.id AND a.status = ?
+					AND (lower(a.ref) = lower(p.head_sha) OR (a.to_sha != '' AND lower(a.to_sha) = lower(p.head_sha)))
 					AND a.created_at >= e.created_at)
 			AND NOT EXISTS (SELECT 1 FROM work_log w
 				JOIN code_audits a ON (a.id = w.audit_id OR a.request_key = 'review-round:' || w.id || ':sonnet')

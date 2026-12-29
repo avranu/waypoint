@@ -1496,3 +1496,331 @@ func TestWP2999_Audit7213_ConcurrentDeferredResumeDedupe(t *testing.T) {
 		t.Fatalf("concurrent Layer 1 + Layer 2 enqueued %d jobs for follow-up #%d, want exactly 1 (7213.20)", jobs, iss.ID)
 	}
 }
+
+func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSetStatus(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+
+	orig := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Original feature task"})
+	followup := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Resume review and ship: wp/orig-task"})
+	pastReset := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, issue_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, ?, 'wp/orig-task', 'shaorig123', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, orig.ID, followup.ID, be.admin.User.ID, be.repo.Repo, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := be.s.resumeDueQuotaFollowups(be.ctx); n != 1 {
+		t.Fatalf("resumeDueQuotaFollowups = %d, want 1", n)
+	}
+
+	// 1. Continuation job MUST instruct shipping original task key (orig.Key), NOT throwaway followup.Key (7269.1).
+	var rawIn string
+	var timeout int
+	if err := be.s.db.R.QueryRow(`SELECT input, timeout FROM runner_jobs WHERE source = 'quota_followup_resume' AND source_id = ?`, followup.ID).Scan(&rawIn, &timeout); err != nil {
+		t.Fatal(err)
+	}
+	var jobIn AgentJob
+	if err := json.Unmarshal([]byte(rawIn), &jobIn); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(jobIn.Prompt, "wp ship "+orig.Key) {
+		t.Fatalf("continuation prompt must target original task %q, got: %s (7269.1)", orig.Key, jobIn.Prompt)
+	}
+	if strings.Contains(jobIn.Prompt, "wp ship "+followup.Key) {
+		t.Fatalf("continuation prompt targeted throwaway follow-up key %q instead of %q: %s (7269.1)", followup.Key, orig.Key, jobIn.Prompt)
+	}
+	if timeout < 5400 {
+		t.Fatalf("headless deferred resume job timeout = %d, want >= 5400 (7269.1)", timeout)
+	}
+
+	// 2. Status transition to In Progress MUST go through setStatus and emit EvIssueStatus (7269.6).
+	var statusEv int
+	if err := be.s.db.R.QueryRow(`SELECT count(*) FROM events WHERE issue_id = ? AND kind = ?`, followup.ID, EvIssueStatus).Scan(&statusEv); err != nil {
+		t.Fatal(err)
+	}
+	if statusEv == 0 {
+		t.Fatalf("resumeDueQuotaFollowups did not emit EvIssueStatus via setStatus (7269.6)")
+	}
+
+	// 3. Headless RunnerJob actor (RunnerJob != 0, Session == 0) MUST NOT bypass pre-PR audit
+	//    on a quota-deferred branch head (7269.1).
+	headlessActor := &Actor{User: be.admin.User, Agent: "claude", RunnerJob: 99}
+	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
+		HeadSHA: "shaorig123", Title: "Original feature", Issue: orig.Key,
+	}); err == nil {
+		t.Fatalf("OpenPullRequest allowed headless RunnerJob to bypass pre-PR audit on quota-deferred branch (7269.1)")
+	}
+
+	// 4. Once a clean post-reset branch audit completes on shaorig123, headless RunnerJob can open,
+	//    the audit is linked onto the PR, and prQuotaSkipArmHold is false (7269.1).
+	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, owner_id, created_at)
+		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shaorig123', 'main', ?, 0, 'done', ?, ?)`,
+		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), be.admin.User.ID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	openRes, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
+		HeadSHA: "shaorig123", Title: "Original feature", Issue: orig.Key,
+	})
+	if err != nil {
+		t.Fatalf("OpenPullRequest after post-reset clean audit failed: %v", err)
+	}
+	held, _, herr := be.s.prQuotaSkipArmHold(be.ctx, openRes.Pull.ID)
+	if herr != nil || held {
+		t.Fatalf("prQuotaSkipArmHold after carried post-reset branch audit = (%v, %v), want (false, nil)", held, herr)
+	}
+}
+
+func TestWP2999_Audit7269_PaceHoldAuditRespectsTargetFamilyExplicitAndPauseGuard(t *testing.T) {
+	e := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	e.setClock(now)
+	yes := true
+	e.runner(e.admin, "dualbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
+	})
+
+	// Put Claude over weekly pace (60% with 6 days left -> pace hold) and antigravity:3p spent
+	// so only antigravity:gemini (family "gemini") is healthy.
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine)
+		VALUES (?, ?, ?, 'seven_day', 60, ?, 'dualbox')`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(6*24*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+
+	// 1. Explicit model audit (explicitModels=true) MUST NOT fail over from claude/sonnet to antigravity/gemini in L1 or L2 (7269.2).
+	aExp, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: e.repo.Repo, Target: "branch", Ref: "feat-exp", Base: "main",
+		Instructions: "audit", Models: []string{"claude/sonnet"}, owner: e.admin.User.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	gotExp, err := e.s.GetAudit(e.ctx, e.admin, aExp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotExp.Models) != 1 || gotExp.Models[0] != "claude/sonnet" {
+		t.Fatalf("Layer 1 failed over explicit claude/sonnet audit to %v (7269.2)", gotExp.Models)
+	}
+	// Advance clock 20m and run Layer 2 Detector A: must NOT reroute explicitModels=1 audit.
+	e.setClock(now.Add(20 * time.Minute))
+	if rep := e.s.RunFleetRecoveryOnce(e.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 rerouted explicit-model audit: %+v (7269.2)", rep)
+	}
+
+	// 2. targetFamily="claude" audit MUST NOT switch to Gemini (family mismatch) in L1 or L2 when antigravity:3p is spent (7269.2).
+	e.setClock(now)
+	aFam, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: e.repo.Repo, Target: "branch", Ref: "feat-fam", Base: "main",
+		Instructions: "audit", chain: []AgentModel{claudeSonnetAuditModel}, targetFamily: "claude", owner: e.admin.User.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	gotFam, err := e.s.GetAudit(e.ctx, e.admin, aFam.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotFam.Models) != 1 || gotFam.Models[0] != "claude/sonnet" {
+		t.Fatalf("Layer 1 switched targetFamily=claude audit to non-claude %v (7269.2)", gotFam.Models)
+	}
+	e.setClock(now.Add(20 * time.Minute))
+	if rep := e.s.RunFleetRecoveryOnce(e.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 switched targetFamily=claude audit to Gemini: %+v (7269.2)", rep)
+	}
+
+	// 3. Live PauseGuard on Claude MUST halt Antigravity failover in both Layer 1 and Layer 2 (7269.2).
+	e.setClock(now)
+	_, _ = e.s.db.W.Exec(`DELETE FROM quota_samples`)
+	_, _ = e.s.db.W.Exec(`DELETE FROM code_audits`)
+	_, _ = e.s.db.W.Exec(`DELETE FROM runner_jobs`)
+	e.s.auditSpent.clear(e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+	seedGuardHold(t, e.s, e.admin.User.ID, now, now.Add(2*time.Hour), "runaway spend")
+	aGuard, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+		Project: e.p.Key, Repo: e.repo.Repo, Target: "branch", Ref: "feat-guard", Base: "main",
+		Instructions: "audit", chain: []AgentModel{claudeSonnetAuditModel}, owner: e.admin.User.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	gotGuard, err := e.s.GetAudit(e.ctx, e.admin, aGuard.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotGuard.Models) != 1 || gotGuard.Models[0] != "claude/sonnet" {
+		t.Fatalf("Layer 1 failed over Claude audit to Antigravity under live PauseGuard: %v (7269.2)", gotGuard.Models)
+	}
+	e.setClock(now.Add(20 * time.Minute))
+	if rep := e.s.RunFleetRecoveryOnce(e.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 rerouted Claude audit to Antigravity under live PauseGuard: %+v (7269.2)", rep)
+	}
+}
+
+func TestWP2999_Audit7269_MultiEventDeferredFollowupUsesLatestRowOnly(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+
+	pr := be.open() // open PR on be.repo.Repo, head_ref = pr.HeadRef
+	followup := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Resume review and ship: " + pr.HeadRef})
+	// Row 1 (older): pre-PR deferral (pr_id = 0), expired reset_at (now - 1h).
+	oldReset := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, retro_issue_id, user_id, pr_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, NULL, ?, ?, 'sha1', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, followup.ID, be.admin.User.ID, be.repo.Repo, pr.HeadRef, QuotaStrategySkipped, oldReset, oldReset); err != nil {
+		t.Fatal(err)
+	}
+	// Row 2 (newer): push-time deferral on already-open PR (pr_id = pr.ID), future reset_at (now + 2h).
+	futureReset := now.Add(2 * time.Hour).UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, retro_issue_id, user_id, pr_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 'sha2', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, followup.ID, be.admin.User.ID, pr.ID, be.repo.Repo, pr.HeadRef, QuotaStrategySkipped, futureReset, now.Add(-5*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. reconcileQuotaFollowupsOnPR MUST NOT match stale Row 1 (pr_id = 0) and close the follow-up (7269.3).
+	if n := be.s.reconcileQuotaFollowupsOnPR(be.ctx, pr.ID); n != 0 {
+		t.Fatalf("reconcileQuotaFollowupsOnPR closed reused follow-up using stale event row 1: n=%d (7269.3)", n)
+	}
+	// 2. Layer 1 listDueQuotaFollowups MUST read Row 2's future reset_at and return 0 due items (7269.3).
+	due, err := be.s.listDueQuotaFollowups(be.ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 0 {
+		t.Fatalf("listDueQuotaFollowups returned stale event row 1: %+v (7269.3)", due)
+	}
+	// 3. Layer 2 Detector B MUST read Row 2's future reset_at and plan 0 actions (7269.3).
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 {
+		t.Fatalf("Layer 2 Detector B planned recovery from stale event row 1: %+v (7269.3)", rep)
+	}
+}
+
+func TestWP2999_Audit7269_DetectorDRespectsBabysitCLILimitsBackoff(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+
+	pr := be.open()
+	be.arm(pr.Number)
+	be.start(pr)
+	b := be.babysit()
+
+	// Put Claude over weekly pace while Antigravity is healthy in quota_samples,
+	// BUT this specific babysit has active cli_limits backoffs on BOTH Antigravity pools.
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine)
+		VALUES (?, ?, ?, 'seven_day', 60, ?, 'box')`,
+		be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, now.Add(6*24*time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	limitsRaw, _ := json.Marshal(map[string]cliLimit{
+		QuotaPoolAntigravityGemini: {Until: now.Add(30 * time.Minute).UnixMilli()},
+		QuotaPoolAntigravity3P:     {Until: now.Add(30 * time.Minute).UnixMilli()},
+	})
+	oldAt := now.Add(-30 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE babysits SET state = ?, wait = ?, cli_limits = ?, updated_at = ? WHERE id = ?`,
+		BabysitResting, babysitQuotaWaitPrefix+"weekly pace", string(limitsRaw), oldAt, b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 || rep.Executed != 0 {
+		t.Fatalf("Layer 2 Detector D ignored babysit cli_limits backoff and planned/executed wake: %+v (7269.4)", rep)
+	}
+}
+
+func TestWP2999_Audit7269_ConfinedAntigravityJobAgentRequiresFeatureAtClaimTime(t *testing.T) {
+	e := newEnv(t)
+	e.s.Forges = &prForge{}
+	yes := true
+	oldRunner, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "old-ag", Hostname: "old-ag", OS: "linux", Arch: "amd64", MaxJobs: 2,
+		Features: []string{FeatureConfine},
+		CLIs:     []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.runnerSeen(oldRunner, true)
+	newRunner, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "new-ag", Hostname: "new-ag", OS: "linux", Arch: "amd64", MaxJobs: 2,
+		Features: []string{FeatureConfine, FeatureConfineAntigravity},
+		CLIs:     []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.runnerSeen(newRunner, true)
+
+	raw, _ := json.Marshal(AgentJob{
+		CLI: assessorCLI, Model: assessorModel, Repo: "https://git.example.com/me/app.git",
+		Prompt: "read-only confined agent", ReadOnly: true, Confine: true, Permission: AgentRead,
+	})
+	job, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		OwnerID: e.admin.User.ID, Kind: JobAgent, Source: "manual", Input: raw, Timeout: 300,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueRunnerJob(confined JobAgent, antigravity): %v", err)
+	}
+	zero := 0.0
+	wOld, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: oldRunner.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wOld.Job != nil {
+		t.Fatalf("runner lacking FeatureConfineAntigravity claimed confined Antigravity JobAgent #%d (7269.5)", wOld.Job.ID)
+	}
+	wNew, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: newRunner.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wNew.Job == nil || wNew.Job.ID != job.ID {
+		t.Fatalf("runner with FeatureConfineAntigravity claimed %+v, want job #%d", wNew.Job, job.ID)
+	}
+}
+
+func TestWP2999_Audit7269_DetectorCRecognizesCarriedPrePRBranchAuditToSHA(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+
+	if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1 WHERE id = ?`, be.repo.ID); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.open()
+	oldAt := now.Add(-45 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = NULL, arm_declined = 0, ci_state = ?, updated_at = ? WHERE id = ?`,
+		CIPassed, oldAt, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Carried pre-PR branch audit: target='branch', ref=pr.HeadRef (branch name), to_sha=pr.HeadSHA.
+	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, pr_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, owner_id, created_at)
+		VALUES (?, ?, ?, ?, 'branch', ?, ?, 'main', ?, 0, 'done', ?, ?)`,
+		be.p.ID, pr.ID, pr.ForgeID, pr.Repo, pr.HeadRef, pr.HeadSHA, string(modelsRaw), be.admin.User.ID, oldAt); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := be.s.RunFleetRecoveryOnce(be.ctx)
+	if rep.Executed != 1 {
+		t.Fatalf("Detector C missed green WipAuto draft with carried pre-PR branch audit (to_sha=%s): rep=%+v (7269.7)", pr.HeadSHA, rep)
+	}
+	if cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID); cur.ArmedAt == nil {
+		t.Fatalf("green WipAuto draft with carried pre-PR branch audit was not armed (7269.7)")
+	}
+}

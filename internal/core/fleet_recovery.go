@@ -123,7 +123,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 
 	// 1. Stuck queued audits (Detector A).
 	arows, err := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.job_id, 0), coalesce(a.owner_id, 0), coalesce(a.project_id, 0),
-			a.repo, a.models, a.slot, a.author_model, coalesce(j.cli, ''), coalesce(j.input, ''), coalesce(j.created_at, a.created_at),
+			a.repo, a.models, a.slot, a.author_model, coalesce(a.target_family, ''), coalesce(a.explicit_models, 0), coalesce(a.request_key, ''),
+			coalesce(a.ref, ''), coalesce(j.cli, ''), coalesce(j.input, ''), coalesce(j.created_at, a.created_at),
 			coalesce(a.pr_id, 0), coalesce(a.fix_issue_id, 0)
 		FROM code_audits a
 		JOIN runner_jobs j ON j.id = a.job_id
@@ -136,6 +137,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		item       fleetrecovery.AuditItem
 		prID       int64
 		fixIssueID int64
+		requestKey string
+		ref        string
 	}
 	var rawAudits []rawAudit
 	for arows.Next() {
@@ -143,7 +146,10 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		var modelsRaw, authorModel, jobCLI, jobInput string
 		var slot int
 		var queuedMS int64
-		if arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &slot, &authorModel, &jobCLI, &jobInput, &queuedMS, &ra.prID, &ra.fixIssueID) != nil {
+		if arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &slot, &authorModel, &ra.item.TargetFamily, &ra.item.ExplicitModels, &ra.requestKey, &ra.ref, &jobCLI, &jobInput, &queuedMS, &ra.prID, &ra.fixIssueID) != nil {
+			continue
+		}
+		if ra.item.ExplicitModels {
 			continue
 		}
 		ra.item.QueuedSince = msTime(queuedMS)
@@ -182,25 +188,31 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	_ = arows.Close()
 	for _, ra := range rawAudits {
 		ra.item.HumanBlocked = s.hasOpenHumanRequest(ctx, ra.fixIssueID, ra.prID)
+		ra.item.SiblingFamilies = s.siblingAuditFamilies(ctx, ra.item.AuditID, ra.prID, ra.ref, ra.requestKey)
 		addScope(ra.item.OwnerID, ra.item.ProjectID)
 		snap.StuckAudits = append(snap.StuckAudits, ra.item)
 	}
 
 	// 2. Stranded post-reset deferred "Resume review and ship:" tasks (Detector B).
 	// Strictly excludes WP-1081 "Retrospective adversarial review:" tasks,
-	// respects extended issue hold_until (max of reset_at and hold_until), and
-	// also recovers In Progress tasks whose prior automated continuation job
-	// failed, cancelled, expired, or finished 'done' without shipping a PR.
+	// reads ONLY the latest review_quota_events row per retro_issue_id (never
+	// stale columns under GROUP BY), respects extended issue hold_until (max
+	// of reset_at and hold_until), and also recovers In Progress tasks whose
+	// prior automated continuation job failed, cancelled, expired, or finished
+	// 'done' without shipping a PR (Audit 7213.7, 7213.8, 7269.1, 7269.3).
 	doneGraceMS := now.Add(-2 * time.Minute).UnixMilli()
 	drows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, coalesce(e.user_id, 0), coalesce(e.pr_id, 0),
-			p.key || '-' || i.number, e.repo, e.branch, e.head_sha,
+			p.key || '-' || i.number, coalesce(op.key || '-' || oi.number, ''), e.repo, e.branch, e.head_sha,
 			max(coalesce(e.reset_at, 0), coalesce(i.hold_until, 0)), coalesce(e.created_at, 0),
 			(coalesce(i.hold_person, 0) != 0 OR EXISTS(SELECT 1 FROM requests rq WHERE rq.issue_id = i.id AND rq.state = 'open'))
 		FROM review_quota_events e
 		JOIN issues i ON i.id = e.retro_issue_id
 		JOIN projects p ON p.id = i.project_id
 		JOIN statuses st ON st.id = i.status_id
+		LEFT JOIN issues oi ON oi.id = e.issue_id
+		LEFT JOIN projects op ON op.id = oi.project_id
 		WHERE e.retro_issue_id IS NOT NULL
+			AND e.id = (SELECT MAX(e2.id) FROM review_quota_events e2 WHERE e2.retro_issue_id = e.retro_issue_id)
 			AND e.strategy = ?
 			AND i.title LIKE ?
 			AND (
@@ -218,7 +230,6 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 			AND coalesce(i.claimed_by, '') = ''
 			AND NOT EXISTS (SELECT 1 FROM agent_runs ar WHERE ar.issue_id = i.id AND ar.ended_at IS NULL)
 			AND NOT EXISTS (SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running'))
-		GROUP BY e.retro_issue_id
 		ORDER BY max(coalesce(e.reset_at, 0), coalesce(i.hold_until, 0), coalesce(e.created_at, 0)) ASC LIMIT 30`,
 		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, CatInProgress, doneGraceMS)
 	if err != nil {
@@ -227,7 +238,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	for drows.Next() {
 		var item fleetrecovery.DeferredItem
 		var eventPRID, resetMS, eventCreatedMS int64
-		if drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &eventPRID, &item.IssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &eventCreatedMS, &item.HumanBlocked) != nil {
+		if drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &eventPRID, &item.IssueKey, &item.OriginalIssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &eventCreatedMS, &item.HumanBlocked) != nil {
 			continue
 		}
 		if resetMS > 0 {
@@ -261,7 +272,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 			EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL),
 			EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium')),
 			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND ca.status IN ('queued', 'running', 'failed')),
-			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND ca.ref = p.head_sha AND ca.status = 'done'),
+			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done'),
 			EXISTS(SELECT 1 FROM review_comments rc WHERE rc.pr_id = p.id AND rc.resolved = 0 AND rc.outdated = 0 AND rc.verdict IN ('new', 'seen', 'accepted', 'partial', 'needs_person', 'fixing'))
 		FROM pull_requests p
 		LEFT JOIN project_repos pr_proj ON pr_proj.forge_id = p.forge_id AND lower(pr_proj.repo) = lower(p.repo)
@@ -272,7 +283,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 				(NOT EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL)
 					AND (p.ci_state = ? OR EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium'))))
 				OR (coalesce(p.arm_declined, 0) = 0 AND p.ci_state = ?
-					AND EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND ca.ref = p.head_sha AND ca.status = 'done'))
+					AND EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done'))
 			)
 		ORDER BY p.updated_at ASC LIMIT 50`, staleSessCutoff, CIFailed, CIPassed)
 	if err != nil {
@@ -335,7 +346,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 
 	// 4. Resting babysitters parked on quota/opencode (Detector D).
 	brows, err := s.db.R.QueryContext(ctx, `SELECT b.id, b.pr_id, b.owner_id, coalesce(b.owner_project_id, 0),
-			p.repo, p.number, p.head_sha, b.wait, b.updated_at
+			p.repo, p.number, p.head_sha, b.wait, coalesce(b.cli_limits, ''), b.updated_at
 		FROM babysits b
 		JOIN pull_requests p ON p.id = b.pr_id
 		WHERE b.ended_at IS NULL AND b.state = ? AND coalesce(b.job_id, 0) = 0
@@ -347,10 +358,12 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	if err != nil {
 		return snap, err
 	}
+	nowMS := now.UnixMilli()
 	for brows.Next() {
 		var item fleetrecovery.RestingBabysitItem
 		var updatedMS int64
-		if brows.Scan(&item.BabysitID, &item.PRID, &item.OwnerID, &item.ProjectID, &item.Repo, &item.Number, &item.HeadSHA, &item.Wait, &updatedMS) != nil {
+		var cliLimitsRaw string
+		if brows.Scan(&item.BabysitID, &item.PRID, &item.OwnerID, &item.ProjectID, &item.Repo, &item.Number, &item.HeadSHA, &item.Wait, &cliLimitsRaw, &updatedMS) != nil {
 			continue
 		}
 		item.HumanBlocked = s.hasOpenHumanRequest(ctx, 0, item.PRID)
@@ -358,6 +371,26 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		item.BlockedPool = QuotaPoolClaude
 		if strings.Contains(item.Wait, "OpenLLMs") {
 			item.BlockedPool = "opencode"
+		}
+		if cliLimitsRaw != "" {
+			var lims map[string]cliLimit
+			if json.Unmarshal([]byte(cliLimitsRaw), &lims) == nil {
+				for k, l := range lims {
+					if l.Until <= nowMS {
+						continue
+					}
+					switch strings.ToLower(strings.TrimSpace(k)) {
+					case QuotaPoolClaude:
+						item.BackedOffPools = append(item.BackedOffPools, QuotaPoolClaude)
+					case QuotaPoolAntigravityGemini, assessorCLI:
+						item.BackedOffPools = append(item.BackedOffPools, QuotaPoolAntigravityGemini)
+					case QuotaPoolAntigravity3P:
+						item.BackedOffPools = append(item.BackedOffPools, QuotaPoolAntigravity3P)
+					default:
+						item.BackedOffPools = append(item.BackedOffPools, k)
+					}
+				}
+			}
 		}
 		addScope(item.OwnerID, item.ProjectID)
 		snap.RestingBabysits = append(snap.RestingBabysits, item)
@@ -466,12 +499,14 @@ func (s *Service) groundTruthOwnerPools(ctx context.Context, ownerID, projectID 
 			continue
 		}
 		healthy := true
+		pauseGuarded := false
 		if s.auditModelSpent(ctx, ownerID, AgentModel{CLI: d.cli, Model: d.model}, now) {
 			healthy = false
 		}
-		if healthy {
-			if hold, herr := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, d.pool); herr == nil && hold != nil {
-				healthy = false
+		if hold, herr := s.poolQuotaHoldFor(ctx, s.db.R, ownerID, projectID, d.pool); herr == nil && hold != nil {
+			healthy = false
+			if hold.Kind == PauseGuard {
+				pauseGuarded = true
 			}
 		}
 		out = append(out, fleetrecovery.PoolHealth{
@@ -480,11 +515,82 @@ func (s *Service) groundTruthOwnerPools(ctx context.Context, ownerID, projectID 
 			Model:        d.model,
 			Family:       d.family,
 			Healthy:      healthy,
+			PauseGuarded: pauseGuarded,
 			RunnerOnline: auditReady || agentReady,
 			SupportsJob:  map[string]bool{"audit": auditReady, "agent": agentReady},
 		})
 	}
 	return out
+}
+
+// siblingAuditFamilies returns model families already covered by sibling audits
+// on the same review round or pull request head so Layer 2 reroutes never
+// collapse cross-family review diversity (Audit 7269.2).
+func (s *Service) siblingAuditFamilies(ctx context.Context, auditID, prID int64, ref, requestKey string) []string {
+	var fams []string
+	addFam := func(f string) {
+		f = strings.ToLower(strings.TrimSpace(f))
+		if f == "" {
+			return
+		}
+		for _, cur := range fams {
+			if cur == f {
+				return
+			}
+		}
+		fams = append(fams, f)
+	}
+	if rest, ok := strings.CutPrefix(requestKey, "review-round:"); ok {
+		roundPart, _, _ := strings.Cut(rest, ":")
+		if roundPart != "" {
+			prefix := "review-round:" + roundPart
+			rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(model, ''), coalesce(target_family, ''), coalesce(models, '')
+				FROM code_audits
+				WHERE id != ? AND status IN ('queued', 'running', 'done')
+					AND (request_key = ? OR request_key LIKE ?)
+					AND request_key NOT LIKE '%:check%'`, auditID, prefix, prefix+":%")
+			if err == nil {
+				for rows.Next() {
+					var model, tf, modelsRaw string
+					if rows.Scan(&model, &tf, &modelsRaw) == nil {
+						if tf != "" {
+							addFam(tf)
+						}
+						if f := modelFamilyOf(model); f != "" {
+							addFam(f)
+						}
+						var ms []AgentModel
+						if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
+							if f := modelFamilyOf(ms[0].Model); f != "" {
+								addFam(f)
+							}
+						}
+					}
+				}
+				_ = rows.Close()
+			}
+		}
+	}
+	if prID != 0 && ref != "" {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(model, ''), coalesce(target_family, '')
+			FROM code_audits
+			WHERE id != ? AND pr_id = ? AND lower(ref) = lower(?) AND status IN ('queued', 'running', 'done')`, auditID, prID, ref)
+		if err == nil {
+			for rows.Next() {
+				var model, tf string
+				if rows.Scan(&model, &tf) == nil {
+					if tf != "" {
+						addFam(tf)
+					}
+					if f := modelFamilyOf(model); f != "" {
+						addFam(f)
+					}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	return fams
 }
 
 // pruneResolvedFleetRecoveryLedger removes ledger entries whose target is no
@@ -733,62 +839,17 @@ func (s *Service) recoverStuckAudit(ctx context.Context, act fleetrecovery.PlanA
 }
 
 func (s *Service) recoverStrandedDeferred(ctx context.Context, act fleetrecovery.PlanAction, now time.Time) (string, string) {
-	var forgeID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT forge_id FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE LIMIT 1`, act.ProjectID, act.Repo).Scan(&forgeID); err != nil {
-		return "error", "repo forge lookup failed: " + err.Error()
-	}
-	f, err := s.forgeByID(ctx, forgeID)
-	if err != nil {
-		return "error", "forge lookup failed: " + err.Error()
-	}
-	u, err := s.userByID(ctx, s.db.R, act.OwnerID)
-	if err != nil || u == nil {
-		return "error", "owner lookup failed"
-	}
-	prompt := fmt.Sprintf("Layer 2 fleet recovery: resume stranded deferred task %s on branch `%s` in `%s` (commit `%s`) and ship via `wp ship %s`.",
-		act.IssueKey, act.Branch, act.Repo, short(act.HeadSHA), act.IssueKey)
-	raw, _ := json.Marshal(AgentJob{
-		CLI:        act.TargetCLI,
-		Model:      act.TargetModel,
-		Repo:       (&stepRepo{Forge: f, Repo: act.Repo}).cloneURL(),
-		Base:       act.Branch,
-		Branch:     act.Branch,
-		Push:       true,
-		Prompt:     prompt,
-		Permission: AgentEditRun,
-	})
-	// Enqueue continuation job atomically under deferredResumeMu BEFORE mutating
-	// issue status so concurrent Layer 1 & Layer 2 ticks never double-enqueue
-	// and a failed enqueue never strands the task in In Progress (Audit 7213.20).
-	enqueued, err := s.enqueueDeferredResumeJob(ctx, act.TargetID, RunnerJobInput{
-		OwnerID:   act.OwnerID,
-		Kind:      JobAgent,
-		Source:    "fleet_recovery",
-		SourceID:  act.TargetID,
-		ProjectID: act.ProjectID,
-		Input:     raw,
-	})
+	enqueued, err := s.dispatchDeferredResumeJob(ctx, act.OwnerID, act.ProjectID, act.TargetID, act.OriginalIssueKey, act.IssueKey, act.Repo, act.Branch, act.HeadSHA, act.TargetCLI, act.TargetModel, "fleet_recovery", "Layer 2 fleet recovery: ")
 	if err != nil {
 		return "error", err.Error()
 	}
 	if !enqueued {
 		return "already_active", "continuation job already queued or running"
 	}
-	inProgID, cerr := s.categoryStatusID(ctx, act.ProjectID, CatInProgress)
-	if cerr != nil {
-		s.log.WarnContext(ctx, "fleet recovery: read in-progress status", "issue", act.IssueKey, "err", cerr)
+	if werr := s.moveDeferredFollowupInProgress(ctx, act.IssueKey, act.TargetID, act.ProjectID); werr != nil {
+		s.log.WarnContext(ctx, "fleet recovery: transition stranded deferred task to In Progress", "issue", act.IssueKey, "err", werr)
 	}
-	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-		if inProgID != 0 {
-			_, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, inProgID, now.UnixMilli(), act.TargetID)
-			return err
-		}
-		_, err := t.ExecContext(ctx, `UPDATE issues SET hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, now.UnixMilli(), act.TargetID)
-		return err
-	}); werr != nil {
-		s.log.WarnContext(ctx, "fleet recovery: clear expired hold on stranded deferred task", "issue", act.IssueKey, "err", werr)
-	}
-	s.log.InfoContext(ctx, "fleet recovery: dispatched continuation for stranded deferred task", "issue", act.IssueKey, "cli", act.TargetCLI, "model", act.TargetModel)
+	s.log.InfoContext(ctx, "fleet recovery: dispatched continuation for stranded deferred task", "issue", act.IssueKey, "orig_issue", act.OriginalIssueKey, "cli", act.TargetCLI, "model", act.TargetModel)
 	return "dispatched", act.TargetCLI + "/" + act.TargetModel
 }
 

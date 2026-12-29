@@ -2271,12 +2271,20 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		primary := stakes.reviewer()
 		agFallbacks := s.antigravityFallbackAuditModels(ctx, st.userID, st.projectID, model, s.now())
 		claudeHeld := false
+		pauseGuarded := false
 		if primary.CLI == claudeCLI {
 			if hold, herr := s.claudeQuotaHoldFor(ctx, s.db.R, st.userID, st.projectID); herr == nil && hold != nil {
-				claudeHeld = true
+				if hold.Kind == PauseGuard {
+					pauseGuarded = true
+				} else {
+					claudeHeld = true
+				}
 			}
 		}
-		if claudeHeld && len(agFallbacks) > 0 {
+		if pauseGuarded {
+			// Live runaway-spend PauseGuard halts failover to paid/Antigravity pools (Audit 7269.2).
+			in.chain, in.weakest = []AgentModel{primary}, ""
+		} else if claudeHeld && len(agFallbacks) > 0 {
 			in.chain, in.weakest = append(agFallbacks, primary), ""
 		} else if len(agFallbacks) > 0 {
 			in.chain, in.weakest = append([]AgentModel{primary}, agFallbacks...), ""

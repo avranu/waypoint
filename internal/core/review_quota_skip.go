@@ -2602,6 +2602,7 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 		JOIN projects p ON p.id = i.project_id
 		JOIN statuses st ON st.id = i.status_id
 		WHERE e.retro_issue_id IS NOT NULL
+			AND e.id = (SELECT MAX(e2.id) FROM review_quota_events e2 WHERE e2.retro_issue_id = e.retro_issue_id)
 			AND i.title LIKE ?
 			AND st.category NOT IN (?, ?)
 			AND lower(e.repo) = lower(?)

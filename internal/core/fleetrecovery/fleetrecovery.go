@@ -88,38 +88,43 @@ type PoolHealth struct {
 	Model        string
 	Family       string
 	Healthy      bool
+	PauseGuarded bool
 	RunnerOnline bool
 	SupportsJob  map[string]bool // "audit", "agent"
 }
 
 // AuditItem is a queued audit row observed in ground-truth SQLite state.
 type AuditItem struct {
-	AuditID      int64
-	JobID        int64
-	OwnerID      int64
-	ProjectID    int64
-	Repo         string
-	BlockedPool  string
-	AuthorFamily string
-	QueuedSince  time.Time
-	HumanBlocked bool
-	ChainModels  []string
+	AuditID         int64
+	JobID           int64
+	OwnerID         int64
+	ProjectID       int64
+	Repo            string
+	BlockedPool     string
+	AuthorFamily    string
+	TargetFamily    string
+	ExplicitModels  bool
+	SiblingFamilies []string
+	QueuedSince     time.Time
+	HumanBlocked    bool
+	ChainModels     []string
 }
 
 // DeferredItem is an open To Do "Resume review and ship" task past its reset.
 type DeferredItem struct {
-	IssueID      int64
-	ProjectID    int64
-	OwnerID      int64
-	IssueKey     string
-	Repo         string
-	Branch       string
-	HeadSHA      string
-	ResetAt      time.Time
-	HasOpenPR    bool
-	OpenPRID     int64
-	OpenPRState  string
-	HumanBlocked bool
+	IssueID          int64
+	ProjectID        int64
+	OwnerID          int64
+	IssueKey         string
+	OriginalIssueKey string
+	Repo             string
+	Branch           string
+	HeadSHA          string
+	ResetAt          time.Time
+	HasOpenPR        bool
+	OpenPRID         int64
+	OpenPRState      string
+	HumanBlocked     bool
 }
 
 // UnarmedDraftItem is an unarmed draft PR with a dead/ended owning session.
@@ -143,17 +148,18 @@ type UnarmedDraftItem struct {
 
 // RestingBabysitItem is an active babysitter parked on a quota/backoff wait.
 type RestingBabysitItem struct {
-	BabysitID    int64
-	PRID         int64
-	OwnerID      int64
-	ProjectID    int64
-	Repo         string
-	Number       int
-	HeadSHA      string
-	Wait         string
-	BlockedPool  string
-	RestingSince time.Time
-	HumanBlocked bool
+	BabysitID      int64
+	PRID           int64
+	OwnerID        int64
+	ProjectID      int64
+	Repo           string
+	Number         int
+	HeadSHA        string
+	Wait           string
+	BlockedPool    string
+	BackedOffPools []string
+	RestingSince   time.Time
+	HumanBlocked   bool
 }
 
 // ObsoleteCandidateItem is an armed PR blocked solely by a synthetic
@@ -210,22 +216,23 @@ type LedgerEntry struct {
 
 // PlanAction is one deterministic, bounded recovery (or escalation) step.
 type PlanAction struct {
-	Kind        string
-	TargetType  string
-	TargetID    int64
-	ProjectID   int64
-	OwnerID     int64
-	Fingerprint string
-	Action      string
-	TargetCLI   string
-	TargetModel string
-	OpenPRID    int64
-	IssueKey    string
-	Repo        string
-	Branch      string
-	HeadSHA     string
-	Reason      string
-	Escalate    bool
+	Kind             string
+	TargetType       string
+	TargetID         int64
+	ProjectID        int64
+	OwnerID          int64
+	Fingerprint      string
+	Action           string
+	TargetCLI        string
+	TargetModel      string
+	OpenPRID         int64
+	IssueKey         string
+	OriginalIssueKey string
+	Repo             string
+	Branch           string
+	HeadSHA          string
+	Reason           string
+	Escalate         bool
 }
 
 // BackoffDuration returns the bounded exponential backoff after attempt n (1-based).
@@ -284,14 +291,19 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 	// available. Healthy queued audits and non-quota-pool audits (e.g. gateway)
 	// waiting in normal backlog are left alone.
 	for _, a := range snap.StuckAudits {
-		if a.HumanBlocked || a.QueuedSince.IsZero() || now.Sub(a.QueuedSince) < cfg.AuditStuckAfter {
+		if a.HumanBlocked || a.ExplicitModels || a.QueuedSince.IsZero() || now.Sub(a.QueuedSince) < cfg.AuditStuckAfter {
 			continue
 		}
 		pools := snap.poolsFor(a.OwnerID, a.ProjectID)
-		if !poolUnhealthy(pools, a.BlockedPool) {
+		if !poolUnhealthy(pools, a.BlockedPool) || poolPauseGuarded(pools, a.BlockedPool) {
 			continue
 		}
-		alt := pickHealthyAlternate(pools, a.BlockedPool, a.AuthorFamily, "audit", a.ChainModels)
+		var excludeFams []string
+		if a.TargetFamily == "" && a.AuthorFamily != "" {
+			excludeFams = append(excludeFams, a.AuthorFamily)
+		}
+		excludeFams = append(excludeFams, a.SiblingFamilies...)
+		alt := pickHealthyAlternate(pools, a.BlockedPool, a.TargetFamily, excludeFams, nil, "audit", a.ChainModels)
 		if alt == nil {
 			continue
 		}
@@ -321,41 +333,43 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 		}
 		if d.HasOpenPR && d.OpenPRID != 0 {
 			gate(PlanAction{
-				Kind:        KindStrandedDeferred,
-				TargetType:  TargetIssue,
-				TargetID:    d.IssueID,
-				ProjectID:   d.ProjectID,
-				OwnerID:     d.OwnerID,
-				Fingerprint: fmt.Sprintf("pr:%d:%s", d.OpenPRID, d.OpenPRState),
-				Action:      ActionReconcileDeferredPR,
-				OpenPRID:    d.OpenPRID,
-				IssueKey:    d.IssueKey,
-				Repo:        d.Repo,
-				Branch:      d.Branch,
-				HeadSHA:     d.HeadSHA,
-				Reason:      fmt.Sprintf("deferred task %s superseded by %s PR #%d on branch %s", d.IssueKey, d.OpenPRState, d.OpenPRID, d.Branch),
+				Kind:             KindStrandedDeferred,
+				TargetType:       TargetIssue,
+				TargetID:         d.IssueID,
+				ProjectID:        d.ProjectID,
+				OwnerID:          d.OwnerID,
+				Fingerprint:      fmt.Sprintf("pr:%d:%s", d.OpenPRID, d.OpenPRState),
+				Action:           ActionReconcileDeferredPR,
+				OpenPRID:         d.OpenPRID,
+				IssueKey:         d.IssueKey,
+				OriginalIssueKey: d.OriginalIssueKey,
+				Repo:             d.Repo,
+				Branch:           d.Branch,
+				HeadSHA:          d.HeadSHA,
+				Reason:           fmt.Sprintf("deferred task %s superseded by %s PR #%d on branch %s", d.IssueKey, d.OpenPRState, d.OpenPRID, d.Branch),
 			})
 			continue
 		}
-		alt := pickHealthyAlternate(snap.poolsFor(d.OwnerID, d.ProjectID), "", "", "agent", nil)
+		alt := pickHealthyAlternate(snap.poolsFor(d.OwnerID, d.ProjectID), "", "", nil, nil, "agent", nil)
 		if alt == nil {
 			continue
 		}
 		gate(PlanAction{
-			Kind:        KindStrandedDeferred,
-			TargetType:  TargetIssue,
-			TargetID:    d.IssueID,
-			ProjectID:   d.ProjectID,
-			OwnerID:     d.OwnerID,
-			Fingerprint: fmt.Sprintf("reset:%d:sha:%s", d.ResetAt.Unix(), d.HeadSHA),
-			Action:      ActionDispatchDeferredResume,
-			TargetCLI:   alt.CLI,
-			TargetModel: alt.Model,
-			IssueKey:    d.IssueKey,
-			Repo:        d.Repo,
-			Branch:      d.Branch,
-			HeadSHA:     d.HeadSHA,
-			Reason:      fmt.Sprintf("deferred task %s past reset with no owner; dispatching continuation on %s/%s", d.IssueKey, alt.CLI, alt.Model),
+			Kind:             KindStrandedDeferred,
+			TargetType:       TargetIssue,
+			TargetID:         d.IssueID,
+			ProjectID:        d.ProjectID,
+			OwnerID:          d.OwnerID,
+			Fingerprint:      fmt.Sprintf("reset:%d:sha:%s", d.ResetAt.Unix(), d.HeadSHA),
+			Action:           ActionDispatchDeferredResume,
+			TargetCLI:        alt.CLI,
+			TargetModel:      alt.Model,
+			IssueKey:         d.IssueKey,
+			OriginalIssueKey: d.OriginalIssueKey,
+			Repo:             d.Repo,
+			Branch:           d.Branch,
+			HeadSHA:          d.HeadSHA,
+			Reason:           fmt.Sprintf("deferred task %s past reset with no owner; dispatching continuation on %s/%s", d.IssueKey, alt.CLI, alt.Model),
 		})
 	}
 
@@ -402,7 +416,11 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 		if rb.HumanBlocked || rb.RestingSince.IsZero() || now.Sub(rb.RestingSince) < cfg.RestingBabysitAfter {
 			continue
 		}
-		alt := pickHealthyAlternate(snap.poolsFor(rb.OwnerID, rb.ProjectID), rb.BlockedPool, "", "agent", nil)
+		pools := snap.poolsFor(rb.OwnerID, rb.ProjectID)
+		if poolPauseGuarded(pools, rb.BlockedPool) {
+			continue
+		}
+		alt := pickHealthyAlternate(pools, rb.BlockedPool, "", nil, rb.BackedOffPools, "agent", nil)
 		if alt == nil {
 			continue
 		}
@@ -474,16 +492,34 @@ func poolUnhealthy(pools []PoolHealth, pool string) bool {
 	return true
 }
 
-func pickHealthyAlternate(pools []PoolHealth, blockedPool, excludeFamily, jobKind string, excludeModels []string) *PoolHealth {
+func poolPauseGuarded(pools []PoolHealth, pool string) bool {
+	if !isTrackedQuotaPool(pool) {
+		return false
+	}
+	for i := range pools {
+		if strings.EqualFold(pools[i].Pool, pool) {
+			return pools[i].PauseGuarded
+		}
+	}
+	return false
+}
+
+func pickHealthyAlternate(pools []PoolHealth, blockedPool, targetFamily string, excludeFamilies, excludePools []string, jobKind string, excludeModels []string) *PoolHealth {
 	for i := range pools {
 		p := &pools[i]
-		if !p.Healthy || !p.RunnerOnline {
+		if !p.Healthy || !p.RunnerOnline || p.PauseGuarded {
 			continue
 		}
 		if blockedPool != "" && strings.EqualFold(p.Pool, blockedPool) {
 			continue
 		}
-		if excludeFamily != "" && p.Family != "" && strings.EqualFold(p.Family, excludeFamily) {
+		if slices.ContainsFunc(excludePools, func(ep string) bool { return strings.EqualFold(strings.TrimSpace(ep), p.Pool) }) {
+			continue
+		}
+		if targetFamily != "" && !strings.EqualFold(p.Family, targetFamily) {
+			continue
+		}
+		if p.Family != "" && slices.ContainsFunc(excludeFamilies, func(ef string) bool { return ef != "" && strings.EqualFold(ef, p.Family) }) {
 			continue
 		}
 		if jobKind != "" && len(p.SupportsJob) > 0 && !p.SupportsJob[jobKind] {
