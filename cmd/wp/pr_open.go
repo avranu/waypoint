@@ -52,7 +52,7 @@ type prOpenFlags struct {
 	also                                        []string // the other tasks of wp ship A B (WP-1426)
 	summary                                     string
 	shipSummary                                 string
-	messageGiven, shipSummaryGiven              bool
+	messageGiven, shipSummaryGiven, noArm       bool
 }
 
 func addPROpenFlags(fs *flag.FlagSet) prOpenFlags {
@@ -327,6 +327,9 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		}
 	}
 	f.summary, f.messageGiven = msg, msgGiven
+	if so.noArm != nil && *so.noArm {
+		f.noArm = true
+	}
 	if so.summaryGiven {
 		f.shipSummary, f.shipSummaryGiven = *so.summary, true
 	}
@@ -866,7 +869,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		}
 	}
 	req := map[string]any{"stacked_on": stacked, "head": branch, "base": *f.base, "title": text, "body": body, "draft": *f.draft, "ready": *f.ready, "issue": key, "for": f.finishing, "also": f.also, "repo": repo, "urgent": *f.urgent,
-		"allow_duplicate": f.allowDuplicate != nil && *f.allowDuplicate, "review": intent, "reason": strings.TrimSpace(*f.skipReview), "force": *f.force}
+		"allow_duplicate": f.allowDuplicate != nil && *f.allowDuplicate, "no_arm": f.noArm, "review": intent, "reason": strings.TrimSpace(*f.skipReview), "force": *f.force}
 	f.addShipWords(req)
 	if ct, err := localGit("log", "-1", "--format=%ct", "HEAD"); err == nil {
 		if t, err := strconv.ParseInt(strings.TrimSpace(ct), 10, 64); err == nil {

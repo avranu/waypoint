@@ -57,7 +57,7 @@ func (e *env) escalationBox(name string, features ...string) *Runner {
 	yes := true
 	return e.runner(e.admin, name, func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
-		r.Features = append([]string{FeatureConfine, FeatureAudit, FeatureEscalatedModel}, features...)
+		r.Features = append([]string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureEscalatedModel}, features...)
 	})
 }
 
@@ -1337,7 +1337,7 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 		}
 	})
 
-	t.Run("high-stakes audit clears confine on Neon and respects model-family sibling rules", func(t *testing.T) {
+	t.Run("high-stakes audit keeps confine on Neon and respects model-family sibling rules", func(t *testing.T) {
 		a, _ := auditAPEnv(t)
 		a.setClock(now)
 		enableNeonEscalation(t, a.s, a.admin, nil)
@@ -1372,8 +1372,8 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 		if in.CLI != assessorCLI {
 			t.Fatalf("audit cli = %q, want %q", in.CLI, assessorCLI)
 		}
-		if in.Confine {
-			t.Fatalf("neon-escalated audit left Confine=true, which antigravity rejects")
+		if !in.Confine {
+			t.Fatalf("neon-escalated audit cleared Confine=false, want true (Audit 7213.4)")
 		}
 		gotName, err := a.s.auditEscalation(a.ctx, j.ID)
 		if err != nil {
@@ -1426,8 +1426,8 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantModel(t, "non-gemini sibling allows neon", gotFirst, assessorModel, "sonnet")
-		if gotFirstCLI != assessorCLI || gotFirst.Confine {
-			t.Fatalf("non-gemini sibling cli=%q confine=%v, want %q/false", gotFirstCLI, gotFirst.Confine, assessorCLI)
+		if gotFirstCLI != assessorCLI || !gotFirst.Confine {
+			t.Fatalf("non-gemini sibling cli=%q confine=%v, want %q/true", gotFirstCLI, gotFirst.Confine, assessorCLI)
 		}
 
 		// 2) A non-escalated Gemini/Antigravity sibling DOES block Neon escalation.
@@ -1500,8 +1500,8 @@ func TestCrossCLIEscalationToNeon(t *testing.T) {
 		id := a.escalationAudit("feat", trustedAuditBar, "", sonnet)
 		j, in := a.claimAs(a.box)
 		wantModel(t, "first audit on neon", in, assessorModel, "sonnet")
-		if in.CLI != assessorCLI || in.Confine {
-			t.Fatalf("first audit cli=%q confine=%v, want %q/false", in.CLI, in.Confine, assessorCLI)
+		if in.CLI != assessorCLI || !in.Confine {
+			t.Fatalf("first audit cli=%q confine=%v, want %q/true", in.CLI, in.Confine, assessorCLI)
 		}
 		a.finish(j.ID, "failed", nil, "antigravity can't run a read-only job here: wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
 		a.work()

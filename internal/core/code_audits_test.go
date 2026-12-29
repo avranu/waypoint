@@ -567,7 +567,7 @@ func TestEmptyOutputAuditClassifiedAsUnreadable(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 			e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-empty-box"); err != nil {

@@ -239,6 +239,7 @@ type Service struct {
 	opencodeNoBarUntil time.Time
 	helperBarMu        sync.Mutex
 	helperBarUntil     map[string]time.Time
+	deferredResumeMu   sync.Mutex
 
 	// Layer 2 strictly independent fleet recovery state & test toggle (WP-2999).
 	DisableFleetRecovery   bool

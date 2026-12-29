@@ -2054,8 +2054,14 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--mode", "plan", "--sandbox")
 		env[runnerReadOnlyEnv] = "1"
 	case "edit_run":
+		if in.Confine {
+			return nil, fmt.Errorf("antigravity can't confine a write job (%s)", in.perm())
+		}
 		args = append(args, "--mode", "auto")
 	default:
+		if in.Confine {
+			return nil, fmt.Errorf("antigravity can't confine a write job (%s)", in.perm())
+		}
 		args = append(args, "--mode", "accept-edits")
 	}
 

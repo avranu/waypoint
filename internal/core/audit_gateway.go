@@ -1720,13 +1720,9 @@ func (h *gatewayHealth) noteCreateRefused(now time.Time, kind, errMsg string, re
 		}
 	}
 	switch kind {
-	case "rate_limit", "queue_full", "unavailable", "blocked", "unreachable", gatewayNoModelAtBar:
-		effectiveRetry := retryAfter
-		if effectiveRetry <= 0 && kind == gatewayNoModelAtBar {
-			effectiveRetry = defaultNoBarCooldown
-		}
-		if effectiveRetry > 0 {
-			until := now.Add(min(effectiveRetry, gatewayBackpressureMax))
+	case "rate_limit", "queue_full", "unavailable", "blocked", "unreachable":
+		if retryAfter > 0 {
+			until := now.Add(min(retryAfter, gatewayBackpressureMax))
 			if until.After(h.backpressureUntil) {
 				h.backpressureUntil = until
 				h.backpressureKind = kind

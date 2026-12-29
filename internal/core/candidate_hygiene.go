@@ -167,13 +167,15 @@ func (s *Service) dropObsoleteCandidateChecks(ctx context.Context, forgeID int64
 		return checks
 	}
 	anyObsolete := false
+	var obsoleteBase, currentTip string
 	for _, pr := range prs {
 		tip := s.baseTipForPR(ctx, pr)
 		if tip == "" {
 			continue
 		}
-		if _, obs, err := s.obsoleteCandidateBaseSHA(ctx, pr, tip); err == nil && obs {
+		if oldBase, obs, err := s.obsoleteCandidateBaseSHA(ctx, pr, tip); err == nil && obs {
 			anyObsolete = true
+			obsoleteBase, currentTip = oldBase, tip
 			break
 		}
 	}
@@ -181,11 +183,17 @@ func (s *Service) dropObsoleteCandidateChecks(ctx context.Context, forgeID int64
 		return checks
 	}
 	out := make([]CommitCheck, 0, len(checks))
+	var dropped []string
 	for _, c := range checks {
 		if job, ok := jobOf(c.Name); ok && c.State == CheckFailed && strings.HasPrefix(c.Description, candFailDescPrefix) && prPassed[job] {
+			dropped = append(dropped, c.Name)
 			continue
 		}
 		out = append(out, c)
+	}
+	if len(dropped) > 0 {
+		s.log.InfoContext(ctx, "dropped obsolete merge-queue candidate push failures superseded by PR checks",
+			"repo", repo, "sha", short(sha), "candidate_base", short(obsoleteBase), "base_tip", short(currentTip), "checks", strings.Join(dropped, ", "))
 	}
 	return out
 }

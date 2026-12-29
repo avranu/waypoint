@@ -39,6 +39,7 @@ const (
 
 	DefaultMaxAttempts = 2
 	DefaultBackoffBase = 5 * time.Minute
+	DefaultOverrideTTL = 15 * time.Minute
 )
 
 // Config holds thresholds and caps for Layer 2 stall detection and recovery.
@@ -50,9 +51,15 @@ type Config struct {
 	ObsoleteCandidateAfter time.Duration
 	MaxAttempts            int
 	BackoffBase            time.Duration
+	OverrideTTL            time.Duration
 }
 
-// DefaultConfig returns production defaults for Layer 2 fleet recovery.
+// DefaultConfig returns production defaults for Layer 2 fleet recovery,
+// calibrated against the 2026-12-29 fleet stall incident (10m clears ordinary
+// runner/CI jitter while intervening orders of magnitude faster than the 11-14h
+// audit and 38h candidate stalls; 15m/30m gives owning sessions ample grace to
+// finish or arm before recovery intervenes; 2 attempts + 5m/15m backoff caps
+// blast radius before a single escalation; WP-2999).
 func DefaultConfig() Config {
 	return Config{
 		AuditStuckAfter:        10 * time.Minute,
@@ -62,7 +69,15 @@ func DefaultConfig() Config {
 		ObsoleteCandidateAfter: 10 * time.Minute,
 		MaxAttempts:            DefaultMaxAttempts,
 		BackoffBase:            DefaultBackoffBase,
+		OverrideTTL:            DefaultOverrideTTL,
 	}
+}
+
+// PoolScope scopes ground-truth pool health to a specific (owner, project) pair
+// so stricter project-level quota ceilings and pace limits are respected.
+type PoolScope struct {
+	OwnerID   int64
+	ProjectID int64
 }
 
 // PoolHealth describes one candidate execution pool for an owner, derived
@@ -160,11 +175,21 @@ type ObsoleteCandidateItem struct {
 // Snapshot is the complete ground-truth input evaluated by Plan.
 type Snapshot struct {
 	Pools              map[int64][]PoolHealth
+	ProjectPools       map[PoolScope][]PoolHealth
 	StuckAudits        []AuditItem
 	StrandedDeferred   []DeferredItem
 	UnarmedDrafts      []UnarmedDraftItem
 	RestingBabysits    []RestingBabysitItem
 	ObsoleteCandidates []ObsoleteCandidateItem
+}
+
+func (s Snapshot) poolsFor(ownerID, projectID int64) []PoolHealth {
+	if projectID != 0 && len(s.ProjectPools) > 0 {
+		if p, ok := s.ProjectPools[PoolScope{OwnerID: ownerID, ProjectID: projectID}]; ok {
+			return p
+		}
+	}
+	return s.Pools[ownerID]
 }
 
 // LedgerKey uniquely identifies one stall fingerprint for bounded retries.
@@ -255,16 +280,18 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 	}
 
 	// Detector A: Queued audits stuck past threshold on a genuinely unhealthy
-	// or offline pool with a healthy cross-family alternate pool available.
-	// Healthy queued audits waiting in normal runner backlog are left alone.
+	// or offline tracked quota pool with a healthy cross-family alternate pool
+	// available. Healthy queued audits and non-quota-pool audits (e.g. gateway)
+	// waiting in normal backlog are left alone.
 	for _, a := range snap.StuckAudits {
 		if a.HumanBlocked || a.QueuedSince.IsZero() || now.Sub(a.QueuedSince) < cfg.AuditStuckAfter {
 			continue
 		}
-		if !poolUnhealthy(snap.Pools[a.OwnerID], a.BlockedPool) {
+		pools := snap.poolsFor(a.OwnerID, a.ProjectID)
+		if !poolUnhealthy(pools, a.BlockedPool) {
 			continue
 		}
-		alt := pickHealthyAlternate(snap.Pools[a.OwnerID], a.BlockedPool, a.AuthorFamily, "audit", a.ChainModels)
+		alt := pickHealthyAlternate(pools, a.BlockedPool, a.AuthorFamily, "audit", a.ChainModels)
 		if alt == nil {
 			continue
 		}
@@ -310,7 +337,7 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 			})
 			continue
 		}
-		alt := pickHealthyAlternate(snap.Pools[d.OwnerID], "", "", "agent", nil)
+		alt := pickHealthyAlternate(snap.poolsFor(d.OwnerID, d.ProjectID), "", "", "agent", nil)
 		if alt == nil {
 			continue
 		}
@@ -375,7 +402,7 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 		if rb.HumanBlocked || rb.RestingSince.IsZero() || now.Sub(rb.RestingSince) < cfg.RestingBabysitAfter {
 			continue
 		}
-		alt := pickHealthyAlternate(snap.Pools[rb.OwnerID], rb.BlockedPool, "", "agent", nil)
+		alt := pickHealthyAlternate(snap.poolsFor(rb.OwnerID, rb.ProjectID), rb.BlockedPool, "", "agent", nil)
 		if alt == nil {
 			continue
 		}
@@ -425,8 +452,17 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 	return out
 }
 
+func isTrackedQuotaPool(pool string) bool {
+	switch strings.ToLower(strings.TrimSpace(pool)) {
+	case "claude", "antigravity:gemini", "antigravity:3p":
+		return true
+	default:
+		return false
+	}
+}
+
 func poolUnhealthy(pools []PoolHealth, pool string) bool {
-	if strings.TrimSpace(pool) == "" {
+	if !isTrackedQuotaPool(pool) {
 		return false
 	}
 	for i := range pools {
@@ -434,7 +470,7 @@ func poolUnhealthy(pools []PoolHealth, pool string) bool {
 			return !pools[i].Healthy || !pools[i].RunnerOnline
 		}
 	}
-	// Pool absent from online runner snapshot (e.g. runner offline/missing).
+	// Tracked quota pool absent from online runner snapshot (runner offline/missing).
 	return true
 }
 

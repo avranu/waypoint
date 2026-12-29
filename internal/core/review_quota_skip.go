@@ -2543,6 +2543,29 @@ func nullTimePtrMS(t *time.Time) any {
 	return t.UnixMilli()
 }
 
+// prMatchesDeferredFollowup reports whether a pull request on the same
+// (repo, branch) actually supersedes a deferred "Resume review and ship:"
+// follow-up. Open/draft PRs match unless the deferral was created against that
+// exact already-open PR; merged PRs match ONLY if they match eventPRID, match
+// headSHA, or were updated/merged at or after the deferral was created, so an
+// old merged PR on a reused branch name never closes a newer deferral as Done
+// (Audit 7213.2).
+func prMatchesDeferredFollowup(prID int64, prState, prHeadSHA string, prUpdatedMS, eventPRID int64, eventHeadSHA string, eventCreatedMS int64) bool {
+	if prID == 0 {
+		return false
+	}
+	if prState == "merged" {
+		if eventPRID != 0 && eventPRID == prID {
+			return true
+		}
+		if eventHeadSHA != "" && prHeadSHA != "" && sameSHA(prHeadSHA, eventHeadSHA) {
+			return true
+		}
+		return eventCreatedMS > 0 && prUpdatedMS >= eventCreatedMS
+	}
+	return eventPRID == 0 || eventPRID != prID
+}
+
 // reconcileQuotaFollowupsOnPR closes and links any open WP-2393 "Resume review
 // and ship" follow-up tasks when a pull request opens or merges on the same
 // (repo, branch) so duplicate follow-ups never stay stranded in To Do (WP-2999).
@@ -2566,21 +2589,21 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 	}
 	// Only reconcile pre-PR WP-2393 "Resume review and ship:" follow-up tasks;
 	// never auto-close post-PR WP-1081 "Retrospective adversarial review:" tasks.
-	// If a deferral was created for an already-open PR (e.pr_id == pr.ID), only
-	// auto-close it once that PR actually merges.
-	isMerged := pr.State == "merged"
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT i.id, i.project_id, p.key || '-' || i.number
+	// For merged PRs, only close follow-ups that actually match this PR (by
+	// pr_id, head_sha, or created_at <= pr.UpdatedAt) so an old merged PR on a
+	// reused branch name never closes a newer deferral as Done (Audit 7213.2).
+	rows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.project_id, p.key || '-' || i.number,
+			coalesce(e.pr_id, 0), coalesce(e.head_sha, ''), coalesce(e.created_at, 0)
 		FROM review_quota_events e
 		JOIN issues i ON i.id = e.retro_issue_id
 		JOIN projects p ON p.id = i.project_id
 		JOIN statuses st ON st.id = i.status_id
 		WHERE e.retro_issue_id IS NOT NULL
 			AND i.title LIKE ?
-			AND (? OR e.pr_id IS NULL OR e.pr_id = 0 OR e.pr_id != ?)
 			AND st.category NOT IN (?, ?)
 			AND lower(e.repo) = lower(?)
 			AND e.branch = ?`,
-		quotaFollowupTitlePrefix+"%", isMerged, pr.ID,
+		quotaFollowupTitlePrefix+"%",
 		CatDone, CatCanceled, strings.TrimSpace(pr.Repo), strings.TrimSpace(pr.HeadRef))
 	if err != nil {
 		if readFault(err) {
@@ -2593,18 +2616,29 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 		projectID int64
 		key       string
 	}
+	prUpdatedMS := pr.UpdatedAt.UnixMilli()
+	seen := map[int64]bool{}
 	var todo []item
 	for rows.Next() {
 		var it item
-		if rows.Scan(&it.issueID, &it.projectID, &it.key) == nil {
+		var eventPRID, eventCreatedMS int64
+		var eventHeadSHA string
+		if rows.Scan(&it.issueID, &it.projectID, &it.key, &eventPRID, &eventHeadSHA, &eventCreatedMS) == nil {
+			if seen[it.issueID] {
+				continue
+			}
+			if !prMatchesDeferredFollowup(pr.ID, pr.State, pr.HeadSHA, prUpdatedMS, eventPRID, eventHeadSHA, eventCreatedMS) {
+				continue
+			}
+			seen[it.issueID] = true
 			todo = append(todo, it)
 		}
 	}
 	_ = rows.Close()
 	reconciled := 0
 	for _, it := range todo {
-		doneStatus, err := s.categoryStatusID(ctx, it.projectID, CatDone)
-		if err != nil || doneStatus == 0 {
+		doneStatusID, err := s.categoryStatusID(ctx, it.projectID, CatDone)
+		if err != nil || doneStatusID == 0 {
 			continue
 		}
 		verb := "opened"
@@ -2614,16 +2648,33 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 		body := fmt.Sprintf("Closing deferred quota follow-up automatically: pull request %s#%d (%s) is already %s for branch `%s`.",
 			pr.Repo, pr.Number, pr.URL, verb, pr.HeadRef)
 		err = s.write(ctx, SystemActor(), func(t *tx) error {
+			iss, _, err := s.getIssueFor(ctx, t, SystemActor(), it.key, RoleEditor, false)
+			if err != nil {
+				return err
+			}
+			if iss.Status.Category == CatDone || iss.Status.Category == CatCanceled {
+				return nil
+			}
+			doneStatus, err := s.statusByID(ctx, t, doneStatusID)
+			if err != nil {
+				return err
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE review_quota_events SET pr_id = ? WHERE retro_issue_id = ? AND (pr_id IS NULL OR pr_id = 0)`, pr.ID, it.issueID); err != nil {
 				return err
 			}
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, doneStatus, s.nowMS(), it.issueID); err != nil {
+			var sets []string
+			var args []any
+			if err := s.setStatus(ctx, t, iss, doneStatus, &sets, &args); err != nil {
+				return err
+			}
+			sets = append(sets, "hold_at = NULL", "hold_until = NULL", "hold_note = ''", "hold_when = ''", "updated_at = ?")
+			args = append(args, s.nowMS(), it.issueID)
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
 				return err
 			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO comments (issue_id, author_id, body, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)`, it.issueID, body, s.nowMS(), s.nowMS()); err != nil {
 				return err
 			}
-			t.emit(&Event{Kind: EvIssueStatus, ProjectID: it.projectID, IssueID: it.issueID, IssueKey: it.key, New: CatDone})
 			return nil
 		})
 		if err != nil {

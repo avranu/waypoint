@@ -43,7 +43,7 @@ func TestWarmAuditLeasePersistenceAndAffinity(t *testing.T) {
 		taskGateway(t, be.s)
 		cursorBox := be.runner(be.admin, "cursorbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		gwBox := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
 			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
@@ -131,7 +131,7 @@ func TestWarmAuditLeasePersistenceAndAffinity(t *testing.T) {
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		be.auditOn()
@@ -168,7 +168,7 @@ func TestWarmAuditLeasePersistenceAndAffinity(t *testing.T) {
 		ae := newAgentEnv(t)
 		box := ae.runner(ae.admin, "cbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Target: "branch", Ref: "feat", Base: "main", Models: []string{"cursor/grok-4.7-medium"}})
 		if err != nil {
@@ -206,7 +206,7 @@ func TestAuditRoutingColdCacheCrossFamilyRotation(t *testing.T) {
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		be.auditOn()
@@ -351,7 +351,7 @@ func TestAuditRoutingPoolPaceThrottling(t *testing.T) {
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		return be, pr
@@ -540,7 +540,7 @@ func TestAdaptiveCursorProbeRunsCursorFirst(t *testing.T) {
 	taskGateway(t, be.s)
 	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
@@ -631,7 +631,7 @@ func TestAdaptiveCursorEffortSelection(t *testing.T) {
 	taskGateway(t, ae.s)
 	ae.runner(ae.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 
 	now := ae.clockNow()
@@ -843,7 +843,7 @@ func TestReviewRoundWarmCacheAffinityAndColdRotation(t *testing.T) {
 	taskGateway(t, be.s)
 	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	issue, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Round routing test"})
 	if err != nil {
@@ -1372,7 +1372,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		nowMS := be.clockNow().UnixMilli()
@@ -1426,7 +1426,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		taskGateway(t, be.s)
 		box := be.runner(be.admin, "box", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		gw := be.runner(be.admin, "gwbox", func(r *RunnerRegistration) {
 			r.Features = []string{FeatureAudit, FeatureGatewayAudit}
@@ -1532,7 +1532,7 @@ func TestAudit5295RoutingFixes(t *testing.T) {
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -1610,7 +1610,7 @@ func TestSpentTrailingClaudePreservesSpentOutcome(t *testing.T) {
 	ae := newAgentEnv(t)
 	box := ae.runner(ae.admin, "clbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, "claude", "sonnet")
 	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
@@ -1667,7 +1667,7 @@ func TestAuditRoutingBoundaryExcludesOtherSecondAndTargeted(t *testing.T) {
 	taskGateway(t, be.s)
 	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
@@ -1845,7 +1845,7 @@ func TestExplicitModelsPreservedAcrossAutomationAndVerifyingRetry(t *testing.T) 
 		ae := newAgentEnv(t)
 		ae.runner(ae.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		// Without gateway, isDefaultAuditModels matches [cursor/grok-4.7-high]
 		// (as an adaptive variant of [cursor/grok-4.7-medium]).
@@ -1896,7 +1896,7 @@ func TestExplicitModelsPreservedAcrossAutomationAndVerifyingRetry(t *testing.T) 
 		taskGateway(t, be.s)
 		be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		pr := be.openMine()
 		pr.armedBy = &be.admin.User.ID
@@ -1969,7 +1969,7 @@ func TestPlanFirstHeadPRAuditsAheadOfPaceMatchesRuntime(t *testing.T) {
 	}
 	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	// Mark PR as authored by Claude so routeAuditChain will NOT promote claude/sonnet past Cursor.
@@ -2039,7 +2039,7 @@ func TestCursorQuotaAheadOfPaceYieldsToLocalFallbackWhenGatewayFails(t *testing.
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		pr.Agent = "claude-opus-5-5"
@@ -2108,7 +2108,7 @@ func TestCursorQuotaAheadOfPaceYieldsToLocalFallbackWhenGatewayFails(t *testing.
 		})
 		curBox := be.runner(be.admin, "curbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -2163,7 +2163,7 @@ func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		// Clear bsPR's "Generated with Claude Code" marker so claude/sonnet is cross-family eligible.
@@ -2220,7 +2220,7 @@ func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
 		be := newBabysitEnv(t)
 		box := be.runner(be.admin, "curbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -2257,7 +2257,7 @@ func TestWarmCursorResumePreservedUnderPoolPaceAhead(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -2313,7 +2313,7 @@ func TestRelativePoolPaceCursorBehindVsClaudeAhead(t *testing.T) {
 		}
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		// Use a non-Claude author so claude/sonnet is cross-family eligible in both subtests.
@@ -2380,7 +2380,7 @@ func TestLocalFallbackPrefersFreshFamilyAndHigherHeadroom(t *testing.T) {
 	})
 	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	// Use a non-Claude author so both claude/sonnet and antigravity/gemini-4-neon-high are eligible.
@@ -2436,11 +2436,11 @@ func TestWarmResumePinsToPriorRunnerAcrossMultiRunnerFleet(t *testing.T) {
 	be := newBabysitEnv(t)
 	r1 := be.runner(be.admin, "runner1", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	r2 := be.runner(be.admin, "runner2", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
@@ -2519,7 +2519,7 @@ func TestCursorYieldPreservesCandOKWaiverAndTargetC(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
@@ -2571,7 +2571,7 @@ func TestCursorYieldPreservesCandOKWaiverAndTargetC(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
@@ -2630,7 +2630,7 @@ func TestCursorYieldPreservesCandOKWaiverAndTargetC(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		// PR is Claude-authored (default bsPR agent is Claude Code).
@@ -2702,7 +2702,7 @@ func TestCursorYieldSkipsIntermediateIneligibleSlots(t *testing.T) {
 		})
 		box := be.runner(be.admin, "curclaude", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -2756,7 +2756,7 @@ func TestCursorYieldSkipsIntermediateIneligibleSlots(t *testing.T) {
 		})
 		box := be.runner(be.admin, "curclaude", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -2818,7 +2818,7 @@ func TestChainedLocalFallbackAfterAntigravityFailure(t *testing.T) {
 			})
 			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-				r.Features = []string{FeatureConfine, FeatureAudit}
+				r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 			})
 			pr := be.openMine()
 			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
@@ -2889,7 +2889,7 @@ func TestChainedLocalFallbackAfterAntigravityFailure(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET agent = 'codex-gpt-5' WHERE id = ?`, pr.ID); err != nil {
@@ -2964,11 +2964,11 @@ func TestWarmResumePinUnpinsOnOfflineDrainAndDelete(t *testing.T) {
 		be := newBabysitEnv(t)
 		r1 := be.runner(be.admin, "runner1", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		r2 := be.runner(be.admin, "runner2", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -3073,11 +3073,11 @@ func testCursorYieldColdWarmLease(t *testing.T, removed bool) {
 	})
 	r1 := be.runner(be.admin, "runner1", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	r2 := be.runner(be.admin, "runner2", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
@@ -3187,7 +3187,7 @@ func TestCursorYieldPassesOverTrailingGatewayThatCannotRun(t *testing.T) {
 	})
 	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	now := be.clockNow()
@@ -3231,7 +3231,7 @@ func TestYieldedCursorIsAskedWhenSubstituteFails(t *testing.T) {
 			be := newBabysitEnv(t)
 			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-				r.Features = []string{FeatureConfine, FeatureAudit}
+				r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 			})
 			pr := be.openMine()
 			seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
@@ -3297,7 +3297,7 @@ func TestYieldedSubstituteDoesNotDecideCursorFailure(t *testing.T) {
 			be := newBabysitEnv(t)
 			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-				r.Features = []string{FeatureConfine, FeatureAudit}
+				r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 			})
 			pr := be.openMine()
 			seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
@@ -3388,7 +3388,7 @@ func TestConfiguredAntigravityEntryDoesNotChainOn(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	a := &CodeAudit{

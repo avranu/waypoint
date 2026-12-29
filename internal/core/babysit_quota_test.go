@@ -42,12 +42,6 @@ func seedGuardHold(t *testing.T, s *Service, uid int64, now, until time.Time, re
 	}
 }
 
-// TestBabysitClaudeQuotaOverPaceHoldsAndResumesOnClear proves that when weekly
-// Claude quota is in phase=over (quotaPaused), an automated Claude babysit
-// round is NOT dispatched, rests cleanly with human-readable status across
-// babysit status / PR readiness notes / CI line, does not count against round
-// limits, never leaks quota text to agent sessions (WP-2396), and resumes
-// automatically once a fresh quota reading clears the pause.
 func (be *bsEnv) claudeOnlyRunnerOnline() {
 	yes := true
 	be.online = false
@@ -56,6 +50,12 @@ func (be *bsEnv) claudeOnlyRunnerOnline() {
 	})
 }
 
+// TestBabysitClaudeQuotaOverPaceHoldsAndResumesOnClear proves that when weekly
+// Claude quota is in phase=over (quotaPaused), an automated Claude babysit
+// round is NOT dispatched, rests cleanly with human-readable status across
+// babysit status / PR readiness notes / CI line, does not count against round
+// limits, never leaks quota text to agent sessions (WP-2396), and resumes
+// automatically once a fresh quota reading clears the pause.
 func TestBabysitClaudeQuotaOverPaceHoldsAndResumesOnClear(t *testing.T) {
 	be := newBabysitEnvOn(t, "forgejo")
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)

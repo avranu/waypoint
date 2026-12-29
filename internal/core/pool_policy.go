@@ -11,18 +11,15 @@ import (
 )
 
 const (
-	// opencodeFleetNoBarCooldown is the shared fleet-wide cooldown recorded
+	// opencodeFleetNoBarCooldown is the in-process shared cooldown recorded
 	// when OpenLLMs answers 503 no_model_at_bar to an opencode fallback job,
-	// preventing every sibling babysitter from independently burning rounds
-	// into the same outage (WP-2999).
+	// preventing sibling babysitters in this server process from independently
+	// burning rounds into the same outage. 5m matches OpenLLMs's short transient
+	// model-rotation recovery window observed on 2026-12-29 without delaying
+	// recovery after the bar returns (WP-2999).
 	opencodeFleetNoBarCooldown = 5 * time.Minute
 
-	// defaultNoBarCooldown is the bounded fallback cooldown applied when a
-	// gateway audit refusal returns no_model_at_bar without a usable Retry-After
-	// header (WP-2999).
-	defaultNoBarCooldown = 5 * time.Minute
-
-	// helperNoBarCooldown is the short shared per-bar cooldown for audit
+	// helperNoBarCooldown is the short in-process per-bar cooldown for audit
 	// helper calls after a 503 no_model_at_bar refusal (WP-2999).
 	helperNoBarCooldown = 5 * time.Minute
 
@@ -50,10 +47,14 @@ func (s *Service) noteOpencodeNoBar(until time.Time) {
 		until = now.Add(opencodeFleetNoBarCooldown)
 	}
 	s.opencodeNoBarMu.Lock()
-	if until.After(s.opencodeNoBarUntil) {
+	extended := until.After(s.opencodeNoBarUntil)
+	if extended {
 		s.opencodeNoBarUntil = until
 	}
 	s.opencodeNoBarMu.Unlock()
+	if extended {
+		s.log.Info("opencode fleet no_model_at_bar cooldown activated", "until", until.UTC().Format(time.RFC3339))
+	}
 }
 
 // opencodeNoBarActive reports whether the fleet-wide opencode no_model_at_bar
@@ -166,9 +167,15 @@ func (s *Service) poolAvailabilityAt(ctx context.Context, q queryer, ownerID, pr
 	}
 
 	// 2. In-memory auditSpent (recent runtime limit observed by any job).
+	// For Claude, consult auditSpentClaudeActive so an early quota window reset
+	// clears stale spent entries immediately (Audit 7213.19).
 	if ownerID != 0 && cli != "" {
 		var until time.Time
-		if model != "" {
+		if cli == claudeCLI {
+			if s.auditSpentClaudeActive(ctx, ownerID, now) {
+				until = s.auditSpent.untilCLI(now, ownerID, claudeCLI)
+			}
+		} else if model != "" {
 			until = s.auditSpent.untilModel(now, ownerID, cli, model)
 		} else {
 			until = s.auditSpent.untilCLI(now, ownerID, cli)

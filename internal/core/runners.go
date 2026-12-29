@@ -1101,8 +1101,13 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	if n.kind == JobAutopilot && !slices.Contains(r.Features, FeatureAutopilot) {
 		return false
 	}
-	if n.kind == JobAudit && !slices.Contains(r.Features, FeatureAudit) {
-		return false
+	if n.kind == JobAudit {
+		if !slices.Contains(r.Features, FeatureAudit) {
+			return false
+		}
+		if n.cli == assessorCLI && !slices.Contains(r.Features, FeatureConfineAntigravity) {
+			return false
+		}
 	}
 	if n.kind == JobObjective && !slices.Contains(r.Features, FeatureObjective) {
 		return false

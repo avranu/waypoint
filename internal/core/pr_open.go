@@ -19,6 +19,9 @@ type OpenPRInput struct {
 	Title   string
 	Body    string
 	Draft   bool
+	// NoArm records that the caller explicitly passed --no-arm so server-side
+	// automation (including Layer 2 recovery) never auto-arms the PR (Audit 7213.3).
+	NoArm bool
 	// Ready opens an agent's pull request ready; by default it opens as a
 	// draft ("WIP: ") that Waypoint marks ready (WP-158).
 	Ready bool
@@ -505,7 +508,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			// recorded before (WP-1908, WP-2546).
 			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
 			headMismatch := in.expectedHeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch || in.NoArm); err != nil {
 				return nil, err
 			}
 			res.HeadUnverified, headAsked = headMismatch, true

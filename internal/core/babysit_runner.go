@@ -87,6 +87,7 @@ type roundFallback struct {
 	cli          string
 	model        string
 	fallbackWait string
+	fallbackWhy  string
 	fellBack     bool
 	runners      []*Runner
 	hasRunners   bool
@@ -155,14 +156,29 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	ownerName := cmp(b.Owner.DisplayName, "its owner")
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	// Layer 2 fleet recovery can inject a bounded pool override when a resting
-	// babysit has an idle healthy alternate pool (WP-2999). Leave it intact
-	// across multiple resolveRoundFallbackInfo calls within dispatchRound (e.g.
-	// if raiseForLedger raises the rung); dispatchRound clears it once the job
-	// is actually enqueued.
+	// babysit has an idle healthy alternate pool (WP-2999). Recheck current
+	// pool availability (including b.limits, auditSpent, quota exhaustion, and
+	// project-level quota holds) before applying the override so a pool that
+	// filled or rate-limited after planning is never dispatched into (Audit
+	// 7213.9, 7213.15). Leave it intact across multiple resolveRoundFallbackInfo
+	// calls within dispatchRound; dispatchRound clears it once enqueued.
 	if rawOv, ok := s.fleetRecoveryOverrides.Load(b.PRID); ok {
 		if ov, _ := rawOv.(fleetRecoveryPoolOverride); ov.cli != "" && ov.expires.After(now) && err == nil {
 			if slices.ContainsFunc(runners, cliReady(ov.cli)) {
-				return roundFallback{cli: ov.cli, model: ov.model, fellBack: true, runners: runners, hasRunners: true}
+				ovProj := b.ownerProject
+				if pr != nil {
+					if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil && pid != 0 {
+						ovProj = pid
+					}
+				}
+				ovPool := quotaPoolForCLI(ov.cli, ov.model)
+				if ovPool == "" {
+					ovPool = ov.cli
+				}
+				if s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, ovProj, ovPool, ov.cli, ov.model, b, runners, true, now).Usable() {
+					return roundFallback{cli: ov.cli, model: ov.model, fallbackWhy: "fleet_recovery_override", fellBack: true, runners: runners, hasRunners: true}
+				}
+				s.fleetRecoveryOverrides.Delete(b.PRID)
 			}
 		} else {
 			s.fleetRecoveryOverrides.Delete(b.PRID)
@@ -173,9 +189,11 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	if plannedCLI == claudeCLI && pr != nil {
 		claudeHold = s.babysitHeld(ctx, b, pr)
 	}
-	// Pace/ceiling holds (PauseWeek, PauseFiveHour, PauseWeekMax) fail over to
-	// healthy alternate pools; PauseGuard (live runaway-spend emergency brake)
-	// stays resting until lifted (WP-2460, WP-2973, WP-2999).
+	// Pace/ceiling holds (PauseWeek, PauseFiveHour, PauseWeekMax) cascade to
+	// Tier 2 healthy alternate pools when Tier 1 free-only OpenLLMs is
+	// unavailable. Live PauseGuard still permits Tier 1 free-only OpenLLMs
+	// (paid="never"; WP-2870), and rests cleanly without cascading to Tier 2
+	// paid/local pools when OpenLLMs is unavailable (WP-2460, WP-2973, WP-2999).
 	claudePaceHeld := plannedCLI == claudeCLI && !claudeExhausted && claudeHold != nil && claudeHold.Kind != PauseGuard
 
 	var earliest time.Time
@@ -332,7 +350,11 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 			agSecondary.Pool: s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, projectID, agSecondary.Pool, agSecondary.CLI, agSecondary.Model, b, runners, true, now),
 		}
 		if dec := quota.SelectAvailablePool(now, agPrimary, []quota.PoolCandidate{agSecondary}, availMap, quota.FallbackOptions{}); dec.Chosen != nil {
-			return roundFallback{cli: dec.Chosen.CLI, model: dec.Chosen.Model, fellBack: true, runners: runners, hasRunners: true}
+			why := "quota_exhausted"
+			if claudePaceHeld {
+				why = "pace_hold"
+			}
+			return roundFallback{cli: dec.Chosen.CLI, model: dec.Chosen.Model, fallbackWhy: why, fellBack: true, runners: runners, hasRunners: true}
 		}
 		for _, cand := range []quota.PoolCandidate{agPrimary, agSecondary} {
 			avail := availMap[cand.Pool]

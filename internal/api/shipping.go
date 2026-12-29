@@ -107,6 +107,8 @@ type openPullBody struct {
 	// AllowDuplicate opts in to opening a second non-stacked pull request in
 	// the same repo for an issue that already has an open PR (WP-2511).
 	AllowDuplicate bool `json:"allow_duplicate"`
+	// NoArm records explicit --no-arm intent from wp ship (Audit 7213.3).
+	NoArm bool `json:"no_arm"`
 }
 
 // openPull opens a pull request from a branch already pushed (wp pr open).
@@ -117,7 +119,7 @@ func (s *Server) openPull(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	res, err := s.svc.OpenPullRequest(r.Context(), actorFrom(r), core.OpenPRInput{Project: r.PathValue("key"), Repo: in.Repo, Head: in.Head,
 		Base: in.Base, Title: in.Title, Body: in.Body, Draft: in.Draft, Ready: in.Ready, Issue: in.Issue, For: in.For, Also: in.Also, Urgent: in.Urgent,
-		Review: in.Review, Reason: in.Reason, Force: in.Force, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Message: in.Message, Summary: in.Summary, Change: in.Change, BodyInputs: in.BodyInputs, StackedOn: in.StackedOn, AllowDuplicate: in.AllowDuplicate})
+		Review: in.Review, Reason: in.Reason, Force: in.Force, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Message: in.Message, Summary: in.Summary, Change: in.Change, BodyInputs: in.BodyInputs, StackedOn: in.StackedOn, AllowDuplicate: in.AllowDuplicate, NoArm: in.NoArm})
 	if err != nil {
 		return nil, err
 	}

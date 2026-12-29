@@ -271,12 +271,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		openllmsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if kind == JobAudit {
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
-			// Confine claude and opencode audits unconditionally (legacy
-			// FeatureConfine). Leave Antigravity JobAudit unconfined on the
-			// wire so older FeatureAudit runners without FeatureConfineAntigravity
-			// do not crash during rolling deploys; explicit Confine=true jobs
-			// and JobReview require FeatureConfineAntigravity below (WP-2999).
-			in.Confine = in.CLI == "claude" || in.CLI == "opencode"
+			// Confine every reviewCLI (claude, opencode, antigravity) on JobAudit
+			// so PR-text audits can never read outside the checkout; Antigravity
+			// confinement is feature-gated on FeatureConfineAntigravity below
+			// (Audit 7213.4).
+			in.Confine = slices.Contains(reviewCLIs, in.CLI)
 		}
 		if in.Confine && in.CLI == assessorCLI {
 			addJobFeature(&n.feature, FeatureConfineAntigravity)

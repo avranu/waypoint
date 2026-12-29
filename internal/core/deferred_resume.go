@@ -10,17 +10,39 @@ import (
 )
 
 type dueQuotaFollowup struct {
-	issueID   int64
-	projectID int64
-	issueKey  string
-	userID    int64
-	eventPRID int64
-	repo      string
-	branch    string
-	headSHA   string
-	roundID   int64
-	resetAtMS int64
-	holdUntil int64
+	issueID     int64
+	projectID   int64
+	issueKey    string
+	userID      int64
+	eventPRID   int64
+	repo        string
+	branch      string
+	headSHA     string
+	roundID     int64
+	resetAtMS   int64
+	holdUntil   int64
+	createdAtMS int64
+}
+
+// enqueueDeferredResumeJob serializes deferred continuation job creation across
+// Layer 1 (resumeDueQuotaFollowups) and Layer 2 (recoverStrandedDeferred) so
+// concurrent ticks can never enqueue two agents onto the same branch (Audit 7213.20).
+func (s *Service) enqueueDeferredResumeJob(ctx context.Context, issueID int64, in RunnerJobInput) (bool, error) {
+	s.deferredResumeMu.Lock()
+	defer s.deferredResumeMu.Unlock()
+	var active int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
+		WHERE source IN ('quota_followup_resume', 'fleet_recovery')
+			AND source_id = ? AND state IN ('queued', 'running')`, issueID).Scan(&active); err != nil {
+		return false, err
+	}
+	if active > 0 {
+		return false, nil
+	}
+	if _, err := s.EnqueueRunnerJob(ctx, SystemActor(), in); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // listDueQuotaFollowups finds open To Do deferred "Resume review and ship:"
@@ -33,7 +55,7 @@ func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]d
 	nowMS := now.UnixMilli()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, p.key || '-' || i.number,
 			coalesce(e.user_id, 0), coalesce(e.pr_id, 0), e.repo, e.branch, e.head_sha, coalesce(e.round_id, 0),
-			coalesce(e.reset_at, 0), coalesce(i.hold_until, 0)
+			coalesce(e.reset_at, 0), coalesce(i.hold_until, 0), coalesce(e.created_at, 0)
 		FROM review_quota_events e
 		JOIN issues i ON i.id = e.retro_issue_id
 		JOIN projects p ON p.id = i.project_id
@@ -66,7 +88,7 @@ func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]d
 	var out []dueQuotaFollowup
 	for rows.Next() {
 		var d dueQuotaFollowup
-		if err := rows.Scan(&d.issueID, &d.projectID, &d.issueKey, &d.userID, &d.eventPRID, &d.repo, &d.branch, &d.headSHA, &d.roundID, &d.resetAtMS, &d.holdUntil); err != nil {
+		if err := rows.Scan(&d.issueID, &d.projectID, &d.issueKey, &d.userID, &d.eventPRID, &d.repo, &d.branch, &d.headSHA, &d.roundID, &d.resetAtMS, &d.holdUntil, &d.createdAtMS); err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -102,15 +124,16 @@ func (s *Service) resumeDueQuotaFollowups(ctx context.Context) int {
 
 // resumeOneQuotaFollowup reconciles or dispatches one due deferred follow-up.
 func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup, now time.Time, source string) bool {
-	// 1. Reconcile if a PR already opened or merged for (repo, branch),
-	// preserving push-time deferrals on an already-open PR until it merges.
+	// 1. Reconcile if a matching PR already opened or merged for (repo, branch),
+	// preserving push-time deferrals on an already-open PR until it merges and
+	// never closing a new deferral against an older merged PR on a reused branch.
 	if d.repo != "" && d.branch != "" {
-		var prID int64
-		var prState string
-		err := s.db.R.QueryRowContext(ctx, `SELECT id, state FROM pull_requests
+		var prID, prUpdatedMS int64
+		var prState, prHeadSHA string
+		err := s.db.R.QueryRowContext(ctx, `SELECT id, state, head_sha, updated_at FROM pull_requests
 			WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft', 'merged') AND outside = 0
-			ORDER BY id DESC LIMIT 1`, d.repo, d.branch).Scan(&prID, &prState)
-		if err == nil && prID != 0 && (prState == "merged" || d.eventPRID == 0 || d.eventPRID != prID) {
+			ORDER BY id DESC LIMIT 1`, d.repo, d.branch).Scan(&prID, &prState, &prHeadSHA, &prUpdatedMS)
+		if err == nil && prMatchesDeferredFollowup(prID, prState, prHeadSHA, prUpdatedMS, d.eventPRID, d.headSHA, d.createdAtMS) {
 			return s.reconcileQuotaFollowupsOnPR(ctx, prID) > 0
 		}
 	}
@@ -150,17 +173,22 @@ func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup
 	if err != nil {
 		return false
 	}
-	// Enqueue the continuation job BEFORE mutating issue status so a failed
-	// enqueue never strands the task in In Progress invisible to retries (WP-2999).
-	if _, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+	// Enqueue the continuation job atomically under deferredResumeMu BEFORE
+	// mutating issue status so concurrent L1/L2 ticks never double-enqueue and
+	// a failed enqueue never strands the task in In Progress (WP-2999, Audit 7213.20).
+	enqueued, err := s.enqueueDeferredResumeJob(ctx, d.issueID, RunnerJobInput{
 		OwnerID:   d.userID,
 		Kind:      JobAgent,
 		Source:    source,
 		SourceID:  d.issueID,
 		ProjectID: d.projectID,
 		Input:     raw,
-	}); err != nil {
+	})
+	if err != nil {
 		s.log.WarnContext(ctx, "enqueue deferred quota follow-up resume job", "issue", d.issueKey, "cli", cli, "model", model, "err", err)
+		return false
+	}
+	if !enqueued {
 		return false
 	}
 	inProgID, cerr := s.categoryStatusID(ctx, d.projectID, CatInProgress)

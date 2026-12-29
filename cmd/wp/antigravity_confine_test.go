@@ -36,6 +36,13 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 	if err := os.Symlink(outside, escapeLink); err != nil {
 		t.Fatal(err)
 	}
+	outsideDir := filepath.Join(base, "secret_dir")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("top-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	oldGuard := agyReadGuard
 	agyReadGuard = func() error { return nil }
@@ -127,6 +134,12 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		{"view_file parameter smuggling file_path+AbsolutePath", "view_file", map[string]any{"file_path": inside, "AbsolutePath": outside}},
 		{"glob FollowSymlinks true", "find_by_name", map[string]any{"SearchDirectory": work, "FollowSymlinks": true}},
 		{"grep unknown key outside path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": outside}},
+		{"grep unknown key relative symlink path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape_dir/secret.txt"}},
+	}
+	// Plant an escaping directory symlink AFTER buildDriver to prove the hook
+	// itself resolves relative symlink paths under unlisted keys (Audit 7213.14).
+	if err := os.Symlink(outsideDir, filepath.Join(work, "escape_dir")); err != nil {
+		t.Fatal(err)
 	}
 	for _, tc := range denyCases {
 		if got := decide(tc.tool, tc.args); got != "deny" {

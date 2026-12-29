@@ -512,6 +512,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					rawArgs = in.ToolInput
 				}
 				if ok, why := confineReadPathAllowed(root, in.ToolName, rawArgs); !ok {
+					if c.err != nil {
+						_, _ = fmt.Fprintf(c.err, "wp: confined read denied (%s): %s\n", cmpStr(ev.RawToolName, in.ToolName), why)
+					}
 					rep.Decision = "deny"
 					rep.Reason = why
 					writeAdapterReply(stdout, adapter, rep)
@@ -519,6 +522,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				}
 				if len(bytes.TrimSpace(in.ToolInput)) > 0 && !bytes.Equal(bytes.TrimSpace(in.ToolInput), bytes.TrimSpace(rawArgs)) {
 					if ok, why := confineReadPathAllowed(root, in.ToolName, in.ToolInput); !ok {
+						if c.err != nil {
+							_, _ = fmt.Fprintf(c.err, "wp: confined read denied (%s): %s\n", cmpStr(ev.RawToolName, in.ToolName), why)
+						}
 						rep.Decision = "deny"
 						rep.Reason = why
 						writeAdapterReply(stdout, adapter, rep)
