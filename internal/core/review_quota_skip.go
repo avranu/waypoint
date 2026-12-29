@@ -308,7 +308,11 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 		return false
 	}
 	p := strength.Parse(m.Model, "")
-	return p.Known() && p.Tier() >= strength.TierMid && p.Effort != "minimal" && p.Effort != "low"
+	if !p.Known() || p.Effort == "minimal" || p.Effort == "low" {
+		return false
+	}
+	v, _ := strength.Compare(p, strength.Parse(bar, ""))
+	return v == strength.AtLeast
 }
 
 // gatewayBarKey is the gatewayRefused key under which a gateway audit's
@@ -445,13 +449,13 @@ func (s *Service) offClaudeRunnableFor(ctx context.Context, userID, projectID in
 // discovered Neon (flagship) first, then latest discovered Helium (frontier
 // worker, paired with an OpenLLMs cross-family companion in review_council.go).
 func (s *Service) offClaudeAntigravityGeminiModels(ctx context.Context, userID int64) []AgentModel {
-	neonDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "neon")
+	neonDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "gemini-neon")
 	if neonDisc == "" {
-		neonDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "neon")
+		neonDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "gemini-neon")
 	}
-	heliumDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "helium")
+	heliumDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "gemini-helium")
 	if heliumDisc == "" {
-		heliumDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "helium")
+		heliumDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "gemini-helium")
 	}
 	neon := antigravityAuditModel
 	if neonDisc != "" {
@@ -473,14 +477,10 @@ func (s *Service) offClaudeAntigravityGeminiModels(ctx context.Context, userID i
 	return []AgentModel{neon, helium}
 }
 
-// offClaudeOf is chain's models that pass offClaudeRunnable at bar for an audit
-// aimed at family ("" for any), in its order and each once. It only narrows:
-// with none it is empty, and what stands in for them is the caller's choice
-// (offClaudeChainFrom's, for an audit aimed at no family).
-func (s *Service) offClaudeOf(ctx context.Context, userID int64, bar, family string, chain []AgentModel) []AgentModel {
-	return s.offClaudeOfFor(ctx, userID, 0, bar, family, chain)
-}
-
+// offClaudeOfFor is chain's models that pass offClaudeRunnableFor at bar for
+// an audit aimed at family ("" for any), in its order and each once. It only
+// narrows: with none it is empty, and what stands in for them is the caller's
+// choice (offClaudeChainFrom's, for an audit aimed at no family).
 func (s *Service) offClaudeOfFor(ctx context.Context, userID, projectID int64, bar, family string, chain []AgentModel) []AgentModel {
 	if len(chain) == 0 {
 		return nil

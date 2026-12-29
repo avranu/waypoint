@@ -610,6 +610,9 @@ func TestLowClaudeQuotaHighStakesFailsClosedWhenStandardsCannotBeUpheld(t *testi
 		accept := []AgentModel{
 			{CLI: "cursor", Model: "grok-4.7-high"},
 			{CLI: "cursor", Model: "grok-4.7-medium"},
+			{CLI: "cursor", Model: "grok-5-medium"},
+			{CLI: "claude", Model: "claude-sonnet-5-5"},
+			{CLI: "claude", Model: "claude-opus-5-5"},
 			{CLI: assessorCLI, Model: "gemini-4-neon-high"},
 			{CLI: assessorCLI, Model: "gemini-helium-high"},
 		}
@@ -619,6 +622,10 @@ func TestLowClaudeQuotaHighStakesFailsClosedWhenStandardsCannotBeUpheld(t *testi
 			}
 		}
 		reject := []AgentModel{
+			{CLI: "cursor", Model: "grok-4.6-medium"},
+			{CLI: "cursor", Model: "grok-4.6-high"},
+			{CLI: "cursor", Model: "grok-4.7-low"},
+			{CLI: "cursor", Model: "grok-5-low"},
 			{CLI: assessorCLI, Model: "gemini-flash-high"},
 			{CLI: assessorCLI, Model: "gemini-helium-low"},
 			{CLI: "claude", Model: "haiku"},
@@ -629,6 +636,52 @@ func TestLowClaudeQuotaHighStakesFailsClosedWhenStandardsCannotBeUpheld(t *testi
 			if nonGatewayModelMeetsBar(m, trustedAuditBar) {
 				t.Errorf("nonGatewayModelMeetsBar(%v, trustedAuditBar) = true, want false", m)
 			}
+		}
+	})
+
+	t.Run("offClaudeAntigravityGeminiModels resolves discovered canonical Gemini families", func(t *testing.T) {
+		yes := true
+
+		// Only Helium discovered via CLI: Helium must come first with its discovered versioned ID.
+		e1 := newEnv(t)
+		if _, err := e1.s.RegisterRunner(e1.ctx, e1.admin, RunnerRegistration{
+			Name: "helium-only-cli",
+			CLIs: []RunnerCLI{{Name: assessorCLI, SignedIn: &yes, Models: []RunnerModel{{ID: "gemini-4-helium-high"}}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got1 := e1.s.offClaudeAntigravityGeminiModels(e1.ctx, e1.admin.ID())
+		if len(got1) != 2 || got1[0].Model != "gemini-4-helium-high" || got1[1] != antigravityAuditModel {
+			t.Fatalf("helium-only CLI discovery = %+v, want [gemini-4-helium-high, %v]", got1, antigravityAuditModel)
+		}
+
+		// Both Neon and Helium discovered via CLI: versioned Neon first, versioned Helium second.
+		e2 := newEnv(t)
+		if _, err := e2.s.RegisterRunner(e2.ctx, e2.admin, RunnerRegistration{
+			Name: "both-gemini-cli",
+			CLIs: []RunnerCLI{{Name: assessorCLI, SignedIn: &yes, Models: []RunnerModel{
+				{ID: "gemini-5-neon-medium"},
+				{ID: "gemini-4-helium-medium"},
+			}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got2 := e2.s.offClaudeAntigravityGeminiModels(e2.ctx, e2.admin.ID())
+		if len(got2) != 2 || got2[0].Model != "gemini-5-neon-high" || got2[1].Model != "gemini-4-helium-high" {
+			t.Fatalf("both CLI discovery = %+v, want [gemini-5-neon-high, gemini-4-helium-high]", got2)
+		}
+
+		// Only Helium discovered via T3 surface: T3 fallback lookup resolves it and orders Helium first.
+		e3 := newEnv(t)
+		if _, err := e3.s.RegisterRunner(e3.ctx, e3.admin, RunnerRegistration{
+			Name:     "helium-only-t3",
+			T3Models: []RunnerT3Model{{Provider: assessorCLI, ID: "gemini-4-helium", Label: "Gemini 4 Helium"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got3 := e3.s.offClaudeAntigravityGeminiModels(e3.ctx, e3.admin.ID())
+		if len(got3) != 2 || got3[0].Model != "gemini-4-helium-high" || got3[1] != antigravityAuditModel {
+			t.Fatalf("helium-only T3 discovery = %+v, want [gemini-4-helium-high, %v]", got3, antigravityAuditModel)
 		}
 	})
 }

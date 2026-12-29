@@ -894,9 +894,9 @@ func TestInjectOpenLLMsRoutingFamilies(t *testing.T) {
 	if !r.active() {
 		t.Fatal("openLLMsRouting with families should be active")
 	}
-	out, smallModel, ok := injectOpenLLMsRouting([]byte(`{"model":"audit","messages":[]}`), r)
-	if !ok || smallModel {
-		t.Fatalf("injectOpenLLMsRouting(audit) = (small=%v, ok=%v), want (false, true)", smallModel, ok)
+	out, smallModel, err := injectOpenLLMsRouting([]byte(`{"model":"audit","messages":[]}`), r)
+	if err != nil || smallModel {
+		t.Fatalf("injectOpenLLMsRouting(audit) = (small=%v, err=%v), want (false, nil)", smallModel, err)
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(out, &doc); err != nil {
@@ -910,9 +910,9 @@ func TestInjectOpenLLMsRoutingFamilies(t *testing.T) {
 	}
 
 	// Small-model "free" calls must never inherit primary families/exclude_families.
-	outFree, smallFree, okFree := injectOpenLLMsRouting([]byte(`{"model":"free","messages":[]}`), r)
-	if !okFree || !smallFree {
-		t.Fatalf("injectOpenLLMsRouting(free) = (small=%v, ok=%v), want (true, true)", smallFree, okFree)
+	outFree, smallFree, errFree := injectOpenLLMsRouting([]byte(`{"model":"free","messages":[]}`), r)
+	if errFree != nil || !smallFree {
+		t.Fatalf("injectOpenLLMsRouting(free) = (small=%v, err=%v), want (true, nil)", smallFree, errFree)
 	}
 	var freeDoc map[string]any
 	if err := json.Unmarshal(outFree, &freeDoc); err != nil {
