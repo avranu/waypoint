@@ -108,7 +108,13 @@ func (s *Service) rerunForFlake(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	resting := restingOn(b, pr)
 	base := cmp(pr.BaseRef, "its base")
-	switch s.syncBranchBeforeRerun(ctx, b, pr, false) {
+	forceOnDraft := false
+	if failedPRChecks, ferr := s.prFailedPRChecks(ctx, pr); ferr == nil {
+		if _, obs := s.prObsoleteCandidateOnly(ctx, pr, failedPRChecks); obs {
+			forceOnDraft = true
+		}
+	}
+	switch s.syncBranchBeforeRerun(ctx, b, pr, forceOnDraft) {
 	case syncUpdated, syncWaiting:
 		s.flakeState(ctx, b, pr, checksWait+" after merging "+base+" into it")
 		return true

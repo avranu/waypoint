@@ -298,6 +298,12 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 			return &aiWaitError{until: until, why: "quota"}
 		}
 	}
+	// When OpenLLMs returns 503 no_model_at_bar without a Retry-After header
+	// (or >24h), apply a bounded default cooldown so callers park cleanly
+	// instead of hammering the gateway every tick (WP-2999).
+	if wait <= 0 && le.noModelAtBar() {
+		wait = defaultNoBarCooldown
+	}
 	if wait <= 0 || (le.status != 429 && le.status < 500) {
 		return nil
 	}

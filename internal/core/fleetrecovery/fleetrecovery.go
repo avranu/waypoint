@@ -1,0 +1,453 @@
+// Package fleetrecovery implements Layer 2's pure, outcome-based fleet stall
+// detector and bounded recovery planner (WP-2999, WP-ADR151).
+//
+// It intentionally imports ONLY the Go standard library — zero Layer 1
+// routing, fallback, modelselect, gateway, or LLM dependencies — so Layer 2
+// remains strictly independent and recovers stalls even when Layer 1 prevention
+// is bypassed or broken.
+package fleetrecovery
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	// Stall kinds recorded in fleet_recovery_actions.
+	KindStuckAudit        = "stuck_audit"
+	KindStrandedDeferred  = "stranded_deferred"
+	KindUnarmedDraft      = "unarmed_draft"
+	KindRestingBabysit    = "resting_babysit"
+	KindObsoleteCandidate = "obsolete_candidate"
+
+	// Target types recorded in fleet_recovery_actions.
+	TargetAudit   = "code_audit"
+	TargetIssue   = "issue"
+	TargetPR      = "pull_request"
+	TargetBabysit = "babysit"
+
+	// Bounded recovery action verbs.
+	ActionRerouteAudit           = "reroute_audit"
+	ActionReconcileDeferredPR    = "reconcile_deferred_pr"
+	ActionDispatchDeferredResume = "dispatch_deferred_resume"
+	ActionWakeUnarmedDraft       = "wake_unarmed_draft"
+	ActionAutoArmGreenDraft      = "auto_arm_green_draft"
+	ActionOverrideBabysitPool    = "override_babysit_pool"
+	ActionPlumbingMergeBase      = "plumbing_merge_base"
+
+	DefaultMaxAttempts = 2
+	DefaultBackoffBase = 5 * time.Minute
+)
+
+// Config holds thresholds and caps for Layer 2 stall detection and recovery.
+type Config struct {
+	AuditStuckAfter        time.Duration
+	UnarmedDraftStuckAfter time.Duration
+	GreenDraftStuckAfter   time.Duration
+	RestingBabysitAfter    time.Duration
+	ObsoleteCandidateAfter time.Duration
+	MaxAttempts            int
+	BackoffBase            time.Duration
+}
+
+// DefaultConfig returns production defaults for Layer 2 fleet recovery.
+func DefaultConfig() Config {
+	return Config{
+		AuditStuckAfter:        10 * time.Minute,
+		UnarmedDraftStuckAfter: 15 * time.Minute,
+		GreenDraftStuckAfter:   30 * time.Minute,
+		RestingBabysitAfter:    10 * time.Minute,
+		ObsoleteCandidateAfter: 10 * time.Minute,
+		MaxAttempts:            DefaultMaxAttempts,
+		BackoffBase:            DefaultBackoffBase,
+	}
+}
+
+// PoolHealth describes one candidate execution pool for an owner, derived
+// directly from ground-truth runner heartbeats and quota readings.
+type PoolHealth struct {
+	Pool         string
+	CLI          string
+	Model        string
+	Family       string
+	Healthy      bool
+	RunnerOnline bool
+	SupportsJob  map[string]bool // "audit", "agent"
+}
+
+// AuditItem is a queued audit row observed in ground-truth SQLite state.
+type AuditItem struct {
+	AuditID      int64
+	JobID        int64
+	OwnerID      int64
+	ProjectID    int64
+	Repo         string
+	BlockedPool  string
+	AuthorFamily string
+	QueuedSince  time.Time
+	HumanBlocked bool
+	ChainModels  []string
+}
+
+// DeferredItem is an open To Do "Resume review and ship" task past its reset.
+type DeferredItem struct {
+	IssueID      int64
+	ProjectID    int64
+	OwnerID      int64
+	IssueKey     string
+	Repo         string
+	Branch       string
+	HeadSHA      string
+	ResetAt      time.Time
+	HasOpenPR    bool
+	OpenPRID     int64
+	OpenPRState  string
+	HumanBlocked bool
+}
+
+// UnarmedDraftItem is an unarmed draft PR with a dead/ended owning session.
+type UnarmedDraftItem struct {
+	PRID         int64
+	OwnerID      int64
+	ProjectID    int64
+	Repo         string
+	Number       int
+	HeadSHA      string
+	WipAuto      bool
+	ArmDeclined  bool
+	SessionEnded bool
+	HasBabysit   bool
+	HasFindings  bool
+	HasFailedCI  bool
+	GreenClean   bool
+	StalledSince time.Time
+	HumanBlocked bool
+}
+
+// RestingBabysitItem is an active babysitter parked on a quota/backoff wait.
+type RestingBabysitItem struct {
+	BabysitID    int64
+	PRID         int64
+	OwnerID      int64
+	ProjectID    int64
+	Repo         string
+	Number       int
+	HeadSHA      string
+	Wait         string
+	BlockedPool  string
+	RestingSince time.Time
+	HumanBlocked bool
+}
+
+// ObsoleteCandidateItem is an armed PR blocked solely by a synthetic
+// merge-queue candidate failure whose base_sha is behind current base tip.
+type ObsoleteCandidateItem struct {
+	PRID               int64
+	ProjectID          int64
+	Repo               string
+	Number             int
+	HeadSHA            string
+	BaseRef            string
+	CandidateBaseSHA   string
+	CurrentBaseTip     string
+	BlockingDownstream int
+	StalledSince       time.Time
+	HumanBlocked       bool
+}
+
+// Snapshot is the complete ground-truth input evaluated by Plan.
+type Snapshot struct {
+	Pools              map[int64][]PoolHealth
+	StuckAudits        []AuditItem
+	StrandedDeferred   []DeferredItem
+	UnarmedDrafts      []UnarmedDraftItem
+	RestingBabysits    []RestingBabysitItem
+	ObsoleteCandidates []ObsoleteCandidateItem
+}
+
+// LedgerKey uniquely identifies one stall fingerprint for bounded retries.
+type LedgerKey struct {
+	Kind        string
+	TargetType  string
+	TargetID    int64
+	Fingerprint string
+}
+
+// LedgerEntry records prior automated attempts and escalation state.
+type LedgerEntry struct {
+	Attempts      int
+	LastAttemptAt time.Time
+	NextAttemptAt time.Time
+	EscalatedAt   time.Time
+}
+
+// PlanAction is one deterministic, bounded recovery (or escalation) step.
+type PlanAction struct {
+	Kind        string
+	TargetType  string
+	TargetID    int64
+	ProjectID   int64
+	OwnerID     int64
+	Fingerprint string
+	Action      string
+	TargetCLI   string
+	TargetModel string
+	OpenPRID    int64
+	IssueKey    string
+	Repo        string
+	Branch      string
+	HeadSHA     string
+	Reason      string
+	Escalate    bool
+}
+
+// BackoffDuration returns the bounded exponential backoff after attempt n (1-based).
+func BackoffDuration(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = DefaultBackoffBase
+	}
+	if attempt <= 1 {
+		return base
+	}
+	// Attempt 1 -> 1x (5m), Attempt 2 -> 3x (15m), capped at 1h.
+	d := base * time.Duration(1<<min(attempt-1, 4))
+	if attempt == 2 {
+		d = base * 3
+	}
+	if d > time.Hour {
+		d = time.Hour
+	}
+	return d
+}
+
+// Plan inspects ground-truth fleet state and emits bounded, idempotent
+// recovery actions (or single deduplicated escalations once retries exhaust).
+func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerEntry) []PlanAction {
+	if cfg.MaxAttempts <= 0 {
+		cfg.MaxAttempts = DefaultMaxAttempts
+	}
+	if cfg.BackoffBase <= 0 {
+		cfg.BackoffBase = DefaultBackoffBase
+	}
+	var out []PlanAction
+	gate := func(act PlanAction) {
+		key := LedgerKey{
+			Kind:        act.Kind,
+			TargetType:  act.TargetType,
+			TargetID:    act.TargetID,
+			Fingerprint: act.Fingerprint,
+		}
+		entry := ledger[key]
+		if !entry.EscalatedAt.IsZero() {
+			return
+		}
+		if entry.Attempts >= cfg.MaxAttempts {
+			act.Escalate = true
+			out = append(out, act)
+			return
+		}
+		if !entry.NextAttemptAt.IsZero() && now.Before(entry.NextAttemptAt) {
+			return
+		}
+		out = append(out, act)
+	}
+
+	// Detector A: Queued audits stuck past threshold on a blocked pool with a
+	// healthy cross-family alternate pool available.
+	for _, a := range snap.StuckAudits {
+		if a.HumanBlocked || a.QueuedSince.IsZero() || now.Sub(a.QueuedSince) < cfg.AuditStuckAfter {
+			continue
+		}
+		alt := pickHealthyAlternate(snap.Pools[a.OwnerID], a.BlockedPool, a.AuthorFamily, "audit", a.ChainModels)
+		if alt == nil {
+			continue
+		}
+		gate(PlanAction{
+			Kind:        KindStuckAudit,
+			TargetType:  TargetAudit,
+			TargetID:    a.AuditID,
+			ProjectID:   a.ProjectID,
+			OwnerID:     a.OwnerID,
+			Fingerprint: fmt.Sprintf("job:%d:pool:%s", a.JobID, a.BlockedPool),
+			Action:      ActionRerouteAudit,
+			TargetCLI:   alt.CLI,
+			TargetModel: alt.Model,
+			Repo:        a.Repo,
+			Reason:      fmt.Sprintf("audit #%d queued >%s on blocked pool %s while %s/%s is healthy", a.AuditID, cfg.AuditStuckAfter, a.BlockedPool, alt.CLI, alt.Model),
+		})
+	}
+
+	// Detector B: Stranded post-reset "Resume review and ship" tasks (even when
+	// autopilot is OFF).
+	for _, d := range snap.StrandedDeferred {
+		if d.HumanBlocked {
+			continue
+		}
+		if !d.ResetAt.IsZero() && now.Before(d.ResetAt) {
+			continue
+		}
+		if d.HasOpenPR && d.OpenPRID != 0 {
+			gate(PlanAction{
+				Kind:        KindStrandedDeferred,
+				TargetType:  TargetIssue,
+				TargetID:    d.IssueID,
+				ProjectID:   d.ProjectID,
+				OwnerID:     d.OwnerID,
+				Fingerprint: fmt.Sprintf("pr:%d:%s", d.OpenPRID, d.OpenPRState),
+				Action:      ActionReconcileDeferredPR,
+				OpenPRID:    d.OpenPRID,
+				IssueKey:    d.IssueKey,
+				Repo:        d.Repo,
+				Branch:      d.Branch,
+				HeadSHA:     d.HeadSHA,
+				Reason:      fmt.Sprintf("deferred task %s superseded by %s PR #%d on branch %s", d.IssueKey, d.OpenPRState, d.OpenPRID, d.Branch),
+			})
+			continue
+		}
+		alt := pickHealthyAlternate(snap.Pools[d.OwnerID], "", "", "agent", nil)
+		if alt == nil {
+			continue
+		}
+		gate(PlanAction{
+			Kind:        KindStrandedDeferred,
+			TargetType:  TargetIssue,
+			TargetID:    d.IssueID,
+			ProjectID:   d.ProjectID,
+			OwnerID:     d.OwnerID,
+			Fingerprint: fmt.Sprintf("reset:%d:sha:%s", d.ResetAt.Unix(), d.HeadSHA),
+			Action:      ActionDispatchDeferredResume,
+			TargetCLI:   alt.CLI,
+			TargetModel: alt.Model,
+			IssueKey:    d.IssueKey,
+			Repo:        d.Repo,
+			Branch:      d.Branch,
+			HeadSHA:     d.HeadSHA,
+			Reason:      fmt.Sprintf("deferred task %s past reset with no owner; dispatching continuation on %s/%s", d.IssueKey, alt.CLI, alt.Model),
+		})
+	}
+
+	// Detector C: Unarmed WipAuto drafts with dead owning sessions and open
+	// audit findings/failed CI (or green clean idle drafts).
+	for _, u := range snap.UnarmedDrafts {
+		if u.HumanBlocked || !u.WipAuto || !u.SessionEnded || u.StalledSince.IsZero() {
+			continue
+		}
+		if (u.HasFindings || u.HasFailedCI) && !u.HasBabysit && now.Sub(u.StalledSince) >= cfg.UnarmedDraftStuckAfter {
+			gate(PlanAction{
+				Kind:        KindUnarmedDraft,
+				TargetType:  TargetPR,
+				TargetID:    u.PRID,
+				ProjectID:   u.ProjectID,
+				OwnerID:     u.OwnerID,
+				Fingerprint: fmt.Sprintf("work:sha:%s", u.HeadSHA),
+				Action:      ActionWakeUnarmedDraft,
+				Repo:        u.Repo,
+				HeadSHA:     u.HeadSHA,
+				Reason:      fmt.Sprintf("unarmed draft %s#%d has ended session with unresolved findings/CI and no babysitter", u.Repo, u.Number),
+			})
+			continue
+		}
+		if u.GreenClean && !u.ArmDeclined && now.Sub(u.StalledSince) >= cfg.GreenDraftStuckAfter {
+			gate(PlanAction{
+				Kind:        KindUnarmedDraft,
+				TargetType:  TargetPR,
+				TargetID:    u.PRID,
+				ProjectID:   u.ProjectID,
+				OwnerID:     u.OwnerID,
+				Fingerprint: fmt.Sprintf("green:sha:%s", u.HeadSHA),
+				Action:      ActionAutoArmGreenDraft,
+				Repo:        u.Repo,
+				HeadSHA:     u.HeadSHA,
+				Reason:      fmt.Sprintf("unarmed green draft %s#%d idle past %s with clean CI and audits", u.Repo, u.Number, cfg.GreenDraftStuckAfter),
+			})
+		}
+	}
+
+	// Detector D: Resting babysitters parked on quota/opencode while an idle
+	// healthy alternate pool is available.
+	for _, rb := range snap.RestingBabysits {
+		if rb.HumanBlocked || rb.RestingSince.IsZero() || now.Sub(rb.RestingSince) < cfg.RestingBabysitAfter {
+			continue
+		}
+		alt := pickHealthyAlternate(snap.Pools[rb.OwnerID], rb.BlockedPool, "", "agent", nil)
+		if alt == nil {
+			continue
+		}
+		gate(PlanAction{
+			Kind:        KindRestingBabysit,
+			TargetType:  TargetBabysit,
+			TargetID:    rb.BabysitID,
+			ProjectID:   rb.ProjectID,
+			OwnerID:     rb.OwnerID,
+			Fingerprint: fmt.Sprintf("sha:%s:blocked:%s:alt:%s", rb.HeadSHA, rb.BlockedPool, alt.Pool),
+			Action:      ActionOverrideBabysitPool,
+			TargetCLI:   alt.CLI,
+			TargetModel: alt.Model,
+			OpenPRID:    rb.PRID,
+			Repo:        rb.Repo,
+			HeadSHA:     rb.HeadSHA,
+			Reason:      fmt.Sprintf("babysit on %s#%d resting on %s while %s/%s is healthy", rb.Repo, rb.Number, rb.BlockedPool, alt.CLI, alt.Model),
+		})
+	}
+
+	// Detector E: Armed PRs (including merge-line chain blockers) stuck solely
+	// on an obsolete merge-queue candidate push failure after base moved on.
+	for _, oc := range snap.ObsoleteCandidates {
+		if oc.HumanBlocked || oc.CurrentBaseTip == "" || oc.CandidateBaseSHA == "" {
+			continue
+		}
+		if strings.EqualFold(oc.CurrentBaseTip, oc.CandidateBaseSHA) {
+			continue
+		}
+		if !oc.StalledSince.IsZero() && now.Sub(oc.StalledSince) < cfg.ObsoleteCandidateAfter {
+			continue
+		}
+		gate(PlanAction{
+			Kind:        KindObsoleteCandidate,
+			TargetType:  TargetPR,
+			TargetID:    oc.PRID,
+			ProjectID:   oc.ProjectID,
+			Fingerprint: fmt.Sprintf("sha:%s:base:%s", oc.HeadSHA, oc.CurrentBaseTip),
+			Action:      ActionPlumbingMergeBase,
+			Repo:        oc.Repo,
+			Branch:      oc.BaseRef,
+			HeadSHA:     oc.HeadSHA,
+			Reason:      fmt.Sprintf("%s#%d blocked solely by obsolete merge-queue candidate failure (base %s -> %s; blocking %d downstream PRs)", oc.Repo, oc.Number, shortSHA(oc.CandidateBaseSHA), shortSHA(oc.CurrentBaseTip), oc.BlockingDownstream),
+		})
+	}
+
+	return out
+}
+
+func pickHealthyAlternate(pools []PoolHealth, blockedPool, excludeFamily, jobKind string, excludeModels []string) *PoolHealth {
+	for i := range pools {
+		p := &pools[i]
+		if !p.Healthy || !p.RunnerOnline {
+			continue
+		}
+		if blockedPool != "" && strings.EqualFold(p.Pool, blockedPool) {
+			continue
+		}
+		if excludeFamily != "" && p.Family != "" && strings.EqualFold(p.Family, excludeFamily) {
+			continue
+		}
+		if jobKind != "" && len(p.SupportsJob) > 0 && !p.SupportsJob[jobKind] {
+			continue
+		}
+		full := strings.TrimSpace(p.CLI + "/" + p.Model)
+		if slices.ContainsFunc(excludeModels, func(m string) bool { return strings.EqualFold(strings.TrimSpace(m), full) }) {
+			continue
+		}
+		return p
+	}
+	return nil
+}
+
+func shortSHA(s string) string {
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}

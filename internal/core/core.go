@@ -233,8 +233,19 @@ type Service struct {
 	gatewayRefused          sync.Map
 	gatewayLimits           sync.Map
 	gatewayLimitsRefreshing atomic.Bool
-	gwHealth                gatewayHealth
-	staleChecksRead         sync.Map
+
+	// Fleet-wide Layer 1 no_model_at_bar cooldowns (WP-2999).
+	opencodeNoBarMu    sync.Mutex
+	opencodeNoBarUntil time.Time
+	helperBarMu        sync.Mutex
+	helperBarUntil     map[string]time.Time
+
+	// Layer 2 strictly independent fleet recovery state & test toggle (WP-2999).
+	DisableFleetRecovery   bool
+	fleetRecoveryOverrides sync.Map
+	fleetRecoveryTick      time.Duration
+	gwHealth               gatewayHealth
+	staleChecksRead        sync.Map
 
 	// auditLandingCache caches recent finished audit durations per CLI for
 	// auditLandingChance (WP-2888), invalidated on finished audit jobs.

@@ -449,11 +449,16 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			return false, fmt.Errorf("opened %s but couldn't arm it: %w", d.URL, err)
 		}
 		var res struct {
-			ByHand bool `json:"by_hand"`
+			ByHand  bool     `json:"by_hand"`
+			Reasons []string `json:"reasons"`
 		}
 		_ = jsonInto(raw, &res)
 		if res.ByHand {
-			note("not armed: " + d.Repo + " merges by hand")
+			why := d.Repo + " merges by hand"
+			if len(res.Reasons) > 0 {
+				why = strings.Join(res.Reasons, "; ")
+			}
+			note("not armed: " + why)
 		} else {
 			note("armed")
 			armed = true
@@ -485,6 +490,13 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	}
 	if o.Warning != "" {
 		problem(o.Warning)
+	}
+	// Surface unexpected unarmed state loudly so wp ship never reports a clean
+	// turn end claiming armed/babysitting when the PR was actually left unarmed
+	// without explicit --no-arm / --draft (WP-2999).
+	if !theirs && !*so.noArm && !*f.draft && !armed && (o.UnarmedReason != "" || d.WipAuto) {
+		reason := cmpStr(o.UnarmedReason, "pull request was left unarmed")
+		problem("pull request is unarmed: " + reason)
 	}
 	if c.asJSON {
 		out, _ := json.Marshal(map[string]any{"existing": o.Existing, "warning": o.Warning, "claim_warning": o.ClaimWarning, "quality_warnings": o.QualityWarnings, "quality_checks": o.QualityChecks, "pull": o.Pull, "issue": o.key, "issue_from": o.why, "armed": armed, "moved": moved, "babysat": babysat, "notes": bits, "put_off": o.PutOff, "notice": o.Notice, "tested": o.tested})

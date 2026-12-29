@@ -129,13 +129,27 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		// round's limit is never read off Claude's quota (WP-2394, WP-2514, WP-2538).
 		until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
 	}
+	lowMsg := strings.ToLower(msg)
+	isOpencodeNoBar := jobCLI == "opencode" && limitKey != modelselect.PoolOpenCodeGo &&
+		(strings.Contains(lowMsg, "no_model_at_bar") || strings.Contains(lowMsg, "nothing at the quality bar") || strings.Contains(lowMsg, "no model at the"))
+	if isOpencodeNoBar {
+		// Record a fleet-wide short cooldown so every sibling babysitter skips
+		// straight to Tier 2 Antigravity instead of each burning rounds into
+		// the same OpenLLMs outage (WP-2999).
+		s.noteOpencodeNoBar(until)
+	}
 	tries := b.limits[limitKey].Tries
 	if !known {
-		if tries >= limitTries {
-			s.log.Info("babysit round hit a limit again with no reset known; counted", "babysit", b.ID, "round", b.Rounds[i].N, "job", jobID, "err", excerpt(msg, 200))
-			return false
+		// Fleet-wide OpenLLMs no_model_at_bar outages are not PR-specific
+		// failures and should not count toward the per-PR limitTries
+		// needs_person escalation cap (WP-2999).
+		if !isOpencodeNoBar {
+			if tries >= limitTries {
+				s.log.Info("babysit round hit a limit again with no reset known; counted", "babysit", b.ID, "round", b.Rounds[i].N, "job", jobID, "err", excerpt(msg, 200))
+				return false
+			}
+			tries++
 		}
-		tries++
 	}
 	r := takeBackRound(b, i)
 	if b.limits == nil {

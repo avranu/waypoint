@@ -1581,6 +1581,27 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				a.Slot++
 				continue
 			}
+			// If this is a single-slot or trailing Claude audit held on a
+			// temporary quota/pace hold, append a healthy cross-pool Antigravity
+			// fallback instead of enqueuing a doomed held Claude job (WP-2964, WP-2999).
+			if poolHold != nil && m.CLI == claudeCLI && a.Slot == len(a.chain)-1 {
+				if agCands := s.antigravityFallbackAuditModels(ctx, a.ownerID, a.projectID, a.authorModel, now); len(agCands) > 0 {
+					rerouted := false
+					for _, ag := range agCands {
+						if s.localAuditCandidateReady(ctx, a, &repo, ag, now) {
+							s.log.InfoContext(ctx, "routing pace-held Claude audit to healthy Antigravity pool", "audit", a.ID, "from", name, "to", auditModelName(ag), "kind", poolHold.Kind)
+							a.Attempts = append(a.Attempts, AuditAttempt{Model: name, Round: a.Retries, Outcome: "skipped", Error: poolLabel + " quota held (" + excerpt(poolHold.Reason, 200) + "); failing over to " + auditModelName(ag), Outage: true, FellBackTo: auditModelName(ag), At: s.nowMS()})
+							a.chain = append(a.chain, ag)
+							a.Slot++
+							rerouted = true
+							break
+						}
+					}
+					if rerouted {
+						continue
+					}
+				}
+			}
 			// Yield ahead-of-pace or cold-repeat direct-Cursor slots to an
 			// eligible healthy local fallback (or gateway retry) instead of
 			// burning finite Cursor quota when gateway/audit fails (WP-2839).
@@ -1627,9 +1648,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		}
 		if err == nil {
+			modelsRaw, _ := json.Marshal(a.chain)
 			err = s.write(ctx, SystemActor(), func(t *tx) error {
-				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
-					AuditRunning, job.ID, a.Slot, attemptsJSON(a.Attempts), s.nowMS(), a.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, models = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
+					AuditRunning, job.ID, a.Slot, string(modelsRaw), attemptsJSON(a.Attempts), s.nowMS(), a.ID); err != nil {
 					return err
 				}
 				t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Old: AuditQueued, New: AuditRunning, Data: map[string]any{"audit": a.ID, "job": job.ID}})
@@ -2698,7 +2720,7 @@ func (s *Service) localAuditFallbackModelAllowedOpt(ctx context.Context, a *Code
 			(slices.Contains(localAuditFallbackCandidates, a.chain[n-1]) || isAntigravitySonnetModel(a.chain[n-1]))
 		appended := slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo == auditModelName(a.chain[n-1]) })
 		endsAtSpentClaude = cand.CLI == assessorCLI && len(a.Attempts) > 0 &&
-			((a.chain[n-1].CLI == claudeCLI && a.Attempts[len(a.Attempts)-1].Outcome == "spent") ||
+			((a.chain[n-1].CLI == claudeCLI && (a.Attempts[len(a.Attempts)-1].Outcome == "spent" || a.Attempts[len(a.Attempts)-1].Outcome == "skipped")) ||
 				(appended && (isAntigravitySonnetModel(a.chain[n-1]) || a.chain[n-1] == antigravityAuditModel) && slices.ContainsFunc(a.chain[:n-1], func(x AgentModel) bool { return x.CLI == claudeCLI })))
 		if !endsAtGW && !endsAtDemotedCursorAfterGW && !endsAtLocalAfterGW && !endsAtSpentClaude {
 			return false

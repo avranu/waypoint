@@ -882,7 +882,7 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 		},
 		"guardJobs": {
 			sql:  sqlGuardJobsQuery,
-			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+			args: []any{hourAgo, now.Add(24 * time.Hour).UnixMilli(), uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
 		},
 		"escalationRefusedUntil_claude": {
 			sql:  sqlEscalationRefusedQuery,
@@ -912,9 +912,11 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 			}
 			joined := strings.Join(plans, "\n")
 			usesPrune := strings.Contains(joined, "SEARCH runner_jobs USING INDEX runner_jobs_prune") ||
-				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_prune")
+				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_prune") ||
+				strings.Contains(joined, "SEARCH runner_jobs USING INDEX runner_jobs_guard_window") ||
+				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_guard_window")
 			if strings.Contains(joined, "SCAN runner_jobs") || strings.Contains(joined, "runner_jobs_owner") || !usesPrune {
-				t.Fatalf("%s did not search runner_jobs via runner_jobs_prune:\n%s", name, joined)
+				t.Fatalf("%s did not search runner_jobs via runner_jobs_prune/runner_jobs_guard_window:\n%s", name, joined)
 			}
 		})
 	}

@@ -1,0 +1,208 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"time"
+)
+
+type dueQuotaFollowup struct {
+	issueID   int64
+	projectID int64
+	issueKey  string
+	userID    int64
+	repo      string
+	branch    string
+	headSHA   string
+	roundID   int64
+	resetAtMS int64
+	holdUntil int64
+}
+
+// listDueQuotaFollowups finds open To Do deferred "Resume review and ship"
+// tasks whose quota reset / hold_until has passed (or whose hold is cleared),
+// regardless of whether autopilot is enabled on the project (WP-2999).
+// Human-held tasks (hold_person = 1) or tasks with an open needs-person request
+// or active runner job/agent run are excluded.
+func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]dueQuotaFollowup, error) {
+	nowMS := now.UnixMilli()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, p.key || '-' || i.number,
+			coalesce(e.user_id, 0), e.repo, e.branch, e.head_sha, coalesce(e.round_id, 0),
+			coalesce(e.reset_at, 0), coalesce(i.hold_until, 0)
+		FROM review_quota_events e
+		JOIN issues i ON i.id = e.retro_issue_id
+		JOIN projects p ON p.id = i.project_id
+		JOIN statuses st ON st.id = i.status_id
+		WHERE e.retro_issue_id IS NOT NULL
+			AND e.strategy = ?
+			AND st.category = ?
+			AND coalesce(i.hold_person, 0) = 0
+			AND coalesce(i.claimed_by, '') = ''
+			AND (i.hold_until IS NULL OR i.hold_until <= ?)
+			AND (e.reset_at IS NULL OR e.reset_at = 0 OR e.reset_at <= ?)
+			AND NOT EXISTS (
+				SELECT 1 FROM requests rq WHERE rq.issue_id = i.id AND rq.state = 'open'
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM agent_runs ar WHERE ar.issue_id = i.id AND ar.ended_at IS NULL
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running')
+			)
+		GROUP BY e.retro_issue_id
+		ORDER BY coalesce(i.hold_until, e.reset_at, e.created_at) ASC
+		LIMIT 20`,
+		QuotaStrategySkipped, CatTodo, nowMS, nowMS)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []dueQuotaFollowup
+	for rows.Next() {
+		var d dueQuotaFollowup
+		if err := rows.Scan(&d.issueID, &d.projectID, &d.issueKey, &d.userID, &d.repo, &d.branch, &d.headSHA, &d.roundID, &d.resetAtMS, &d.holdUntil); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// resumeDueQuotaFollowups is Layer 1's autopilot-independent post-reset wake
+// for deferred "Resume review and ship" tasks (WP-2999). When a branch already
+// has an open/merged PR it reconciles and closes the follow-up; otherwise it
+// clears the expired hold and dispatches a bounded runner job using the
+// healthiest eligible pool even when autopilot_settings.enabled = 0.
+func (s *Service) resumeDueQuotaFollowups(ctx context.Context) int {
+	now := s.now()
+	due, err := s.listDueQuotaFollowups(ctx, now)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list due quota follow-ups", "err", err)
+		}
+		return 0
+	}
+	resumed := 0
+	for _, d := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		if s.resumeOneQuotaFollowup(ctx, d, now, "quota_followup_resume") {
+			resumed++
+		}
+	}
+	return resumed
+}
+
+// resumeOneQuotaFollowup reconciles or dispatches one due deferred follow-up.
+func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup, now time.Time, source string) bool {
+	// 1. Reconcile if a PR already opened or merged for (repo, branch).
+	if d.repo != "" && d.branch != "" {
+		var prID int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests
+			WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft', 'merged') AND outside = 0
+			ORDER BY id DESC LIMIT 1`, d.repo, d.branch).Scan(&prID)
+		if err == nil && prID != 0 {
+			return s.reconcileQuotaFollowupsOnPR(ctx, prID) > 0
+		}
+	}
+	if d.userID == 0 || d.repo == "" || d.branch == "" {
+		return false
+	}
+	cli, model := s.pickResumeRunnerModel(ctx, d.userID, d.projectID, now)
+	if cli == "" {
+		return false
+	}
+	var forgeID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT forge_id FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE LIMIT 1`, d.projectID, d.repo).Scan(&forgeID); err != nil {
+		return false
+	}
+	f, err := s.forgeByID(ctx, forgeID)
+	if err != nil {
+		return false
+	}
+	// Clear any expired hold first so the issue is visibly active.
+	inProgID, cerr := s.categoryStatusID(ctx, d.projectID, CatInProgress)
+	if cerr != nil {
+		s.log.WarnContext(ctx, "read in-progress status before resuming deferred follow-up", "issue", d.issueKey, "err", cerr)
+	}
+	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+		if inProgID != 0 {
+			_, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, inProgID, s.nowMS(), d.issueID)
+			return err
+		}
+		_, err := t.ExecContext(ctx, `UPDATE issues SET hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, s.nowMS(), d.issueID)
+		return err
+	}); werr != nil {
+		s.log.WarnContext(ctx, "clear expired hold on deferred quota follow-up", "issue", d.issueKey, "err", werr)
+	}
+	prompt := fmt.Sprintf("Resume deferred review and ship for %s on branch `%s` in `%s` (pushed commit `%s`).\n"+
+		"Quota reset has passed. Check out the existing branch, verify tests and any open audit findings, and ship via `wp ship %s`.",
+		d.issueKey, d.branch, d.repo, short(d.headSHA), d.issueKey)
+	jobIn := AgentJob{
+		CLI:        cli,
+		Model:      model,
+		Repo:       (&stepRepo{Forge: f, Repo: d.repo}).cloneURL(),
+		Base:       d.branch,
+		Branch:     d.branch,
+		Push:       true,
+		Prompt:     prompt,
+		Permission: AgentEditRun,
+	}
+	raw, err := json.Marshal(jobIn)
+	if err != nil {
+		return false
+	}
+	u, err := s.userByID(ctx, s.db.R, d.userID)
+	if err != nil || u == nil {
+		return false
+	}
+	actor := &Actor{User: u}
+	if _, err := s.EnqueueRunnerJob(ctx, actor, RunnerJobInput{
+		OwnerID:   d.userID,
+		Kind:      JobAgent,
+		Source:    source,
+		SourceID:  d.issueID,
+		ProjectID: d.projectID,
+		Input:     raw,
+	}); err != nil {
+		s.log.WarnContext(ctx, "enqueue deferred quota follow-up resume job", "issue", d.issueKey, "cli", cli, "model", model, "err", err)
+		return false
+	}
+	s.log.InfoContext(ctx, "resumed deferred quota follow-up after reset", "issue", d.issueKey, "branch", d.branch, "cli", cli, "model", model, "source", source)
+	return true
+}
+
+// pickResumeRunnerModel picks the healthiest eligible CLI/model for resuming a
+// deferred branch job across Claude and Antigravity pools using the unified
+// pool availability policy (WP-2999).
+func (s *Service) pickResumeRunnerModel(ctx context.Context, ownerID, projectID int64, now time.Time) (cli, model string) {
+	runners, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return "", ""
+	}
+	candidates := []struct {
+		cli   string
+		model string
+		pool  string
+	}{
+		{cli: claudeCLI, model: "", pool: QuotaPoolClaude},
+		{cli: assessorCLI, model: assessorModel, pool: QuotaPoolAntigravityGemini},
+		{cli: assessorCLI, model: s.antigravitySonnetAuditModelFor(ctx, ownerID).Model, pool: QuotaPoolAntigravity3P},
+	}
+	for _, c := range candidates {
+		ready := slices.ContainsFunc(runners, func(r *Runner) bool {
+			return r.Online && !s.runnerDraining(r) && runnerCanTake(r, jobNeeds{kind: JobAgent, cli: c.cli})
+		})
+		if !ready {
+			continue
+		}
+		avail := s.poolAvailabilityAt(ctx, s.db.R, ownerID, projectID, c.pool, c.cli, c.model, nil, runners, true, now)
+		if avail.Usable() {
+			return c.cli, c.model
+		}
+	}
+	return "", ""
+}

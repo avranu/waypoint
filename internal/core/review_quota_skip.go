@@ -287,18 +287,28 @@ func auditAskedModel(ran []string, m AgentModel) bool {
 }
 
 // nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
-// the round's quality bar (WP-2393). Gateway models enforce bar via
+// the round's quality bar (WP-2393, WP-2999). Gateway models enforce bar via
 // GatewayWeakest (gatewayMeetsBar says whether one is there to meet it); for
-// non-gateway CLIs at trustedAuditBar (high-stakes), only models in
-// trustedCursorAuditModels (Grok 4.7 high/medium) are accepted so unrated
-// family_targets CLI models never audit a high-stakes change below its bar.
+// non-gateway CLIs at trustedAuditBar (high-stakes), trusted Cursor Grok 4.7
+// models and high-capability Antigravity models (Gemini Neon/Helium, Claude
+// Sonnet/Opus) qualify so cross-pool failover works for high-stakes changes.
 func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
 		return true
 	}
-	return slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
+	if slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
 		return strings.EqualFold(c.CLI, m.CLI) && strings.EqualFold(c.Model, m.Model)
-	})
+	}) {
+		return true
+	}
+	if strings.EqualFold(m.CLI, assessorCLI) {
+		low := strings.ToLower(strings.TrimSpace(m.Model))
+		return strings.HasPrefix(low, "gemini-4-neon") ||
+			strings.HasPrefix(low, "gemini-helium") ||
+			strings.HasPrefix(low, "claude-sonnet") ||
+			strings.HasPrefix(low, "claude-opus")
+	}
+	return false
 }
 
 // gatewayBarKey is the gatewayRefused key under which a gateway audit's
@@ -316,7 +326,7 @@ func gatewayBarKey(bar, family string) string {
 // parks nothing, since the next round may be answered by one of those (review
 // c10464).
 func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64) {
-	if a.Weakest == "" || a.Weakest == reviewFloorBar {
+	if a.Weakest == "" {
 		return
 	}
 	if a.targetFamily == "" {
@@ -335,18 +345,19 @@ func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64)
 			return
 		}
 	}
-	s.gatewayRefused.Store(gatewayBarKey(a.Weakest, a.targetFamily), gatewayRefusedModel{until: s.now().Add(gatewayRefusedFor), why: gatewayNoModelAtBar})
+	ttl := gatewayRefusedFor
+	if a.Weakest == reviewFloorBar {
+		ttl = floorBarParkDuration
+	}
+	s.gatewayRefused.Store(gatewayBarKey(a.Weakest, a.targetFamily), gatewayRefusedModel{until: s.now().Add(ttl), why: gatewayNoModelAtBar})
 }
 
 // gatewayMeetsBar says whether the gateway may have a model at bar, of family
-// when the audit is aimed at one: false for gatewayRefusedFor after it
-// answered no_model_at_bar for any model at bar, or for family's
-// (parkGatewayBar). The gateway never runs an audit below its bar (the job's
-// GatewayWeakest), so a gateway entry counted as competent at a bar it has no
-// model for only sends the round to the same refusal before it defers
-// (review c10337).
+// when the audit is aimed at one: false for gatewayRefusedFor (or
+// floorBarParkDuration for reviewFloorBar) after it answered no_model_at_bar
+// for any model at bar, or for family's (parkGatewayBar).
 func (s *Service) gatewayMeetsBar(bar, family string) bool {
-	if bar == "" || bar == reviewFloorBar {
+	if bar == "" {
 		return true
 	}
 	for _, key := range []string{gatewayBarKey(bar, ""), gatewayBarKey(bar, family)} {
@@ -446,6 +457,9 @@ func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int6
 			}
 		}
 	}
+	// Include healthy cross-pool Antigravity models when Cursor/gateway are
+	// unavailable so low/paused Claude quota can fall over cleanly (WP-2999).
+	all = append(all, s.antigravityFallbackAuditModels(ctx, userID, projectID, "", s.now())...)
 	return s.offClaudeOf(ctx, userID, bar, "", all)
 }
 
@@ -587,6 +601,15 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		if plan, handled, err := beforeSkip(); err != nil || handled {
 			return plan, handled, err
 		}
+	}
+
+	// Short reset window (<= maxReviewQuotaWait, e.g. 8 minutes before a 5h
+	// reset): wait in-place instead of tearing down active sessions and filing
+	// deferred "Resume review and ship" tasks (WP-2999).
+	if first != nil && !dec.ResetAt.IsZero() && dec.ResetAt.After(msTime(now)) && dec.ResetAt.Sub(msTime(now)) <= maxReviewQuotaWait {
+		return reviewPlan{
+			wait: fmt.Sprintf("waiting for Claude quota reset at %s before continuing pre-PR review", formatQuotaWait(dec.ResetAt, msTime(now))),
+		}, true, nil
 	}
 
 	// Pre-PR round (WP-2393): never open an unreviewed unarmed PR. Keep the
@@ -940,6 +963,29 @@ func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectI
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, "", err
+		}
+		// Branch-level deduplication: if an open follow-up already exists for
+		// (project_id, repo, branch) from an earlier commit on the same branch,
+		// reuse it instead of filing a duplicate task (WP-2999).
+		if strings.TrimSpace(headSHA) != "" {
+			err = q.QueryRowContext(ctx, `SELECT i.id, p.key || '-' || i.number
+				FROM review_quota_events e
+				JOIN issues i ON i.id = e.retro_issue_id
+				JOIN projects p ON p.id = i.project_id
+				JOIN statuses st ON st.id = i.status_id
+				WHERE i.project_id = ?
+					AND e.retro_issue_id IS NOT NULL
+					AND (? = 0 OR i.id != ?)
+					AND st.category NOT IN (?, ?)
+					AND lower(e.repo) = lower(?)
+					AND e.branch = ?
+				ORDER BY e.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, strings.TrimSpace(repo), strings.TrimSpace(branch)).Scan(&id, &key)
+			if err == nil && id != 0 {
+				return id, key, nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return 0, "", err
+			}
 		}
 	}
 	if projectID == 0 || dedupeKey == "" {
@@ -2492,4 +2538,118 @@ func nullTimePtrMS(t *time.Time) any {
 		return nil
 	}
 	return t.UnixMilli()
+}
+
+// reconcileQuotaFollowupsOnPR closes and links any open WP-2393 "Resume review
+// and ship" follow-up tasks when a pull request opens or merges on the same
+// (repo, branch) so duplicate follow-ups never stay stranded in To Do (WP-2999).
+func (s *Service) reconcileQuotaFollowupsOnPR(ctx context.Context, prID int64) int {
+	if prID == 0 {
+		return 0
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || pr == nil || pr.Outside || pr.HeadRef == "" {
+		return 0
+	}
+	if pr.State != "open" && pr.State != "draft" && pr.State != "merged" {
+		return 0
+	}
+	return s.reconcileQuotaFollowupsForBranch(ctx, pr)
+}
+
+func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *PullRequest) int {
+	if pr == nil || pr.Repo == "" || pr.HeadRef == "" {
+		return 0
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT i.id, i.project_id, p.key || '-' || i.number
+		FROM review_quota_events e
+		JOIN issues i ON i.id = e.retro_issue_id
+		JOIN projects p ON p.id = i.project_id
+		JOIN statuses st ON st.id = i.status_id
+		WHERE e.retro_issue_id IS NOT NULL
+			AND st.category NOT IN (?, ?)
+			AND lower(e.repo) = lower(?)
+			AND e.branch = ?`,
+		CatDone, CatCanceled, strings.TrimSpace(pr.Repo), strings.TrimSpace(pr.HeadRef))
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list quota follow-ups to reconcile on PR", "pr", pr.ID, "repo", pr.Repo, "branch", pr.HeadRef, "err", err)
+		}
+		return 0
+	}
+	type item struct {
+		issueID   int64
+		projectID int64
+		key       string
+	}
+	var todo []item
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.issueID, &it.projectID, &it.key) == nil {
+			todo = append(todo, it)
+		}
+	}
+	_ = rows.Close()
+	reconciled := 0
+	for _, it := range todo {
+		doneStatus, err := s.categoryStatusID(ctx, it.projectID, CatDone)
+		if err != nil || doneStatus == 0 {
+			continue
+		}
+		verb := "opened"
+		if pr.State == "merged" {
+			verb = "merged"
+		}
+		body := fmt.Sprintf("Closing deferred quota follow-up automatically: pull request %s#%d (%s) is already %s for branch `%s`.",
+			pr.Repo, pr.Number, pr.URL, verb, pr.HeadRef)
+		err = s.write(ctx, SystemActor(), func(t *tx) error {
+			if _, err := t.ExecContext(ctx, `UPDATE review_quota_events SET pr_id = ? WHERE retro_issue_id = ? AND (pr_id IS NULL OR pr_id = 0)`, pr.ID, it.issueID); err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, hold_at = NULL, hold_until = NULL, hold_note = '', hold_when = '', updated_at = ? WHERE id = ?`, doneStatus, s.nowMS(), it.issueID); err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO comments (issue_id, author_id, body, created_at, updated_at) VALUES (?, NULL, ?, ?, ?)`, it.issueID, body, s.nowMS(), s.nowMS()); err != nil {
+				return err
+			}
+			t.emit(&Event{Kind: EvIssueStatus, ProjectID: it.projectID, IssueID: it.issueID, IssueKey: it.key, New: CatDone})
+			return nil
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "reconcile quota follow-up on PR", "issue", it.key, "pr", pr.ID, "err", err)
+			continue
+		}
+		reconciled++
+	}
+	return reconciled
+}
+
+func (s *Service) categoryStatusID(ctx context.Context, projectID int64, cat string) (int64, error) {
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = ? ORDER BY position ASC, id ASC LIMIT 1`, projectID, cat).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// onQuotaFollowupPREvent reconciles open deferred "Resume review and ship"
+// tasks whenever a pull request is opened, updated, or merged (WP-2999).
+func (s *Service) onQuotaFollowupPREvent(ctx context.Context, e *Event) {
+	if e == nil {
+		return
+	}
+	if ref := hint[*pullRef](e); ref != nil && ref.repo != "" && ref.number != 0 {
+		var prID int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? LIMIT 1`,
+			ref.forgeID, ref.repo, ref.number).Scan(&prID); err == nil && prID != 0 {
+			s.reconcileQuotaFollowupsOnPR(ctx, prID)
+			return
+		}
+	}
+	if id, ok := e.Data["pr_id"].(int64); ok && id != 0 {
+		s.reconcileQuotaFollowupsOnPR(ctx, id)
+	} else if id, ok := e.Data["pull_id"].(int64); ok && id != 0 {
+		s.reconcileQuotaFollowupsOnPR(ctx, id)
+	}
 }

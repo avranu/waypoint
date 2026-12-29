@@ -134,7 +134,17 @@ func (s *Service) RerunPullRequest(ctx context.Context, actor *Actor, prID int64
 				what = joinAnd(names) + " failed on"
 			}
 			base := cmp(pr.BaseRef, "the base branch")
-			refused = kernel.Invalid("nothing failed in %s's own runs on %s; %s an ended merge-line candidate whose branch cannot be re-run — merge %s into the branch (or wait for %s to move on) to test a new head (wp pr wait %d)", ref, short(pr.HeadSHA), what, base, base, pr.Number)
+			if failedPRChecks, ferr := s.prFailedPRChecks(ctx, pr); ferr == nil {
+				if _, obs := s.prObsoleteCandidateOnly(ctx, pr, failedPRChecks); obs {
+					if s.syncBranchBeforeRerun(ctx, nil, pr, true) == syncUpdated {
+						if rerr := s.releaseManualRerun(rec, headID); rerr != nil {
+							s.log.WarnContext(ctx, "give back a re-run after obsolete candidate base merge", "pr", pr.ID, "err", rerr)
+						}
+						return &PRRerun{Head: pr.HeadSHA, Runs: 1, Count: max(count-1, 0), Max: maxManualReruns}, nil
+					}
+				}
+			}
+			refused = kernel.Invalid("nothing failed in %s's own runs on %s; %s an ended merge-line candidate whose branch cannot be re-run — merge %s into the branch to test a new head (wp pr wait %d)", ref, short(pr.HeadSHA), what, base, pr.Number)
 		} else {
 			refused = kernel.Invalid("nothing failed on %s's head %s: wp pr wait %d to see where it stands", ref, short(pr.HeadSHA), pr.Number)
 		}

@@ -359,6 +359,13 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 			Error:      fmt.Sprintf("job %d exceeded the helper proxy call limit (%d)", jobID, gatewayHelperMaxCallsPerJob),
 		}, nil
 	}
+	if until, cooled := s.helperBarCooldownUntil(bar, s.now()); cooled {
+		return &GatewayHelperChatResponse{
+			HTTPStatus: http.StatusServiceUnavailable,
+			ErrorKind:  gatewayNoModelAtBar,
+			Error:      fmt.Sprintf("OpenLLMs helper bar %q is cooling down until %s after no_model_at_bar", bar, formatQuotaWait(until, s.now())),
+		}, nil
+	}
 
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
@@ -408,8 +415,16 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		// A free-only (paid="never") no_model_at_bar miss says no free model met
 		// this helper's bar (e.g. elevatedAuditBar for judge), not that the
 		// shared route is rate-limited or paid-allowed review / surplus capacity
-		// is gone. Skip noteWait so helpers never poison shared askPark/normalWaits
-		// (the runner's per-bar circuit breaker handles retries; WP-2870).
+		// is gone. Skip shared noteWait so helpers never poison paid-allowed
+		// reviews, while recording a short per-bar helper cooldown so new audit
+		// jobs do not repeatedly probe an empty bar (WP-2870, WP-2999).
+		if ctx.Err() == nil && isNoBar {
+			var wait time.Duration
+			if le != nil {
+				wait = le.retryAfter
+			}
+			s.noteHelperBarCooldown(bar, wait)
+		}
 		if ctx.Err() == nil && !isNoBar {
 			waitErr := s.noteWait(aiCtx, p.ID, names, err)
 			if waitErr != nil && waitErr.why == "quota" {

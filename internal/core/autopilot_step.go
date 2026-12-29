@@ -1243,6 +1243,7 @@ func (s *Service) RunAutopilot(ctx context.Context) {
 		}
 	}
 	s.unstickSteps(ctx)
+	s.resumeDueQuotaFollowups(ctx)
 	s.expireChecks(ctx)
 	s.sweepAutopilot(ctx)
 }

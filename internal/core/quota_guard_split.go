@@ -47,6 +47,13 @@ func (s *Service) guardSplitInto(ctx context.Context, uid int64, c *QuotaGuardCh
 	if err != nil {
 		return err
 	}
+	guardSplitFromHours(c, hours)
+	return nil
+}
+
+// guardSplitFromHours populates c.Split and each hour's split from a
+// pre-computed guardSpending map covering [c.From, c.To) (WP-2999).
+func guardSplitFromHours(c *QuotaGuardCheck, hours map[int64]*guardHour) {
 	total := map[QuotaGuardPart]float64{}
 	for i := range c.Hours {
 		g := hours[c.Hours[i].Hour.UnixMilli()]
@@ -82,7 +89,6 @@ func (s *Service) guardSplitInto(ctx context.Context, uid int64, c *QuotaGuardCh
 		sp.RemainderUSD = 0
 	}
 	c.Split = sp
-	return nil
 }
 
 // guardParts is one hour's cost by source, machines in name order.

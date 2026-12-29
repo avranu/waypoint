@@ -86,6 +86,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 			}},
 			{"react", kernel.SeesVisible, []subscription{
 				{"renumberOnPR", kinds(EvPRUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.renumberOnPR(ctx, e) }},
+				{"quotaFollowupPR", kinds(EvPRUpdated, EvPRActivity), func(ctx context.Context, _ *Actor, e *Event) { s.onQuotaFollowupPREvent(ctx, e) }},
 				{"repoPushed", kinds(EvRepoPushed), func(ctx context.Context, _ *Actor, e *Event) { s.onRepoPushed(ctx, e) }},
 				{"kitPush", kinds(EvRepoPushed), func(ctx context.Context, _ *Actor, e *Event) { s.onKitPush(ctx, e) }},
 				{"resumeSessions", kinds(EvAgentsResumed), func(ctx context.Context, _ *Actor, e *Event) {

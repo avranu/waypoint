@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -34,6 +35,79 @@ func antigravityHooksPath() (string, error) {
 // ToolStructuredOutput; WP-2617).
 func readJobTool(name string) bool {
 	return name == harness.ToolRead || name == harness.ToolGrep || name == harness.ToolGlob || name == harness.ToolStructuredOutput
+}
+
+// confineReadPathAllowed verifies that every path referenced by a read/search
+// tool call resolves within confineRoot (after symlink resolution), denying
+// traversal or external reads on confined read-only runner jobs (WP-2999).
+func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessage) (bool, string) {
+	if toolName == harness.ToolStructuredOutput {
+		return true, ""
+	}
+	root, err := filepath.EvalSymlinks(confineRoot)
+	if err != nil {
+		return false, "This is a confined read-only job and its checkout root could not be resolved."
+	}
+	root = filepath.Clean(root)
+	var m map[string]any
+	if len(rawInput) > 0 && json.Unmarshal(rawInput, &m) != nil {
+		return false, "This is a confined read-only job and its tool arguments could not be parsed."
+	}
+	checkPath := func(p string) (bool, string) {
+		if p == "" {
+			return true, ""
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, p)
+		}
+		p = filepath.Clean(p)
+		resolved := resolveClosestSymlink(p)
+		if resolved != root && !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
+			return false, "This is a confined read-only job: reading outside the checkout is not allowed."
+		}
+		return true, ""
+	}
+	keys := []string{"file_path", "path", "Path", "directory", "DirectoryPath", "SearchPath", "search_path", "SearchDirectory", "search_directory", "AbsolutePath", "absolute_path", "TargetFile", "target_file"}
+	sawPath := false
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				sawPath = true
+				if ok, why := checkPath(strings.TrimSpace(s)); !ok {
+					return false, why
+				}
+			}
+		}
+	}
+	if toolName == harness.ToolRead && !sawPath {
+		return false, "This is a confined read-only job: read calls must specify a path inside the checkout."
+	}
+	return true, ""
+}
+
+// resolveClosestSymlink resolves symlinks for path or its deepest existing
+// ancestor so non-existent targets beneath a symlink outside the root are
+// caught accurately.
+func resolveClosestSymlink(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(r)
+	}
+	cur := p
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return filepath.Clean(r)
+		}
+	}
 }
 
 // Legacy `wp hook antigravity-*` forwarding shims keep hooks.json entries

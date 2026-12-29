@@ -152,8 +152,28 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	}
 	now := s.now()
 	ownerName := cmp(b.Owner.DisplayName, "its owner")
-	claudeExhausted := plannedCLI == claudeCLI && s.claudeQuotaExhaustedAt(ctx, b, now)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
+	// Layer 2 fleet recovery can inject a one-shot pool override when a resting
+	// babysit has an idle healthy alternate pool (WP-2999).
+	if rawOv, ok := s.fleetRecoveryOverrides.Load(b.PRID); ok {
+		if ov, _ := rawOv.(fleetRecoveryPoolOverride); ov.cli != "" && ov.expires.After(now) && err == nil {
+			if slices.ContainsFunc(runners, cliReady(ov.cli)) {
+				s.fleetRecoveryOverrides.Delete(b.PRID)
+				return roundFallback{cli: ov.cli, model: ov.model, fellBack: true, runners: runners, hasRunners: true}
+			}
+		} else {
+			s.fleetRecoveryOverrides.Delete(b.PRID)
+		}
+	}
+	claudeExhausted := plannedCLI == claudeCLI && s.claudeQuotaExhaustedAt(ctx, b, now)
+	var claudeHold *claudeQuotaHold
+	if plannedCLI == claudeCLI && pr != nil {
+		claudeHold = s.babysitHeld(ctx, b, pr)
+	}
+	// Pace/ceiling holds (PauseWeek, PauseFiveHour, PauseWeekMax) fail over to
+	// healthy alternate pools; PauseGuard (live runaway-spend emergency brake)
+	// stays resting until lifted (WP-2460, WP-2973, WP-2999).
+	claudePaceHeld := plannedCLI == claudeCLI && !claudeExhausted && claudeHold != nil && claudeHold.Kind != PauseGuard
 
 	var earliest time.Time
 	var earliestWait string
@@ -225,16 +245,16 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	primaryLimit := s.limitWaitFor(ctx, b, plannedCLI, plannedModel)
 	hasOpenLLMsOnline := slices.ContainsFunc(runners, opencodeOpenLLMsReady)
 	var opencodeLimit string
+	var opencodeFleetUntil time.Time
+	var opencodeFleetBlocked bool
 	if hasOpenLLMsOnline {
 		opencodeLimit = s.limitWaitAt(ctx, b, "opencode", now)
+		opencodeFleetUntil, opencodeFleetBlocked = s.opencodeNoBarActive(now)
 	}
-	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == ""
+	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == "" && !opencodeFleetBlocked
 
-	// Primary CLI can run right now (ready, not limited, not quota-exhausted).
-	if primaryReady && primaryLimit == "" && !claudeExhausted {
-		if plannedCLI == claudeCLI && openLLMsReadyNow && pr != nil && s.babysitHeld(ctx, b, pr) != nil {
-			return roundFallback{cli: "opencode", model: opencode.OpenLLMsCode, fellBack: true, runners: runners, hasRunners: true}
-		}
+	// Primary CLI can run right now (ready, not limited, not quota-exhausted, not pace-held).
+	if primaryReady && primaryLimit == "" && !claudeExhausted && !claudePaceHeld {
 		return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
 	}
 
@@ -245,16 +265,24 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 
 	if opencodeLimit != "" {
 		consider(msTime(b.limits["opencode"].Until), opencodeLimit)
+	} else if opencodeFleetBlocked {
+		consider(opencodeFleetUntil, fmt.Sprintf("OpenLLMs has no model at the quality bar; retrying after %s", formatQuotaWait(opencodeFleetUntil, now)))
 	}
 
-	// Tier 2 fallback (exhausted Claude): Antigravity local fallback.
-	if claudeExhausted {
+	// Tier 2 fallback (exhausted or WP-2460 pace-held Claude): Antigravity local
+	// fallback evaluated through the unified pool availability policy so a
+	// single-pool Claude pace hold fails over to healthy Antigravity pools
+	// instead of resting while alternate pools sit idle (WP-2973, WP-2999).
+	if claudeExhausted || claudePaceHeld {
 		hasClaude := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, claudeCLI) })
 		hasAG := slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) })
 		hasOpenLLMs := slices.ContainsFunc(runners, runnerHasOpenLLMsOpencode)
 		agReady := slices.ContainsFunc(runners, cliReady(assessorCLI))
 
 		if !agReady {
+			if claudePaceHeld {
+				return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
+			}
 			if opencodeLimit != "" {
 				if hasClaude {
 					considerClaude()
@@ -276,6 +304,12 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 			considerClaude()
 		}
 
+		projectID := b.ownerProject
+		if pr != nil {
+			if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil && pid != 0 {
+				projectID = pid
+			}
+		}
 		agSonnet := s.antigravitySonnetAuditModelFor(ctx, b.ownerID).Model
 		candidates := []string{assessorModel, agSonnet}
 		if r == rungBase {
@@ -283,33 +317,23 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 		}
 		for _, m := range candidates {
 			pool := quotaPoolForCLI(assessorCLI, m)
-			if pool == QuotaPoolAntigravityGemini {
-				if agWait := s.limitWaitAt(ctx, b, assessorCLI, now); agWait != "" {
-					consider(msTime(b.limits[assessorCLI].Until), agWait)
-					continue
-				}
+			avail := s.poolAvailabilityAt(ctx, s.db.R, b.ownerID, projectID, pool, assessorCLI, m, b, runners, true, now)
+			if avail.Usable() {
+				return roundFallback{cli: assessorCLI, model: m, fellBack: true, runners: runners, hasRunners: true}
 			}
-			if pool != "" {
-				if pWait := s.limitWaitAt(ctx, b, pool, now); pWait != "" {
-					consider(msTime(b.limits[pool].Until), pWait)
-					continue
+			if avail.Blocked() {
+				reason := avail.Reason
+				if avail.HoldKind == "full" && hasClaude {
+					reason = fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
+						ownerName, cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(avail.Until, now))
 				}
-				if until := s.auditSpent.untilModel(now, b.ownerID, assessorCLI, m); until.After(now) {
-					consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
-					continue
-				}
-				if until := s.quotaFullUntilPool(ctx, b.ownerID, pool, now); until.After(now) {
-					if hasClaude {
-						consider(until, fmt.Sprintf("%s's %s and %s quotas are full; the next round goes after %s",
-							ownerName, cliLabel(claudeCLI), cliLabel(assessorCLI), formatQuotaWait(until, now)))
-					} else {
-						consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s",
-							ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
-					}
-					continue
-				}
+				consider(avail.Until, reason)
 			}
-			return roundFallback{cli: assessorCLI, model: m, fellBack: true, runners: runners, hasRunners: true}
+		}
+		// When Claude is only pace-held (not exhausted) and no Antigravity pool
+		// is currently usable, fall back cleanly to WP-2460's resting flow.
+		if claudePaceHeld {
+			return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
 		}
 		agLimited := fmt.Sprintf("%s's %s quota is limited; waiting to retry", ownerName, cliLabel(assessorCLI))
 		return roundFallback{cli: assessorCLI, fallbackWait: cmp(earliestWait, cmp(anyWait, agLimited)), runners: runners, hasRunners: true}

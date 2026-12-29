@@ -57,8 +57,10 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 // still reads the whole disk, and cursor-agent's rules deny paths but can't
 // allow the checkout alone (its sandbox covers commands, not its own reads),
 // so a job that Confine marks (a pull request's text in the prompt) refuses
-// them.
-var confinedCLIs = map[string]bool{"claude": true, "opencode": true}
+// them. Antigravity enforces read-only + checkout path confinement via wp's
+// PreToolUse hook (WAYPOINT_RUNNER_READ_ONLY + WAYPOINT_RUNNER_CONFINE_ROOT)
+// after removeEscapingLinks (WP-2999).
+var confinedCLIs = map[string]bool{"claude": true, "opencode": true, "antigravity": true}
 
 // removeEscapingLinks deletes the symbolic links in a checkout that point
 // outside it (or nowhere), and returns their paths. Neither Claude Code's
@@ -2022,6 +2024,16 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		// wp's guard hook refuses every tool but reading for the job.
 		if err := agyReadGuard(); err != nil {
 			return nil, fmt.Errorf("antigravity can't run a read-only job here: %w", err)
+		}
+		if in.Confine {
+			if _, err := removeEscapingLinks(work); err != nil {
+				return nil, fmt.Errorf("confine antigravity checkout: %w", err)
+			}
+			root, err := filepath.EvalSymlinks(work)
+			if err != nil {
+				return nil, fmt.Errorf("resolve confined antigravity checkout: %w", err)
+			}
+			env[runnerConfineRootEnv] = root
 		}
 		args = append(args, "--mode", "plan", "--sandbox")
 		env[runnerReadOnlyEnv] = "1"

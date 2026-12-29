@@ -18,11 +18,12 @@ import (
 // reviewCLIs are the coding-agent CLIs a review may run, because they are the
 // ones the runner can confine to the checkout (tested with a planted file:
 // claude with --tools Read,Grep,Glob and path rules, opencode with a deny
-// permission for outside directories). A pull request's text goes into the
-// prompt, so a CLI that can read the whole disk (codex's read-only sandbox)
-// or can't be limited to one folder (cursor-agent's rules only deny paths)
-// stays out until it can be confined.
-var reviewCLIs = []string{"claude", "opencode"}
+// permission for outside directories, antigravity with WAYPOINT_RUNNER_READ_ONLY
+// + WAYPOINT_RUNNER_CONFINE_ROOT after removeEscapingLinks; WP-2999). A pull
+// request's text goes into the prompt, so a CLI that can read the whole disk
+// (codex's read-only sandbox) or can't be limited to one folder (cursor-agent's
+// rules only deny paths) stays out until it can be confined.
+var reviewCLIs = []string{"claude", "opencode", "antigravity"}
 
 func reviewCLIError(cli string) string {
 	return fmt.Sprintf("%s can't be confined to the checkout yet, so it isn't used to read pull requests; use one of %s or a provider model", cli, strings.Join(reviewCLIs, ", "))
@@ -204,9 +205,25 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		}
 		return nil, 0, false
 	}
-	for _, candidate := range localReviewFallbackCLIs {
-		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
+	now := s.now()
+	agSonnet := s.antigravitySonnetAuditModelFor(ctx, owner)
+	fallbacks := make([]ChainModel, 0, len(localReviewFallbackCLIs)+2)
+	fallbacks = append(fallbacks, localReviewFallbackCLIs...)
+	fallbacks = append(fallbacks,
+		ChainModel{CLI: assessorCLI, Model: assessorModel},
+		ChainModel{CLI: assessorCLI, Model: agSonnet.Model},
+	)
+	var claudeHeldFallback *ChainModel
+	for _, candidate := range fallbacks {
+		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, now) {
 			continue
+		}
+		if candidate.CLI == assessorCLI {
+			pool := quotaPoolForCLI(assessorCLI, candidate.Model)
+			avail := s.poolAvailabilityAt(ctx, s.db.R, owner, sc.projectID, pool, assessorCLI, candidate.Model, nil, runners, true, now)
+			if avail.Blocked() {
+				continue
+			}
 		}
 		needs := jobNeeds{kind: JobReview, cli: candidate.CLI}
 		if candidate.CLI == "opencode" && opencode.IsOpenLLMs(candidate.Model) {
@@ -225,10 +242,23 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 			break
 		}
 		if ready {
+			// When Claude is under a WP-2460 pace/guard hold, demote it behind
+			// any ready healthy non-Claude confined runner so bot_runs don't
+			// stall on single-candidate claude/sonnet holds (WP-2999).
+			if candidate.CLI == claudeCLI {
+				if hold, herr := s.claudeQuotaHoldFor(ctx, s.db.R, owner, sc.projectID); herr == nil && hold != nil {
+					cp := candidate
+					claudeHeldFallback = &cp
+					continue
+				}
+			}
 			candidates = append(candidates, candidate)
 		} else if sawDraining {
 			draining = true
 		}
+	}
+	if len(candidates) == 0 && claudeHeldFallback != nil {
+		candidates = append(candidates, *claudeHeldFallback)
 	}
 	if len(candidates) == 0 {
 		return nil, owner, draining

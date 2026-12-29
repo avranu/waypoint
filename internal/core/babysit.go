@@ -3158,7 +3158,8 @@ func isPersonalReason(pr *PullRequest, r string) bool {
 		auditHoldReason(r) ||
 		strings.HasPrefix(r, driftStopReason) ||
 		strings.HasPrefix(r, stackClosedPrefix) ||
-		(r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto)
+		(r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto) ||
+		(r == reasonDraft && pr.ArmedAt == nil && pr.WipAuto && pr.armDeclined != 0)
 }
 
 // onlyAuditPersonal reports whether every personal reason in reasons is an

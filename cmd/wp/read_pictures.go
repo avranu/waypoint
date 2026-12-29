@@ -18,6 +18,10 @@ const (
 	// runnerReadOnlyEnv marks a runner's read job on a CLI whose own flags
 	// don't stop writes (antigravityDriver): wp's guard hook refuses them.
 	runnerReadOnlyEnv = "WAYPOINT_RUNNER_READ_ONLY"
+	// runnerConfineRootEnv confines a read-only runner job's file reads/searches
+	// to the named checkout directory (evaluated in wp's PreToolUse hook after
+	// symlink resolution, enabling confined Antigravity PR review fallback; WP-2999).
+	runnerConfineRootEnv = "WAYPOINT_RUNNER_CONFINE_ROOT"
 	// runnerReadJobEnv marks every runner job with read permission, whatever
 	// its CLI: its Stop hook says the turn is read-only. Unlike
 	// runnerReadOnlyEnv it changes nothing the guard hook allows.

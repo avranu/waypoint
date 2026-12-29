@@ -653,6 +653,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
+	if res.Notice != "" {
+		res.NoticeNeedsAgent = true
+	}
 	for _, id := range shipIssueIDs {
 		s.recordShippedOutcome(ctx, id)
 	}

@@ -502,6 +502,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				writeAdapterReply(stdout, adapter, rep)
 				return
 			}
+			if root := os.Getenv(runnerConfineRootEnv); root != "" {
+				if ok, why := confineReadPathAllowed(root, in.ToolName, in.ToolInput); !ok {
+					rep.Decision = "deny"
+					rep.Reason = why
+					writeAdapterReply(stdout, adapter, rep)
+					return
+				}
+			}
 		}
 		// PreToolUse matches "*" on Antigravity/Codex/Gemini so read-only jobs
 		// and PreToolClassifier harnesses reach every tool. Unwatched tools
