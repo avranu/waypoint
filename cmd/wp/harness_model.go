@@ -505,6 +505,27 @@ func parseOpenCodeMessageData(raw string, requireAssistantRole bool) (model, eff
 	return "", ""
 }
 
+// openOpenCodeReadOnlyDB opens the local opencode.db strictly read-only with a
+// short busy timeout. Shared by opencodeSessionModel and
+// opencodeSessionModelsAndTime (Audit 7144.20).
+func openOpenCodeReadOnlyDB() (*sql.DB, bool) {
+	dbPath := openCodeDBPath()
+	if dbPath == "" {
+		return nil, false
+	}
+	fi, err := os.Lstat(dbPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return nil, false
+	}
+	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
+	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, false
+	}
+	return db, true
+}
+
 // opencodeSessionModel reads the model recorded for sessionID in opencode.db
 // (strictly read-only), checking v2's session_v2/session_message tables and
 // v1's session/message tables. When latest is false, it scans all recorded
@@ -515,18 +536,8 @@ func opencodeSessionModel(sessionID string, latest bool) (model, effort string) 
 	if sessionID == "" || !reSafeID.MatchString(sessionID) {
 		return "", ""
 	}
-	dbPath := openCodeDBPath()
-	if dbPath == "" {
-		return "", ""
-	}
-	fi, err := os.Lstat(dbPath)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		return "", ""
-	}
-	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
-	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
+	db, ok := openOpenCodeReadOnlyDB()
+	if !ok {
 		return "", ""
 	}
 	defer func() { _ = db.Close() }()
@@ -588,16 +599,14 @@ func opencodeSessionModel(sessionID string, latest bool) (model, effort string) 
 			}
 		}
 	}
-	// Scan both head and tail (1000 rows each) so long sessions >2000 messages
-	// cannot hide a mid-session or late downgrade (WP-2228 / Audit 7111.10).
+	// Scan all assistant message rows for the session so long sessions (>2000
+	// messages) cannot hide a mid-session downgrade (WP-2228 / Audit 7144.8).
 	for _, q := range []struct {
 		sql               string
 		requireAssistRole bool
 	}{
-		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created ASC LIMIT 1000`, false},
-		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1000`, false},
-		{`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 1000`, true},
-		{`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 1000`, true},
+		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant'`, false},
+		{`SELECT coalesce(data, '') FROM message WHERE session_id = ?`, true},
 	} {
 		if rows, err := db.Query(q.sql, sessionID); err == nil {
 			for rows.Next() {

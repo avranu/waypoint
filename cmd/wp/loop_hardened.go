@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -493,7 +492,11 @@ func countFileLines(path string) (int, error) {
 // verifier reuse. Returns (proofSource, verifiedModel, err) where proofSource
 // is "opencode_db", "llm_task_log", "local_transcript", or "declared" and
 // verifiedModel is the mechanically verified model when available.
-func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, headSHA string) (string, string, error) {
+// Fail closed (Audit 7144.2): every cross-family / frontier PASS must be
+// backed by at least one local mechanical proof (opencode_db, llm_task_log,
+// local_transcript, or an observed read-only verifier session in hook state);
+// invented/unverified refs are always rejected.
+func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, headSHA string, sessions map[string]*sessionState) (string, string, error) {
 	raw := strings.TrimSpace(verifierRef)
 	if raw == "" {
 		return "", "", errors.New("cannot record cross-family PASS without --verifier-ref (pass the verifier's session/thread ID or 'llm-task')")
@@ -572,7 +575,7 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 		}
 		// Case 2: llm-task log check when ref indicates llm-task.
 		if strings.EqualFold(ref, "llm-task") || strings.HasPrefix(strings.ToLower(ref), "llm-task:") {
-			ok, matchedModel, err := verifyLLMTaskLogAfter(headTime, authorModel)
+			ok, matchedModel, err := verifyLLMTaskLogAfter(headTime, authorModel, repoDir)
 			if ok {
 				addSource("llm_task_log")
 				verifiedModels = append(verifiedModels, matchedModel)
@@ -598,6 +601,16 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 					addSource("local_transcript")
 					verifiedModels = append(verifiedModels, m)
 				}
+				continue
+			}
+		}
+		// Case 4: Delegated/thread verifier ref backed by a mechanically
+		// observed read-only verifier session in Waypoint's local hook state
+		// (e.g. T3 Code delegate_task child running on Antigravity/Claude/Codex).
+		if strings.HasPrefix(ref, "node:delegated-task:") || strings.HasPrefix(ref, "thread:") || strings.HasPrefix(ref, "mcp:") || reSafeID.MatchString(ref) {
+			if m, ok := matchObservedVerifierSession(sessions, ref, authorModel, verifierModel, repoDir, headTime); ok {
+				addSource("hook_session")
+				verifiedModels = append(verifiedModels, m)
 			}
 		}
 	}
@@ -617,7 +630,68 @@ func verifyCrossFamilyRef(authorModel, verifierModel, verifierRef, repoDir, head
 	if (dbFound > 0 || transcriptFound > 0) && len(unverified) > 0 {
 		return "", "", fmt.Errorf("verifier session(s) %s have no verified model recorded locally; wait for the verifier turn to complete or pass a valid cross-family session ID", strings.Join(unverified, ", "))
 	}
-	return "declared", "", nil
+	return "", "", fmt.Errorf("cannot verify --verifier-ref %q against local opencode.db, llm-task calls.jsonl, local harness transcripts, or observed read-only verifier sessions; run a fresh cross-family verifier on current HEAD %s and pass its real session/thread ID or 'llm-task'", raw, short7(headSHA))
+}
+
+func matchObservedVerifierSession(sessions map[string]*sessionState, ref, authorModel, verifierModel, repoDir string, headTime time.Time) (string, bool) {
+	if len(sessions) == 0 {
+		return "", false
+	}
+	af := modelFamily(authorModel)
+	wantFams := map[string]bool{}
+	for _, part := range strings.Split(verifierModel, ",") {
+		if mf := modelFamily(part); mf != "" && (af == "" || mf != af) {
+			wantFams[mf] = true
+		}
+	}
+	matchesRepo := func(cwd string) bool {
+		if repoDir == "" {
+			return true
+		}
+		if cwd == "" {
+			return false
+		}
+		return samePath(cwd, repoDir) || isSubpath(repoDir, cwd) || isSubpath(cwd, repoDir)
+	}
+	check := func(st *sessionState) (string, bool) {
+		if st == nil || !st.ReadOnlyReviewSession {
+			return "", false
+		}
+		m := strings.TrimSpace(st.ReviewModel)
+		mf := modelFamily(m)
+		if mf == "" || (af != "" && mf == af) {
+			return "", false
+		}
+		if len(wantFams) > 0 && !wantFams[mf] {
+			return "", false
+		}
+		if !headTime.IsZero() && (st.ReviewUpdatedAt.IsZero() || st.ReviewUpdatedAt.Add(5*time.Second).Before(headTime)) {
+			return "", false
+		}
+		if !matchesRepo(st.ReviewCwd) {
+			return "", false
+		}
+		return m, true
+	}
+	if st, ok := sessions[ref]; ok {
+		if m, ok := check(st); ok {
+			return m, true
+		}
+	}
+	if strings.HasPrefix(ref, "node:delegated-task:") || strings.HasPrefix(ref, "thread:") || strings.HasPrefix(ref, "mcp:") {
+		var bestModel string
+		var bestAt time.Time
+		for _, st := range sessions {
+			if m, ok := check(st); ok && (bestAt.IsZero() || st.ReviewUpdatedAt.After(bestAt)) {
+				bestModel = m
+				bestAt = st.ReviewUpdatedAt
+			}
+		}
+		if bestModel != "" {
+			return bestModel, true
+		}
+	}
+	return "", false
 }
 
 func localHarnessVerifierTranscript(id string) (model string, modTime time.Time, found bool) {
@@ -678,18 +752,8 @@ func opencodeSessionModelAndTime(sessionID string) (model string, updatedAt time
 }
 
 func opencodeSessionModelsAndTime(sessionID string) (models []string, updatedAt time.Time, found bool) {
-	dbPath := openCodeDBPath()
-	if dbPath == "" {
-		return nil, time.Time{}, false
-	}
-	fi, err := os.Lstat(dbPath)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
-		return nil, time.Time{}, false
-	}
-	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
-	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
+	db, ok := openOpenCodeReadOnlyDB()
+	if !ok {
 		return nil, time.Time{}, false
 	}
 	defer func() { _ = db.Close() }()
@@ -720,17 +784,15 @@ func opencodeSessionModelsAndTime(sessionID string) (models []string, updatedAt 
 	if !found {
 		return nil, time.Time{}, false
 	}
-	// Always scan head+tail assistant rows in session_message and v1 message so
-	// every model observed in the session is returned (catching both downgrades
-	// and same-family switches between unranked/same-tier models; Audit 7118.7).
+	// Scan all assistant rows in session_message and v1 message so every model
+	// observed in the session is returned with no mid-session blind spot
+	// (Audit 7118.7, 7144.8).
 	for _, q := range []struct {
 		sql               string
 		requireAssistRole bool
 	}{
-		{`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created ASC LIMIT 1000`, false},
-		{`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 1000`, false},
-		{`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 1000`, true},
-		{`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 1000`, true},
+		{`SELECT coalesce(data, ''), coalesce(time_created, 0) FROM session_message WHERE session_id = ? AND type = 'assistant'`, false},
+		{`SELECT coalesce(data, ''), coalesce(time_updated, time_created, 0) FROM message WHERE session_id = ?`, true},
 	} {
 		if rows, merr := db.Query(q.sql, sessionID); merr == nil {
 			for rows.Next() {
@@ -776,7 +838,7 @@ func llmTaskCallsLogPath() string {
 	return filepath.Join(home, ".local", "state", "urbanlens-llm", "calls.jsonl")
 }
 
-func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string, error) {
+func verifyLLMTaskLogAfter(headTime time.Time, authorModel, repoDir string) (bool, string, error) {
 	p := llmTaskCallsLogPath()
 	if p == "" {
 		return false, "", errors.New("cannot locate llm-task calls.jsonl log; run llm-task on current HEAD or pass a real verifier session ID")
@@ -793,6 +855,8 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string
 			TS    string `json:"ts"`
 			At    string `json:"at"`
 			Model string `json:"model"`
+			Task  string `json:"task"`
+			Repo  string `json:"repo"`
 			OK    *bool  `json:"ok"`
 		}
 		if json.Unmarshal([]byte(lines[i]), &row) != nil {
@@ -800,6 +864,18 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string
 		}
 		if row.OK != nil && !*row.OK {
 			continue
+		}
+		// Require an actual verification/review task (never unrelated shorten/ask/commit-message calls; Audit 7144.7).
+		task := strings.ToLower(strings.TrimSpace(row.Task))
+		if task != "adversarial" && task != "review" {
+			continue
+		}
+		// Require repo scope to match when repoDir and row.Repo are concrete paths (Audit 7144.7).
+		loggedRepo := strings.TrimSpace(row.Repo)
+		if repoDir != "" && loggedRepo != "" && !strings.EqualFold(loggedRepo, "none") && loggedRepo != "." {
+			if !samePath(loggedRepo, repoDir) && filepath.Base(filepath.Clean(loggedRepo)) != filepath.Base(filepath.Clean(repoDir)) {
+				continue
+			}
 		}
 		// Require a concrete non-empty, non-placeholder verifier model from a different family (Audit 7118.3).
 		mf := modelFamily(row.Model)
@@ -819,7 +895,7 @@ func verifyLLMTaskLogAfter(headTime time.Time, authorModel string) (bool, string
 		}
 		return true, strings.TrimSpace(row.Model), nil
 	}
-	return false, "", errors.New("no matching cross-family llm-task call found in calls.jsonl after HEAD commit; run llm-task on current HEAD first")
+	return false, "", errors.New("no matching cross-family llm-task adversarial/review call found in calls.jsonl after HEAD commit; run `llm-task adversarial --repo .` on current HEAD first")
 }
 
 // loopLedgerEntry is one durable, append-only audit record written whenever a
@@ -867,16 +943,16 @@ func loopLedgerPath() string {
 	return filepath.Join(home, ".local", "state", "waypoint", "loop-history.jsonl")
 }
 
-func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) {
+func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) error {
 	if l == nil || l.LedgerRecorded {
-		return
+		return nil
 	}
 	p := loopLedgerPath()
 	if p == "" {
-		return
+		return errors.New("loop ledger path unavailable")
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return
+		return err
 	}
 	repo := ""
 	if dir := cmpStr(l.Top, l.Cwd); dir != "" {
@@ -932,14 +1008,18 @@ func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) {
 	}
 	b, err := json.Marshal(entry)
 	if err != nil {
-		return
+		return err
 	}
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- user state ledger path
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = f.Write(append(b, '\n'))
-	_ = f.Close()
+	_, werr := f.Write(append(b, '\n'))
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
 type loopMetricsSummary struct {

@@ -121,33 +121,39 @@ func TestOpenCodePermissionClassifierBridge(t *testing.T) {
 		t.Fatalf("external_directory under full-access = %s, want {} (preserve full-access allow)", out)
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		homeRepoPayload := map[string]any{
+		worktreePayload := map[string]any{
 			"session_id":           sess,
 			"cwd":                  cwd,
 			"hook_event_name":      "PermissionEvaluate",
-			"tool_use_id":          "call-oc-homerepo",
+			"tool_use_id":          "call-oc-worktree",
 			"permission_action":    "external_directory",
-			"permission_resources": []string{filepath.Join(home, "UrbanLens", "*")},
+			"permission_resources": []string{filepath.Join(home, ".t3", "worktrees", "anansi", "*")},
 			"permission_effect":    "allow",
 			"from_cache":           false,
 		}
-		out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, homeRepoPayload, false)
+		out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, worktreePayload, false)
 		if strings.TrimSpace(out) != "{}" {
-			t.Fatalf("non-hidden home repo external_directory = %s, want {}", out)
+			t.Fatalf(".t3/worktrees external_directory = %s, want {}", out)
 		}
-		sshPayload := map[string]any{
-			"session_id":           sess,
-			"cwd":                  cwd,
-			"hook_event_name":      "PermissionEvaluate",
-			"tool_use_id":          "call-oc-ssh",
-			"permission_action":    "external_directory",
-			"permission_resources": []string{filepath.Join(home, ".ssh", "*")},
-			"permission_effect":    "allow",
-			"from_cache":           false,
-		}
-		out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, sshPayload, false)
-		if !strings.Contains(out, `"decision":"ask"`) {
-			t.Fatalf("sensitive ~/.ssh external_directory = %s, want ask", out)
+		for _, blocked := range []string{
+			filepath.Join(home, ".ssh", "*"),
+			filepath.Join(home, "Library", "Keychains", "*"),
+			filepath.Join(home, "UrbanLens", "*"),
+		} {
+			blockedPayload := map[string]any{
+				"session_id":           sess,
+				"cwd":                  cwd,
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-oc-blocked-home",
+				"permission_action":    "external_directory",
+				"permission_resources": []string{blocked},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			}
+			out = runHarnessHook(t, newC(), "opencode", harness.KindPermission, blockedPayload, false)
+			if !strings.Contains(out, `"decision":"ask"`) {
+				t.Fatalf("home external_directory %q = %s, want ask (7144.10/26)", blocked, out)
+			}
 		}
 	}
 
@@ -406,7 +412,7 @@ func TestOpenCodePermissionCacheMissGuardAndFailSafe(t *testing.T) {
 	// 8. Full-access preserves allow for t3-code_* / mcp_t3-code_* and cache-miss
 	// read-only glob/grep/list, while still asking for sensitive paths.
 	t.Setenv("FAKE_CLASSIFIER_EXPECT_TOOL", "")
-	for _, action := range []string{"t3-code_delegate_task", "t3-code-task_status", "mcp_t3-code_tool_call", "list", "glob", "grep", "codesearch"} {
+	for _, action := range []string{"t3-code_delegate_task", "t3-code-task_status", "list", "glob", "grep", "codesearch"} {
 		safePerm := map[string]any{
 			"session_id":           "ses-oc-safe-" + action,
 			"cwd":                  cwd,
@@ -422,6 +428,56 @@ func TestOpenCodePermissionCacheMissGuardAndFailSafe(t *testing.T) {
 			t.Fatalf("full-access routine scope %s downgraded to %s", action, out)
 		}
 	}
+	// 7144.5: generic t3-code tool_call wrapper MUST inspect tool_input.name and fail closed on destructive/nested/missing tools.
+	for _, tc := range []struct {
+		name      string
+		toolInput any
+		wantAsk   bool
+	}{
+		{"safe-inner", map[string]any{"name": "t3_thread_read", "arguments": map[string]any{"threadId": "abc"}}, false},
+		{"safe-prefixed-inner", map[string]any{"name": "mcp_t3-code_read_issue"}, false},
+		{"destructive-pr-merge", map[string]any{"name": "pull_request_merge"}, true},
+		{"destructive-device-exec", map[string]any{"name": "device_exec"}, true},
+		{"destructive-mcp-delete", map[string]any{"name": "t3_mcp_server_delete"}, true},
+		{"nested-tool-call", map[string]any{"name": "tool_call"}, true},
+		{"missing-input", nil, true},
+		{"safe-inner-sensitive-path", map[string]any{"name": "t3_thread_read", "arguments": map[string]any{"path": "/etc/passwd"}}, true},
+	} {
+		p := map[string]any{
+			"session_id":           "ses-oc-toolcall-" + tc.name,
+			"cwd":                  cwd,
+			"hook_event_name":      "PermissionEvaluate",
+			"tool_use_id":          "call-tc-" + tc.name,
+			"permission_action":    "mcp_t3-code_tool_call",
+			"permission_resources": []string{"*"},
+			"permission_effect":    "allow",
+			"from_cache":           false,
+		}
+		if tc.toolInput != nil {
+			p["tool_input"] = tc.toolInput
+		}
+		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, p, false)
+		gotAsk := strings.Contains(out, `"decision":"ask"`)
+		if gotAsk != tc.wantAsk {
+			t.Fatalf("7144.5 tool_call %s = %s, wantAsk=%v", tc.name, out, tc.wantAsk)
+		}
+	}
+
+	// 7144.25: external_directory with empty ev.Cwd must fail closed on relative paths (never resolve against wp's process cwd).
+	emptyCwdRel := map[string]any{
+		"session_id":           "ses-oc-empty-cwd-rel",
+		"cwd":                  "",
+		"hook_event_name":      "PermissionEvaluate",
+		"tool_use_id":          "call-empty-cwd-rel",
+		"permission_action":    "external_directory",
+		"permission_resources": []string{"subdir/*"},
+		"permission_effect":    "allow",
+		"from_cache":           false,
+	}
+	if out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, emptyCwdRel, false); !strings.Contains(out, `"decision":"ask"`) {
+		t.Fatalf("7144.25 empty-cwd relative external_directory = %s, want ask", out)
+	}
+
 	sensList := map[string]any{
 		"session_id":           "ses-oc-sens-list",
 		"cwd":                  cwd,
@@ -543,6 +599,19 @@ func TestEvalPermissionClassifierConcurrentMultiTarget(t *testing.T) {
 	dec, _, failed = evalPermissionClassifier(context.Background(), "/fake.py", "ses-multi-r", "/work", "c3", callsRead)
 	if dec != "ask" || failed {
 		t.Fatalf("mixed auto_approve + explicit ask = (%q, failed=%v), want (ask, false)", dec, failed)
+	}
+	// Mixed allow + failed classifier target MUST fail closed to ("ask", "", true) (#7143).
+	classifierExecFn = func(ctx context.Context, _ string, payload []byte) (classifierReply, bool) {
+		var p classifierPayload
+		_ = json.Unmarshal(payload, &p)
+		if p.ToolCall.Args["Path"] == "/etc/shadow" {
+			return classifierReply{}, false
+		}
+		return classifierReply{Decision: "auto_approve"}, true
+	}
+	dec, _, failed = evalPermissionClassifier(context.Background(), "/fake.py", "ses-multi-r", "/work", "c4", callsRead)
+	if dec != "ask" || !failed {
+		t.Fatalf("mixed auto_approve + failed target = (%q, failed=%v), want (ask, true)", dec, failed)
 	}
 }
 
@@ -1355,6 +1424,16 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		`rm -rf /etc/.`,
 		`rm -rf /tmp/foo/../$dir`,
 		`cd /tmp/.. && rm -rf build`,
+		`rm -rf .*`,
+		`rm -rf ./.*`,
+		`rm -rf ../.*`,
+		`rm -R /`,
+		`rm --recursive /`,
+		`rm -fr "$tmp"`,
+		`rm -Rf .`,
+		`cd && rm -rf build`,
+		`cd /etc && rm -rf foo`,
+		`cd /usr && rm -rf local`,
 	} {
 		p := map[string]any{
 			"session_id":      sess,
@@ -1514,5 +1593,71 @@ assert.equal(stops[3].background_tasks, undefined, "background_tasks must be cle
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node driver failed: %v\n%s", err, out)
+	}
+}
+
+// TestT3CodePrefixParityJSAndGo verifies that JS t3ToolSuffix in the generated
+// OpenCode plugin and Go stripT3CodeServerPrefix agree on every prefix form (Audit 7144.22).
+func TestT3CodePrefixParityJSAndGo(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	oldVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.6.7" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldVer })
+
+	dir := t.TempDir()
+	pluginPath := filepath.Join(dir, "plugins", "waypoint", "index.js")
+	if _, err := harness.ByName("opencode").Install(pluginPath, harness.InstallOpts{Exe: "/bin/true"}); err != nil {
+		t.Fatal(err)
+	}
+	src, err := os.ReadFile(pluginPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := strings.Index(string(src), "function t3ToolSuffix(")
+	if start < 0 {
+		t.Fatal("t3ToolSuffix not found in generated plugin")
+	}
+	end := strings.Index(string(src[start:]), "\n}\n")
+	if end < 0 {
+		t.Fatal("t3ToolSuffix closing brace not found")
+	}
+	fnSrc := string(src[start : start+end+2])
+
+	vectors := []string{
+		"t3-code_delegate_task",
+		"t3-code__delegate_task",
+		"mcp_t3-code_delegate_task",
+		"mcp__t3-code__delegate_task",
+		"t3-code-e165b71e062ac931_read_issue",
+		"mcp__t3-code-abcdef12__list_thread_issues",
+		"t3-code-123456:task_status",
+		"t3-code-123456-task_cancel",
+		"t3-code-evil_delegate_task",
+		"t3-code-12345_too_short",
+		"other_delegate_task",
+		"delegate_task",
+	}
+	vecJSON, _ := json.Marshal(vectors)
+	script := fnSrc + "\nconst inputs = " + string(vecJSON) + ";\nconsole.log(JSON.stringify(inputs.map(t3ToolSuffix)));\n"
+	out, err := exec.Command(nodeBin, "-e", script).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node parity check failed: %v\n%s", err, out)
+	}
+	var jsResults []string
+	if err := json.Unmarshal(out, &jsResults); err != nil {
+		t.Fatalf("unmarshal JS results (%s): %v", out, err)
+	}
+	for i, raw := range vectors {
+		goSuf, goOK := stripT3CodeServerPrefix(raw)
+		want := strings.ToLower(strings.TrimSpace(raw))
+		if goOK {
+			want = goSuf
+		}
+		if jsResults[i] != want {
+			t.Errorf("prefix parity mismatch for %q: JS=%q Go=(%q, ok=%v)", raw, jsResults[i], goSuf, goOK)
+		}
 	}
 }

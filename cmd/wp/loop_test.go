@@ -1070,6 +1070,14 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 
 	// Dual-reviewer pass containing at least one cross-family model (DeepSeek + fresh Muse Ember) clears Stage B1,
 	// then Stop escalates to Stage B2 (Final Frontier Sign-Off), and a frontier-tier PASS clears Stop!
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     "thread:verify-dual-1",
+		Cwd:           repo,
+		Model:         "opencode-go/deepseek-v4.1-flash",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nCheck parser.go",
+	}, false)
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
@@ -1083,6 +1091,14 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Final frontier sign-off gate") {
 		t.Fatalf("expected Stage B2 frontier sign-off escalation on Stop, got: %+v", stopRep)
 	}
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "antigravity",
+		SessionID:     "thread:verify-frontier-1",
+		Cwd:           repo,
+		Model:         "antigravity/gemini-4-neon",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal signoff",
+	}, false)
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "antigravity/gemini-4-neon",
@@ -1414,6 +1430,14 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("expected same-family PASS rejection")
 		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "thread:verify-delta-1",
+			Cwd:           repo,
+			Model:         "opencode-go/deepseek-v4.1-flash",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nDelta check",
+		}, false)
 		if err := cmdLoopRecord(c, []string{
 			"--verdict", "pass",
 			"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
@@ -1433,6 +1457,14 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		if stopFrontier.Decision != "continue" || !strings.Contains(stopFrontier.Reason, "Final frontier sign-off gate") {
 			t.Fatalf("expected Stage B2 frontier sign-off gate after fast-tier PASS, got: %+v", stopFrontier)
 		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "antigravity",
+			SessionID:     "thread:verify-frontier-1",
+			Cwd:           repo,
+			Model:         "antigravity/gemini-4-neon",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal frontier signoff",
+		}, false)
 		if err := cmdLoopRecord(c, []string{
 			"--verdict", "pass",
 			"--verifier-model", "antigravity/gemini-4-neon",

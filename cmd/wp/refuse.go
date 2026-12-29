@@ -460,7 +460,7 @@ func catastrophicRmTargetReason(raw string) string {
 		return "targets filesystem root"
 	}
 	switch cleaned {
-	case "/*", ".", "./*", "..", "../*", "~", "~/*", "*",
+	case "/*", ".", "./*", ".*", "./.*", "..", "../*", "../.*", "~", "~/*", "*",
 		"$HOME", "${HOME}", "$HOME/*", "${HOME}/*":
 		return "targets root, current/parent dir, home, or bare glob"
 	case "/etc", "/etc/*", "/usr", "/usr/*", "/var", "/var/*", "/root", "/root/*",

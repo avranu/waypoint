@@ -79,6 +79,8 @@ type sessionLoop struct {
 	NoProgressStreak       int               `json:"no_progress_streak,omitempty"`
 	StartHead              string            `json:"start_head,omitempty"`
 	StartHeads             map[string]string `json:"start_heads,omitempty"`
+	StartDirtyHash         string            `json:"start_dirty_hash,omitempty"`
+	StartDirtyHashes       map[string]string `json:"start_dirty_hashes,omitempty"`
 	LastFailHead           string            `json:"last_fail_head,omitempty"`
 	LastRoundHead          string            `json:"last_round_head,omitempty"`
 	FileFailCounts         map[string]int    `json:"file_fail_counts,omitempty"`
@@ -327,17 +329,67 @@ func workspaceHeadMap(repos []string) map[string]string {
 	return out
 }
 
-// findMutatedWorkspaceRepo locates the first git repo under dir (or dir itself)
-// that has uncommitted changes or whose HEAD differs from startHeads.
-func findMutatedWorkspaceRepo(dir string, startHeads map[string]string) (repo, head string, dirty bool) {
-	repos := workspaceGitCheckouts(dir)
+func workspaceDirtyHashMap(repos []string) map[string]string {
+	if len(repos) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(repos))
 	for _, r := range repos {
-		d := gitDirty(r)
-		h := gitCurrentHead(r)
-		sh := startHeads[r]
-		if d || (h != "" && sh != "" && h != sh) {
-			return r, h, d
+		if dh := gitDirtyHash(r); dh != "" {
+			out[r] = dh
 		}
+	}
+	return out
+}
+
+type mutatedWorkspaceRepo struct {
+	Repo      string
+	Head      string
+	StartHead string
+	Dirty     bool
+	NewDirty  bool
+}
+
+// findAllMutatedWorkspaceRepos returns EVERY git repo under dir (or dir itself)
+// whose HEAD changed or whose dirty status differs from its arm-time baseline
+// (so pre-existing uncommitted/untracked files never trap read-only turns and
+// multi-repo edits gate every changed repo, not just the first alphabetically;
+// Audits 7144.1 & 7144.6).
+func findAllMutatedWorkspaceRepos(dir string, startHeads, startDirtyHashes map[string]string) []mutatedWorkspaceRepo {
+	repos := workspaceGitCheckouts(dir)
+	var out []mutatedWorkspaceRepo
+	for _, r := range repos {
+		dh := gitDirtyHash(r)
+		d := dh != ""
+		baseDH := ""
+		if startDirtyHashes != nil {
+			baseDH = startDirtyHashes[r]
+		}
+		newDirty := d && dh != baseDH
+		h := gitCurrentHead(r)
+		sh := ""
+		if startHeads != nil {
+			sh = startHeads[r]
+		}
+		headMoved := h != "" && sh != "" && h != sh
+		if newDirty || headMoved {
+			out = append(out, mutatedWorkspaceRepo{
+				Repo:      r,
+				Head:      h,
+				StartHead: sh,
+				Dirty:     d,
+				NewDirty:  newDirty,
+			})
+		}
+	}
+	return out
+}
+
+// findMutatedWorkspaceRepo locates the first git repo under dir (or dir itself)
+// that has new uncommitted changes or whose HEAD differs from startHeads.
+func findMutatedWorkspaceRepo(dir string, startHeads, startDirtyHashes map[string]string) (repo, head string, dirty bool) {
+	if ms := findAllMutatedWorkspaceRepos(dir, startHeads, startDirtyHashes); len(ms) > 0 {
+		return ms[0].Repo, ms[0].Head, ms[0].NewDirty
 	}
 	return "", "", false
 }
@@ -427,7 +479,7 @@ func resolveLoopRepo(l *sessionLoop, wd string) (runDir, top, startHead string) 
 		cleanTop := filepath.Clean(t)
 		return cleanTop, cleanTop, cmpStr(l.StartHead, l.StartHeads[cleanTop])
 	}
-	if mr, _, _ := findMutatedWorkspaceRepo(baseDir, l.StartHeads); mr != "" {
+	if mr, _, _ := findMutatedWorkspaceRepo(baseDir, l.StartHeads, l.StartDirtyHashes); mr != "" {
 		cleanTop := filepath.Clean(mr)
 		return cleanTop, cleanTop, cmpStr(l.StartHead, l.StartHeads[cleanTop])
 	}
@@ -516,16 +568,31 @@ func (c *cli) unmarkHardenedGuidanceSent(sessionID string) {
 // (once per session, plus compaction re-grounding) and arms a lazy
 // mutation-gated hardened loop for primary non-runner sessions on models where
 // modelNeedsHardenedHarness(hookModel) is true (default: muse-ember only).
-// Frontier models short-circuit immediately with zero side effects.
+// Frontier coding sessions receive no guidance and no auto-armed loop; read-only
+// review/verifier prompts record lightweight verifier provenance so cross-family
+// verification can prove delegated runs mechanically (Audit 7144.2, 7144.24).
 func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPrompt bool) string {
 	if in.SessionID == "" || in.AgentID != "" || isRunnerSession() {
 		return ""
 	}
 	p := strings.TrimSpace(in.Prompt)
-	// Record read-only review/grounding scout sessions even before the model is
-	// known (e.g. UserPromptSubmit with Model == ""), so evalLoopStop's
-	// dirty-worktree backstop never traps a standalone reviewer (Audit 7123.4).
-	if isReadOnlyReviewPrompt(p) {
+	// Snapshot current session/loop flags under stateMu (Audit 7144.15).
+	c.stateMu.Lock()
+	var existingReadOnly, existingGuidanceSent bool
+	if curSess := c.state.Sessions[in.SessionID]; curSess != nil {
+		existingReadOnly = curSess.ReadOnlyReviewSession
+		existingGuidanceSent = curSess.HardenedGuidanceSent
+	}
+	_, activeLoopSnap := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+	prevLoopSnap := c.state.Loops[in.SessionID]
+	c.stateMu.Unlock()
+
+	// Record read-only review/grounding scout sessions ONLY at the start of a
+	// fresh session (no active loop and no prior coding-mode guidance; Audit
+	// 7144.12) so a mid-session coding prompt cannot disable the loop via a
+	// prefix phrase, while genuine verifier sessions record provenance for
+	// verifyCrossFamilyRef (Audit 7144.2).
+	if isReadOnlyReviewPrompt(p) && activeLoopSnap == nil && !existingGuidanceSent {
 		_ = c.updateState(func(s *State) {
 			if s.Sessions == nil {
 				s.Sessions = map[string]*sessionState{}
@@ -536,6 +603,13 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 				s.Sessions[in.SessionID] = cur
 			}
 			cur.ReadOnlyReviewSession = true
+			if m := strings.TrimSpace(hookModel); m != "" {
+				cur.ReviewModel = m
+			}
+			if in.Cwd != "" {
+				cur.ReviewCwd = in.Cwd
+			}
+			cur.ReviewUpdatedAt = time.Now()
 		})
 		return ""
 	}
@@ -546,23 +620,41 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 				cur.HardenedGuidanceSent = false
 			}
 		})
-	} else if curSess := c.state.Sessions[in.SessionID]; curSess != nil && curSess.ReadOnlyReviewSession {
-		// Once a session starts as a read-only reviewer/scout, follow-up
-		// prompts, PostCompact, or resume/model-sync events must never inject
-		// coding-mode guidance or arm a coding loop (Audit 7132.4).
+	} else if existingReadOnly {
+		// Keep review metadata fresh (e.g. when model-sync reports the model on
+		// a read-only verifier session), but never inject coding-mode guidance
+		// or arm a coding loop (Audit 7132.4).
+		if strings.TrimSpace(hookModel) != "" || in.Cwd != "" {
+			_ = c.updateState(func(s *State) {
+				if cur := s.Sessions[in.SessionID]; cur != nil && cur.ReadOnlyReviewSession {
+					if m := strings.TrimSpace(hookModel); m != "" {
+						cur.ReviewModel = m
+					}
+					if in.Cwd != "" && cur.ReviewCwd == "" {
+						cur.ReviewCwd = in.Cwd
+					}
+					cur.ReviewUpdatedAt = time.Now()
+				}
+			})
+		}
 		return ""
 	}
 	if !modelNeedsHardenedHarness(hookModel) {
 		return ""
 	}
 	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && in.Source == "compact") {
-		_, active := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
-		return hardenedCompactionContext(active, in.Cwd)
+		if activeLoopSnap == nil && len(workspaceGitCheckouts(in.Cwd)) == 0 {
+			return ""
+		}
+		return hardenedCompactionContext(activeLoopSnap, in.Cwd)
 	}
-	if hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
+	c.stateMu.Lock()
+	otherActive := hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd)
+	c.stateMu.Unlock()
+	if otherActive {
 		return ""
 	}
-	_, activeLoop := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+	activeLoop := activeLoopSnap
 	shouldArm := false
 	armGoal := p
 	if isPrompt {
@@ -586,7 +678,7 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 		// without) a prompt string (e.g. T3 HTTP message delivery) or after a
 		// prior completed turn, and upgrade any active /ralph or /do loop that
 		// started before the model was known.
-		prev := c.state.Loops[in.SessionID]
+		prev := prevLoopSnap
 		blockedByPrior := activeLoop == nil && prev != nil && (prev.Status == "exhausted" || prev.Status == "stopped") && in.Source != "clear"
 		if !blockedByPrior && (p == "" || (!strings.HasPrefix(p, "<task-notification>") &&
 			!strings.HasPrefix(p, "Delegated task ") &&
@@ -598,18 +690,18 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			}
 		}
 	}
-	if in.HookEventName == "SessionStart" && in.Source == "clear" {
-		c.unmarkHardenedGuidanceSent(in.SessionID)
-	}
 	if shouldArm {
+		c.stateMu.Lock()
 		_, existing := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+		prevQA := c.state.Loops[in.SessionID]
+		c.stateMu.Unlock()
 		if existing == nil {
 			// If a prior auto-armed Q&A loop just released on this session and
 			// the follow-up prompt is short (e.g. "yes" / "do option 2"), carry
 			// the prior goal forward so verification retains original context.
 			if isPrompt && len(armGoal) < 60 {
-				if prev := c.state.Loops[in.SessionID]; prev != nil && prev.AutoArmed && prev.Status == "passed" && len(prev.History) == 0 && prev.OriginalGoal != "" && prev.OriginalGoal != defaultAutoLoopGoal {
-					armGoal = prev.OriginalGoal + "\n\nFollow-up: " + armGoal
+				if prevQA != nil && prevQA.AutoArmed && prevQA.Status == "passed" && len(prevQA.History) == 0 && prevQA.OriginalGoal != "" && prevQA.OriginalGoal != defaultAutoLoopGoal {
+					armGoal = prevQA.OriginalGoal + "\n\nFollow-up: " + armGoal
 				}
 			}
 			_, _ = c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
@@ -785,15 +877,24 @@ func fileSHA256(path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func gitDirty(dir string) bool {
+func gitDirtyHash(dir string) string {
 	if dir == "" {
-		return false
+		return ""
 	}
 	out, err := exec.Command("git", "-C", dir, "status", "--porcelain").Output() // #nosec G204 -- fixed git subcommand
 	if err != nil {
-		return false
+		return ""
 	}
-	return strings.TrimSpace(string(out)) != ""
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256(out)
+	return hex.EncodeToString(sum[:])
+}
+
+func gitDirty(dir string) bool {
+	return gitDirtyHash(dir) != ""
 }
 
 func gitDiffStat(dir, startHead string) string {
@@ -881,6 +982,30 @@ func loopHotChurnFiles(l *sessionLoop) []string {
 	return out
 }
 
+// hasModelToken reports whether tok appears in s on non-alphanumeric delimiter
+// boundaries (so "ember" matches "muse-ember-1.1" or "ember-2", never "member";
+// Audit 7144.27).
+func hasModelToken(s, tok string) bool {
+	isAlphaNum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	for off := 0; off < len(s); {
+		idx := strings.Index(s[off:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(tok)
+		leftOK := start == 0 || !isAlphaNum(s[start-1])
+		rightOK := end == len(s) || !isAlphaNum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
+}
+
 // modelFamily normalizes a provider/model identifier into its coarse model
 // family so cross-family verification can reject same-family self-signoff
 // (e.g., opencode-go/muse-ember-1.1 vs opencode/muse-ember-1.1-free).
@@ -911,9 +1036,9 @@ func modelFamily(raw string) string {
 		return ""
 	}
 	switch {
-	case strings.Contains(s, "muse-ember") || strings.Contains(s, "ember"):
+	case strings.Contains(s, "muse-ember") || hasModelToken(s, "ember"):
 		return "muse-ember"
-	case strings.Contains(s, "muse-spark") || strings.Contains(s, "spark"):
+	case strings.Contains(s, "muse-spark") || hasModelToken(s, "spark"):
 		return "muse-spark"
 	case strings.Contains(s, "deepseek"):
 		return "deepseek"
@@ -1145,10 +1270,13 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 	}
 	head := gitCurrentHead(cmpStr(top, dir))
 	var startHeads map[string]string
-	if top == "" {
-		if repos := workspaceGitCheckouts(dir); len(repos) > 0 {
-			startHeads = workspaceHeadMap(repos)
-		}
+	var startDirtyHash string
+	var startDirtyHashes map[string]string
+	if top != "" {
+		startDirtyHash = gitDirtyHash(top)
+	} else if repos := workspaceGitCheckouts(dir); len(repos) > 0 {
+		startHeads = workspaceHeadMap(repos)
+		startDirtyHashes = workspaceDirtyHashMap(repos)
 	}
 	wantTaskKey := strings.ToUpper(strings.TrimSpace(opts.TaskKey))
 	wantTaskExtra := strings.TrimSpace(opts.TaskExtra)
@@ -1191,6 +1319,11 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 				}
 			}
 		}
+		if !opts.AutoArmed && sessionID != "" && s.Sessions != nil {
+			if curSess := s.Sessions[sessionID]; curSess != nil {
+				curSess.ReadOnlyReviewSession = false
+			}
+		}
 		l := &sessionLoop{
 			ID:                     fmt.Sprintf("loop-%d", now.UnixMilli()),
 			SessionID:              sessionID,
@@ -1210,6 +1343,8 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 			MaxRounds:              maxR,
 			StartHead:              head,
 			StartHeads:             startHeads,
+			StartDirtyHash:         startDirtyHash,
+			StartDirtyHashes:       startDirtyHashes,
 			RequireGrounding:       opts.RequireGrounding,
 			RequireDiffHygiene:     opts.RequireDiffHygiene,
 			RequireCrossFamily:     opts.RequireCrossFamily,
@@ -1599,7 +1734,9 @@ func (c *cli) stopLoop(sessionID, dir string, fromHook bool) *sessionLoop {
 	})
 	if toRecord != nil {
 		toRecord.LedgerRecorded = false
-		appendLoopLedger(toRecord, "stopped", now)
+		if err := appendLoopLedger(toRecord, "stopped", now); err != nil && c.err != nil {
+			fmt.Fprintf(c.err, "wp loop: failed to record loop ledger: %v\n", err)
+		}
 	}
 	return stopped
 }
@@ -1643,7 +1780,9 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 	})
 	if toRecord != nil {
 		toRecord.LedgerRecorded = false
-		appendLoopLedger(toRecord, "passed", now)
+		if err := appendLoopLedger(toRecord, "passed", now); err != nil && c.err != nil {
+			fmt.Fprintf(c.err, "wp loop: failed to record loop ledger: %v\n", err)
+		}
 	}
 	return activeAndUnmet
 }
@@ -1730,7 +1869,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		isReadOnlySession := c.state.Sessions[in.SessionID] != nil && c.state.Sessions[in.SessionID].ReadOnlyReviewSession
 		if !isRunnerSession() && modelNeedsHardenedHarness(effModel) &&
 			priorLoop == nil && !isReadOnlySession && !hasOtherActiveLoopInWorkspace(&c.state, in.SessionID, in.Cwd) {
-			if fallbackTop, _, fallbackDirty := findMutatedWorkspaceRepo(in.Cwd, nil); fallbackTop != "" && fallbackDirty {
+			if fallbackTop, _, fallbackDirty := findMutatedWorkspaceRepo(in.Cwd, nil, nil); fallbackTop != "" && fallbackDirty {
 				goal := "Complete the current code changes cleanly and verify all literal requirements and upstream contracts."
 				taskKey := ""
 				fetched := false
@@ -1763,19 +1902,47 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	workDir := cmpStr(cur.Top, cmpStr(cur.Cwd, in.Cwd))
 	top := checkoutOf(workDir)
 	head := gitCurrentHead(cmpStr(top, workDir))
-	dirty := top != "" && gitDirty(top)
+	curDirtyHash := ""
+	if top != "" {
+		curDirtyHash = gitDirtyHash(top)
+	}
+	dirty := curDirtyHash != ""
+	// Distinguish newly introduced uncommitted changes from pre-existing dirty
+	// state captured when an auto-armed loop started (Audit 7144.1).
+	newDirtyInTop := dirty && (!cur.AutoOnMutation || curDirtyHash != cur.StartDirtyHash)
 	var discoveredTop, discoveredStartHead string
-	if top == "" {
-		if mr, mh, md := findMutatedWorkspaceRepo(workDir, cur.StartHeads); mr != "" {
-			top, head, dirty = mr, mh, md
-			discoveredTop = mr
-			discoveredStartHead = cur.StartHeads[mr]
+	var mutatedRepos []mutatedWorkspaceRepo
+	if cur.Cwd != "" && checkoutOf(cur.Cwd) == "" {
+		mutatedRepos = findAllMutatedWorkspaceRepos(cur.Cwd, cur.StartHeads, cur.StartDirtyHashes)
+	}
+	if top == "" && len(mutatedRepos) > 0 {
+		m0 := mutatedRepos[0]
+		top, head, dirty = m0.Repo, m0.Head, m0.Dirty
+		newDirtyInTop = m0.NewDirty
+		discoveredTop = m0.Repo
+		discoveredStartHead = m0.StartHead
+	}
+	// Collect any OTHER mutated sibling repos in a multi-repo workspace that
+	// still have uncommitted changes so they can never slip through unverified (Audit 7144.6).
+	var dirtySiblingRepos []string
+	for _, mr := range mutatedRepos {
+		if top != "" && samePath(mr.Repo, top) {
+			continue
 		}
+		if mr.NewDirty {
+			dirtySiblingRepos = append(dirtySiblingRepos, filepath.Base(mr.Repo))
+		}
+	}
+	effectiveDirty := newDirtyInTop || len(dirtySiblingRepos) > 0
+	if !cur.AutoOnMutation {
+		effectiveDirty = dirty || len(dirtySiblingRepos) > 0
 	}
 
 	// Zero-friction pure Q&A release: an auto-armed mutation-gated loop disarms
-	// silently when the turn made no file edits, no commits, and claimed no task.
-	if cur.AutoOnMutation && !dirty && (head == "" || head == cur.StartHead) && cur.TaskKey == "" && discoveredTop == "" {
+	// silently when the turn made no new file edits (even if pre-existing
+	// uncommitted/untracked files were already in the checkout; Audit 7144.1),
+	// no new commits, and claimed no task.
+	if cur.AutoOnMutation && !effectiveDirty && (head == "" || head == cur.StartHead) && cur.TaskKey == "" && len(mutatedRepos) == 0 {
 		_ = c.updateState(func(s *State) {
 			if k, l := findLoopKey(s, in.SessionID, in.Cwd, true); l != nil && l.AutoOnMutation {
 				l.Status = "passed"
@@ -1786,6 +1953,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		})
 		return harness.Reply{}
 	}
+	dirty = effectiveDirty
 
 	// Run deterministic diff-hygiene checks BEFORE taking state.lock so
 	// subprocess syntax checks (`bash -n`, `python3`) never block other
@@ -1803,6 +1971,23 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				File:    "(git)",
 				Message: hygieneErr.Error(),
 			})
+		}
+		for _, mr := range mutatedRepos {
+			if top != "" && samePath(mr.Repo, top) {
+				continue
+			}
+			if mr.Head == "" || mr.Head == mr.StartHead {
+				continue
+			}
+			if sf, serr := evalDiffHygiene(mr.Repo, mr.StartHead, mr.Head); serr != nil {
+				hygieneFindings = append(hygieneFindings, diffHygieneFinding{
+					Rule:    "diff-hygiene-error",
+					File:    filepath.Base(mr.Repo),
+					Message: serr.Error(),
+				})
+			} else {
+				hygieneFindings = append(hygieneFindings, sf...)
+			}
 		}
 		hygieneChecked = true
 	}
@@ -1924,13 +2109,21 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				if !trackNudge("dirty") {
 					return
 				}
+				dirtyDesc := top
+				if len(dirtySiblingRepos) > 0 {
+					if dirtyDesc == "" {
+						dirtyDesc = strings.Join(dirtySiblingRepos, ", ")
+					} else {
+						dirtyDesc = fmt.Sprintf("%s (and sibling repo(s): %s)", dirtyDesc, strings.Join(dirtySiblingRepos, ", "))
+					}
+				}
 				rep = harness.Reply{
 					Event:    harness.EventStop,
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
 						"Uncommitted changes remain in `%s` (loop round %d/%d). Inspect `git status` / `git diff`, run relevant tests, and commit cleanly before concluding.",
-						top, l.Round, l.MaxRounds,
+						dirtyDesc, l.Round, l.MaxRounds,
 					),
 				}
 				return
@@ -2137,7 +2330,9 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	}
 	if ledgerLoop != nil {
 		ledgerLoop.LedgerRecorded = false
-		appendLoopLedger(ledgerLoop, ledgerOutcome, now)
+		if err := appendLoopLedger(ledgerLoop, ledgerOutcome, now); err != nil && c.err != nil {
+			fmt.Fprintf(c.err, "wp loop: failed to record loop ledger: %v\n", err)
+		}
 	}
 	return rep
 }
@@ -2934,7 +3129,16 @@ func cmdLoopRecord(c *cli, args []string) error {
 	verifiedModel := ""
 	if v == "pass" && (cur.RequireCrossFamily || cur.RequireFrontierSignoff) && !*selfVerify {
 		var perr error
-		verifyProof, verifiedModel, perr = verifyCrossFamilyRef(cur.AuthorModel, *verifierModel, *verifierRef, cmpStr(top, runDir), head)
+		c.stateMu.Lock()
+		sessSnap := make(map[string]*sessionState, len(c.state.Sessions))
+		for k, v := range c.state.Sessions {
+			if v != nil {
+				cp := *v
+				sessSnap[k] = &cp
+			}
+		}
+		c.stateMu.Unlock()
+		verifyProof, verifiedModel, perr = verifyCrossFamilyRef(cur.AuthorModel, *verifierModel, *verifierRef, cmpStr(top, runDir), head, sessSnap)
 		if perr != nil {
 			return perr
 		}

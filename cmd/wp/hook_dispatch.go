@@ -959,15 +959,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 // and arbitrary MCP tools return false so they fail safe to "ask".
 func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
+	home := resolvedUserHome()
+	if suffix, ok := stripT3CodeServerPrefix(act); ok && suffix == "tool_call" {
+		return isSafeT3CodeToolCall(ev, home)
+	}
 	if isKnownT3CodeOrchestrationAction(act) {
 		return true
 	}
-	home := resolvedUserHome()
 	switch act {
 	case "skill", "todowrite", "todoread", "question":
 		// Non-path scopes may carry wildcard "*" in PermissionResources; only
 		// verify ev.Cwd and any explicit path/URI fields in tool_input.
-		return !hasSensitiveToolInputPaths(ev, false, home)
+		return !hasUnsafeToolInputPaths(ev, false, home)
 	case "lsp":
 		// Inspect both ToolInput/RawToolInput paths/URIs and non-wildcard
 		// PermissionResources (cache-miss LSP calls carry URIs in resources);
@@ -1053,10 +1056,11 @@ func resolvedUserHome() string {
 }
 
 // isSafeFullAccessPath enforces the unified safe-directory boundary for
-// external_directory, list, lsp, and codesearch (Audit 7123.5): allows only
-// /tmp, /projects/*, $HOME/.t3/worktrees/*, or concrete non-hidden subdirs
-// under $HOME (rejecting /, $HOME, $HOME/*, hidden dotfiles, sensitive dirs,
-// glob-obfuscated segments, and symlink/file:// escapes).
+// external_directory, list, lsp, and codesearch (Audit 7123.5, 7144.10/25/26):
+// allows only /tmp, /projects/*, $HOME/.t3/worktrees/*, or paths inside the
+// session's own non-sensitive baseDir (ev.Cwd), rejecting /, $HOME, arbitrary
+// $HOME/* subdirs (e.g. ~/Library), hidden dotfiles, sensitive dirs, relative
+// paths with empty baseDir, glob-obfuscated segments, and symlink/file:// escapes.
 func isSafeFullAccessPath(raw, baseDir, home string) bool {
 	normRaw, ok := normalizePermissionPathCandidate(raw)
 	if !ok {
@@ -1064,6 +1068,10 @@ func isSafeFullAccessPath(raw, baseDir, home string) bool {
 	}
 	baseRaw, ok := stripSingleTrailingGlob(normRaw)
 	if !ok || hasGlobMeta(baseRaw) {
+		return false
+	}
+	// Never resolve relative paths against wp's own process cwd when ev.Cwd is empty (Audit 7144.25).
+	if strings.TrimSpace(baseDir) == "" && !strings.HasPrefix(baseRaw, "/") {
 		return false
 	}
 	if isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(baseRaw)))) {
@@ -1080,9 +1088,15 @@ func isSafeFullAccessPath(raw, baseDir, home string) bool {
 		if strings.HasPrefix(p, home+"/.t3/worktrees/") {
 			return true
 		}
-		rest := strings.TrimPrefix(p, home+"/")
-		firstSeg, _, _ := strings.Cut(rest, "/")
-		return firstSeg != "" && !strings.HasPrefix(firstSeg, ".") && !hasGlobMeta(firstSeg)
+		// Allow paths strictly within the session's own non-sensitive cwd (Audit 7144.10/26).
+		if strings.TrimSpace(baseDir) != "" {
+			if rb, ok := resolvePathForSafety(baseDir); ok && rb != "" && rb != home && !isSensitivePath(rb) {
+				if p == rb || strings.HasPrefix(p, rb+"/") {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	return strings.HasPrefix(p, "/tmp/") || p == "/tmp" || strings.HasPrefix(p, "/projects/")
 }
@@ -1108,19 +1122,57 @@ func stripSingleTrailingGlob(raw string) (string, bool) {
 	return slash, true
 }
 
+// isSafeT3CodeToolCall inspects T3 Code's generic `tool_call` wrapper so
+// destructive/gated inner tools (e.g. pull_request_merge, device_exec,
+// t3_mcp_server_delete, nested tool_call) fail closed to "ask" (Audit 7144.5).
+func isSafeT3CodeToolCall(ev harness.Event, home string) bool {
+	inner := ""
+	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
+		if len(rawJSON) == 0 {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(rawJSON, &obj) != nil {
+			return false
+		}
+		for _, k := range []string{"name", "tool"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				inner = strings.ToLower(strings.TrimSpace(s))
+				break
+			}
+		}
+		if inner != "" {
+			break
+		}
+	}
+	if inner == "" || inner == "tool_call" {
+		return false
+	}
+	if !isKnownT3CodeOrchestrationSuffix(inner) {
+		if suf, ok := stripT3CodeServerPrefix(inner); !ok || suf == "tool_call" || !isKnownT3CodeOrchestrationSuffix(suf) {
+			return false
+		}
+	}
+	return !hasUnsafeToolInputPaths(ev, false, home)
+}
+
 // isKnownT3CodeOrchestrationAction enforces a CLOSED allowlist of known safe,
 // non-destructive T3 Code built-in MCP tools (no open prefix wildcards so
 // destructive/config-mutating tools like t3_mcp_server_delete,
 // t3_environment_unlink, pull_request_merge, or device_exec always fail safe
-// to "ask"; Audit 7123.3).
+// to "ask"; Audit 7123.3, 7144.5).
 func isKnownT3CodeOrchestrationAction(act string) bool {
 	suffix, ok := stripT3CodeServerPrefix(act)
 	if !ok || suffix == "" {
 		return false
 	}
+	return isKnownT3CodeOrchestrationSuffix(suffix)
+}
+
+func isKnownT3CodeOrchestrationSuffix(suffix string) bool {
 	switch suffix {
 	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
-		"tool_search", "tool_call", "create_threads",
+		"tool_search", "create_threads",
 		"t3_thread_read", "t3_thread_list", "t3_thread_launch", "t3_thread_send",
 		"t3_thread_wait", "t3_thread_interrupt", "t3_thread_organize", "t3_thread_handoff",
 		"t3_project_list", "t3_project_read",
@@ -1324,7 +1376,7 @@ func isSensitivePath(slashPath string) bool {
 	}
 	for _, seg := range strings.Split(low, "/") {
 		switch seg {
-		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".gemini", ".claude", ".netrc", ".npmrc", ".git-credentials":
+		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".gemini", ".claude", ".netrc", ".npmrc", ".git-credentials", "library", "keychains":
 			return true
 		}
 		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
@@ -1334,7 +1386,10 @@ func isSensitivePath(slashPath string) bool {
 	return false
 }
 
-func hasSensitiveToolInputPaths(ev harness.Event, includeResources bool, home string) bool {
+// hasUnsafeToolInputPaths reports whether ev.Cwd is sensitive or any extracted
+// ToolInput / RawToolInput (or optional resource) path lies outside the safe
+// full-access directory roots (Audit 7144.21).
+func hasUnsafeToolInputPaths(ev harness.Event, includeResources bool, home string) bool {
 	if cwd := strings.TrimSpace(ev.Cwd); cwd != "" {
 		if isSensitivePath(filepath.ToSlash(filepath.Clean(cwd))) {
 			return true

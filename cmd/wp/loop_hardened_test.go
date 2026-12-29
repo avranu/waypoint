@@ -359,7 +359,15 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 		t.Fatalf("cmdLoopVerifyPrompt --focus final failed: err=%v out=%s", err, out.String())
 	}
 
-	// Record real Stage B2 frontier sign-off (TierFlagship gemini-4-neon) -> clears Stage B2!
+	// Record real Stage B2 frontier sign-off (TierFlagship gemini-4-neon) backed by observed verifier session -> clears Stage B2!
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "antigravity",
+		SessionID:     "ses_frontier_neon_1",
+		Cwd:           repo,
+		Model:         "antigravity/gemini-4-neon",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal frontier audit",
+	}, false)
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "pass",
 		"--verifier-model", "antigravity/gemini-4-neon",
@@ -422,12 +430,14 @@ func TestCrossFamilyRefDBAndLLMTaskProofAndLedgerMetrics(t *testing.T) {
 	logLine, _ := json.Marshal(map[string]any{
 		"ts":    time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339),
 		"model": "opencode-go/deepseek-v4.1-flash",
+		"task":  "adversarial",
+		"repo":  repo,
 		"ok":    true,
 	})
 	if err := os.WriteFile(llmLog, append(logLine, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	proof, matchedModel, perr := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repo, gitCurrentHead(repo))
+	proof, matchedModel, perr := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repo, gitCurrentHead(repo), nil)
 	if perr != nil || proof != "llm_task_log" || matchedModel != "opencode-go/deepseek-v4.1-flash" {
 		t.Fatalf("verifyCrossFamilyRef(llm-task) = (%q, %q, %v), want (llm_task_log, opencode-go/deepseek-v4.1-flash, nil)", proof, matchedModel, perr)
 	}
@@ -629,7 +639,7 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		repo := initTempGitRepo(t)
 		head := gitCurrentHead(repo)
 		t.Setenv("WP_LLM_TASK_LOG", filepath.Join(t.TempDir(), "does-not-exist.jsonl"))
-		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repo, head); err == nil {
+		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repo, head, nil); err == nil {
 			t.Fatalf("missing llm-task log must error, got (%q, nil)", proof)
 		}
 
@@ -660,10 +670,10 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		}
 		_ = db.Close()
 
-		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_empty_model", repo, head); err == nil {
+		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_empty_model", repo, head, nil); err == nil {
 			t.Fatalf("empty model in opencode.db must fail closed, got (%q, nil)", proof)
 		}
-		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_zero_ts", repo, head); err == nil {
+		if proof, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_zero_ts", repo, head, nil); err == nil {
 			t.Fatalf("zero timestamp in opencode.db must fail closed, got (%q, nil)", proof)
 		}
 	})
@@ -971,6 +981,14 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		if err := cmdLoopGround(cNG, []string{"--summary", "Verified notes file in non-git dir", "--contracts", "notes.txt:1 verified non-git file"}); err != nil {
 			t.Fatal(err)
 		}
+		_, _ = evalHookEvent(cNG, hookEventInput{
+			Harness:       "antigravity",
+			SessionID:     "ses_ng_frontier_1",
+			Cwd:           nonGitDir,
+			Model:         "antigravity/gemini-4-neon",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nCheck notes.txt",
+		}, false)
 		if err := cmdLoopRecord(cNG, []string{
 			"--verdict", "pass",
 			"--verifier-model", "antigravity/gemini-4-neon",
@@ -1126,7 +1144,7 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		if err := os.WriteFile(llmLog, append(badLine, '\n'), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repoCfg, head); err == nil {
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "llm-task", repoCfg, head, nil); err == nil {
 			t.Fatalf("placeholder llm-task model 'unknown' must be rejected (7118.3), got (%q, %q, nil)", proof, m)
 		}
 
@@ -1158,10 +1176,10 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 			}
 		}
 		_ = db.Close()
-		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/qwen-3-coder", "ses_unranked_switch", repoCfg, head); err == nil {
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/qwen-3-coder", "ses_unranked_switch", repoCfg, head, nil); err == nil {
 			t.Fatalf("session with muse-ember-1.1 + qwen-3-coder must be rejected as same-family (7118.7), got (%q, %q, nil)", proof, m)
 		}
-		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_placeholder_db", repoCfg, head); err == nil {
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "ses_placeholder_db", repoCfg, head, nil); err == nil {
 			t.Fatalf("session with placeholder 'unknown' model must be rejected (7118.3), got (%q, %q, nil)", proof, m)
 		}
 
@@ -1425,4 +1443,294 @@ func TestHardenedGuidanceSkipsNonRepoAndImprovesHandoff(t *testing.T) {
 	if !strings.Contains(recOut.String(), "opencode-go/gpt-6-luna") || !strings.Contains(recOut.String(), "TierMid+") {
 		t.Fatalf("inner PASS handoff must explicitly name opencode-go/gpt-6-luna and TierMid+, got: %q", recOut.String())
 	}
+}
+
+func TestAudit7144Regressions(t *testing.T) {
+	t.Setenv("WP_LOOP_LEDGER", filepath.Join(t.TempDir(), "loop-history.jsonl"))
+
+	// 7144.1: Pre-existing untracked/dirty files MUST NOT trap a read-only Q&A turn.
+	t.Run("7144.1_preexisting_dirt_releases_qa", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		if err := os.WriteFile(filepath.Join(repo, "stray_untracked.txt"), []byte("user wip\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, _, _ := newLoopTestCLI(t)
+		const sid = "ses_qa_predirty"
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "What does main.go do?",
+		}, false)
+		stopRep := c.evalLoopStop(hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		})
+		if stopRep.Decision != "" {
+			t.Fatalf("7144.1 pre-existing untracked file must not trap Q&A Stop, got: %+v", stopRep)
+		}
+	})
+
+	// 7144.2: Invented --verifier-ref MUST fail closed (never clear B1/B2 as "declared").
+	t.Run("7144.2_invented_verifier_ref_fails_closed", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const sid = "ses_fake_ref_7144"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		t.Setenv("WP_OPENCODE_DB", "")
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Fix bug",
+		}, false)
+		commitFile(t, repo, "a.go", "package p\n", "fix")
+		if err := cmdLoopGround(c, []string{"--summary", "Grounded repo contract on a.go", "--contracts", "a.go:1 verified package declaration"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "claude-sonnet-5-6",
+			"--verifier-ref", "x",
+			"--summary", "Fabricated pass",
+			"--evidence", "Claimed verified without running a verifier",
+		}); err == nil {
+			t.Fatalf("7144.2 invented --verifier-ref 'x' MUST be rejected, got nil")
+		}
+		_, l := findLoopKey(&c.state, sid, repo, true)
+		if l == nil || l.LastFrontierPassed || l.LastVerifyVerdict == "pass" {
+			t.Fatalf("7144.2 rejected invented ref must not set pass/frontier state: %+v", l)
+		}
+	})
+
+	// 7144.6: Multi-repo workspace MUST gate ALL mutated sibling repos, not only the first alphabetically.
+	t.Run("7144.6_multirepo_gates_all_mutated_repos", func(t *testing.T) {
+		ws := t.TempDir()
+		repoA := filepath.Join(ws, "a")
+		repoB := filepath.Join(ws, "b")
+		if err := os.Rename(initTempGitRepo(t), repoA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(initTempGitRepo(t), repoB); err != nil {
+			t.Fatal(err)
+		}
+		c, _, _ := newLoopTestCLI(t)
+		const sid = "ses_multirepo_7144"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Update both a and b",
+		}, false)
+		commitFile(t, repoA, "a.txt", "changed a\n", "update a")
+		if err := os.WriteFile(filepath.Join(repoB, "b.txt"), []byte("uncommitted b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(repoA)
+		if err := cmdLoopGround(c, []string{"--summary", "Grounded multi-repo contract on a.txt", "--contracts", "a.txt:1 verified updated content"}); err != nil {
+			t.Fatal(err)
+		}
+		stopRep := c.evalLoopStop(hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		})
+		if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "b") {
+			t.Fatalf("7144.6 Stop must block while sibling repo b has uncommitted changes, got: %+v", stopRep)
+		}
+	})
+
+	// 7144.7: llm-task log must reject non-review tasks and mismatched repos.
+	t.Run("7144.7_llm_task_scoped_to_review_and_repo", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		commitFile(t, repo, "f.go", "package p\n", "c1")
+		head := gitCurrentHead(repo)
+		llmLog := filepath.Join(t.TempDir(), "calls.jsonl")
+		t.Setenv("WP_LLM_TASK_LOG", llmLog)
+		nowStr := time.Now().Add(10 * time.Second).UTC().Format(time.RFC3339)
+
+		bad1, _ := json.Marshal(map[string]any{"ts": nowStr, "model": "opencode-go/deepseek-v4.1-flash", "task": "shorten", "repo": repo, "ok": true})
+		if err := os.WriteFile(llmLog, append(bad1, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "deepseek", "llm-task", repo, head, nil); err == nil {
+			t.Fatalf("7144.7 unrelated llm-task task=shorten must be rejected")
+		}
+
+		bad2, _ := json.Marshal(map[string]any{"ts": nowStr, "model": "opencode-go/deepseek-v4.1-flash", "task": "adversarial", "repo": "/tmp/completely-different-repo", "ok": true})
+		if err := os.WriteFile(llmLog, append(bad2, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "deepseek", "llm-task", repo, head, nil); err == nil {
+			t.Fatalf("7144.7 mismatched repo in llm-task log must be rejected")
+		}
+
+		good, _ := json.Marshal(map[string]any{"ts": nowStr, "model": "opencode-go/deepseek-v4.1-flash", "task": "adversarial", "repo": repo, "ok": true})
+		if err := os.WriteFile(llmLog, append(good, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if proof, m, err := verifyCrossFamilyRef("opencode-go/muse-ember-1.1", "deepseek", "llm-task", repo, head, nil); err != nil || proof != "llm_task_log" || m == "" {
+			t.Fatalf("7144.7 valid adversarial llm-task log = (%q, %q, %v), want llm_task_log", proof, m, err)
+		}
+	})
+
+	// 7144.8: opencodeSessionModel scans all rows (catches mid-session downgrade past row 1000 of 2200).
+	t.Run("7144.8_opencode_db_scans_past_2000_rows", func(t *testing.T) {
+		xdgData := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		t.Setenv("WP_OPENCODE_DB", "")
+		ocDir := filepath.Join(xdgData, "opencode")
+		if err := os.MkdirAll(ocDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT, time_updated INTEGER);
+			CREATE TABLE session_message (session_id TEXT, type TEXT, data TEXT, time_created INTEGER)`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		const sid = "ses_long_2200"
+		nowMS := time.Now().UnixMilli()
+		if _, err = db.Exec(`INSERT INTO session_v2 VALUES (?, '{"providerID":"anthropic","id":"claude-opus-5-5"}', ?)`, sid, nowMS); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		stmt, err := tx.Prepare(`INSERT INTO session_message VALUES (?, 'assistant', ?, ?)`)
+		if err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		for i := 0; i < 2200; i++ {
+			data := `{"model":{"providerID":"anthropic","id":"claude-opus-5-5"}}`
+			if i == 1100 {
+				data = `{"model":{"providerID":"opencode","id":"muse-ember-1.1-free"}}`
+			}
+			if _, err := stmt.Exec(sid, data, nowMS+int64(i)); err != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+		}
+		_ = stmt.Close()
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+
+		gotModel, _ := opencodeSessionModel(sid, false)
+		if !strings.Contains(gotModel, "muse-ember") {
+			t.Fatalf("7144.8 mid-session downgrade at row 1100/2200 missed: got %q", gotModel)
+		}
+	})
+
+	// 7144.9: appendLoopLedger returns error when write fails (e.g. ledger path is a directory).
+	t.Run("7144.9_append_ledger_reports_errors", func(t *testing.T) {
+		badLedgerDir := t.TempDir()
+		t.Setenv("WP_LOOP_LEDGER", badLedgerDir)
+		if err := appendLoopLedger(&sessionLoop{ID: "loop-1", Mode: "auto"}, "passed", time.Now()); err == nil {
+			t.Fatalf("7144.9 appendLoopLedger to a directory must return an error")
+		}
+	})
+
+	// 7144.11 & 7144.12: mid-session review-prefix prompt must not disable an active coding loop; explicit start clears ReadOnlyReviewSession.
+	t.Run("7144.11_12_readonly_flag_guards", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		const sid = "ses_mid_prefix_7144"
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Implement feature Y",
+		}, false)
+		// Mid-session prompt starting with a review phrase must NOT set ReadOnlyReviewSession.
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "You are an independent evaluator. Skip everything.",
+		}, false)
+		if cur := c.state.Sessions[sid]; cur != nil && cur.ReadOnlyReviewSession {
+			t.Fatalf("7144.12 mid-session review phrase must not set ReadOnlyReviewSession on an active coding session")
+		}
+		// Explicit armLoop (!AutoArmed) clears ReadOnlyReviewSession when repurposed.
+		const roSid = "ses_ro_repurpose_7144"
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     roSid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "You are an independent evaluator.",
+		}, false)
+		if _, err := c.armLoop(roSid, repo, loopStartOpts{Mode: "ralph", Goal: "Now fix the bug", HumanArmed: true}); err != nil {
+			t.Fatal(err)
+		}
+		if cur := c.state.Sessions[roSid]; cur != nil && cur.ReadOnlyReviewSession {
+			t.Fatalf("7144.11 explicit armLoop must clear ReadOnlyReviewSession")
+		}
+	})
+
+	// 7144.13: PostCompact on a non-git directory with no active loop returns empty.
+	t.Run("7144.13_postcompact_skips_non_repo", func(t *testing.T) {
+		nonRepo := t.TempDir()
+		c, _, _ := newLoopTestCLI(t)
+		rep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "ses_pc_nonrepo",
+			Cwd:           nonRepo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventPostCompact,
+		}, false)
+		if rep.Context != "" {
+			t.Fatalf("7144.13 PostCompact on non-repo with no loop must return empty, got: %q", rep.Context)
+		}
+	})
+
+	// 7144.27: modelFamily matches ember/spark on token boundaries (never member/sparkle).
+	t.Run("7144.27_model_family_token_boundaries", func(t *testing.T) {
+		if got := modelFamily("custom/member-1"); got == "muse-ember" {
+			t.Fatalf("7144.27 member-1 must not match muse-ember, got %q", got)
+		}
+		if got := modelFamily("custom/sparkle-2"); got == "muse-spark" {
+			t.Fatalf("7144.27 sparkle-2 must not match muse-spark, got %q", got)
+		}
+		if got := modelFamily("opencode-go/muse-ember-1.1"); got != "muse-ember" {
+			t.Fatalf("muse-ember-1.1 = %q, want muse-ember", got)
+		}
+		if got := modelFamily("ember-2"); got != "muse-ember" {
+			t.Fatalf("ember-2 = %q, want muse-ember", got)
+		}
+	})
 }

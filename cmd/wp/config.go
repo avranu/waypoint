@@ -396,8 +396,13 @@ type sessionState struct {
 	HardenedGuidanceSent bool `json:"hardened_guidance_sent,omitempty"`
 	// ReadOnlyReviewSession records that this session was prompted as a
 	// read-only reviewer/grounding scout so evalLoopStop's dirty-worktree
-	// backstop never traps it in a coding loop (Audit 7118.1).
-	ReadOnlyReviewSession bool `json:"read_only_review_session,omitempty"`
+	// backstop never traps it in a coding loop (Audit 7118.1), and records its
+	// observed model/cwd/timestamp so verifyCrossFamilyRef can mechanically
+	// verify delegated verifier sessions without an honor-system fallback.
+	ReadOnlyReviewSession bool      `json:"read_only_review_session,omitempty"`
+	ReviewModel           string    `json:"review_model,omitempty"`
+	ReviewCwd             string    `json:"review_cwd,omitempty"`
+	ReviewUpdatedAt       time.Time `json:"review_updated_at,omitzero"`
 }
 
 type pendingReport struct {
