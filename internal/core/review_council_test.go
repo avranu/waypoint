@@ -1315,9 +1315,9 @@ func TestMultiModelCouncilMetadataStakesAndReadError(t *testing.T) {
 	rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
 	roundID, _ := rRes.LastInsertId()
 
-	// Unrecognized primary model (gateway/qwen/qwen3-coder) with no target_family.
+	// Unrecognized primary model (gateway/acme/mystery-model-1) with no target_family.
 	pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
-		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/qwen/qwen3-coder', '', 'Reviewed.', ?, 'review', ?, ?, ?)`,
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/acme/mystery-model-1', '', 'Reviewed.', ?, 'review', ?, ?, ?)`,
 		a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+1000)
 	primaryID, _ := pRes.LastInsertId()
 	_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ?, audit_at = ? WHERE id = ?`, primaryID, now, roundID)
