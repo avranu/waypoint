@@ -216,9 +216,10 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		if fresh.Draft || fresh.Ready {
 			next.Draft, next.Ready = fresh.Draft, fresh.Ready
 		}
-		// --urgent from any ship of the round holds, as nextRoundBeforePR
-		// carries it: a later ship that leaves it out doesn't take it back.
+		// --urgent and --no-arm from any ship of the round hold, as nextRoundBeforePR
+		// carries them: a later ship that leaves them out doesn't take them back.
 		next.Urgent = next.Urgent || fresh.Urgent
+		next.NoArm = next.NoArm || fresh.NoArm
 		if fresh.PRID != 0 {
 			next.PRID = fresh.PRID
 		}

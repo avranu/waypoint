@@ -4074,6 +4074,7 @@ func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, 
 			next.Draft, next.Ready = prev.Draft, prev.Ready
 		}
 		next.Urgent = next.Urgent || prev.Urgent
+		next.NoArm = next.NoArm || prev.NoArm
 		if next.PRID == 0 {
 			next.PRID = prev.PRID
 		}

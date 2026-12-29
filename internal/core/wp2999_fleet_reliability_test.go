@@ -1117,6 +1117,30 @@ func TestWP2999_Audit7213_NoArmPersistedOnExistingPRAndHeldReview(t *testing.T) 
 	if !carried.NoArm {
 		t.Fatalf("carryDeferredBeforePR dropped NoArm=true")
 	}
+
+	// 4. nextRoundBeforePR carries prev.NoArm into round N+1 when follow-up omits --no-arm.
+	r2 := nextRoundBeforePR(
+		beforePR{Project: be.p.Key, Repo: be.repo.Repo, Branch: "wp/carry-no-arm", Base: "main"},
+		&beforePR{Project: be.p.Key, Repo: be.repo.Repo, Branch: "wp/carry-no-arm", Base: "main", NoArm: true},
+		false, "", "",
+	)
+	if !r2.NoArm {
+		t.Fatalf("nextRoundBeforePR dropped prev.NoArm=true")
+	}
+
+	// 5. refreshBeforePR merges fresh.NoArm onto an existing held round.
+	baseBP, _ := json.Marshal(beforePR{Project: be.p.Key, Repo: be.repo.Repo, Branch: "wp/refresh-no-arm", Base: "main"})
+	rres, err := be.s.db.W.Exec(`INSERT INTO work_log(user_id, project_id, issue_id, kind, state, before_pr, created_at, updated_at)
+		VALUES (?, ?, ?, 'review', ?, ?, ?, ?)`,
+		be.admin.User.ID, be.p.ID, issCarry.ID, RoundRunning, string(baseBP), oldAt, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundID, _ := rres.LastInsertId()
+	be.s.refreshBeforePR(be.ctx, be.admin, roundID, beforePR{Branch: "wp/refresh-no-arm", NoArm: true}, nil, nil)
+	if refreshed := roundBeforePR(be.ctx, be.s.db.R, roundID); refreshed == nil || !refreshed.NoArm {
+		t.Fatalf("refreshBeforePR dropped fresh.NoArm=true: got %+v", refreshed)
+	}
 }
 
 func TestWP2999_Audit7213_AntigravityJobAuditIsConfinedAndFeatureGated(t *testing.T) {
