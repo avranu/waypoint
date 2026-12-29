@@ -1312,9 +1312,10 @@ func (s *Service) guardSessionMachines(ctx context.Context, uid int64, sessions 
 // that do not draw from the Claude Code quota pool, bounded to sessions still
 // open or seen at or after since.
 func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64) (map[[2]string]bool, error) {
-	// Split open vs recently-seen branches via UNION so SQLite uses
-	// agent_sessions_user_cli_open and agent_sessions_user_cli_seen instead of
-	// scanning every historical session row for uid (WP-2999).
+	// Split open vs recently-seen branches via UNION so SQLite uses covering
+	// partial indexes agent_sessions_user_nonclaude_open and
+	// agent_sessions_user_nonclaude_seen instead of scanning every historical
+	// session row for uid (WP-2999).
 	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND ended_at IS NULL
 		UNION
 		SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND last_seen_at >= ?`, uid, uid, since)

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -962,12 +963,16 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 			lastAt = nil
 			endedAt = nil
 		}
+		cliName := "claude"
+		if i%3 == 0 {
+			cliName = "antigravity"
+		}
 		if _, err := tx.Exec(`INSERT INTO usage_sessions(user_id, session, machine, repo, first_at, last_at) VALUES (?, ?, 'box', 'org/app', ?, ?)`,
 			uid, sess, ts-60000, lastAt); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tx.Exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, repo, started_at, last_seen_at, ended_at) VALUES (?, 'box', 'claude', ?, 'org/app', ?, ?, ?)`,
-			uid, sess, ts-60000, ts, endedAt); err != nil {
+		if _, err := tx.Exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, repo, started_at, last_seen_at, ended_at) VALUES (?, 'box', ?, ?, 'org/app', ?, ?, ?)`,
+			uid, cliName, sess, ts-60000, ts, endedAt); err != nil {
 			t.Fatal(err)
 		}
 		if i < 300 {
@@ -976,6 +981,32 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 				uid, qts, QuotaPoolClaude, float64(i%90), qts+4*24*3600*1000); err != nil {
 				t.Fatal(err)
 			}
+			hourTS := (qts / 3600000) * 3600000
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?, ?, 'box', ?, 'org/app', 'claude-sonnet-5-5', 100000)`,
+				uid, hourTS, sess); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Seed 14 stored quota_guard_checks rows so QuotaGuard(days=14, fresh=true)
+	// genuinely exercises batched guardSpending across all 14 days plus Now.
+	for d := range 14 {
+		dayTo := now.Truncate(time.Hour).Add(-time.Duration(d) * 24 * time.Hour)
+		dayFrom := dayTo.Add(-24 * time.Hour)
+		chk := QuotaGuardCheck{
+			At:      dayTo,
+			From:    dayFrom,
+			To:      dayTo,
+			CostUSD: 1.5,
+			Hours:   []QuotaGuardHour{{Hour: dayFrom, CostUSD: 1.5}},
+		}
+		repJSON, err := json.Marshal(chk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO quota_guard_checks(user_id, at, from_at, to_at, breach, report) VALUES (?, ?, ?, ?, 0, ?)`,
+			uid, dayTo.UnixMilli(), dayFrom.UnixMilli(), dayTo.UnixMilli(), string(repJSON)); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -983,7 +1014,8 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 	}
 	_, _ = e.s.db.W.Exec(`ANALYZE`)
 
-	// Verify all 5 hot-path queries use covering/selective index SEARCH (never SCAN).
+	// Verify all 5 hot-path queries (using exact production SQL predicates) use
+	// covering/selective index SEARCH (never SCAN).
 	planChecks := []struct {
 		name        string
 		sql         string
@@ -992,8 +1024,8 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 	}{
 		{
 			name:        "usage_sessions_user_session",
-			sql:         `SELECT machine FROM usage_sessions WHERE user_id = ? AND session = ? AND machine != '' LIMIT 1`,
-			args:        []any{uid, "sess-1"},
+			sql:         `SELECT DISTINCT session, machine FROM usage_sessions WHERE user_id = ? AND machine != '' AND session IN (?, ?)`,
+			args:        []any{uid, "sess-1", "sess-2"},
 			wantIndexes: []string{"usage_sessions_user_session"},
 		},
 		{
@@ -1003,16 +1035,16 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 			wantIndexes: []string{"usage_sessions_user_null_last", "usage_sessions_last"},
 		},
 		{
-			name:        "agent_sessions_user_cli_seen",
-			sql:         `SELECT id FROM agent_sessions WHERE user_id = ? AND cli IN ('claude', '') AND last_seen_at >= ? AND started_at < ?`,
-			args:        []any{uid, recentFromMS, toMS},
-			wantIndexes: []string{"agent_sessions_user_cli_seen"},
+			name:        "agent_sessions_user_nonclaude_seen",
+			sql:         `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND last_seen_at >= ?`,
+			args:        []any{uid, recentFromMS},
+			wantIndexes: []string{"agent_sessions_user_nonclaude_seen"},
 		},
 		{
-			name:        "agent_sessions_user_cli_open",
-			sql:         `SELECT id FROM agent_sessions WHERE user_id = ? AND cli IN ('claude', '') AND ended_at IS NULL AND started_at < ?`,
-			args:        []any{uid, toMS},
-			wantIndexes: []string{"agent_sessions_user_cli_open"},
+			name:        "agent_sessions_user_nonclaude_open",
+			sql:         `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND ended_at IS NULL`,
+			args:        []any{uid},
+			wantIndexes: []string{"agent_sessions_user_nonclaude_open"},
 		},
 		{
 			name:        "runner_jobs_guard_window",
@@ -1052,17 +1084,21 @@ func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
 		}
 	}
 
-	// Benchmark QuotaGuard(days=14) latency on the seeded dataset.
+	// Benchmark QuotaGuard(days=14, fresh=true) with 14 stored checks so
+	// batched guardSpending genuinely runs across the full 14-day window + Now.
 	start := time.Now()
-	got, err := e.s.QuotaGuard(e.ctx, e.me, UsageQuery{Days: 14}, false)
+	got, err := e.s.QuotaGuard(e.ctx, e.me, UsageQuery{Days: 14}, true)
 	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("QuotaGuard(14): %v", err)
+		t.Fatalf("QuotaGuard(14, fresh=true): %v", err)
 	}
-	if got == nil {
-		t.Fatalf("QuotaGuard(14) returned nil")
+	if got == nil || len(got.Checks) < 14 {
+		t.Fatalf("QuotaGuard(14, fresh=true) returned %+v, want >=14 checks", got)
+	}
+	if got.Checks[0].Split == nil {
+		t.Fatalf("QuotaGuard(14, fresh=true) did not populate Split via guardSpending")
 	}
 	if elapsed > 500*time.Millisecond {
-		t.Fatalf("QuotaGuard(14) took %s on 600-job/400-session dataset, want <500ms", elapsed)
+		t.Fatalf("QuotaGuard(14, fresh=true) took %s on 14-day/600-job/400-session dataset, want <500ms", elapsed)
 	}
 }

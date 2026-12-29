@@ -8,12 +8,13 @@ CREATE INDEX IF NOT EXISTS usage_sessions_user_null_last
     ON usage_sessions(user_id)
     WHERE last_at IS NULL;
 
-CREATE INDEX IF NOT EXISTS agent_sessions_user_cli_seen
-    ON agent_sessions(user_id, cli, last_seen_at);
+CREATE INDEX IF NOT EXISTS agent_sessions_user_nonclaude_seen
+    ON agent_sessions(user_id, last_seen_at, machine, cli_id)
+    WHERE cli != '' AND cli != 'claude';
 
-CREATE INDEX IF NOT EXISTS agent_sessions_user_cli_open
-    ON agent_sessions(user_id, cli)
-    WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS agent_sessions_user_nonclaude_open
+    ON agent_sessions(user_id, machine, cli_id)
+    WHERE cli != '' AND cli != 'claude' AND ended_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS runner_jobs_guard_window
     ON runner_jobs(owner_id, finished_at, started_at, kind, cli, source)

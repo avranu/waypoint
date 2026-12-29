@@ -62,6 +62,22 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 // after removeEscapingLinks (WP-2999).
 var confinedCLIs = map[string]bool{"claude": true, "opencode": true, "antigravity": true}
 
+// cliCanConfineHere reports whether cli can run confined on this machine right
+// now: claude and opencode use CLI flags/config, while antigravity relies on
+// wp's installed PreToolUse hooks (agyReadGuard) to enforce read-only checkout
+// confinement (WP-2999).
+func cliCanConfineHere(cli string) error {
+	if !confinedCLIs[cli] {
+		return fmt.Errorf("CLI %q cannot be confined to the checkout; use claude, opencode, or antigravity (with wp hooks installed), or pass --no-confine", cli)
+	}
+	if cli == "antigravity" {
+		if err := agyReadGuard(); err != nil {
+			return fmt.Errorf("CLI %q cannot be confined to the checkout (%v); run wp hook antigravity or pass --no-confine", cli, err)
+		}
+	}
+	return nil
+}
+
 // removeEscapingLinks deletes the symbolic links in a checkout that point
 // outside it (or nowhere), and returns their paths. Neither Claude Code's
 // nor opencode's path rules look through a link.

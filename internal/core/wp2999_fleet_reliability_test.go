@@ -321,10 +321,16 @@ func TestWP2999_L1_NoModelAtBarBackpressureAndUsageGuardBounds(t *testing.T) {
 			want: "usage_sessions_user_session",
 		},
 		{
-			name: "agent_sessions_user_cli_seen",
+			name: "agent_sessions_user_nonclaude_seen",
 			sql:  `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND last_seen_at >= ?`,
 			args: []any{uid, now.Add(-24 * time.Hour).UnixMilli()},
-			want: "agent_sessions_user_cli_seen",
+			want: "agent_sessions_user_nonclaude_seen",
+		},
+		{
+			name: "agent_sessions_user_nonclaude_open",
+			sql:  `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND ended_at IS NULL`,
+			args: []any{uid},
+			want: "agent_sessions_user_nonclaude_open",
 		},
 	} {
 		rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+tc.sql, tc.args...)

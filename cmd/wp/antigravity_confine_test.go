@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/scout"
 )
 
 func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
@@ -43,9 +44,15 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 	if !slices.Contains(runnerFeatureList(), core.FeatureConfineAntigravity) {
 		t.Fatalf("runnerFeatureList missing %q when agyReadGuard succeeds", core.FeatureConfineAntigravity)
 	}
+	if err := checkScoutConfinement([]scout.ModelSpec{{CLI: "antigravity", Model: "gemini-4-neon-high"}}, true); err != nil {
+		t.Fatalf("checkScoutConfinement refused antigravity when agyReadGuard succeeded: %v", err)
+	}
 	agyReadGuard = func() error { return errors.New("hooks not installed") }
 	if slices.Contains(runnerFeatureList(), core.FeatureConfineAntigravity) {
 		t.Fatalf("runnerFeatureList advertised %q when agyReadGuard failed", core.FeatureConfineAntigravity)
+	}
+	if err := checkScoutConfinement([]scout.ModelSpec{{CLI: "antigravity", Model: "gemini-4-neon-high"}}, true); err == nil || !strings.Contains(err.Error(), "cannot be confined") {
+		t.Fatalf("checkScoutConfinement = %v, want cannot be confined when agyReadGuard failed", err)
 	}
 	agyReadGuard = func() error { return nil }
 
@@ -115,6 +122,9 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		{"grep_search traversal Includes", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "Includes": []any{"../../secret.txt"}}},
 		{"grep_search outside Paths slice", "grep_search", map[string]any{"Paths": []any{outside}, "Query": "x"}},
 		{"read_file unlisted File key", "read_file", map[string]any{"File": outside}},
+		{"view_file parameter smuggling Path+AbsolutePath", "view_file", map[string]any{"Path": inside, "AbsolutePath": outside}},
+		{"read_file parameter smuggling Path+AbsolutePath", "read_file", map[string]any{"Path": inside, "AbsolutePath": outside}},
+		{"view_file parameter smuggling file_path+AbsolutePath", "view_file", map[string]any{"file_path": inside, "AbsolutePath": outside}},
 		{"glob FollowSymlinks true", "find_by_name", map[string]any{"SearchDirectory": work, "FollowSymlinks": true}},
 		{"grep unknown key outside path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": outside}},
 	}
