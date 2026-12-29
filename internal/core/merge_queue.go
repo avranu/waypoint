@@ -298,10 +298,11 @@ func (s *Service) rereadQueue(ctx context.Context, pr *PullRequest) {
 		return
 	}
 	at := s.now().Add(mergeConfirmAfter).UnixMilli()
+	// #nosec G202 -- fixed SQL fragment; values are bound
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET recheck_at = ? WHERE id IN (
 		SELECT p.id FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.id != ?
 		AND p.state = 'draft' AND p.wip_auto = 1 AND p.armed_at IS NOT NULL AND p.queued_at IS NOT NULL AND p.recheck_at IS NULL
-		ORDER BY p.armed_at, p.number LIMIT ?)`, at, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, rereadQueueMax); err != nil {
+		ORDER BY CASE WHEN `+urgentPR+` THEN 0 ELSE 1 END, p.armed_at, p.number LIMIT ?)`, at, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, rereadQueueMax); err != nil {
 		s.log.WarnContext(ctx, "read the merge line's drafts again", "pr", pr.ID, "err", err)
 	}
 }

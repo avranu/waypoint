@@ -452,3 +452,94 @@ func TestLineAheadAndLineFrontPRHonorUrgent(t *testing.T) {
 		}
 	}
 }
+
+// rereadQueue caps post-merge draft mergeability rechecks at rereadQueueMax
+// (20) on GitHub/GitLab repos; newer ci-urgent drafts that jump to the front
+// of the merge line must be prioritized into the recheck batch ahead of older
+// plain drafts (WP-2884, audit #6974.2).
+func TestRereadQueuePrioritizesUrgentDrafts(t *testing.T) {
+	pe := newShipEnv(t, "github")
+	now := pe.clockNow()
+	openPR := func(num int, state string) *PullRequest {
+		t.Helper()
+		pe.pullHook("opened", ForgePR{
+			Number: num, Title: "PR", Author: "sam",
+			HeadRef: "br-" + itoa64(int64(num)), HeadSHA: "sha" + itoa64(int64(num)) + "0000000",
+			BaseRef: "main", State: state,
+		})
+		return pe.pr(num)
+	}
+
+	merged := openPR(1, "open")
+	const (
+		firstPlain  = 2
+		lastPlain   = firstPlain + rereadQueueMax - 1 // 21
+		urgentCase  = lastPlain + 1                   // 22
+		urgentExact = lastPlain + 2                   // 23
+		nonWipAuto  = lastPlain + 3                   // 24
+		unqueued    = lastPlain + 4                   // 25
+	)
+	drafts := make(map[int]*PullRequest, unqueued-firstPlain+1)
+	for num := firstPlain; num <= unqueued; num++ {
+		drafts[num] = openPR(num, "draft")
+	}
+	pe.s.Wait()
+	pe.setPR(merged.ID, `state = 'merged'`)
+
+	// Queue rereadQueueMax (20) older plain wip_auto drafts (#2..#21), then 2
+	// newer ci-urgent wip_auto drafts (#22, #23), plus 2 ineligible urgent
+	// drafts (#24 not wip_auto, #25 not queued).
+	for num := firstPlain; num <= unqueued; num++ {
+		pr := drafts[num]
+		armed := now.Add(time.Duration(num) * time.Minute).UnixMilli()
+		wipAuto := 1
+		if num == nonWipAuto {
+			wipAuto = 0
+		}
+		var queued any = armed
+		if num == unqueued {
+			queued = nil
+		}
+		labels := "[]"
+		switch num {
+		case urgentCase:
+			labels = `["CI-Urgent"]`
+		case urgentExact, nonWipAuto, unqueued:
+			labels = `["` + CIUrgentLabel + `"]`
+		}
+		pe.setPR(pr.ID, `state = 'draft', wip_auto = ?, armed_at = ?, queued_at = ?, recheck_at = NULL, labels = ?`,
+			wipAuto, armed, queued, labels)
+	}
+
+	pe.s.rereadQueue(pe.ctx, pe.pr(1))
+
+	wantAt := now.Add(mergeConfirmAfter)
+	rechecked := map[int]bool{}
+	for num := firstPlain; num <= unqueued; num++ {
+		_, at := pe.rechecks(num)
+		if at != nil {
+			if !at.Equal(wantAt) {
+				t.Errorf("PR #%d recheck_at = %v, want %v", num, at, wantAt)
+			}
+			rechecked[num] = true
+		}
+	}
+	if len(rechecked) != rereadQueueMax {
+		t.Fatalf("rechecked count = %d, want %d", len(rechecked), rereadQueueMax)
+	}
+	for _, num := range []int{urgentCase, urgentExact} {
+		if !rechecked[num] {
+			t.Errorf("urgent draft PR #%d was omitted from rereadQueue recheck batch", num)
+		}
+	}
+	for num := firstPlain; num <= lastPlain-2; num++ {
+		if !rechecked[num] {
+			t.Errorf("older plain draft PR #%d missing from rereadQueue recheck batch", num)
+		}
+	}
+	for _, num := range []int{lastPlain - 1, lastPlain, nonWipAuto, unqueued} {
+		if rechecked[num] {
+			t.Errorf("PR #%d should not have been scheduled in rereadQueue batch", num)
+		}
+	}
+}
