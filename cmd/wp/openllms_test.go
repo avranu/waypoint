@@ -221,9 +221,15 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if _, hasModel := argAfter(dNoGW.args, "--model"); hasModel {
 		t.Errorf("no-gateway empty-model unexpectedly passed --model: %v", dNoGW.args)
 	}
-	// WP-2711: read-only OpenCode jobs always strip ambient provider API keys.
 	if dNoGW.keepKeys {
-		t.Errorf("no-gateway empty-model read-only keepKeys = true, want false")
+		t.Errorf("no-gateway empty-model read-only keepKeys = true, want false (WP-2711)")
+	}
+	dNoGWEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver edit_run without OpenLLMs: %v", err)
+	}
+	if !dNoGWEdit.keepKeys {
+		t.Errorf("no-gateway empty-model edit_run keepKeys = false, want true")
 	}
 
 	// With OpenLLMs configured, empty-model must explicitly route through
@@ -280,9 +286,8 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if err != nil {
 		t.Fatalf("opencodeDriver openrouter: %v", err)
 	}
-	// WP-2711: read-only OpenCode jobs strip ambient provider API keys; edit_run keeps them for non-OpenLLMs models.
 	if dOther.keepKeys {
-		t.Errorf("openrouter read-only keepKeys = true, want false")
+		t.Errorf("openrouter read-only keepKeys = true, want false (WP-2711)")
 	}
 	dOtherEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "openrouter/some/model", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
 	if err != nil {
@@ -308,7 +313,7 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 		t.Errorf("opencode-go args = %v, want --model opencode-go/muse-ember-1.1", dGo.args)
 	}
 	if dGo.keepKeys {
-		t.Errorf("opencode-go read-only keepKeys = true, want false")
+		t.Errorf("opencode-go read-only keepKeys = true, want false (WP-2711)")
 	}
 	dGoEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "opencode-go/muse-ember-1.1", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
 	if err != nil {

@@ -389,12 +389,17 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 					recordedClosed := false
 					if prc, ok := s.Forges.(ForgePRs); ok {
 						if fresh, gerr := prc.GetPR(bg, f, pr.Repo, pr.Number); gerr == nil && fresh != nil && fresh.State == "closed" {
-							if _, rerr := s.recordPR(bg, f, pr.Repo, fresh, false); rerr != nil {
+							rec, rerr := s.recordPR(bg, f, pr.Repo, fresh, false)
+							if rerr != nil {
 								s.log.WarnContext(ctx, "record closed superseded pull request", "repo", pr.Repo, "number", pr.Number, "err", rerr)
 							} else {
 								recordedClosed = true
 							}
-							s.applyLinkState(bg, fresh.URL, s.linkItem(bg, f, &ForgeItem{Number: fresh.Number, Title: fresh.Title, State: fresh.State, URL: fresh.URL, IsPR: true, Author: fresh.Author}))
+							title := fresh.Title
+							if fresh.botSkippedText && rec != nil {
+								title = rec.Title
+							}
+							s.applyLinkState(bg, fresh.URL, s.linkItem(bg, f, &ForgeItem{Number: fresh.Number, Title: title, State: fresh.State, URL: fresh.URL, IsPR: true, Author: fresh.Author}))
 						}
 					}
 					if !recordedClosed {
