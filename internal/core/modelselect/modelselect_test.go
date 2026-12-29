@@ -211,16 +211,31 @@ func TestInFlightPenalty(t *testing.T) {
 }
 
 func TestUnmeteredAgainstMeteredPools(t *testing.T) {
+	// Default RoleScout sets PreferUnmetered=true, so unmetered openllms/free
+	// offloads cheap probes ahead of both over-pace and behind-pace metered pools.
 	in := ms.ResolveInput{Role: ms.RoleScout, Pools: []ms.PoolState{
 		{Pool: "claude", Headroom: -2}, {Pool: "antigravity:gemini", Held: true},
 	}}
 	wantModels(t, resolve(t, in), "openllms/free", "haiku")
 
 	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: 8}, {Pool: "antigravity:gemini", Held: true}}
+	wantModels(t, resolve(t, in), "openllms/free", "haiku")
+
+	// When PreferUnmetered is false, behind-pace metered pools lead unmetered
+	// fallbacks, while over-pace metered pools fall behind them.
+	pNoPref := ms.DefaultPolicy()
+	sc := pNoPref.Roles[ms.RoleScout]
+	sc.PreferUnmetered = false
+	pNoPref.Roles[ms.RoleScout] = sc
+	in.Policy = &pNoPref
 	wantModels(t, resolve(t, in), "haiku", "openllms/free")
 
+	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: -2}, {Pool: "antigravity:gemini", Held: true}}
+	wantModels(t, resolve(t, in), "openllms/free", "haiku")
+
 	// A hold on the unmetered pool (a runaway) is respected.
-	in.Pools = append(in.Pools, ms.PoolState{Pool: "", Held: true})
+	in.Policy = nil
+	in.Pools = []ms.PoolState{{Pool: "claude", Headroom: 8}, {Pool: "antigravity:gemini", Held: true}, {Pool: "", Held: true}}
 	wantModels(t, resolve(t, in), "haiku")
 }
 
@@ -481,7 +496,14 @@ func TestCatalogAddsRoleModels(t *testing.T) {
 }
 
 func TestInvalidInput(t *testing.T) {
-	for _, in := range []ms.ResolveInput{{}, {Role: "manager"}, {Role: ms.RoleScout, Surface: "web"}} {
+	for _, in := range []ms.ResolveInput{
+		{},
+		{Role: "manager"},
+		{Role: "Bad Role"},
+		{Role: ms.RoleScout, Surface: "web"},
+		{Role: ms.RoleScout, Count: -1},
+		{Role: ms.RoleScout, Count: ms.MaxResolveCount + 1},
+	} {
 		if _, err := ms.Resolve(in); !kernel.IsInvalid(err) {
 			t.Errorf("Resolve(%+v) error = %v, want invalid", in, err)
 		}
@@ -499,15 +521,33 @@ func TestValidatePolicy(t *testing.T) {
 		return ms.Policy{Roles: map[string]ms.RoleConfig{name: {Candidates: []ms.CandidateSpec{c}}}}
 	}
 	ok := ms.CandidateSpec{CLI: "claude", Model: "sonnet"}
+	if err := ms.ValidatePolicy(ms.Policy{Roles: map[string]ms.RoleConfig{
+		"reviewer": {
+			Purpose: "review", Weakest: "sonnet", Effort: "high", GatewayPaid: "fallback",
+			Candidates: []ms.CandidateSpec{{CLI: "opencode", Model: "openllms/review", GatewayWeakest: "sonnet", GatewayPaid: "never"}},
+		},
+	}}); err != nil {
+		t.Errorf("valid custom role: %v", err)
+	}
 	for name, p := range map[string]ms.Policy{
-		"version":  {Version: -1},
-		"negative": {InFlightPenalty: -1},
-		"nan":      {InFlightPenalty: math.NaN()},
-		"pattern":  {Exclusions: []ms.ExclusionRule{{Pattern: "  "}}},
-		"role":     role("manager", ok),
-		"cli":      role(ms.RoleScout, ms.CandidateSpec{Model: "sonnet"}),
-		"model":    role(ms.RoleScout, ms.CandidateSpec{CLI: "claude"}),
-		"surface":  role(ms.RoleScout, ms.CandidateSpec{CLI: "claude", Model: "sonnet", Surfaces: []string{"web"}}),
+		"version":           {Version: -1},
+		"negative":          {InFlightPenalty: -1},
+		"nan":               {InFlightPenalty: math.NaN()},
+		"pattern":           {Exclusions: []ms.ExclusionRule{{Pattern: "  "}}},
+		"role_empty":        role("", ok),
+		"role_upper":        role("Reviewer", ok),
+		"role_space":        role("bad role", ok),
+		"role_traversal":    role("../bad", ok),
+		"role_purpose":      {Roles: map[string]ms.RoleConfig{"reviewer": {Purpose: "Bad Purpose", Candidates: []ms.CandidateSpec{ok}}}},
+		"role_weakest":      {Roles: map[string]ms.RoleConfig{"reviewer": {Weakest: "../bad;rm", Candidates: []ms.CandidateSpec{ok}}}},
+		"role_effort":       {Roles: map[string]ms.RoleConfig{"reviewer": {Effort: "turbo", Candidates: []ms.CandidateSpec{ok}}}},
+		"role_gateway_paid": {Roles: map[string]ms.RoleConfig{"reviewer": {GatewayPaid: "always", Candidates: []ms.CandidateSpec{ok}}}},
+		"cli":               role(ms.RoleScout, ms.CandidateSpec{Model: "sonnet"}),
+		"model":             role(ms.RoleScout, ms.CandidateSpec{CLI: "claude"}),
+		"surface":           role(ms.RoleScout, ms.CandidateSpec{CLI: "claude", Model: "sonnet", Surfaces: []string{"web"}}),
+		"cand_effort":       role(ms.RoleScout, ms.CandidateSpec{CLI: "claude", Model: "sonnet", Effort: "turbo"}),
+		"cand_weakest":      role(ms.RoleScout, ms.CandidateSpec{CLI: "opencode", Model: "openllms/code", GatewayWeakest: ";bad"}),
+		"cand_paid":         role(ms.RoleScout, ms.CandidateSpec{CLI: "opencode", Model: "openllms/code", GatewayPaid: "yes"}),
 	} {
 		if err := ms.ValidatePolicy(p); !kernel.IsInvalid(err) {
 			t.Errorf("%s: error = %v, want invalid", name, err)
@@ -611,4 +651,176 @@ func TestDefaultPoolPreventsFailOpenWithoutCatalog(t *testing.T) {
 		},
 	})
 	wantModels(t, res, "openllms/free")
+}
+
+func TestCustomRoleAndMetadataInheritance(t *testing.T) {
+	p := &ms.Policy{
+		Roles: map[string]ms.RoleConfig{
+			"reviewer": {
+				Purpose:     "review",
+				Weakest:     "sonnet",
+				Effort:      "high",
+				GatewayPaid: "fallback",
+				Candidates: []ms.CandidateSpec{
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "sonnet"},
+					{CLI: "opencode", Model: "openllms/review"},
+					{CLI: "opencode", Model: "openllms/code", Effort: "xhigh", GatewayWeakest: "opus", GatewayPaid: "never"},
+				},
+			},
+		},
+	}
+	res := resolve(t, ms.ResolveInput{
+		Role:   "reviewer",
+		Policy: p,
+		Pools:  []ms.PoolState{{Pool: "claude", Headroom: 20}},
+	})
+	wantModels(t, res, "sonnet", "openllms/review", "openllms/code")
+	if res.Candidates[0].Effort != "high" || res.Candidates[0].GatewayWeakest != "" || res.Candidates[0].GatewayPaid != "" {
+		t.Errorf("claude candidate = %+v", res.Candidates[0])
+	}
+	if res.Candidates[1].Effort != "high" || res.Candidates[1].GatewayWeakest != "sonnet" || res.Candidates[1].GatewayPaid != "fallback" {
+		t.Errorf("openllms/review candidate = %+v", res.Candidates[1])
+	}
+	if res.Candidates[2].Effort != "xhigh" || res.Candidates[2].GatewayWeakest != "opus" || res.Candidates[2].GatewayPaid != "never" {
+		t.Errorf("openllms/code candidate = %+v", res.Candidates[2])
+	}
+}
+
+func TestOpenCodeGoPoolAndPreferUnmetered(t *testing.T) {
+	if got := ms.DefaultPool("opencode", "", "opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
+		t.Fatalf("DefaultPool(opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
+	}
+	if got := ms.DefaultPool("opencode", "", "opencode/opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
+		t.Fatalf("DefaultPool(opencode/opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
+	}
+	if got := ms.DefaultPool("opencode", "opencode", "t3/opencode/opencode-go/deepseek-v4.1-flash"); got != ms.PoolOpenCodeGo {
+		t.Fatalf("DefaultPool(t3/opencode/opencode-go) = %q, want %q", got, ms.PoolOpenCodeGo)
+	}
+	if !ms.IsUnmeteredPool("") || !ms.IsUnmeteredPool(ms.PoolOpenCodeGo) || ms.IsUnmeteredPool("claude") {
+		t.Fatalf("IsUnmeteredPool contract failed")
+	}
+	if got := ms.FamilyOf("opencode-go/deepseek-v4.1-flash"); got != "deepseek" {
+		t.Errorf("FamilyOf(opencode-go/deepseek) = %q, want deepseek", got)
+	}
+	if got := ms.FamilyOf("opencode-go/claude-haiku-5-5"); got != "claude" {
+		t.Errorf("FamilyOf(opencode-go/claude-haiku) = %q, want claude", got)
+	}
+	if out, why := ms.IsExcluded(ms.DefaultPolicy(), ms.ModelEntry{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash"}); out {
+		t.Errorf("opencode-go unexpectedly excluded: %s", why)
+	}
+
+	cands := []ms.CandidateSpec{
+		{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "haiku"},
+		{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash"},
+		{CLI: "opencode", Model: "openllms/free"},
+	}
+	pools := []ms.PoolState{
+		{Pool: "claude", Headroom: 25},
+		{Pool: ms.PoolOpenCodeGo, InFlight: 1},
+	}
+
+	pDefault := &ms.Policy{Roles: map[string]ms.RoleConfig{"fast": {Candidates: cands, PreferUnmetered: false}}}
+	wantModels(t, resolve(t, ms.ResolveInput{Role: "fast", Policy: pDefault, Pools: pools}),
+		"haiku", "openllms/free", "opencode-go/deepseek-v4.1-flash")
+
+	pPrefer := &ms.Policy{Roles: map[string]ms.RoleConfig{"fast": {Candidates: cands, PreferUnmetered: true}}}
+	wantModels(t, resolve(t, ms.ResolveInput{Role: "fast", Policy: pPrefer, Pools: pools}),
+		"openllms/free", "opencode-go/deepseek-v4.1-flash", "haiku")
+
+	poolsHeld := append(slices.Clone(pools), ms.PoolState{Pool: ms.PoolOpenCodeGo, Held: true})
+	wantModels(t, resolve(t, ms.ResolveInput{Role: "fast", Policy: pPrefer, Pools: poolsHeld}),
+		"openllms/free", "haiku")
+}
+
+func TestDistinctFamiliesAndCount(t *testing.T) {
+	p := &ms.Policy{
+		Roles: map[string]ms.RoleConfig{
+			"council": {
+				Candidates: []ms.CandidateSpec{
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "sonnet", Pool: "claude", Family: "claude"},
+					{CLI: "antigravity", Model: "claude-sonnet-5-5-high", Pool: "antigravity:3p", Family: "claude"},
+					{CLI: "antigravity", Model: "gemini-helium-high", Pool: "antigravity:gemini", Family: "gemini"},
+					{CLI: "opencode", Model: "opencode-go/deepseek-v4.1-flash", Family: "deepseek"},
+				},
+			},
+		},
+	}
+	pools := []ms.PoolState{
+		{Pool: "claude", Headroom: 50},
+		{Pool: "antigravity:3p", Headroom: 40},
+		{Pool: "antigravity:gemini", Headroom: 30},
+	}
+
+	wantModels(t, resolve(t, ms.ResolveInput{Role: "council", Policy: p, Pools: pools, Count: 3}),
+		"sonnet", "claude-sonnet-5-5-high", "gemini-helium-high")
+
+	res := resolve(t, ms.ResolveInput{Role: "council", Policy: p, Pools: pools, Count: 3, DistinctFamilies: true})
+	wantModels(t, res, "sonnet", "gemini-helium-high", "opencode-go/deepseek-v4.1-flash")
+
+	poolsTwoFam := []ms.PoolState{
+		{Pool: "claude", Headroom: 50},
+		{Pool: "antigravity:3p", Headroom: 40},
+		{Pool: "antigravity:gemini", Headroom: 30},
+		{Pool: ms.PoolOpenCodeGo, Held: true},
+	}
+	res = resolve(t, ms.ResolveInput{Role: "council", Policy: p, Pools: poolsTwoFam, Count: 3, DistinctFamilies: true})
+	wantModels(t, res, "sonnet", "gemini-helium-high")
+}
+
+func TestNormalizeAndInheritEffortAndGatewayPaid(t *testing.T) {
+	p := ms.Policy{
+		Roles: map[string]ms.RoleConfig{
+			"review": {
+				Weakest:     " sonnet ",
+				Effort:      " HIGH ",
+				GatewayPaid: " FALLBACK ",
+				Candidates: []ms.CandidateSpec{
+					{CLI: "claude", ProviderInstanceID: "claudeAgent", Model: "haiku", Effort: " "},
+					{CLI: "opencode", Model: "openllms/review", GatewayWeakest: " ", GatewayPaid: " NEVER "},
+					{CLI: "opencode", Model: "openllms/code"},
+				},
+			},
+		},
+	}
+	if err := ms.ValidatePolicy(p); err == nil {
+		t.Fatalf("whitespace-only GatewayWeakest should fail ValidatePolicy")
+	}
+	p.Roles["review"].Candidates[1].GatewayWeakest = " haiku "
+	if err := ms.ValidatePolicy(p); err != nil {
+		t.Fatalf("ValidatePolicy: %v", err)
+	}
+
+	// Resolve on the unnormalized policy still normalizes effort/gateway_paid
+	// and lets whitespace-only candidate effort inherit role effort.
+	res := resolve(t, ms.ResolveInput{
+		Role:   "review",
+		Policy: &p,
+		Pools:  []ms.PoolState{{Pool: "claude", Headroom: 50}},
+	})
+	byModel := map[string]ms.Candidate{}
+	for _, c := range res.Candidates {
+		byModel[c.Model] = c
+	}
+	if got := byModel["haiku"]; got.Effort != "high" {
+		t.Errorf("haiku Effort = %q, want inherited \"high\"", got.Effort)
+	}
+	if got := byModel["openllms/review"]; got.Effort != "high" || got.GatewayWeakest != "haiku" || got.GatewayPaid != "never" {
+		t.Errorf("openllms/review = %+v, want effort=high weakest=haiku paid=never", got)
+	}
+	if got := byModel["openllms/code"]; got.Effort != "high" || got.GatewayWeakest != "sonnet" || got.GatewayPaid != "fallback" {
+		t.Errorf("openllms/code = %+v, want effort=high weakest=sonnet paid=fallback", got)
+	}
+
+	// NormalizePolicy canonicalizes stored fields without mutating p.
+	norm := ms.NormalizePolicy(p)
+	rc := norm.Roles["review"]
+	if rc.Weakest != "sonnet" || rc.Effort != "high" || rc.GatewayPaid != "fallback" {
+		t.Errorf("normalized role = %+v", rc)
+	}
+	if rc.Candidates[0].Effort != "" || rc.Candidates[1].GatewayWeakest != "haiku" || rc.Candidates[1].GatewayPaid != "never" {
+		t.Errorf("normalized candidates = %+v", rc.Candidates)
+	}
+	if p.Roles["review"].Candidates[0].Effort != " " {
+		t.Errorf("NormalizePolicy mutated caller's Candidates slice")
+	}
 }

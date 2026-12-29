@@ -77,3 +77,33 @@ func TestCIBoardTextShort(t *testing.T) {
 		t.Errorf("verbose:\n%s", v)
 	}
 }
+
+func TestCIBoardTextUrgentTag(t *testing.T) {
+	now := time.Date(2026, 12, 25, 18, 40, 0, 0, time.UTC)
+	at := func(m int) *time.Time { x := now.Add(time.Duration(m) * time.Minute); return &x }
+	b := &core.CIBoard{GeneratedAt: now,
+		Summary: core.CISummary{Waiting: 2, Capacity: 4, AllDoneAt: at(10), AllDoneP90: at(15)},
+		Runs: []core.CIRun{
+			{CIRef: core.CIRef{Repo: "me/app", Workflow: "ci.yml", RunNumber: 8170, Ref: "wp-queue/main/900-my3bj76t-urgent", Urgent: true}, Jobs: 6, EstFinish: at(10)},
+			{CIRef: core.CIRef{Repo: "me/app", Workflow: "ci.yml", RunNumber: 8171, Ref: "wp-queue/main/901-my3bj76u"}, Jobs: 6, EstFinish: at(15)},
+		},
+		Queued: []core.CIJob{
+			{CIRef: core.CIRef{Repo: "me/app", Workflow: "ci.yml", RunNumber: 8170, Ref: "wp-queue/main/900-my3bj76t-urgent", Urgent: true}, Name: "backend", Status: "waiting", Position: 1, EstStart: at(0)},
+			{CIRef: core.CIRef{Hidden: true, Urgent: true}, Name: "secret", Status: "waiting", Position: 2, EstStart: at(5)},
+		},
+	}
+	short := ciBoardText(b, "", "", false)
+	if !strings.Contains(short, "wp-queue/main/900-my3bj76t-urgent [urgent]") {
+		t.Errorf("short missing [urgent]:\n%s", short)
+	}
+	if strings.Contains(short, "901-my3bj76u [urgent]") {
+		t.Errorf("non-urgent run tagged [urgent]:\n%s", short)
+	}
+	verbose := ciBoardText(b, "", "", true)
+	if !strings.Contains(verbose, "1. me/app ci.yml #8170 wp-queue/main/900-my3bj76t-urgent [urgent] / backend") {
+		t.Errorf("verbose missing urgent queued job:\n%s", verbose)
+	}
+	if strings.Contains(verbose, "(another project) [urgent]") {
+		t.Errorf("hidden job leaked [urgent]:\n%s", verbose)
+	}
+}
