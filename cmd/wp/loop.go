@@ -1580,6 +1580,7 @@ func loopRunwayContext(l *sessionLoop) string {
 // agent treats the request as a genuine one-shot execution while Waypoint's
 // Stop hook enforces verification deterministically afterwards (WP-2795).
 func loopHookContext(l *sessionLoop, mode string, hadFlags bool, requestedKey string, claim hookClaimResult) string {
+	var out string
 	if mode == "do" && l.TaskKey != "" {
 		var b strings.Builder
 		if claim.Claimed {
@@ -1603,23 +1604,28 @@ func loopHookContext(l *sessionLoop, mode string, hadFlags bool, requestedKey st
 				b.WriteString("\n\n")
 				b.WriteString(body)
 			}
-			return b.String()
+			out = b.String()
+		} else {
+			errNote := ""
+			if claim.TransientErr != nil {
+				errNote = fmt.Sprintf(" (%v)", claim.TransientErr)
+			}
+			fmt.Fprintf(&b, "The `/do` command has already been handled — do not look up any `/do` skill. Waypoint could not reach the server to claim %s automatically%s; run `wp next %s --no-worktree` (if already in a worktree) or `wp next %s` first, then complete the task directly and thoroughly in one shot.", l.TaskKey, errNote, l.TaskKey, l.TaskKey)
+			if strings.TrimSpace(l.TaskExtra) != "" {
+				b.WriteString("\n\nAdditional user guidance:\n")
+				b.WriteString(strings.TrimSpace(l.TaskExtra))
+			}
+			out = b.String()
 		}
-		errNote := ""
-		if claim.TransientErr != nil {
-			errNote = fmt.Sprintf(" (%v)", claim.TransientErr)
-		}
-		fmt.Fprintf(&b, "The `/do` command has already been handled — do not look up any `/do` skill. Waypoint could not reach the server to claim %s automatically%s; run `wp next %s --no-worktree` (if already in a worktree) or `wp next %s` first, then complete the task directly and thoroughly in one shot.", l.TaskKey, errNote, l.TaskKey, l.TaskKey)
-		if strings.TrimSpace(l.TaskExtra) != "" {
-			b.WriteString("\n\nAdditional user guidance:\n")
-			b.WriteString(strings.TrimSpace(l.TaskExtra))
-		}
-		return b.String()
+	} else if hadFlags {
+		out = fmt.Sprintf("The leading `/%s` prefix and flags have already been handled — do not look up any skill or slash command. Complete this request directly and thoroughly in one shot:\n\n%s", mode, l.OriginalGoal)
+	} else {
+		out = fmt.Sprintf("The leading `/%s` prefix has already been handled — do not look up any skill or slash command. Complete the user's request directly and thoroughly in one shot.", mode)
 	}
-	if hadFlags {
-		return fmt.Sprintf("The leading `/%s` prefix and flags have already been handled — do not look up any skill or slash command. Complete this request directly and thoroughly in one shot:\n\n%s", mode, l.OriginalGoal)
+	if l != nil && l.RequireGrounding {
+		out += "\n\nGrounding required: before implementing, verify literal requirement clauses and upstream/runtime contracts in actual source (`file:line` or live probes — never guess), then record them via `wp loop ground --summary \"...\" --contracts \"...\"`."
 	}
-	return fmt.Sprintf("The leading `/%s` prefix has already been handled — do not look up any skill or slash command. Complete the user's request directly and thoroughly in one shot.", mode)
+	return out
 }
 
 // parseLoopSlashCommand parses /ralph, /do, /waypoint:ralph, /waypoint:do,

@@ -1834,3 +1834,46 @@ func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
 		}
 	})
 }
+
+func TestLoopWrappedSlashReachesHardenedArmingAndSkipsAutoArmOnSlash(t *testing.T) {
+	interactiveSession(t)
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+
+	// 1. T3-wrapped /ralph on muse-ember unwraps cleanly and arms all hardened gates.
+	wrappedRalph := "<USER_REQUEST><t3_code_instructions>rules</t3_code_instructions>\n<user_request>/ralph Fix flaky reconnect loop</user_request>\n<runtime_info>You are running in T3 Code.</runtime_info></USER_REQUEST>"
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-wrapped-ralph",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        wrappedRalph,
+	})
+	if rep.StopTurn {
+		t.Fatalf("unexpected StopTurn for wrapped /ralph: %+v", rep)
+	}
+	if !strings.Contains(rep.Context, "wp loop ground") {
+		t.Fatalf("expected grounding requirement in hardened wrapped /ralph context, got: %q", rep.Context)
+	}
+	_, l := findLoopKey(&c.state, "sess-wrapped-ralph", repo, true)
+	if l == nil || !l.RequireGrounding || !l.RequireDiffHygiene || !l.RequireCrossFamily || !l.RequireFrontierSignoff || l.OriginalGoal != "Fix flaky reconnect loop" {
+		t.Fatalf("unexpected hardened loop state from wrapped /ralph: %+v", l)
+	}
+
+	// 2. T3-wrapped /wp status or /keep on muse-ember must NOT auto-arm a coding loop.
+	for _, cmd := range []string{"/wp status", "/keep"} {
+		sid := "sess-wrapped-" + strings.TrimPrefix(strings.ReplaceAll(cmd, " ", "-"), "/")
+		wrapped := "<USER_REQUEST><user_request>" + cmd + "</user_request></USER_REQUEST>"
+		_ = c.maybeArmHardenedSession(hookEventInput{
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        wrapped,
+		}, "opencode-go/muse-ember-1.1", true)
+		if _, got := findLoopKey(&c.state, sid, repo, true); got != nil {
+			t.Fatalf("wrapped %q unexpectedly auto-armed a loop: %+v", cmd, got)
+		}
+	}
+}

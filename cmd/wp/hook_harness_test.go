@@ -938,6 +938,7 @@ func TestCodexApplyPatchAndArgvGuarded(t *testing.T) {
 // repeated prompt in a new turn when the previous turn ended without a clearing
 // Stop (crash/kill mid-turn or StopTurn termination).
 func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
+	interactiveSession(t)
 	var mu sync.Mutex
 	var promptEvents []string
 	var nextText string
