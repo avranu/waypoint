@@ -152,3 +152,16 @@ func TestQuestionName(t *testing.T) {
 		}
 	}
 }
+
+// A search list where one domain ends another (a tailnet's "ts.net" and
+// "tail1.ts.net") strips the longest match, so a reserved name stays reserved.
+func TestRefuseStripsTheLongestSearchDomain(t *testing.T) {
+	saved := search
+	t.Cleanup(func() { search = saved })
+	search = []string{"ts.net", "lan", "tail1.ts.net"}
+	before := Tried()
+	refuse("DNS ", "git.example.com.tail1.ts.net", "")
+	if got := Tried(); !slices.Equal(got, before) {
+		t.Errorf("a reserved name behind a nested search domain was recorded: %q", got)
+	}
+}

@@ -128,11 +128,17 @@ func searchDomains(path string) []string {
 // recorded.
 func refuse(prefix, host, suffix string) {
 	host = strings.TrimSuffix(host, ".")
+	// The longest matching search domain wins: with "ts.net" and
+	// "tail1.ts.net" both listed, "x.example.com.tail1.ts.net" is x.example.com
+	// plus the second, not x.example.com.tail1 plus the first.
+	best := ""
 	for _, d := range search {
-		if h, ok := strings.CutSuffix(host, "."+d); ok && h != "" {
-			host = h
-			break
+		if h, ok := strings.CutSuffix(host, "."+d); ok && h != "" && len(d) > len(best) {
+			best = d
 		}
+	}
+	if best != "" {
+		host = strings.TrimSuffix(host, "."+best)
 	}
 	if Reserved(host) {
 		return
