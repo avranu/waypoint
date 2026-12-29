@@ -898,6 +898,10 @@ func TestObjectiveDiagnoseAgentMergeIsRefused(t *testing.T) {
 	if _, err := o.s.db.W.ExecContext(o.ctx, `UPDATE pull_requests SET agent = ?, session_id = ? WHERE id = ?`, o.ag.Agent, o.ag.Session, prID); err != nil {
 		t.Fatal(err)
 	}
+	// Past the competence floor, so the round is what refuses (WP-2987).
+	if _, err := o.s.db.W.ExecContext(o.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, o.ag.Session); err != nil {
+		t.Fatal(err)
+	}
 	for _, when := range []bool{false, true} {
 		_, err := o.s.MergePR(o.ctx, o.ag, prID, MergeInput{Style: "squash", WhenReady: when})
 		if err == nil || !strings.Contains(err.Error(), "diagnose round") || !strings.Contains(err.Error(), "wp objective diagnose "+task.Key) {
