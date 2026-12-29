@@ -577,7 +577,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
 			}
 
-			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+			if isNudgeTool(in.ToolName) {
 				nudgeRep, nudgePost := evalHookNudge(c, toolIn)
 				if nudgePost != nil {
 					postFns = append(postFns, nudgePost)
@@ -849,6 +849,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			return
 		}
 		var postFns []func()
+		var permNudgeContext string
 		// On a cache miss (permission.evaluate fired without a prior
 		// tool.execute.before), run Waypoint's canonical pre-tool checks here
 		// so Waypoint deny and allow verdicts still act with full subagent
@@ -875,7 +876,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					return
 				}
 			}
-			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+			if isNudgeTool(in.ToolName) {
 				nudgeRep, nudgePost := evalHookNudge(c, in)
 				if nudgePost != nil {
 					postFns = append(postFns, nudgePost)
@@ -889,6 +890,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				}
 				if nudgeRep.Decision == "allow" {
 					wpDecision = "allow"
+				}
+				if nudgeRep.Context != "" {
+					permNudgeContext = nudgeRep.Context
 				}
 			}
 		}
@@ -920,6 +924,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		} else if wpDecision == "allow" {
 			rep.Decision = "allow"
 		}
+		if permNudgeContext != "" && (caps.DeferredContextHook || caps.PostToolContext) {
+			c.addDeferredHookNote(in.SessionID, permNudgeContext)
+		}
 		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(postFns...)
 
@@ -935,7 +942,8 @@ func preToolWatched(name string) bool {
 	switch name {
 	case harness.ToolBash, harness.ToolRead, harness.ToolEdit, harness.ToolWrite,
 		harness.ToolMultiEdit, harness.ToolNotebookEdit, harness.ToolAgent,
-		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor:
+		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor,
+		harness.ToolGrep, harness.ToolGlob:
 		return true
 	}
 	return false

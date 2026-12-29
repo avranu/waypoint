@@ -22,6 +22,18 @@ func TestChainStep(t *testing.T) {
 		{"Bash", `head -50 cmd/wp/nudge.go`, "", stepLook},
 		{"Bash", `cat docs/CLI.md`, "", stepLook},
 		{"Read", "", "/x/y.go", stepLook},
+		{"Grep", "MergeReady", "", stepFind},
+		{"Grep", "MergeReady", "internal/core", stepFind},
+		{"Grep", "MergeReady", "internal/", stepFind},
+		{"Grep", "MergeReady", ".", stepFind},
+		{"Grep", "func ", "internal/core/merge.go", stepLook},
+		{"Grep", "check:", "Makefile", stepLook},
+		{"Grep", "", "internal/", ""},
+		{"Grep", "   ", "", ""},
+		{"Glob", "**/*.go", "", stepFind},
+		{"Glob", "*nudge*", "cmd/wp", stepFind},
+		{"Glob", "", "cmd/wp", stepFind},
+		{"Glob", "", "", ""},
 		{"Bash", `wp code find MergeReady`, "", stepWP},
 		{"Bash", `cd x; wp brief "how do merges work"`, "", stepWP},
 		{"Bash", `grep -rn X . && wp code show merge.go`, "", stepWP},
@@ -107,6 +119,108 @@ func TestChainNudgeHook(t *testing.T) {
 	}
 	if c.state.Nudges[chainKind] == nil {
 		t.Errorf("not counted: %+v", c.state.Nudges)
+	}
+}
+
+func TestChainNudgeHookNativeSearchTools(t *testing.T) {
+	interactiveSession(t)
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dotDir := filepath.Join(repo, "my.pkg")
+	if err := os.Mkdir(dotDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	send := func(c *cli, sess, tool string, input map[string]any) string {
+		in, _ := json.Marshal(map[string]any{
+			"session_id":      sess,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       tool,
+			"cwd":             repo,
+			"tool_input":      input,
+		})
+		var out bytes.Buffer
+		hookClaudeNudge(c, bytes.NewReader(in), &out)
+		return out.String()
+	}
+
+	// 1. Grep + Glob + Read chain triggers wp code nudge on the 5th step (including
+	// a directory path whose basename contains a dot), and does not re-fire on the 6th.
+	c := &cli{dir: t.TempDir()}
+	calls := []struct {
+		tool  string
+		input map[string]any
+	}{
+		{"Grep", map[string]any{"pattern": "MergeReady", "path": dotDir}},
+		{"Glob", map[string]any{"pattern": "**/*merge*.go"}},
+		{"Read", map[string]any{"file_path": filepath.Join(repo, "a.go")}},
+		{"Read", map[string]any{"file_path": filepath.Join(repo, "b.go")}},
+		{"Grep", map[string]any{"pattern": "claimFor"}},
+	}
+	var outputs []string
+	for _, call := range calls {
+		outputs = append(outputs, send(c, "s-native", call.tool, call.input))
+	}
+	for i := range 4 {
+		if outputs[i] != "" {
+			t.Errorf("call %d fired early: %q", i+1, outputs[i])
+		}
+	}
+	if !strings.Contains(outputs[4], "wp code find") || strings.Contains(outputs[4], "permissionDecision") {
+		t.Errorf("5th call output = %q, want wp code find context without decision", outputs[4])
+	}
+	if c.state.Nudges[chainKind] == nil || c.state.Nudges[chainKind].Shown != 1 {
+		t.Errorf("nudge count = %+v, want 1", c.state.Nudges[chainKind])
+	}
+	if again := send(c, "s-native", "Grep", map[string]any{"pattern": "another"}); again != "" {
+		t.Errorf("6th call re-fired after done: %q", again)
+	}
+
+	// 2. Single-file Grep lookups and patternless Grep calls do not count as repo-wide finds.
+	for i := range 6 {
+		out := send(c, "s-singlefile", "Grep", map[string]any{
+			"pattern": "func ",
+			"path":    filepath.Join(repo, "a.go"),
+		})
+		if out != "" {
+			t.Fatalf("single-file Grep %d false-fired: %q", i+1, out)
+		}
+		if out := send(c, "s-nopattern", "Grep", map[string]any{"glob": "*.go"}); out != "" {
+			t.Fatalf("patternless Grep %d false-fired: %q", i+1, out)
+		}
+	}
+
+	// 3. A single repo-wide Grep plus Reads (< chainFinds=2) must not fire.
+	if out := send(c, "s-onefind", "Grep", map[string]any{"pattern": "MergeReady"}); out != "" {
+		t.Fatalf("first Grep fired: %q", out)
+	}
+	for i := range 5 {
+		if out := send(c, "s-onefind", "Read", map[string]any{"file_path": filepath.Join(repo, "a.go")}); out != "" {
+			t.Fatalf("read %d after single Grep fired: %q", i+1, out)
+		}
+	}
+
+	// 4. Running `wp code` suppresses subsequent Grep/Glob/Read chain nudges.
+	if out := send(c, "s-after-wp", "Bash", map[string]any{"command": "wp code find MergeReady"}); out != "" {
+		t.Fatalf("wp code find fired: %q", out)
+	}
+	for _, call := range calls {
+		if out := send(c, "s-after-wp", call.tool, call.input); out != "" {
+			t.Fatalf("chain after wp code fired on %s: %q", call.tool, out)
+		}
+	}
+
+	// 5. expSearchNudge arm "off" suppresses the nudge even for Grep/Glob chains.
+	cOff := &cli{dir: t.TempDir()}
+	cOff.state.Claims = map[string]*claim{
+		repo: {Key: "WP-1", Session: "s-arm-off", Arms: map[string]string{expSearchNudge: "off"}},
+	}
+	for _, call := range calls {
+		if out := send(cOff, "s-arm-off", call.tool, call.input); out != "" {
+			t.Fatalf("expSearchNudge=off fired on %s: %q", call.tool, out)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -37,15 +38,40 @@ const (
 
 var reSedPrint = lazyre.New(`^['"]?(\$|\d+)(,(\$|\d+))?p['"]?$`)
 
+// isSingleFilePath reports whether p looks like a single named file rather than
+// a directory (trailing slashes always name a directory).
+func isSingleFilePath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) {
+		return false
+	}
+	return allFiles([]string{p})
+}
+
 // chainStep says which step of a chain a call is, or "".
+// For Bash, cmd is the shell command; for Read, path is file_path;
+// for Grep and Glob, cmd is the search pattern and path is the target path or directory.
 func chainStep(tool, cmd, path string) string {
 	switch tool {
-	case "Read":
+	case harness.ToolRead:
 		if path != "" {
 			return stepLook
 		}
 		return ""
-	case "Bash":
+	case harness.ToolGrep:
+		if strings.TrimSpace(cmd) == "" {
+			return ""
+		}
+		if isSingleFilePath(path) {
+			return stepLook
+		}
+		return stepFind
+	case harness.ToolGlob:
+		if strings.TrimSpace(cmd) == "" && strings.TrimSpace(path) == "" {
+			return ""
+		}
+		return stepFind
+	case harness.ToolBash:
 	default:
 		return ""
 	}

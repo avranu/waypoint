@@ -708,3 +708,180 @@ console.log("OK");
 		}
 	}
 }
+
+func TestCrossHarnessNativeSearchChainNudge(t *testing.T) {
+	interactiveSession(t)
+	_ = newEnv(t)
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// 1. OpenCode: grep + glob + read + read + grep defers search-chain nudge to PostToolUse.
+	t.Run("opencode", func(t *testing.T) {
+		c := newC()
+		const sess = "ses-oc-chain-1"
+		steps := []struct {
+			tool  string
+			input map[string]any
+		}{
+			{"grep", map[string]any{"pattern": "MergeReady", "path": repo}},
+			{"glob", map[string]any{"pattern": "**/*.go", "path": repo}},
+			{"read", map[string]any{"filePath": filepath.Join(repo, "a.go")}},
+			{"read", map[string]any{"filePath": filepath.Join(repo, "b.go")}},
+			{"grep", map[string]any{"pattern": "claimFor"}},
+		}
+		for i, st := range steps {
+			pre := runHarnessHook(t, c, "opencode", harness.KindPreTool, map[string]any{
+				"session_id":      sess,
+				"cwd":             repo,
+				"hook_event_name": "PreToolUse",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-oc-" + st.tool,
+				"tool_input":      st.input,
+			}, false)
+			if strings.Contains(pre, `"decision":"deny"`) {
+				t.Fatalf("opencode step %d denied unexpectedly: %s", i+1, pre)
+			}
+			post := runHarnessHook(t, c, "opencode", harness.KindPostTool, map[string]any{
+				"session_id":      sess,
+				"cwd":             repo,
+				"hook_event_name": "PostToolUse",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-oc-" + st.tool,
+				"tool_input":      st.input,
+				"tool_response":   "ok",
+			}, false)
+			if i < 4 && strings.Contains(post, "wp code find") {
+				t.Fatalf("opencode step %d nudged early: %s", i+1, post)
+			}
+			if i == 4 && !strings.Contains(post, "wp code find") {
+				t.Fatalf("opencode 5th step PostToolUse missing search-chain nudge: %s", post)
+			}
+		}
+
+		// Suppress after `wp code find` in a separate session.
+		const sessWP = "ses-oc-chain-wp"
+		_ = runHarnessHook(t, c, "opencode", harness.KindPreTool, map[string]any{
+			"session_id":      sessWP,
+			"cwd":             repo,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       "bash",
+			"tool_use_id":     "call-oc-wp",
+			"tool_input":      map[string]any{"command": "wp code find MergeReady"},
+		}, false)
+		for _, st := range steps {
+			_ = runHarnessHook(t, c, "opencode", harness.KindPreTool, map[string]any{
+				"session_id":      sessWP,
+				"cwd":             repo,
+				"hook_event_name": "PreToolUse",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-oc-wp-" + st.tool,
+				"tool_input":      st.input,
+			}, false)
+			post := runHarnessHook(t, c, "opencode", harness.KindPostTool, map[string]any{
+				"session_id":      sessWP,
+				"cwd":             repo,
+				"hook_event_name": "PostToolUse",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-oc-wp-" + st.tool,
+				"tool_input":      st.input,
+				"tool_response":   "ok",
+			}, false)
+			if strings.Contains(post, "wp code find") {
+				t.Fatalf("opencode nudged after wp code on %s: %s", st.tool, post)
+			}
+		}
+	})
+
+	// 2. Antigravity: grep_search + find_by_name + read_file + read_file + list_dir
+	// defers search-chain nudge to PreInvocation.
+	t.Run("antigravity", func(t *testing.T) {
+		c := newC()
+		const conv = "conv-agy-chain-1"
+		steps := []struct {
+			name string
+			args map[string]any
+		}{
+			{"grep_search", map[string]any{"Query": "MergeReady", "SearchPath": repo}},
+			{"find_by_name", map[string]any{"SearchDirectory": repo, "Pattern": "*merge*"}},
+			{"read_file", map[string]any{"Path": filepath.Join(repo, "a.go")}},
+			{"read_file", map[string]any{"Path": filepath.Join(repo, "b.go")}},
+			{"list_dir", map[string]any{"DirectoryPath": repo}},
+		}
+		for i, st := range steps {
+			pre := runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
+				"conversationId": conv,
+				"workspacePaths": []string{repo},
+				"hookEventName":  "PreToolUse",
+				"toolCall":       map[string]any{"id": "tc", "name": st.name, "args": st.args},
+			}, false)
+			if strings.Contains(pre, `"decision":"deny"`) {
+				t.Fatalf("antigravity step %d denied unexpectedly: %s", i+1, pre)
+			}
+		}
+		inv := runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, map[string]any{
+			"conversationId": conv,
+			"workspacePaths": []string{repo},
+			"hookEventName":  "PreInvocation",
+			"invocationNum":  2,
+		}, false)
+		if !strings.Contains(inv, "wp code find") {
+			t.Fatalf("antigravity PreInvocation missing deferred search-chain nudge: %s", inv)
+		}
+	})
+
+	// 3. Gemini CLI: grep_search + glob + read_file + read_file + search_file_content
+	// defers search-chain nudge from BeforeTool to AfterTool.
+	t.Run("gemini-cli", func(t *testing.T) {
+		c := newC()
+		const sess = "ses-gem-chain-1"
+		steps := []struct {
+			tool  string
+			input map[string]any
+		}{
+			{"grep_search", map[string]any{"pattern": "MergeReady", "dir_path": repo}},
+			{"glob", map[string]any{"pattern": "**/*.go", "dir_path": repo}},
+			{"read_file", map[string]any{"file_path": filepath.Join(repo, "a.go")}},
+			{"read_file", map[string]any{"file_path": filepath.Join(repo, "b.go")}},
+			{"search_file_content", map[string]any{"pattern": "claimFor"}},
+		}
+		for i, st := range steps {
+			pre := runHarnessHook(t, c, "gemini-cli", harness.KindPreTool, map[string]any{
+				"session_id":      sess,
+				"cwd":             repo,
+				"hook_event_name": "BeforeTool",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-gm",
+				"tool_input":      st.input,
+			}, false)
+			if strings.Contains(pre, `"decision":"deny"`) {
+				t.Fatalf("gemini step %d denied unexpectedly: %s", i+1, pre)
+			}
+			post := runHarnessHook(t, c, "gemini-cli", harness.KindPostTool, map[string]any{
+				"session_id":      sess,
+				"cwd":             repo,
+				"hook_event_name": "AfterTool",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-gm",
+				"tool_input":      st.input,
+				"tool_response":   "ok",
+			}, false)
+			if i < 4 && strings.Contains(post, "wp code find") {
+				t.Fatalf("gemini step %d nudged early: %s", i+1, post)
+			}
+			if i == 4 && !strings.Contains(post, "wp code find") {
+				t.Fatalf("gemini 5th step AfterTool missing search-chain nudge: %s", post)
+			}
+		}
+	})
+}
