@@ -1,7 +1,12 @@
 package cilint
 
 import (
+	"context"
+	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,7 +14,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -709,4 +716,384 @@ func TestRepoCIImageBuildReadsToolchain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFakeGoHelper is invoked as a subprocess via a 2-line fake `go` shim by
+// TestRepoCrossBuildsDefaultSequential (standard os/exec TestHelperProcess
+// pattern). It reports each `go build` to an in-process HTTP coordinator so
+// concurrency assertions are synchronized deterministically in Go rather than
+// via shell sleeps or marker-file polling.
+func TestFakeGoHelper(t *testing.T) {
+	coordURL := os.Getenv("WP_FAKE_GO_URL")
+	if coordURL == "" {
+		return
+	}
+	args := flag.Args()
+	if len(args) > 0 && args[0] == "build" {
+		var out string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-o" {
+				out = args[i+1]
+			}
+		}
+		req, err := http.NewRequestWithContext(
+			context.Background(),
+			http.MethodGet,
+			coordURL+"/build?goos="+url.QueryEscape(os.Getenv("GOOS")),
+			nil,
+		)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fake go request: %v\n", err)
+			os.Exit(2)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fake go coordinator: %v\n", err)
+			os.Exit(2)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			fmt.Fprintf(os.Stderr, "simulated compile failure for %s/%s\n", os.Getenv("GOOS"), os.Getenv("GOARCH"))
+			os.Exit(1)
+		}
+		if out != "" && out != "/dev/null" {
+			if err := os.WriteFile(out, []byte("stub\n"), 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "write stub output: %v\n", err)
+				os.Exit(2)
+			}
+		}
+	}
+	os.Exit(0)
+}
+
+type fakeGoCoordinator struct {
+	srv       *httptest.Server
+	mu        sync.Mutex
+	active    int
+	maxActive int
+	total     int
+	batchCh   chan struct{}
+	arrived   int
+	timedOut  bool
+}
+
+// newFakeGoCoordinator starts an in-process HTTP coordinator for fake `go build`
+// invocations. When barrier > 1, each batch of `barrier` concurrent builds
+// rendezvouses on batchCh so no peer can exit before all peers are active at
+// once (immune to OS scheduling delays), then holds for `hold` before releasing
+// so any excess concurrent build (> barrier) is recorded in maxActive. When
+// barrier <= 1, each build holds for `hold` to expose accidental parallelism.
+func newFakeGoCoordinator(t *testing.T, failGOOS string, barrier int, hold time.Duration) *fakeGoCoordinator {
+	t.Helper()
+	c := &fakeGoCoordinator{batchCh: make(chan struct{})}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failGOOS != "" && r.URL.Query().Get("goos") == failGOOS {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		c.mu.Lock()
+		c.active++
+		c.total++
+		if c.active > c.maxActive {
+			c.maxActive = c.active
+		}
+		if barrier <= 1 {
+			c.mu.Unlock()
+			select {
+			case <-time.After(hold):
+			case <-r.Context().Done():
+			}
+			c.mu.Lock()
+			c.active--
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if c.timedOut {
+			c.active--
+			c.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		c.arrived++
+		ch := c.batchCh
+		isLast := c.arrived == barrier
+		if isLast {
+			c.arrived = 0
+			c.batchCh = make(chan struct{})
+		}
+		c.mu.Unlock()
+
+		if isLast {
+			select {
+			case <-time.After(hold):
+			case <-r.Context().Done():
+			}
+			close(ch)
+		} else {
+			select {
+			case <-ch:
+			case <-time.After(15 * time.Second):
+				c.mu.Lock()
+				c.timedOut = true
+				c.mu.Unlock()
+			case <-r.Context().Done():
+			}
+		}
+
+		c.mu.Lock()
+		c.active--
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+func (c *fakeGoCoordinator) stats() (maxActive, total int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxActive, c.total
+}
+
+// TestRepoCrossBuildsDefaultSequential guards cmd/wp/build-all.sh and
+// Makefile's cross-check target against running multiple GOOS/GOARCH compiles
+// of cmd/wp concurrently by default: cmd/wp imports internal/core (~300k+ lines,
+// 4.33 GiB RSS per compile), so parallel cross-compiles OOM-killed CI release
+// jobs (WP-2937).
+func TestRepoCrossBuildsDefaultSequential(t *testing.T) {
+	selfBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	stubGo := filepath.Join(tmp, "go")
+	if err := os.WriteFile(stubGo, []byte("#!/bin/sh\nexec \"$WP_FAKE_GO_BIN\" -test.run='^TestFakeGoHelper$' -- \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	baseEnv := func(coordURL string) []string {
+		out := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "BUILD_JOBS=") {
+				out = append(out, kv)
+			}
+		}
+		return append(out,
+			"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"WP_FAKE_GO_BIN="+selfBin,
+			"WP_FAKE_GO_URL="+coordURL,
+		)
+	}
+
+	t.Run("build-all.sh defaults to sequential", func(t *testing.T) {
+		coord := newFakeGoCoordinator(t, "", 1, 200*time.Millisecond)
+		outDir := filepath.Join(tmp, "cli-seq")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		cmd.Env = append(baseEnv(coord.srv.URL),
+			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build-all.sh failed: %v\n%s", err, out)
+		}
+		maxActive, total := coord.stats()
+		if maxActive != 1 || total != 5 {
+			t.Fatalf("default build-all.sh peak concurrency = %d (total %d), want 1 (total 5)", maxActive, total)
+		}
+		for _, want := range []string{"wp-linux-amd64", "wp-darwin-arm64", "wp-windows-amd64.exe", "waypoint-sandboxd-linux-amd64", "waypoint-sandboxd-linux-arm64", "SHA256SUMS"} {
+			if _, err := os.Stat(filepath.Join(outDir, want)); err != nil {
+				t.Errorf("missing output %s: %v", want, err)
+			}
+		}
+	})
+
+	t.Run("build-all.sh honors BUILD_JOBS override", func(t *testing.T) {
+		coord := newFakeGoCoordinator(t, "", 2, 50*time.Millisecond)
+		outDir := filepath.Join(tmp, "cli-par")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		cmd.Env = append(baseEnv(coord.srv.URL),
+			// Run 6 targets (4 wp + 2 sandboxd = 3 pairs of 2) and assert exact
+			// peak concurrency == 2 (neither serial 1 nor unbounded 3+).
+			"WP_TARGETS=linux/amd64 darwin/arm64 windows/amd64 windows/arm64",
+			"BUILD_JOBS=2",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build-all.sh with BUILD_JOBS=2 failed: %v\n%s", err, out)
+		}
+		maxActive, total := coord.stats()
+		if maxActive != 2 || total != 6 {
+			t.Fatalf("BUILD_JOBS=2 peak concurrency = %d (total %d), want 2 (total 6)", maxActive, total)
+		}
+	})
+
+	t.Run("build-all.sh propagates failing target", func(t *testing.T) {
+		coord := newFakeGoCoordinator(t, "darwin", 1, 10*time.Millisecond)
+		outDir := filepath.Join(tmp, "cli-fail")
+		cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+		cmd.Dir = "../.."
+		cmd.Env = append(baseEnv(coord.srv.URL),
+			"WP_TARGETS=linux/amd64 darwin/arm64",
+		)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("build-all.sh succeeded despite failing darwin target:\n%s", out)
+		}
+	})
+
+	t.Run("build-all.sh rejects invalid BUILD_JOBS", func(t *testing.T) {
+		for _, bad := range []string{"abc", "0", "-1", "00"} {
+			t.Run(bad, func(t *testing.T) {
+				coord := newFakeGoCoordinator(t, "", 1, 10*time.Millisecond)
+				outDir := filepath.Join(tmp, "cli-bad-"+bad)
+				cmd := exec.Command("sh", "cmd/wp/build-all.sh", outDir, "v0.0.0-test")
+				cmd.Dir = "../.."
+				cmd.Env = append(baseEnv(coord.srv.URL),
+					"WP_TARGETS=linux/amd64 darwin/arm64",
+					"BUILD_JOBS="+bad,
+				)
+				if out, err := cmd.CombinedOutput(); err == nil {
+					t.Fatalf("build-all.sh succeeded with invalid BUILD_JOBS=%q:\n%s", bad, out)
+				}
+				if _, total := coord.stats(); total != 0 {
+					t.Fatalf("build-all.sh with invalid BUILD_JOBS=%q launched %d go builds, want 0", bad, total)
+				}
+			})
+		}
+	})
+
+	t.Run("Makefile cross-check runs sequentially and propagates failure", func(t *testing.T) {
+		// Static check runs in every environment (even without make installed):
+		// verify the cross-check recipe builds both targets without backgrounding (&).
+		mk, err := os.ReadFile("../../Makefile")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var recipe []string
+		inTarget := false
+		for _, line := range strings.Split(string(mk), "\n") {
+			if strings.HasPrefix(line, "cross-check:") {
+				inTarget = true
+				continue
+			}
+			if inTarget {
+				if strings.HasPrefix(line, "\t") {
+					recipe = append(recipe, strings.TrimSpace(line))
+				} else if strings.TrimSpace(line) != "" {
+					break
+				}
+			}
+		}
+		joined := strings.Join(recipe, "\n")
+		if !strings.Contains(joined, "GOOS=windows") || !strings.Contains(joined, "GOOS=darwin") {
+			t.Fatalf("Makefile cross-check recipe missing windows/darwin builds:\n%s", joined)
+		}
+		for _, line := range recipe {
+			if strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@#") {
+				continue
+			}
+			if strings.Contains(line, "go build") && strings.Contains(line, "&") {
+				t.Fatalf("Makefile cross-check recipe backgrounds go build:\n%s", line)
+			}
+		}
+
+		// Live execution check whenever make is installed.
+		if _, err := exec.LookPath("make"); err != nil {
+			t.Log("make not installed; verified Makefile cross-check recipe statically only")
+			return
+		}
+		coord := newFakeGoCoordinator(t, "", 1, 200*time.Millisecond)
+		cmd := exec.Command("make", "--no-print-directory", "cross-check")
+		cmd.Dir = "../.."
+		cmd.Env = baseEnv(coord.srv.URL)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("make cross-check failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Fatalf("make cross-check produced unexpected output (help says no output):\n%s", out)
+		}
+		maxActive, total := coord.stats()
+		if maxActive != 1 || total != 2 {
+			t.Fatalf("make cross-check peak concurrency = %d (total %d), want 1 (total 2)", maxActive, total)
+		}
+
+		failCoord := newFakeGoCoordinator(t, "darwin", 1, 10*time.Millisecond)
+		failCmd := exec.Command("make", "--no-print-directory", "cross-check")
+		failCmd.Dir = "../.."
+		failCmd.Env = baseEnv(failCoord.srv.URL)
+		if out, err := failCmd.CombinedOutput(); err == nil {
+			t.Fatalf("make cross-check succeeded despite failing darwin build:\n%s", out)
+		}
+	})
+}
+
+// TestRepoLintCrossRunsAfterWplintAndSast guards .forgejo/workflows/ci.yml's
+// lint job against overlapping cmd/wp cross-compiles (>4 GiB RSS) with wplint
+// and gosec (~4.5 GiB RSS), which spiked container RSS past 7 GiB (WP-2937).
+func TestRepoLintCrossRunsAfterWplintAndSast(t *testing.T) {
+	t.Run("repo ci.yml", func(t *testing.T) {
+		skipWithoutForgejo(t)
+		src, err := os.ReadFile("../../.forgejo/workflows/ci.yml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if probs := lintCrossOrderProblems(src); len(probs) != 0 {
+			t.Errorf("ci.yml lint cross ordering violations:\n  %s", strings.Join(probs, "\n  "))
+		}
+	})
+
+	t.Run("rejects overlapping cross", func(t *testing.T) {
+		bad := []byte(`jobs:
+  lint:
+    steps:
+      - name: lint step 2
+        run: |
+          make sast &
+          p_sast=$!
+          (GOOS=windows go build ./cmd/wp) &
+          p_cross=$!
+          wait "$p_wplint"
+          wait "$p_sast"
+          wait "$p_cross"
+`)
+		if probs := lintCrossOrderProblems(bad); len(probs) == 0 {
+			t.Fatalf("expected lintCrossOrderProblems to flag overlapping cross subshell")
+		}
+	})
+}
+
+func lintCrossOrderProblems(src []byte) []string {
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name string `yaml:"name"`
+				Run  string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		return []string{err.Error()}
+	}
+	lintJob, ok := wf.Jobs["lint"]
+	if !ok {
+		return []string{"ci.yml has no lint job"}
+	}
+	for _, s := range lintJob.Steps {
+		if !strings.Contains(s.Run, "make sast") || !strings.Contains(s.Run, "GOOS=windows") {
+			continue
+		}
+		wplintWait := strings.Index(s.Run, `wait "$p_wplint"`)
+		sastWait := strings.Index(s.Run, `wait "$p_sast"`)
+		crossStart := strings.Index(s.Run, "GOOS=windows")
+		var probs []string
+		if wplintWait < 0 || wplintWait > crossStart {
+			probs = append(probs, fmt.Sprintf("lint step %q starts cross-compile before waiting for wplint (WP-2937)", s.Name))
+		}
+		if sastWait < 0 || sastWait > crossStart {
+			probs = append(probs, fmt.Sprintf("lint step %q starts cross-compile before waiting for sast (WP-2937)", s.Name))
+		}
+		return probs
+	}
+	return []string{"lint job in ci.yml has no step running both make sast and GOOS=windows cross-check"}
 }
