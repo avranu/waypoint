@@ -17,7 +17,33 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
+
+func wireWeakestMatches(got any, want string) bool {
+	models, ok := opencode.ParseWeakest(want)
+	if !ok {
+		return false
+	}
+	switch len(models) {
+	case 0:
+		return got == nil
+	case 1:
+		s, ok := got.(string)
+		return ok && s == models[0]
+	default:
+		arr, ok := got.([]any)
+		if !ok || len(arr) != len(models) {
+			return false
+		}
+		for i, m := range models {
+			if s, ok := arr[i].(string); !ok || s != m {
+				return false
+			}
+		}
+		return true
+	}
+}
 
 // TestHelpersOpenLLMsPrimaryPanelSecondReadJudgeAndVerify exercises panel
 // checks, stage-2 judges, second reads, and finding verification running
@@ -25,7 +51,7 @@ import (
 func TestHelpersOpenLLMsPrimaryPanelSecondReadJudgeAndVerify(t *testing.T) {
 	type seenReq struct {
 		Model   string
-		Weakest string
+		Weakest any
 		Paid    string
 	}
 	var mu sync.Mutex
@@ -36,7 +62,7 @@ func TestHelpersOpenLLMsPrimaryPanelSecondReadJudgeAndVerify(t *testing.T) {
 		var body struct {
 			Model   string `json:"model"`
 			Routing struct {
-				Weakest string `json:"weakest"`
+				Weakest any    `json:"weakest"`
 				Paid    string `json:"paid"`
 			} `json:"routing"`
 		}
@@ -141,13 +167,13 @@ printf '{"type":"step_finish","part":{"tokens":{"input":10,"output":5},"cost":0.
 		if r.Paid != "never" {
 			t.Errorf("request %+v did not send paid=never", r)
 		}
-		if r.Model == "review" && r.Weakest == core.ReviewFloorBar {
+		if r.Model == "review" && wireWeakestMatches(r.Weakest, core.ReviewFloorBar) {
 			sawPanel = true
 		}
-		if r.Model == "review" && r.Weakest == core.ElevatedAuditBar {
+		if r.Model == "review" && wireWeakestMatches(r.Weakest, core.ElevatedAuditBar) {
 			sawJudge = true
 		}
-		if r.Model == "review-verify" && r.Weakest == core.ReviewFloorBar {
+		if r.Model == "review-verify" && wireWeakestMatches(r.Weakest, core.ReviewFloorBar) {
 			sawVerify = true
 		}
 	}

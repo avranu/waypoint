@@ -835,9 +835,17 @@ func TestMultiModelCouncilExcludesAndRouting(t *testing.T) {
 	if len(ex) > 32 {
 		t.Fatalf("2459.3: exclude list exceeded 32 globs (%d): %v", len(ex), ex)
 	}
-	for _, want := range []string{"*qwen*", "*kimi*", "*glm*", "*llama*", "*gemini*", "*deepseek*", "*claude*"} {
+	for _, want := range []string{"*qwen*", "*kimi*", "*glm*", "*llama*", "*mimo*", "*inkling*", "*solar*", "*flint*", "*gemini*", "*deepseek*", "*claude*"} {
 		if !slices.Contains(ex, want) {
 			t.Errorf("2459.3: gatewayExcludeExceptFamily(mistral) missing %q: %v", want, ex)
+		}
+	}
+	// Newly admitted reviewFloorBar non-council families (mimo, inkling, solar, flint)
+	// must be excluded on targeted council audits (7131.5).
+	dsEx := gatewayExcludeExceptFamily("deepseek")
+	for _, sample := range []string{"nvidia/inkling-2-mini", "opencode/mimo-v2.6-flash-free", "upstage/solar-mini-4-5:free", "kilo/recursive/flint-v1.1:free"} {
+		if !slices.ContainsFunc(dsEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
+			t.Errorf("7131.5: gatewayExcludeExceptFamily(deepseek) failed to exclude %q: %v", sample, dsEx)
 		}
 	}
 	if slices.Contains(ex, "*mistral*") || slices.Contains(ex, "*magistral*") {

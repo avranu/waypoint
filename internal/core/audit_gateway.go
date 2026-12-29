@@ -19,6 +19,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -227,8 +228,12 @@ func (r readerCloser) Close() error { return r.close() }
 func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTaskSpec, archive io.Reader, size int64) (*gatewayTask, error) {
 	routing := map[string]any{"paid": cmp(spec.Paid, "fallback")}
 	task := map[string]any{"model": spec.Model, "prompt": spec.Prompt, "profile": "readonly", "timeout_seconds": spec.Timeout, "routing": routing}
-	if spec.Weakest != "" {
-		routing["weakest"] = spec.Weakest
+	w, err := opencode.WeakestJSONValue(spec.Weakest)
+	if err != nil {
+		return nil, err
+	}
+	if w != nil {
+		routing["weakest"] = w
 	}
 	if spec.Priority != "" {
 		routing["priority"] = spec.Priority
@@ -514,9 +519,9 @@ func gatewayExcludeForFamilies(families []string) []string {
 // globs when keepFamily != "gpt", 14 + 15 + 3 = 32 stays within the gateway's
 // 32-glob limit (Audit #2493.40, #2518.8).
 var gatewayExtraNonCouncilGlobs = []string{
-	"*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*kimi*", "*glm*", "*llama*", "*minimax*", "*mimo*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
-	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
+	"*inkling*", "*step-*", "*solar*", "*flint*", "*sealion*",
 }
 
 var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
@@ -614,10 +619,6 @@ func auditFamilyExclude(weakest, author string) []string {
 }
 
 var gatewayGlobRE = lazyre.New(`^[A-Za-z0-9*][A-Za-z0-9._:/@+*-]{0,99}$`)
-
-// gatewayWeakestRE is a model name as a task's quality bar takes it: an id
-// or a loose name, never a pattern.
-var gatewayWeakestRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@+ -]{0,99}$`)
 
 // gatewayArmRE: an arm label a task is compared under at the gateway.
 var gatewayArmRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)

@@ -423,7 +423,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 			// Check whether an elevated- or high-stakes gateway sibling failed
 			// for no_model_at_bar and deserves one floor-bar retry (Audit #2459.2).
 			lowErr := strings.ToLower(exErr)
-			if exStatus == AuditFailed && (tier == StakesElevated || tier == StakesHigh) && exWeakest != "" && exWeakest != reviewFloorBar &&
+			if exStatus == AuditFailed && (tier == StakesElevated || tier == StakesHigh) && exWeakest != "" && !isReviewFloorBar(exWeakest) &&
 				(strings.Contains(lowErr, "no model at the bar") || strings.Contains(lowErr, gatewayNoModelAtBar)) {
 				var floorID int64
 				if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, floorKey).Scan(&floorID) == nil && floorID > 0 {

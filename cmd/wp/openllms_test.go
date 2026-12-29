@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
@@ -490,8 +491,10 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Errorf("upstream path = %q, want /custom/v1/chat/completions", gotPath)
 	}
 	routing, _ := gotBody["routing"].(map[string]any)
-	if routing["weakest"] != core.ReviewFloorBar || routing["paid"] != "fallback" {
-		t.Errorf("upstream routing = %+v", routing)
+	wantWeakest, _ := opencode.ParseWeakest(core.ReviewFloorBar)
+	gotWeakest, _ := routing["weakest"].([]any)
+	if len(gotWeakest) != len(wantWeakest) || gotWeakest[0] != wantWeakest[0] || gotWeakest[1] != wantWeakest[1] || routing["paid"] != "fallback" {
+		t.Errorf("upstream routing = %+v, want weakest=%v paid=fallback", routing, wantWeakest)
 	}
 	if ex, _ := gotBody["exclude"].([]any); len(ex) != 1 || ex[0] != "*claude*" {
 		t.Errorf("upstream exclude = %+v", gotBody["exclude"])
@@ -551,6 +554,16 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Fatalf("startOpenLLMsRoutingProxy with cancelled ctx: %v", err)
 	}
 	px2.Close()
+
+	// Invalid non-empty weakest fails closed at proxy startup and in
+	// injectOpenLLMsRouting rather than forwarding an unbarred request (7131.1).
+	if pxBad, err := startOpenLLMsRoutingProxy(context.Background(), openLLMsConfig{BaseURL: upstream.URL + "/v1", APIKey: realSecret}, openLLMsRouting{Weakest: "deepseek-v4.1-flash,"}); err == nil {
+		pxBad.Close()
+		t.Fatalf("startOpenLLMsRoutingProxy accepted invalid weakest")
+	}
+	if _, _, err := injectOpenLLMsRouting([]byte(`{"model":"code"}`), openLLMsRouting{Weakest: "deepseek-v4.1-flash, ;bad"}); err == nil {
+		t.Fatalf("injectOpenLLMsRouting accepted invalid weakest")
+	}
 }
 
 func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {
@@ -814,7 +827,9 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	if len(reqs) != 6 {
 		t.Fatalf("upstream received %d requests, want 6", len(reqs))
 	}
-	if reqs[0].Routing["weakest"] != core.ReviewFloorBar || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
+	wantWeakest, _ := opencode.ParseWeakest(core.ReviewFloorBar)
+	gotWeakest, _ := reqs[0].Routing["weakest"].([]any)
+	if len(gotWeakest) != len(wantWeakest) || gotWeakest[0] != wantWeakest[0] || gotWeakest[1] != wantWeakest[1] || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
 		t.Errorf("primary request routing/exclude = %+v / %+v", reqs[0].Routing, reqs[0].Exclude)
 	}
 	for _, idx := range []int{1, 2} {
