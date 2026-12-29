@@ -161,6 +161,85 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		if linkTitle != origTitle {
 			t.Fatalf("c12205: external_links.title = %q, want retained screened title %q", linkTitle, origTitle)
 		}
+
+		// Sibling call site (pr_supersede.go / c12629): superseding and closing
+		// a clean dependency-bot PR whose forge title was edited during a
+		// transient screen outage must also preserve its retained screened
+		// title on external_links.
+		screenErr = nil
+		depURL2 := "https://github.com/me/app/pull/8863"
+		origTitle2 := "Bump axios from 1.7.0 to 1.7.1"
+		openPR2 := ForgePR{
+			Number:  8863,
+			Title:   origTitle2,
+			Body:    fmt.Sprintf("Clean release notes. Fixes %s", iss.Key),
+			URL:     depURL2,
+			Author:  "dependabot[bot]",
+			HeadRef: "dependabot/npm_and_yarn/axios-1.7.1",
+			HeadSHA: "aaaa88630001",
+			State:   "open",
+		}
+		if err := se.s.handleForgeEvent(se.ctx, se.f, &forgeEvent{
+			kind:   "pull",
+			repo:   "me/app",
+			branch: openPR2.HeadRef,
+			pr:     &openPR2,
+			item: &ForgeItem{
+				Number: openPR2.Number,
+				Title:  openPR2.Title,
+				Body:   openPR2.Body,
+				State:  openPR2.State,
+				URL:    depURL2,
+				IsPR:   true,
+				Author: openPR2.Author,
+			},
+		}); err != nil {
+			t.Fatalf("open PR #8863: %v", err)
+		}
+		se.s.Wait()
+		pr2 := se.pr(8863)
+
+		// Replacement PR to supersede #8863.
+		repPR := ForgePR{
+			Number:  8864,
+			Title:   "Replacement PR",
+			Body:    "Supersedes #8863",
+			URL:     "https://github.com/me/app/pull/8864",
+			Author:  se.admin.User.Username,
+			HeadRef: "fix/axios",
+			HeadSHA: "bbbb88640001",
+			State:   "open",
+		}
+		if _, err := se.s.recordPR(se.ctx, se.f, "me/app", &repPR, false); err != nil {
+			t.Fatalf("record replacement PR: %v", err)
+		}
+
+		cf := &closeForge{shipForge: se.sg}
+		se.s.Forges = cf
+		editedClosed := openPR2
+		editedClosed.State = "closed"
+		editedClosed.Title = "Edited unscreened title during outage"
+		editedClosed.Body = "Edited unscreened body"
+		se.sg.setPR(se.f, "me/app", editedClosed, "")
+		screenErr = errors.New("503 outage")
+
+		if _, err := se.s.SupersedePullRequest(se.ctx, se.admin, pr2.ID, SupersedePRInput{
+			By:   []SupersedeTarget{{Number: 8864}},
+			Note: "superseded during screen outage",
+		}); err != nil {
+			t.Fatalf("SupersedePullRequest: %v", err)
+		}
+		se.s.Wait()
+
+		if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT title, state FROM external_links WHERE issue_id = ? AND url = ?`, iss.ID, depURL2).Scan(&linkTitle, &linkState); err != nil {
+			t.Fatalf("read external_links for #8863: %v", err)
+		}
+		if linkState != "closed" {
+			t.Fatalf("c12629 (pr_supersede): external_links.state = %q, want closed", linkState)
+		}
+		if linkTitle != origTitle2 {
+			t.Fatalf("c12629 (pr_supersede): external_links.title = %q, want retained screened title %q", linkTitle, origTitle2)
+		}
 	})
 
 	t.Run("c12207: sweepNitpicks leaves nitpicks_swept_at NULL on transient screen failure and retries after recovery", func(t *testing.T) {
