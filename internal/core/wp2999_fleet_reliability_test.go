@@ -1546,7 +1546,7 @@ func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSe
 	}
 
 	// 3. Headless RunnerJob actor (RunnerJob != 0, Session == 0) MUST NOT bypass pre-PR audit
-	//    on a quota-deferred branch head (7269.1).
+	//    on a quota-deferred branch head, even after pushing a new commit (HeadSHA != deferSHA) (7269.1).
 	headlessActor := &Actor{User: be.admin.User, Agent: "claude", RunnerJob: 99}
 	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
 		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
@@ -1554,18 +1554,35 @@ func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSe
 	}); err == nil {
 		t.Fatalf("OpenPullRequest allowed headless RunnerJob to bypass pre-PR audit on quota-deferred branch (7269.1)")
 	}
+	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
+		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
+	}); err == nil {
+		t.Fatalf("OpenPullRequest allowed headless RunnerJob to bypass pre-PR audit after pushing a new commit (7269.1)")
+	}
 
-	// 4. Once a clean post-reset branch audit completes on shaorig123, headless RunnerJob can open,
-	//    the audit is linked onto the PR, and prQuotaSkipArmHold is false (7269.1).
+	// 4. Empty-diff (commit_count = 0) audit MUST NOT satisfy the gate, while a real completed
+	//    post-reset branch audit on shanewcommit456 allows opening and links onto the PR (7269.1).
 	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
-	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, owner_id, created_at)
-		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shaorig123', 'main', ?, 0, 'done', ?, ?)`,
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
+		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shanewcommit456', 'main', ?, 0, 'done', 0, ?, ?)`,
+		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), be.admin.User.ID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
+		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
+	}); err == nil {
+		t.Fatalf("OpenPullRequest accepted commit_count=0 empty audit as post-reset audit (7269.1)")
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
+		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shanewcommit456', 'main', ?, 0, 'done', 2, ?, ?)`,
 		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), be.admin.User.ID, now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	openRes, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
 		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
-		HeadSHA: "shaorig123", Title: "Original feature", Issue: orig.Key,
+		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
 	})
 	if err != nil {
 		t.Fatalf("OpenPullRequest after post-reset clean audit failed: %v", err)
@@ -1573,6 +1590,35 @@ func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSe
 	held, _, herr := be.s.prQuotaSkipArmHold(be.ctx, openRes.Pull.ID)
 	if herr != nil || held {
 		t.Fatalf("prQuotaSkipArmHold after carried post-reset branch audit = (%v, %v), want (false, nil)", held, herr)
+	}
+
+	// 5. Detached JobSession with live spawned_by_job agent_session MUST NOT be duplicated
+	//    by Layer 2 Detector B after 2 minutes (7269.1).
+	orig2 := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Original task 2"})
+	followup2 := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Resume review and ship: wp/live-sess"})
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, issue_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, ?, 'wp/live-sess', 'shalivesess', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, orig2.ID, followup2.ID, be.admin.User.ID, be.repo.Repo, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+	inProgID, _ := be.s.categoryStatusID(be.ctx, be.p.ID, CatInProgress)
+	if _, err := be.s.db.W.Exec(`UPDATE issues SET status_id = ? WHERE id = ?`, inProgID, followup2.ID); err != nil {
+		t.Fatal(err)
+	}
+	jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at, finished_at)
+		VALUES (?, ?, 'resume', 'claude', '{}', 'done', 120, 'quota_followup_resume', ?, ?, ?)`,
+		be.admin.User.ID, JobSession, followup2.ID, now.Add(-15*time.Minute).UnixMilli(), now.Add(-15*time.Minute).UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessJobID, _ := jres.LastInsertId()
+	if _, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, cli_id, machine, kind, started_at, last_seen_at, spawned_by_job)
+		VALUES (?, 'cli-live', 'box', 'interactive', ?, ?, ?)`,
+		be.admin.User.ID, now.Add(-14*time.Minute).UnixMilli(), now.Add(-1*time.Minute).UnixMilli(), sessJobID); err != nil {
+		t.Fatal(err)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 {
+		t.Fatalf("Layer 2 Detector B duplicated live spawned JobSession: %+v (7269.1)", rep)
 	}
 }
 

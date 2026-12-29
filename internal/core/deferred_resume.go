@@ -60,30 +60,36 @@ func (s *Service) dispatchDeferredResumeJob(ctx context.Context, ownerID, projec
 	}
 	prompt := deferredResumePrompt(prefix, origKey, followUpKey, branch, repo, headSHA)
 
-	// Prefer a real interactive JobSession when the owner has an online
-	// TaskSessionPlace for this project so pre-PR review holds natively on a
-	// persistent session (Audit 7269.1).
-	if places, perr := s.sessionPlaces(ctx, ownerID, jobNeeds{kind: JobSession, cli: cli, feature: FeatureTaskKickoff}); perr == nil {
-		for _, pl := range places {
-			if pl.Online && strings.EqualFold(pl.ProjectKey, projKey) {
-				taskKey := cmp(strings.TrimSpace(origKey), followUpKey)
-				rawSess, merr := json.Marshal(SessionJob{
-					Dir:     pl.Dir,
-					Kickoff: prompt,
-					Task:    taskKey,
-					Title:   excerpt("Resume review and ship: "+branch, 200),
-					Name:    strings.TrimSpace(taskKey + " " + excerpt(branch, 60)),
-				})
-				if merr == nil {
-					return s.enqueueDeferredResumeJob(ctx, issueID, RunnerJobInput{
-						OwnerID:   ownerID,
-						RunnerID:  pl.RunnerID,
-						Kind:      JobSession,
-						Source:    source,
-						SourceID:  issueID,
-						ProjectID: projectID,
-						Input:     rawSess,
+	// Prefer a real interactive JobSession ONLY when cli == claudeCLI (since
+	// JobSession / execSession launches Claude Code via `claude --bg`), and
+	// fall back to JobAgent if session enqueue fails (Audit 7269.1).
+	if cli == claudeCLI {
+		if places, perr := s.sessionPlaces(ctx, ownerID, jobNeeds{kind: JobSession, cli: claudeCLI, feature: FeatureTaskKickoff}); perr == nil {
+			for _, pl := range places {
+				if pl.Online && strings.EqualFold(pl.ProjectKey, projKey) {
+					taskKey := cmp(strings.TrimSpace(origKey), followUpKey)
+					rawSess, merr := json.Marshal(SessionJob{
+						Dir:     pl.Dir,
+						Kickoff: prompt,
+						Task:    taskKey,
+						Title:   excerpt("Resume review and ship: "+branch, 200),
+						Name:    strings.TrimSpace(taskKey + " " + excerpt(branch, 60)),
 					})
+					if merr == nil {
+						ok, serr := s.enqueueDeferredResumeJob(ctx, issueID, RunnerJobInput{
+							OwnerID:   ownerID,
+							RunnerID:  pl.RunnerID,
+							Kind:      JobSession,
+							Source:    source,
+							SourceID:  issueID,
+							ProjectID: projectID,
+							Input:     rawSess,
+						})
+						if serr == nil {
+							return ok, nil
+						}
+						s.log.WarnContext(ctx, "deferred resume JobSession enqueue failed; falling back to JobAgent", "issue", followUpKey, "runner", pl.RunnerID, "err", serr)
+					}
 				}
 			}
 		}
@@ -171,6 +177,7 @@ func (s *Service) enqueueDeferredResumeJob(ctx context.Context, issueID int64, i
 // are excluded.
 func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]dueQuotaFollowup, error) {
 	nowMS := now.UnixMilli()
+	staleSessCutoff := now.Add(-20 * time.Minute).UnixMilli()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, p.key || '-' || i.number,
 			coalesce(op.key || '-' || oi.number, ''),
 			coalesce(e.user_id, 0), coalesce(e.pr_id, 0), e.repo, e.branch, e.head_sha, coalesce(e.round_id, 0),
@@ -194,14 +201,21 @@ func (s *Service) listDueQuotaFollowups(ctx context.Context, now time.Time) ([]d
 				SELECT 1 FROM requests rq WHERE rq.issue_id = i.id AND rq.state = 'open'
 			)
 			AND NOT EXISTS (
-				SELECT 1 FROM agent_runs ar WHERE ar.issue_id = i.id AND ar.ended_at IS NULL
+				SELECT 1 FROM agent_runs ar WHERE (ar.issue_id = i.id OR (e.issue_id IS NOT NULL AND ar.issue_id = e.issue_id)) AND ar.ended_at IS NULL
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM runner_jobs prev
+				JOIN agent_sessions s ON s.spawned_by_job = prev.id
+				WHERE prev.source IN ('quota_followup_resume', 'fleet_recovery')
+					AND prev.source_id = i.id
+					AND s.ended_at IS NULL AND s.last_seen_at >= ?
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running')
 			)
 		ORDER BY coalesce(i.hold_until, e.reset_at, e.created_at) ASC
 		LIMIT 20`,
-		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, nowMS, nowMS)
+		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, nowMS, nowMS, staleSessCutoff)
 	if err != nil {
 		return nil, err
 	}

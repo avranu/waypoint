@@ -201,6 +201,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	// prior automated continuation job failed, cancelled, expired, or finished
 	// 'done' without shipping a PR (Audit 7213.7, 7213.8, 7269.1, 7269.3).
 	doneGraceMS := now.Add(-2 * time.Minute).UnixMilli()
+	sessionStartGraceMS := now.Add(-10 * time.Minute).UnixMilli()
+	staleSessCutoff := now.Add(-20 * time.Minute).UnixMilli()
 	drows, err := s.db.R.QueryContext(ctx, `SELECT e.retro_issue_id, i.project_id, coalesce(e.user_id, 0), coalesce(e.pr_id, 0),
 			p.key || '-' || i.number, coalesce(op.key || '-' || oi.number, ''), e.repo, e.branch, e.head_sha,
 			max(coalesce(e.reset_at, 0), coalesce(i.hold_until, 0)), coalesce(e.created_at, 0),
@@ -223,15 +225,26 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 						SELECT 1 FROM runner_jobs prev
 						WHERE prev.source IN ('quota_followup_resume', 'fleet_recovery')
 							AND prev.source_id = i.id
-							AND (prev.state IN ('failed', 'cancelled', 'expired') OR (prev.state = 'done' AND coalesce(prev.finished_at, 0) <= ?))
+							AND (
+								prev.state IN ('failed', 'cancelled', 'expired')
+								OR (prev.state = 'done' AND prev.kind != ? AND coalesce(prev.finished_at, 0) <= ?)
+								OR (prev.state = 'done' AND prev.kind = ? AND coalesce(prev.finished_at, 0) <= ?)
+							)
 					)
 				)
 			)
 			AND coalesce(i.claimed_by, '') = ''
-			AND NOT EXISTS (SELECT 1 FROM agent_runs ar WHERE ar.issue_id = i.id AND ar.ended_at IS NULL)
+			AND NOT EXISTS (SELECT 1 FROM agent_runs ar WHERE (ar.issue_id = i.id OR (e.issue_id IS NOT NULL AND ar.issue_id = e.issue_id)) AND ar.ended_at IS NULL)
+			AND NOT EXISTS (
+				SELECT 1 FROM runner_jobs prev
+				JOIN agent_sessions s ON s.spawned_by_job = prev.id
+				WHERE prev.source IN ('quota_followup_resume', 'fleet_recovery')
+					AND prev.source_id = i.id
+					AND s.ended_at IS NULL AND s.last_seen_at >= ?
+			)
 			AND NOT EXISTS (SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running'))
 		ORDER BY max(coalesce(e.reset_at, 0), coalesce(i.hold_until, 0), coalesce(e.created_at, 0)) ASC LIMIT 30`,
-		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, CatInProgress, doneGraceMS)
+		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, CatInProgress, JobSession, doneGraceMS, JobSession, sessionStartGraceMS, staleSessCutoff)
 	if err != nil {
 		return snap, err
 	}
@@ -266,7 +279,6 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	// Filter actionable candidates in SQL (dead session + either unbabysat
 	// work or clean reviewed arm-eligible draft) so 50 stale babysat/live
 	// drafts never starve newer stalled drafts (Audit 7213.3, 7213.21).
-	staleSessCutoff := now.Add(-20 * time.Minute).UnixMilli()
 	urows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.forge_id, coalesce(p.session_id, 0), coalesce(pr_proj.project_id, 0),
 			p.repo, p.head_ref, p.number, p.head_sha, p.wip_auto, coalesce(p.arm_declined, 0), p.ci_state, p.updated_at,
 			EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL),
@@ -495,10 +507,7 @@ func (s *Service) groundTruthOwnerPools(ctx context.Context, ownerID, projectID 
 				agentReady = true
 			}
 		}
-		if !auditReady && !agentReady {
-			continue
-		}
-		healthy := true
+		healthy := auditReady || agentReady
 		pauseGuarded := false
 		if s.auditModelSpent(ctx, ownerID, AgentModel{CLI: d.cli, Model: d.model}, now) {
 			healthy = false
@@ -508,6 +517,9 @@ func (s *Service) groundTruthOwnerPools(ctx context.Context, ownerID, projectID 
 			if hold.Kind == PauseGuard {
 				pauseGuarded = true
 			}
+		}
+		if !auditReady && !agentReady && !pauseGuarded {
+			continue
 		}
 		out = append(out, fleetrecovery.PoolHealth{
 			Pool:         d.pool,
@@ -572,18 +584,29 @@ func (s *Service) siblingAuditFamilies(ctx context.Context, auditID, prID int64,
 		}
 	}
 	if prID != 0 && ref != "" {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(model, ''), coalesce(target_family, '')
+		rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(model, ''), coalesce(target_family, ''), coalesce(models, ''), coalesce(slot, 0)
 			FROM code_audits
-			WHERE id != ? AND pr_id = ? AND lower(ref) = lower(?) AND status IN ('queued', 'running', 'done')`, auditID, prID, ref)
+			WHERE id != ? AND pr_id = ? AND (lower(ref) = lower(?) OR (to_sha != '' AND lower(to_sha) = lower(?))) AND status IN ('queued', 'running', 'done')`, auditID, prID, ref, ref)
 		if err == nil {
 			for rows.Next() {
-				var model, tf string
-				if rows.Scan(&model, &tf) == nil {
+				var model, tf, modelsRaw string
+				var slot int
+				if rows.Scan(&model, &tf, &modelsRaw, &slot) == nil {
 					if tf != "" {
 						addFam(tf)
 					}
 					if f := modelFamilyOf(model); f != "" {
 						addFam(f)
+					}
+					var ms []AgentModel
+					if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
+						idx := 0
+						if slot >= 0 && slot < len(ms) {
+							idx = slot
+						}
+						if f := modelFamilyOf(ms[idx].Model); f != "" {
+							addFam(f)
+						}
 					}
 				}
 			}

@@ -309,20 +309,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatDone, CatCanceled, pick.Repo, in.Head).Scan(&deferSHA, &deferAt)
 		if qerr == nil {
 			checkSHA := cmp(strings.TrimSpace(in.HeadSHA), strings.TrimSpace(deferSHA))
-			if checkSHA != "" && (deferSHA == "" || sameSHA(checkSHA, deferSHA)) {
-				var auditID int64
-				aerr := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a
-					WHERE lower(a.repo) = lower(?) AND a.status = ?
-						AND a.created_at >= ?
-						AND (lower(a.to_sha) = lower(?) OR lower(a.ref) = lower(?))
-						AND NOT EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND f.state = 'open' AND f.severity IN ('critical', 'high'))
-					ORDER BY a.id DESC LIMIT 1`,
-					pick.Repo, AuditDone, deferAt, checkSHA, checkSHA).Scan(&auditID)
-				if aerr != nil || auditID == 0 {
-					return nil, invalid("cannot open pull request for quota-deferred branch %s without a completed post-reset adversarial audit on %s; run wp audit --branch %s --wait first", in.Head, short(checkSHA), in.Head)
-				}
-				carriedPostResetAuditID = auditID
+			if checkSHA == "" {
+				return nil, invalid("cannot open pull request for quota-deferred branch %s without a known head commit and completed post-reset adversarial audit; run wp audit --branch %s --wait first", in.Head, in.Head)
 			}
+			var auditID int64
+			aerr := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a
+				WHERE lower(a.repo) = lower(?) AND a.status = ?
+					AND coalesce(a.commit_count, -1) != 0
+					AND a.created_at >= ?
+					AND (lower(a.to_sha) = lower(?) OR lower(a.ref) = lower(?))
+					AND NOT EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND f.state = 'open' AND f.severity IN ('critical', 'high'))
+				ORDER BY a.id DESC LIMIT 1`,
+				pick.Repo, AuditDone, deferAt, checkSHA, checkSHA).Scan(&auditID)
+			if aerr != nil || auditID == 0 {
+				return nil, invalid("cannot open pull request for quota-deferred branch %s without a completed post-reset adversarial audit on %s; run wp audit --branch %s --wait first", in.Head, short(checkSHA), in.Head)
+			}
+			carriedPostResetAuditID = auditID
 		}
 	}
 	res := &OpenPRResult{}
