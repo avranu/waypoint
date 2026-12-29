@@ -232,14 +232,18 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 }
 
 // cancelRoundAudits cancels the queued or running audits asked for a round
-// that was replaced: its audit, its reviewer's, and any multi-model council
-// siblings (WP-1325, WP-2067). The sweep would cancel them in time
-// (cancelOrphanReviewAudits); this stops them at once.
+// that was replaced or superseded: its audit, its reviewer's, any multi-model
+// council siblings, and any mark-check audits (WP-1325, WP-2067, WP-2834). The
+// sweep would cancel them in time (cancelOrphanReviewAudits); this stops them
+// at once.
 const (
 	cancelRoundAuditsSQL = `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
 		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR (a.request_key >= ? AND a.request_key < ?)
 			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`
+	cancelRoundCheckAuditsSQL = `SELECT a.id FROM code_audits a
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
+		AND a.request_key >= ? AND a.request_key < ? AND (a.request_key = ? OR a.request_key >= ?)`
 	floorBarCouncilSiblingsSQL = `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE a.request_key >= ? AND a.request_key < ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`
 )
@@ -250,6 +254,10 @@ func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
 		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
+	checkBase := fmt.Sprintf(checkAuditKey, roundID)
+	checkRows, cerr := s.db.R.QueryContext(ctx, cancelRoundCheckAuditsSQL,
+		AuditCheck, checkBase, checkBase+";", checkBase, checkBase+":")
+	s.cancelAuditRows(ctx, checkRows, cerr, "cancel the check audit of a replaced round", "round", roundID)
 }
 
 // cancelAuditRows cancels the audits whose ids are in rows (the select that
@@ -512,7 +520,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	} else {
 		otherChain, _ = gate.chain(s.defaultAuditChain(ctx))
 	}
-	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(otherChain, func(m AgentModel) bool { return !auditAskedModel(a.Models, m) })
+	tried := a.targetFamily == "" && sameAuditBar(a.Weakest, otherBar) && !slices.ContainsFunc(otherChain, func(m AgentModel) bool { return !auditAskedModel(a.Models, m) })
 	tryOffClaude = func(why string, cancel bool) (reviewPlan, bool, error) {
 		if ra.alt != "" || tried || quotaSkipOnly(ctx) || len(otherChain) == 0 {
 			return reviewPlan{}, false, nil
@@ -2329,7 +2337,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		applyCouncilPrimary(b.Repo)
 		if key == reviewAuditKey && !isNamed && b.LoopEscalation != nil && b.LoopEscalation.Tripped && b.LoopEscalation.TargetFamily != "" {
 			weakest := in.weakest
-			if weakest == "" || weakest == reviewFloorBar {
+			if weakest == "" || isReviewFloorBar(weakest) {
 				weakest = elevatedAuditBar
 			}
 			escChain, ok := s.resolveEscalationAuditChain(ctx, st, b.Repo, b.LoopEscalation.TargetFamily, gate)
@@ -2454,8 +2462,12 @@ func roundAsks(reviewText, roundContext string) []string {
 func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionModel, weakest string, asks []string) (int64, error) {
 	held := []string{weakest}
 	named := 0
-	if weakest == reviewFloorBar {
-		held = append(held, elevatedAuditBar, trustedAuditBar)
+	if isReviewFloorBar(weakest) {
+		for _, h := range []string{reviewFloorBar, legacyReviewFloorBar, elevatedAuditBar, trustedAuditBar} {
+			if !slices.Contains(held, h) {
+				held = append(held, h)
+			}
+		}
 		named = 1
 	}
 	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
@@ -2842,7 +2854,7 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 	if s.db.R.QueryRowContext(ctx, `SELECT a.status, coalesce(a.request_key, ''), coalesce(a.weakest, ''), coalesce(a.error, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).
 		Scan(&status, &reqKey, &weakest, &errText, &targetFamily, &primaryJobIn) == nil &&
-		status == AuditFailed && targetFamily == "" && (weakest == "" || weakest == reviewFloorBar) &&
+		status == AuditFailed && targetFamily == "" && (weakest == "" || isReviewFloorBar(weakest)) &&
 		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
 		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
 			var primaryExclude []string

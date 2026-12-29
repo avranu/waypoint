@@ -68,6 +68,7 @@ type cliDriver struct {
 	close       func()
 	servedModel func() string
 	modelUsage  func() map[string]map[string]any
+	quota       func() claudeRunnerQuota
 }
 
 // setServedModel records the model that answered in a job's result. Only
@@ -359,6 +360,34 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 	if errLines != nil {
 		errLines.flush()
 	}
+	if in.CLI == "claude" && p.c != nil && p.c.server() != "" && p.c.token() != "" {
+		dir := claudeDir(p.opts.UsageDir)
+		var rq claudeRunnerQuota
+		if drv.quota != nil {
+			rq = drv.quota()
+		}
+		model := in.Model
+		if drv.servedModel != nil {
+			if sm := strings.TrimSpace(drv.servedModel()); sm != "" {
+				model = sm
+			}
+		}
+		sessID := drv.sessionID
+		cliClient := p.c
+		bg := context.WithoutCancel(ctx)
+		// Best-effort async quota upload so runner job completion never blocks
+		// on a slow server; skip cache sync if stream-json already gave both windows.
+		go func() {
+			if !rq.empty() {
+				postClaudeRunnerQuota(bg, cliClient, dir, sessID, model, rq)
+			}
+			if rq.FiveHour == nil || rq.SevenDay == nil {
+				sctx, scancel := context.WithTimeout(bg, claudeRunnerQuotaTimeout)
+				defer scancel()
+				syncClaudeQuota(sctx, cliClient, dir, 0)
+			}
+		}()
+	}
 	attachJobTelemetry := func(res map[string]any) {
 		if drv.calls != nil {
 			if n := drv.calls.Total(); n > 0 {
@@ -424,6 +453,10 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 			msg += " (" + excerpt(stderrTail.String(), 300) + ")"
 		}
 		res := map[string]any{"answer": answer, "tokens": tokens}
+		var ea *emptyAnswerError
+		if errors.As(ferr, &ea) && runErr == nil {
+			res["empty_output"] = true
+		}
 		attachJobTelemetry(res)
 		o := outcome{State: "failed", Error: msg, Result: res}
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}
@@ -432,11 +465,23 @@ func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, 
 		}
 		return att
 	}
-	if runErr != nil && answer == "" {
+	if runErr != nil && (answer == "" || (in.JSONSchema != "" && strings.TrimSpace(answer) == "")) {
 		o := failed("%s exited with an error: %v. %s", bin, runErr, excerpt(stderrTail.String(), 300))
 		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, tokens: tokens, outcome: &o, reviewerFailed: true}
 		if allowResumeFallback && !core.PlanLimitText(o.Error+"\n"+stderrTail.String()) {
 			att.resumeFailReason = o.Error
+		}
+		return att
+	}
+	structured = normalizeStructuredOutput(structured)
+	if in.JSONSchema != "" && len(structured) == 0 && strings.TrimSpace(answer) == "" {
+		msg := fmt.Sprintf("%s ended without an answer", bin)
+		res := map[string]any{"answer": answer, "tokens": tokens, "empty_output": true}
+		attachJobTelemetry(res)
+		o := outcome{State: "failed", Error: msg, Result: res}
+		att := agentCLIAttempt{drv: drv, cmdEnv: cmd.Env, answer: answer, tokens: tokens, outcome: &o, reviewerFailed: true}
+		if allowResumeFallback && !core.PlanLimitText(msg+"\n"+answer+"\n"+stderrTail.String()) {
+			att.resumeFailReason = msg
 		}
 		return att
 	}
