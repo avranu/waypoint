@@ -125,7 +125,12 @@ func (l *prLogs) text(full bool) string {
 			if c.Cut {
 				more = ", more failures cut"
 			}
-			head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --check %q --full for all]", c.Shown, c.Lines, more, l.Number, kernel.Untrusted(c.Name))
+			safeName := kernel.Untrusted(c.Name)
+			if safeName == c.Name {
+				head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --check %q --full for all]", c.Shown, c.Lines, more, l.Number, safeName)
+			} else {
+				head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --full for all]", c.Shown, c.Lines, more, l.Number)
+			}
 		}
 		b.WriteString(head + "\n")
 		if c.Error != "" {

@@ -45,6 +45,14 @@ const (
 	// WP-2710 made unconfigured screens fail closed (model == '' with non-empty
 	// text_hash; pure template clears have text_hash == '' and stay valid).
 	sqlNotLegacyRuleClear = "NOT (ts.verdict = 'clear' AND ts.model = '' AND ts.text_hash != '')"
+
+	// sqlNotUnconfiguredHold excludes holds caused solely because no safety
+	// screen model was configured yet (no rule hits, no model verdict, not
+	// human-released). Once a safety model becomes configured, those rows are
+	// eligible for rescreening (WP-2710, c12211). Note: json.Marshal(nil)
+	// historically stored empty rule slices as "null", so empty rules match
+	// '[]', 'null', or ''.
+	sqlNotUnconfiguredHold = "NOT (ts.verdict = 'hold' AND ts.model = '' AND ts.rules IN ('[]', 'null', '') AND ts.reason = ?)"
 )
 
 var errScreenOversize = errors.New(screenOversizeReason)
@@ -900,17 +908,6 @@ func (s *Service) decideClearPrompt(ctx context.Context, key string, in *screenI
 	return model
 }
 
-// screenByModelWithID asks the models about in as a screen does (the decision
-// model first, and the chat model unless that cleared it), scanning every
-// overlapping chunk so payloads past 40KB are never silently truncated
-// (WP-2710), and also returns the gateway X-Request-ID when the chat safety
-// model answered through a routing-enabled gateway ("" when Jev cleared it or
-// a non-gateway provider answered). Payloads exceeding screenMaxChunks return
-// errScreenOversize.
-func (s *Service) screenByModelWithID(ctx context.Context, kind, key string, in *screenInput) (screenAnswer, string, string, error) {
-	return s.screenWithID(ctx, kind, key, in, true)
-}
-
 // screenByModel asks the models about in as a screen does: the decision
 // model first, and the chat model unless that cleared it, scanning every
 // overlapping chunk so payloads past 40KB are never silently truncated
@@ -923,12 +920,17 @@ func (s *Service) screenByModel(ctx context.Context, key string, in *screenInput
 // screenWith is screenByModel; useDecider false asks the chat model only,
 // without the decision model's cheaper first pass.
 func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, useDecider bool) (screenAnswer, string, error) {
-	kind := "issue"
-	if !useDecider {
-		kind = "bot"
-	}
-	ans, model, _, err := s.screenWithID(ctx, kind, key, in, useDecider)
+	ans, model, _, err := s.screenWithID(ctx, "relayed", key, in, useDecider)
 	return ans, model, err
+}
+
+// screenByModelWithID asks the models about in as a screen does (the decision
+// model first, and the chat model unless that cleared it) across every
+// overlapping chunk, and also returns the gateway X-Request-ID when the chat
+// safety model answered through a routing-enabled gateway ("" when Jev cleared
+// it or a non-gateway provider answered).
+func (s *Service) screenByModelWithID(ctx context.Context, kind, key string, in *screenInput) (screenAnswer, string, string, error) {
+	return s.screenWithID(ctx, kind, key, in, true)
 }
 
 func (s *Service) screenWithID(ctx context.Context, kind, key string, in *screenInput, useDecider bool) (screenAnswer, string, string, error) {
@@ -1008,6 +1010,45 @@ func cleanFlags(flags []string) []string {
 // rather than clear text on the rules alone.
 func (s *Service) screenConfigured(ctx context.Context) (bool, error) {
 	return s.aiTaskSetUp(ctx, "task_safety")
+}
+
+// screenConfiguredOn checks whether task_safety is configured using q so
+// callers holding a read-only snapshot transaction stay on that snapshot (c12210).
+func (s *Service) screenConfiguredOn(ctx context.Context, q queryer) (bool, error) {
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = 'task_safety'`).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// rescheduleUnconfiguredScreens resets and queues safety screens that were held
+// solely because no safety screen model was configured yet, leaving rule holds,
+// model holds, and human releases untouched (WP-2710, c12211).
+func (s *Service) rescheduleUnconfiguredScreens(ctx context.Context) {
+	now := s.nowMS()
+	ids, err := queryIDs(ctx, s.db.R, `SELECT ts.issue_id FROM task_safety ts
+		JOIN issues i ON i.id = ts.issue_id
+		JOIN statuses st ON st.id = i.status_id
+		WHERE ts.verdict = ? AND ts.model = '' AND ts.rules IN ('[]', 'null', '') AND ts.reason = ?
+			AND i.draft = 0 AND st.category NOT IN (?, ?)`,
+		SafetyHold, screenUnconfiguredReason, CatDone, CatCanceled)
+	if err != nil {
+		s.log.WarnContext(ctx, "reschedule unconfigured safety screens: list", "err", err)
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
+		WHERE verdict = ? AND model = '' AND rules IN ('[]', 'null', '') AND reason = ?`,
+		SafetyPending, now, SafetyHold, screenUnconfiguredReason); err != nil {
+		s.log.WarnContext(ctx, "reschedule unconfigured safety screens: reset", "err", err)
+		return
+	}
+	for _, id := range ids {
+		s.queueScreenIf(id, true)
+	}
 }
 
 // queueScreen screens an issue in the background, once at a time per
@@ -1108,11 +1149,11 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	now := s.nowMS()
 	var cur struct {
-		hash, verdict, model, reason string
-		attempts                     int
-		at                           int64
+		hash, verdict, model, reason, rules string
+		attempts                            int
+		at                                  int64
 	}
-	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, model, reason, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.model, &cur.reason, &cur.attempts, &cur.at)
+	err = s.db.R.QueryRowContext(ctx, `SELECT text_hash, verdict, model, reason, rules, attempts, updated_at FROM task_safety WHERE issue_id = ?`, issueID).Scan(&cur.hash, &cur.verdict, &cur.model, &cur.reason, &cur.rules, &cur.attempts, &cur.at)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -1129,14 +1170,18 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		}
 		cur.verdict, cur.attempts = SafetyPending, 0
 	}
-	if cur.hash == in.hash && cur.verdict == SafetyHold && cur.model == "" && cur.reason == screenUnconfiguredReason && (configured || s.AllowUnconfiguredSafetyClear) {
+	noRules := cur.rules == "" || cur.rules == "[]" || cur.rules == "null"
+	if cur.hash == in.hash && cur.verdict == SafetyHold && cur.model == "" && noRules && cur.reason == screenUnconfiguredReason && (configured || s.AllowUnconfiguredSafetyClear) {
 		// Held only because no screen model was configured yet; now that a
 		// model is configured, reopen so the model can evaluate the text.
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
-			WHERE issue_id = ? AND text_hash = ? AND verdict = ? AND model = '' AND reason = ?`, SafetyPending, now, issueID, in.hash, SafetyHold, screenUnconfiguredReason); err != nil {
+		res, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
+			WHERE issue_id = ? AND text_hash = ? AND verdict = ? AND model = '' AND rules IN ('[]', 'null', '') AND reason = ?`, SafetyPending, now, issueID, in.hash, SafetyHold, screenUnconfiguredReason)
+		if err != nil {
 			return err
 		}
-		cur.verdict, cur.attempts = SafetyPending, 0
+		if n, _ := res.RowsAffected(); n > 0 {
+			cur.verdict, cur.attempts = SafetyPending, 0
+		}
 	}
 	if cur.hash == in.hash && cur.verdict == SafetyPending && cur.attempts > 0 && now < cur.at+screenBackoff(cur.attempts).Milliseconds() {
 		return nil
@@ -1180,7 +1225,8 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	rules := in.rules()
 	var ans screenAnswer
-	model, requestID, holdReason := "", "", ""
+	model, requestID := "", ""
+	holdReason := ""
 	if len(rules) == 0 {
 		if !configured {
 			if !s.AllowUnconfiguredSafetyClear {
@@ -1405,6 +1451,13 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 	return released, err
 }
 
+// isUnconfiguredHold says a stored hold was recorded solely because no safety
+// screen model was configured yet (no rule hits, no model verdict, not
+// released by a person).
+func isUnconfiguredHold(ts *TaskSafety) bool {
+	return ts != nil && ts.Verdict == SafetyHold && ts.Model == "" && len(ts.Rules) == 0 && ts.Reason == screenUnconfiguredReason
+}
+
 // IssueSafety is what the screen says about an issue's text now: nil when
 // nothing an agent wrote waits on a person.
 func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*TaskSafety, error) {
@@ -1416,10 +1469,16 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 	if err != nil {
 		return nil, err
 	}
-	configured, cfgErr := s.screenConfigured(ctx)
+	configured, cfgErr := s.screenConfiguredOn(ctx, q)
 	if ts != nil && hash == in.hash && isLegacyRuleClear(ts) && !s.AllowUnconfiguredSafetyClear {
 		// A clear no model ever read (stored before the screen failed closed,
 		// WP-2710) is not trusted: screen the text again.
+		ts = nil
+	}
+	if ts != nil && hash == in.hash && isUnconfiguredHold(ts) && ((cfgErr == nil && configured) || s.AllowUnconfiguredSafetyClear) {
+		// Held only because no screen model was configured yet; now that a
+		// model is configured, treat it as pending so the queue and sweep
+		// re-screen it (WP-2710, c12211).
 		ts = nil
 	}
 	switch {
@@ -1494,13 +1553,15 @@ func (s *Service) sweepScreens(ctx context.Context) {
 		jobSkip(ctx, "the models that screen tasks are waiting out a limit")
 		return
 	}
+	configured, cfgErr := s.screenConfigured(ctx)
+	reopenUnconfigured := (cfgErr == nil && configured) || s.AllowUnconfiguredSafetyClear
 	now := s.nowMS()
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
 		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.updated_at >= i.updated_at
-			AND ((ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+`) OR ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END))
+			AND ((ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+` AND (NOT ? OR `+sqlNotUnconfiguredHold+`)) OR (ts.verdict = 'pending' AND ts.updated_at > ? - CASE WHEN ts.attempts = 0 THEN ? ELSE min((1 << min(ts.attempts - 1, 20)) * ?, ?) + (i.id % 5) * 60000 END)))
 		ORDER BY i.id DESC LIMIT ?`,
-		now, now, screenLost.Milliseconds(), screenRetry.Milliseconds(), screenRetryCap.Milliseconds(), batch)
+		now, reopenUnconfigured, screenUnconfiguredReason, now, screenLost.Milliseconds(), screenRetry.Milliseconds(), screenRetryCap.Milliseconds(), batch)
 	if err != nil {
 		s.log.WarnContext(ctx, "safety screen sweep", "err", err)
 		return
@@ -1520,10 +1581,12 @@ func (s *Service) sweepScreens(ctx context.Context) {
 // a hold, a paused project); the count doesn't tell those apart.
 func (s *Service) screenQueue(ctx context.Context) (QueueDepth, error) {
 	d := QueueDepth{Name: "safety screens"}
+	configured, cfgErr := s.screenConfigured(ctx)
+	reopenUnconfigured := (cfgErr == nil && configured) || s.AllowUnconfiguredSafetyClear
 	ids, err := queryIDs(ctx, s.db.R, `SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
 		WHERE `+sqlScreenAhead+` AND i.draft = 0 AND `+sqlUnreviewed+`
-		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+` AND ts.updated_at >= i.updated_at)`,
-		s.nowMS())
+		AND NOT EXISTS (SELECT 1 FROM task_safety ts WHERE ts.issue_id = i.id AND ts.verdict != 'pending' AND `+sqlNotLegacyRuleClear+` AND (NOT ? OR `+sqlNotUnconfiguredHold+`) AND ts.updated_at >= i.updated_at)`,
+		s.nowMS(), reopenUnconfigured, screenUnconfiguredReason)
 	if err != nil {
 		return d, err
 	}

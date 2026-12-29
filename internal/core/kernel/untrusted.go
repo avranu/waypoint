@@ -51,8 +51,10 @@ func Untrusted(s string) string {
 func EscapeUntrustedTags(s string) string {
 	for {
 		t := UntrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-			// tag always begins with '<' and ends with '>'.
-			return `<\` + tag[1:len(tag)-1] + `\>`
+			// tag always begins with '<' and ends with '>'. Escape any nested '<'
+			// inside the matched span in one pass so repeated "<untrusted " runs
+			// do not take O(n^2) iterations (c12206).
+			return `<\` + strings.ReplaceAll(tag[1:len(tag)-1], "<", `<\`) + `\>`
 		})
 		if t == s {
 			return t

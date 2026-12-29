@@ -187,11 +187,38 @@ func followedBySummary(rest string) bool {
 	return rest[i+8] == '>' || isHTMLSpace(rest[i+8])
 }
 
+// lineSuffixOnlyMarkup reports whether everything after pos on its line
+// consists solely of whitespace, blockquote markers (>), and HTML tags (<...>).
+func lineSuffixOnlyMarkup(s string, pos int) bool {
+	lineEnd := len(s)
+	if nl := strings.IndexByte(s[pos:], '\n'); nl >= 0 {
+		lineEnd = pos + nl
+	}
+	for i := pos; i < lineEnd; {
+		ch := s[i]
+		if isHTMLSpace(ch) || ch == '>' {
+			i++
+			continue
+		}
+		if ch == '<' {
+			end := strings.IndexByte(s[i+1:lineEnd], '>')
+			if end < 0 {
+				return false
+			}
+			i += end + 2
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // findDetailsTags scans a non-fenced markdown segment s for valid <details...>
 // and </details\s*> tags outside CommonMark inline code spans, HTML comments,
 // and backslash escapes (audit 5799.2).
 func findDetailsTags(s string) []detailsTag {
 	var out []detailsTag
+	pEnd := -1
 	for i := 0; i < len(s); {
 		switch s[i] {
 		case '\\':
@@ -205,7 +232,9 @@ func findDetailsTags(s string) []detailsTag {
 			for i+k < len(s) && s[i+k] == '`' {
 				k++
 			}
-			pEnd := paragraphEnd(s, i+k)
+			if i >= pEnd {
+				pEnd = paragraphEnd(s, i+k)
+			}
 			matched := false
 			for j := i + k; j < pEnd; {
 				if s[j] != '`' {
@@ -242,7 +271,12 @@ func findDetailsTags(s string) []detailsTag {
 				continue
 			}
 			if end, ok := scanDetailsCloseEnd(s, i); ok {
-				out = append(out, detailsTag{start: i, end: end, open: false})
+				out = append(out, detailsTag{
+					start:   i,
+					end:     end,
+					open:    false,
+					isBlock: linePrefixOnlyMarkup(s, i) && lineSuffixOnlyMarkup(s, end),
+				})
 				i = end
 				continue
 			}
@@ -312,7 +346,11 @@ func matchDetailsTags(tags []detailsTag) []int {
 			}
 		}
 		for i := len(tags) - 1; i > innerBlock; i-- {
-			if !skip[i] && tags[i].open && !tags[i].isBlock && pairs[i] >= 0 {
+			// Only drop an inline <details> open when it stole a block-level
+			// </details> close; balanced inline <details>...</details> pairs
+			// inside an unclosed outer block must stay paired so the outer
+			// block remains unclosed to EOF (c12190).
+			if !skip[i] && tags[i].open && !tags[i].isBlock && pairs[i] >= 0 && tags[pairs[i]].isBlock {
 				skip[i] = true
 				dropped = true
 				break

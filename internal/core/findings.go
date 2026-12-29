@@ -483,7 +483,7 @@ func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *F
 		if ours.waypointComment(c.ID, c.Author, c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if !isPersonComment(c, ours) {
+		if ours.botText(c.Author, c.Body) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)

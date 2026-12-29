@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Phase 3 security tests (WP-2710, WP-2711):
@@ -363,10 +365,9 @@ func assertUntrustedFenced(t *testing.T, prompt, label string, markers ...string
 			t.Fatalf("%s prompt missing expected fixture marker %q:\n%s", label, m, prompt)
 		}
 	}
-	locs := untrustedTagRE.FindAllStringIndex(prompt, -1)
+	locs := kernel.UntrustedTagRE.FindAllStringIndex(prompt, -1)
 	if len(locs) == 0 {
-		t.Errorf("VULN: %s passed untrusted content without <untrusted> fencing:\n%s", label, prompt)
-		return
+		t.Fatalf("%s passed untrusted content without <untrusted> fencing:\n%s", label, prompt)
 	}
 	type span struct{ lo, hi int }
 	var fenced []span
@@ -378,8 +379,7 @@ func assertUntrustedFenced(t *testing.T, prompt, label string, markers ...string
 		if closing {
 			depth--
 			if depth < 0 {
-				t.Errorf("VULN: %s has unbalanced </untrusted> breakout tag:\n%s", label, prompt)
-				return
+				t.Fatalf("%s has unbalanced </untrusted> breakout tag:\n%s", label, prompt)
 			}
 			if depth == 0 && openStart >= 0 {
 				fenced = append(fenced, span{openStart, loc[0]})
@@ -393,8 +393,7 @@ func assertUntrustedFenced(t *testing.T, prompt, label string, markers ...string
 		}
 	}
 	if depth != 0 {
-		t.Errorf("VULN: %s has unclosed <untrusted> tag:\n%s", label, prompt)
-		return
+		t.Fatalf("%s has unclosed <untrusted> tag:\n%s", label, prompt)
 	}
 	for _, m := range markers {
 		for off := 0; ; {
@@ -412,7 +411,7 @@ func assertUntrustedFenced(t *testing.T, prompt, label string, markers ...string
 				}
 			}
 			if !inside {
-				t.Errorf("VULN: %s rendered %q outside <untrusted> fence:\n%s", label, m, prompt)
+				t.Fatalf("%s rendered %q outside <untrusted> fence:\n%s", label, m, prompt)
 			}
 			off = end
 		}

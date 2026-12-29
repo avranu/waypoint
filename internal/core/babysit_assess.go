@@ -462,9 +462,14 @@ func (s *Service) takeUpHeldComments(ctx context.Context, b *Babysit, pr *PullRe
 }
 
 // heldByAgent are the open review comments, by ref, an agent left for a person.
+// Comments routed to person solely because of a safety hold (botHeld) are
+// excluded: they wait for human review, never automatic assessor handling (c12204).
 func (s *Service) heldByAgent(ctx context.Context, b *Babysit, pr *PullRequest) []string {
 	var refs []string
 	for _, rc := range s.heldComments(ctx, b, pr) {
+		if rc.Verdict != VerdictNeedsPerson || s.botHeld(ctx, pr.ID, rc) {
+			continue
+		}
 		if byPerson, err := s.verdictByPerson(ctx, s.db.R, rc.id); err == nil && !byPerson {
 			refs = append(refs, rc.Ref)
 		}

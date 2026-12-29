@@ -105,7 +105,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 
 	var p strings.Builder
 	fmt.Fprintf(&p, "Your finding (%s %s) at %s:\n%s\n\nThe thread:\n",
-		priority(fnd.Severity), fnd.Severity, sanitizeInlineHeader(findingPlace(fnd)), kernel.UntrustedBlock(fnd.Claim))
+		priority(fnd.Severity), fnd.Severity, sanitizeInlineHeader(findingPlace(fnd)), kernel.UntrustedEscapedBlock(fnd.Claim))
 	var threadBuf strings.Builder
 	for n, c := range th.Comments {
 		if n == 0 {
@@ -118,7 +118,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
 		fmt.Fprintf(&threadBuf, "- %s: %s\n", who, excerpt(body, 1500))
 	}
-	if tb := kernel.UntrustedBlock(threadBuf.String()); tb != "" {
+	if tb := kernel.UntrustedEscapedBlock(threadBuf.String()); tb != "" {
 		p.WriteString(tb + "\n")
 	}
 	if code, err := prc.FileAt(ctx, f, pr.Repo, fnd.Path, fp.HeadSHA); err == nil {
@@ -126,7 +126,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		if fnd.Line != nil && *fnd.Line > 0 {
 			line = *fnd.Line
 		}
-		fmt.Fprintf(&p, "\nThe code now (commit %s), around the line:\n%s\n", short(fp.HeadSHA), kernel.UntrustedBlock(numbered(code, line, 40)))
+		fmt.Fprintf(&p, "\nThe code now (commit %s), around the line:\n%s\n", short(fp.HeadSHA), kernel.UntrustedEscapedBlock(numbered(code, line, 40)))
 	}
 	var ans struct {
 		Action string `json:"action"`
@@ -162,8 +162,15 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	reply = excerpt(reply, 1500)
 	bf := botForge(f)
-	if _, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->"); err != nil {
+	replyID, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->")
+	if err != nil {
 		return res, fmt.Errorf("post the reply: %w", err)
+	}
+	// Record the posted reply ID immediately so a retry after a failed state
+	// update recognizes this reply as Waypoint's own even when TokenLogin is
+	// unverified and the poster differs from the finding root (c12195).
+	if replyID != "" {
+		s.noteOwnComment(ctx, pr.ID, &ForgeComment{ID: replyID}, 0, fp.HeadSHA, "waypoint-reply")
 	}
 	by := byReply(used.Model)
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
