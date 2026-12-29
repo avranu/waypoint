@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -36,18 +37,43 @@ const qwen4FloorModel = "qwen4-35b-a3b"
 // eligible without introducing unnecessary no_model_at_bar 503s.
 const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
 
+// canonicalBar is the form two weakest bars are compared and keyed by: a
+// list's members lowercased, sorted and deduplicated, since neither order,
+// spacing nor case changes what the gateway admits.
+func canonicalBar(weakest string) string {
+	models, ok := opencode.ParseWeakest(weakest)
+	if !ok {
+		return strings.ToLower(strings.TrimSpace(weakest))
+	}
+	for i := range models {
+		models[i] = strings.ToLower(models[i])
+	}
+	slices.Sort(models)
+	return strings.Join(slices.Compact(models), ", ")
+}
+
 // isReviewFloorBar reports whether weakest is the current reviewFloorBar or
 // its historical single-model predecessor (legacyReviewFloorBar), so existing
 // DB rows keep their floor classification across deploys.
 func isReviewFloorBar(weakest string) bool {
-	w := strings.ToLower(opencode.NormalizeWeakest(weakest))
-	return w == strings.ToLower(reviewFloorBar) || w == strings.ToLower(legacyReviewFloorBar)
+	w := canonicalBar(weakest)
+	return w == canonicalBar(reviewFloorBar) || w == canonicalBar(legacyReviewFloorBar)
+}
+
+// currentAuditBar is weakest as a new request sends it: a stored floor bar is
+// today's reviewFloorBar, so a rerun or escalation of an older audit gets the
+// models added since.
+func currentAuditBar(weakest string) string {
+	if isReviewFloorBar(weakest) {
+		return reviewFloorBar
+	}
+	return weakest
 }
 
 // sameAuditBar reports whether two stored or computed audit bars represent the
 // same quality tier, treating legacyReviewFloorBar and reviewFloorBar as equal.
 func sameAuditBar(a, b string) bool {
-	if a == b {
+	if canonicalBar(a) == canonicalBar(b) {
 		return true
 	}
 	return isReviewFloorBar(a) && isReviewFloorBar(b)

@@ -491,17 +491,23 @@ func gatewayExcludeForFamilies(families []string) []string {
 // gatewayExtraNonCouncilGlobs excludes common non-council model families at
 // OpenLLMs when steering a targeted family audit so tokens aren't spent on an
 // unrequested family that gatewayView would then reject (WP-2067, 2459.3).
-// Combined with up to 13 excluded globs from gatewayFamilies (14 total across
-// all 7 families minus the kept family's globs) plus up to 3 OpenAI o-series
-// globs when keepFamily != "gpt", 13 + 16 + 3 = 32 stays within the gateway's
-// 32-glob limit (Audit #2493.40, #2518.8).
+// Combined with up to 8 globs for the other gatewayFamilies (mistral's as
+// gatewaySteerMistralGlobs) plus 3 OpenAI o-series globs when keepFamily !=
+// "gpt", 8 + 20 + 3 = 31 stays within the gateway's 32-glob limit (Audit
+// #2493.40, #2518.8).
 var gatewayExtraNonCouncilGlobs = []string{
 	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*mimo*", "*inkling*", "*solar*", "*flint*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
 	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
 }
 
 var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
+
+// gatewaySteerMistralGlobs covers the mistral family's names in two globs, to
+// leave room under the cap: mistral, codestral, devstral, magistral and
+// ministral, then mixtral and pixtral.
+var gatewaySteerMistralGlobs = []string{"*stral*", "*xtral*"}
 
 // gatewayExcludeExceptFamily returns exclude globs for every known model family
 // EXCEPT keepFamily plus common non-council families, steering a gateway/audit
@@ -510,11 +516,14 @@ func gatewayExcludeExceptFamily(keepFamily string) []string {
 	keep := strings.ToLower(strings.TrimSpace(keepFamily))
 	var others []string
 	for _, f := range gatewayFamilies {
-		if f.name != keep {
+		if f.name != keep && f.name != "mistral" {
 			others = append(others, f.name)
 		}
 	}
 	out := gatewayExcludeForFamilies(others)
+	if keep != "mistral" {
+		out = append(out, gatewaySteerMistralGlobs...)
+	}
 	if keep != "gpt" {
 		for _, g := range gatewayGPTOSeriesGlobs {
 			if !slices.Contains(out, g) && len(out) < 32 {

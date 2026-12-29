@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // MaxRejectionEvidence and MaxFindingNote are how long, in characters, the
@@ -123,7 +124,40 @@ func findingFinder(ctx context.Context, q queryer, audit int64, n int) (finder, 
 		}
 		return strength.Model{}, strength.Model{}, nil
 	}
-	return resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), createdAt), resolveStrengthAtQ(ctx, q, strength.Parse(weakest, ""), createdAt), nil
+	return resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), createdAt), barStrength(ctx, q, weakest, createdAt), nil
+}
+
+// barStrength rates an audit's recorded capability bar. The gateway admits a
+// model matching any member of a list, so the bar is its weakest ranked
+// member; strength.Parse over the whole string would instead find whichever
+// family it looks for first. A member Waypoint doesn't rank can't be shown to
+// be above the review floor, so it holds the list's bar no higher than that.
+func barStrength(ctx context.Context, q queryer, weakest string, atMS int64) strength.Model {
+	rate := func(name string) strength.Model {
+		return resolveStrengthAtQ(ctx, q, strength.Parse(name, ""), atMS)
+	}
+	models, ok := opencode.ParseWeakest(weakest)
+	if !ok || len(models) < 2 {
+		return rate(weakest)
+	}
+	var bar strength.Model
+	unranked := false
+	lower := func(m strength.Model) {
+		if v, _ := strength.Compare(m, bar); !bar.Known() || v == strength.Weaker {
+			bar = m
+		}
+	}
+	for _, name := range models {
+		if m := rate(name); m.Known() {
+			lower(m)
+		} else {
+			unranked = true
+		}
+	}
+	if unranked && bar.Known() {
+		lower(rate(legacyReviewFloorBar))
+	}
+	return bar
 }
 
 // strongestSessionModel returns the strongest model recorded for a session

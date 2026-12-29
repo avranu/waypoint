@@ -235,7 +235,9 @@ func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) stre
 		return trustedAuditBar
 	}
 	rev := resolve(strength.Parse(trimmed, ""))
-	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
+	// The arbiter's verdict counts only from a model Waypoint ranks, so its
+	// floor is the ranked floor model alone, not reviewFloorBar's list.
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, legacyReviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRoutingWith(stageID int64, reviewerModel string, resolve func(strength.Model) strength.Model) *gatewayRouting {

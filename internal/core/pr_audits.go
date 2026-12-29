@@ -653,9 +653,7 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 	aCopy.chain = slices.Clone(in.chain)
 	aCopy.Weakest = in.weakest
 	if slices.Contains(aCopy.chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
-		if aCopy.Weakest == "" {
-			aCopy.Weakest = reviewFloorBar
-		}
+		aCopy.Weakest = currentAuditBar(cmp(aCopy.Weakest, reviewFloorBar))
 	} else if isReviewFloorBar(aCopy.Weakest) {
 		aCopy.Weakest = ""
 	}
@@ -1059,18 +1057,36 @@ type prAuditPeerInfo struct {
 // family across providers without blocking unrelated families on the same host
 // (WP-2977). For truly unrecognized names, it falls back to the vendor/model
 // glob ("qwen/qwen3-max" -> "*qwen*").
+// Every glob returned passes cleanGatewayExclude, which refuses the whole job
+// for one bad pattern. A route ("free", "extract/safety") names no model, so
+// it yields none rather than a glob matching every free model.
 func unknownModelExcludeGlobs(name string) []string {
-	if globs, ok := safetyCrossFamilyExcludes(name); ok && len(globs) > 0 {
-		return globs
-	}
-	s := strings.ToLower(strings.TrimSpace(name))
-	if s == "" {
+	s := strings.ToLower(stripSafetyModelPrefix(name))
+	if s == "" || isGatewayRouteName(s) {
 		return nil
 	}
-	if prefix, _, ok := strings.Cut(s, "/"); ok && prefix != "" {
-		return []string{"*" + prefix + "*"}
+	globs, ok := safetyCrossFamilyExcludes(name)
+	if !ok {
+		host, _, vendored := strings.Cut(s, "/")
+		if !vendored || host == "" {
+			host = s
+		}
+		// A shortened substring still matches the whole name.
+		globs = []string{"*" + host[:min(len(host), 98)] + "*"}
 	}
-	return []string{"*" + s + "*"}
+	// An exact-name pattern can be too long, or start with a character the
+	// gateway refuses; the family's globs beside it still exclude the model.
+	return slices.DeleteFunc(globs, func(g string) bool { return !gatewayGlobRE.MatchString(g) })
+}
+
+// isGatewayRouteName reports whether a lowercased model string is one of the
+// gateway's routes or purposes Waypoint asks for, not a model that answered.
+func isGatewayRouteName(s string) bool {
+	switch s {
+	case gatewayAuditModel, gatewayFreeRoute, gatewayReviewRoute, gatewayVerifyRoute, gatewayPrepPurpose, gatewaySafetyPurpose, gatewayJudgePurpose:
+		return true
+	}
+	return false
 }
 
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so

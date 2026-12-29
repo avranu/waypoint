@@ -76,14 +76,15 @@ func NormalizeWeakest(raw string) string {
 }
 
 // WeakestJSONValue encodes raw for OpenLLMs's routing.weakest JSON field via
-// ParseWeakest (single parser for one syntax): nil when empty or invalid, a
-// JSON string for a single valid model (preserving wire compatibility), or a
-// []string JSON array when multiple valid models are listed (matching
-// OpenLLMs's llm.Weakest.UnmarshalJSON).
+// ParseWeakest (single parser for one syntax): nil when empty, a JSON string
+// for a single valid model (preserving wire compatibility), or a []string JSON
+// array when multiple valid models are listed (matching OpenLLMs's
+// llm.Weakest.UnmarshalJSON). An invalid value is sent as it is, so OpenLLMs
+// refuses the request: leaving it out would ask with no bar at all.
 func WeakestJSONValue(raw string) any {
 	models, ok := ParseWeakest(raw)
 	if !ok {
-		return nil
+		return strings.TrimSpace(raw)
 	}
 	switch len(models) {
 	case 0:
