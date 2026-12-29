@@ -123,17 +123,34 @@ func searchDomains(path string) []string {
 	return out
 }
 
+// stripSearchDomain removes the longest matching search domain suffix appended
+// by the resolver (case-insensitively, ignoring trailing dots), so a shorter
+// search domain (e.g. "corp.internal") listed ahead of a longer one ending in
+// it (e.g. "sub.corp.internal") does not leave a stray label behind.
+func stripSearchDomain(host string, domains []string) string {
+	host = strings.TrimSuffix(host, ".")
+	low := strings.ToLower(host)
+	best := ""
+	for _, d := range domains {
+		d = strings.TrimSuffix(strings.ToLower(d), ".")
+		if d == "" {
+			continue
+		}
+		if len(d) > len(best) && strings.HasSuffix(low, "."+d) && len(host) > len(d)+1 {
+			best = d
+		}
+	}
+	if best != "" {
+		return host[:len(host)-len(best)-1]
+	}
+	return host
+}
+
 // refuse records a refused try at host, written prefix+host+suffix,
 // without a search domain the resolver appended; a reserved name isn't
 // recorded.
 func refuse(prefix, host, suffix string) {
-	host = strings.TrimSuffix(host, ".")
-	for _, d := range search {
-		if h, ok := strings.CutSuffix(host, "."+d); ok && h != "" {
-			host = h
-			break
-		}
-	}
+	host = stripSearchDomain(host, search)
 	if Reserved(host) {
 		return
 	}
