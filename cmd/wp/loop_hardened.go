@@ -1050,7 +1050,11 @@ func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) error {
 	if werr != nil {
 		return werr
 	}
-	return cerr
+	if cerr != nil {
+		return cerr
+	}
+	l.LedgerRecorded = true
+	return nil
 }
 
 type loopMetricsSummary struct {

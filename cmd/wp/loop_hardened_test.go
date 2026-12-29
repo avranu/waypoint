@@ -1693,12 +1693,38 @@ func TestAudit7144Regressions(t *testing.T) {
 		}
 	})
 
-	// 7144.9: appendLoopLedger returns error when write fails (e.g. ledger path is a directory).
+	// 7144.9: appendLoopLedger returns error when write fails (e.g. ledger path is a directory)
+	// and marks LedgerRecorded on success so repeated calls on the same loop do not append duplicate rows.
 	t.Run("7144.9_append_ledger_reports_errors", func(t *testing.T) {
 		badLedgerDir := t.TempDir()
 		t.Setenv("WP_LOOP_LEDGER", badLedgerDir)
-		if err := appendLoopLedger(&sessionLoop{ID: "loop-1", Mode: "auto"}, "passed", time.Now()); err == nil {
+		failLoop := &sessionLoop{ID: "loop-1", Mode: "auto"}
+		if err := appendLoopLedger(failLoop, "passed", time.Now()); err == nil {
 			t.Fatalf("7144.9 appendLoopLedger to a directory must return an error")
+		}
+		if failLoop.LedgerRecorded {
+			t.Fatalf("appendLoopLedger must not mark LedgerRecorded after a failed write")
+		}
+
+		goodLedger := filepath.Join(t.TempDir(), "loop-history.jsonl")
+		t.Setenv("WP_LOOP_LEDGER", goodLedger)
+		okLoop := &sessionLoop{ID: "loop-2", Mode: "auto"}
+		if err := appendLoopLedger(okLoop, "passed", time.Now()); err != nil {
+			t.Fatalf("first appendLoopLedger: %v", err)
+		}
+		if !okLoop.LedgerRecorded {
+			t.Fatalf("appendLoopLedger must set LedgerRecorded = true on success")
+		}
+		if err := appendLoopLedger(okLoop, "passed", time.Now()); err != nil {
+			t.Fatalf("second appendLoopLedger: %v", err)
+		}
+		raw, err := os.ReadFile(goodLedger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("repeated appendLoopLedger wrote %d rows, want 1", len(lines))
 		}
 	})
 
