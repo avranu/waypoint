@@ -415,7 +415,52 @@ function extractDelegatedTaskId(obj) {
   return "";
 }
 
-function recordPendingAsyncTasks(sessionID, toolName, toolInput, toolResp) {
+function extractToolText(toolResp) {
+  if (typeof toolResp === "string") return toolResp;
+  if (Array.isArray(toolResp)) {
+    return toolResp.map((part) => (part && typeof part.text === "string" ? part.text : "")).filter(Boolean).join("\n");
+  }
+  if (toolResp && typeof toolResp === "object" && typeof toolResp.text === "string") {
+    return toolResp.text;
+  }
+  return "";
+}
+
+function extractSubagentSessionId(toolResp, toolMetadata) {
+  const isRunningStatus = (st) => st === "running" || st === "starting" || st === "working";
+  for (const obj of [toolMetadata, parseToolJSONPayload(toolResp)]) {
+    if (!obj || typeof obj !== "object") continue;
+    const status = String(obj.status || "").toLowerCase();
+    if (!isRunningStatus(status)) continue;
+    for (const k of ["sessionID", "session_id", "sessionId"]) {
+      const v = typeof obj[k] === "string" ? obj[k].trim() : "";
+      if (v) return v;
+    }
+  }
+  const txt = extractToolText(toolResp);
+  const m = txt.match(/\bworking in the background\s*\(sessionID:\s*([A-Za-z0-9_-]+)\)/i);
+  return m && m[1] ? m[1] : "";
+}
+
+function trackPendingAsyncTask(sessionID, id, kind) {
+  if (!sessionID || !id) return;
+  let tasks = pendingAsyncTasks.get(sessionID);
+  if (!tasks) {
+    tasks = new Map();
+    pendingAsyncTasks.set(sessionID, tasks);
+  }
+  tasks.set(id, { type: kind || "delegate_task", at: Date.now() });
+}
+
+function clearPendingAsyncTaskId(sessionID, id) {
+  if (!sessionID || !id) return;
+  const tasks = pendingAsyncTasks.get(sessionID);
+  if (!tasks || tasks.size === 0) return;
+  tasks.delete(id);
+  if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
+}
+
+function recordPendingAsyncTasks(sessionID, toolName, toolInput, toolResp, toolMetadata) {
   if (!sessionID) return;
   const suffix = t3ToolSuffix(toolName);
   if (suffix === "delegate_task") {
@@ -425,27 +470,23 @@ function recordPendingAsyncTasks(sessionID, toolName, toolInput, toolResp) {
     const status = String(obj?.status || "").toLowerCase();
     const workState = String(obj?.workState || "").toLowerCase();
     if (status !== "running" && status !== "starting" && workState !== "working") return;
-    let tasks = pendingAsyncTasks.get(sessionID);
-    if (!tasks) {
-      tasks = new Map();
-      pendingAsyncTasks.set(sessionID, tasks);
-    }
-    tasks.set(id, Date.now());
+    trackPendingAsyncTask(sessionID, id, "delegate_task");
+    return;
+  }
+  if (suffix === "subagent" || suffix === "task") {
+    const childSID = extractSubagentSessionId(toolResp, toolMetadata);
+    if (!childSID || subagentStopped.has(childSID)) return;
+    trackPendingAsyncTask(sessionID, childSID, "subagent");
     return;
   }
   if (suffix === "task_cancel") {
-    const tasks = pendingAsyncTasks.get(sessionID);
-    if (!tasks || tasks.size === 0) return;
     const obj = parseToolJSONPayload(toolResp);
     for (const cand of [extractDelegatedTaskId(toolInput), extractDelegatedTaskId(obj)]) {
-      if (cand) tasks.delete(cand);
+      if (cand) clearPendingAsyncTaskId(sessionID, cand);
     }
-    if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
     return;
   }
   if (suffix === "task_status") {
-    const tasks = pendingAsyncTasks.get(sessionID);
-    if (!tasks || tasks.size === 0) return;
     const obj = parseToolJSONPayload(toolResp);
     if (!obj) return;
     const status = String(obj?.status || "").toLowerCase();
@@ -455,9 +496,8 @@ function recordPendingAsyncTasks(sessionID, toolName, toolInput, toolResp) {
       status === "canceled" || status === "interrupted" || status === "error" || status === "done";
     if (!terminal) return;
     for (const cand of [extractDelegatedTaskId(obj), extractDelegatedTaskId(toolInput)]) {
-      if (cand) tasks.delete(cand);
+      if (cand) clearPendingAsyncTaskId(sessionID, cand);
     }
-    if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
   }
 }
 
@@ -466,7 +506,7 @@ function clearPendingAsyncTasksForPrompt(sessionID, prompt) {
   const tasks = pendingAsyncTasks.get(sessionID);
   if (!tasks || tasks.size === 0) return;
   const p = String(prompt || "").trim();
-  if (p.startsWith("Delegated task ")) {
+  if (p.startsWith("Delegated task ") || p.startsWith("<background-result") || p.includes("<background-result")) {
     for (const id of [...tasks.keys()]) {
       if (p.includes(id)) tasks.delete(id);
     }
@@ -481,12 +521,14 @@ function activeAsyncTaskPayloads(sessionID) {
   if (!tasks || tasks.size === 0) return [];
   const cutoff = Date.now() - 20 * 60 * 1000;
   const out = [];
-  for (const [id, at] of [...tasks.entries()]) {
+  for (const [id, entry] of [...tasks.entries()]) {
+    const at = typeof entry === "number" ? entry : (entry?.at || 0);
+    const kind = (entry && typeof entry === "object" && entry.type) ? entry.type : "delegate_task";
     if (at < cutoff) {
       tasks.delete(id);
       continue;
     }
-    out.push({ type: "delegate_task", status: "running", description: id });
+    out.push({ type: kind, status: "running", description: id });
   }
   if (tasks.size === 0) pendingAsyncTasks.delete(sessionID);
   return out;
@@ -672,6 +714,7 @@ async function handleStop(ctx, sessionID, cwd) {
   if (!sessionID) return;
   const id = await resolveSessionIdentity(ctx, sessionID);
   if (id.isChild) {
+    clearPendingAsyncTaskId(id.rootSessionID, sessionID);
     if (!subagentStopped.has(sessionID)) {
       subagentStopped.add(sessionID);
       await runWaypointHook("event", {
@@ -723,6 +766,7 @@ async function handleSessionEvent(ctx, event) {
     const id = await resolveSessionIdentity(ctx, sessionID);
     if (id.isChild) {
       subagentStopped.delete(sessionID);
+      trackPendingAsyncTask(id.rootSessionID, sessionID, "subagent");
       const rep = await runWaypointHook("event", {
         session_id: id.rootSessionID,
         cwd: resolveCwd(ctx, dir, sessionID, id.rootSessionID),
@@ -770,6 +814,7 @@ async function handleSessionEvent(ctx, event) {
     sessionLastPrompt.delete(sessionID);
     pendingAsyncTasks.delete(sessionID);
     if (id.isChild) {
+      clearPendingAsyncTaskId(id.rootSessionID, sessionID);
       if (!alreadyStopped) {
         await runWaypointHook("event", {
           session_id: id.rootSessionID,
@@ -816,6 +861,7 @@ export default {
           const id = await resolveSessionIdentity(ctx, sessionID);
           if (id.isChild) {
             if (subagentStopped.delete(sessionID)) {
+              trackPendingAsyncTask(id.rootSessionID, sessionID, "subagent");
               const rep = await runWaypointHook("event", {
                 session_id: id.rootSessionID,
                 cwd: resolveCwd(ctx, "", sessionID, id.rootSessionID),
@@ -932,7 +978,7 @@ export default {
           const toolInput = ev?.input ?? (cached && cached.input) ?? {};
           const rootSID = (cached && cached.rootSessionID) || id.rootSessionID || sessionID;
           if (!(cached && cached.isChild) && !id.isChild && ev?.status === "completed") {
-            recordPendingAsyncTasks(rootSID, toolName, toolInput, toolResp);
+            recordPendingAsyncTasks(rootSID, toolName, toolInput, toolResp, ev?.result?.metadata);
           }
           const rep = await runWaypointHook("post-tool", {
             session_id: rootSID,

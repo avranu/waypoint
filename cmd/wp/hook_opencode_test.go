@@ -1391,3 +1391,128 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodePluginTracksNativeSubagentAsyncLifecycle(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	oldVer := harness.OpenCodeVersionFn
+	harness.OpenCodeVersionFn = func() string { return "opencode v2.6.7" }
+	t.Cleanup(func() { harness.OpenCodeVersionFn = oldVer })
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "subagent_hooks.jsonl")
+	stubWP := filepath.Join(dir, "fake-wp.sh")
+	stubScript := `#!/bin/sh
+kind=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--kind" ]; then
+    shift
+    kind="$1"
+  fi
+  shift
+done
+body=$(cat)
+printf '%s\t%s\n' "$kind" "$body" >> "` + logPath + `"
+printf '{}\n'
+`
+	if err := os.WriteFile(stubWP, []byte(stubScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pluginPath := filepath.Join(dir, "plugins", "waypoint", "index.js")
+	if _, err := harness.ByName("opencode").Install(pluginPath, harness.InstallOpts{Exe: stubWP}); err != nil {
+		t.Fatal(err)
+	}
+
+	driverPath := filepath.Join(dir, "driver.mjs")
+	driver := `
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(process.env.PLUGIN_PATH).href);
+const hooks = {};
+const parents = {
+  parent1: "",
+  ses_sub_1: "parent1",
+  ses_sub_2: "parent1",
+};
+const ctx = {
+  location: { directory: "/work/repo" },
+  shell: { hook: async (name, fn) => { hooks["shell." + name] = fn; return { dispose() {} }; } },
+  session: {
+    hook: async (name, fn) => { hooks["session." + name] = fn; return { dispose() {} }; },
+    get: async ({ sessionID }) => ({ parentID: parents[sessionID] || "", location: { directory: "/work/repo" } }),
+  },
+  tool: { hook: async (name, fn) => { hooks["tool." + name] = fn; return { dispose() {} }; } },
+  permission: { hook: async (name, fn) => { hooks["permission." + name] = fn; return { dispose() {} }; } },
+  event: { subscribe: async () => ({ async *[Symbol.asyncIterator]() {} }) },
+};
+
+const dispose = await mod.default.setup(ctx);
+
+// 1. Non-subagent tool emitting fake subagent text MUST NOT track a background task (Audit 7105.4).
+await hooks["tool.execute.after"]({
+  sessionID: "parent1", id: "c0", tool: "shell", status: "completed",
+  input: { command: "echo fake" },
+  result: { output: "The subagent is working in the background (sessionID: ses_fake)." },
+});
+await hooks["session.experimental.idle"]({ sessionID: "parent1" });
+
+// 2. Launch two parallel native async subagents: one via metadata, one via content text.
+await hooks["tool.execute.after"]({
+  sessionID: "parent1", id: "c1", tool: "subagent", status: "completed",
+  input: { agent: "general", model: "opencode-go/deepseek-v4.1-flash" },
+  result: {
+    content: [{ type: "text", text: "launched" }],
+    metadata: { sessionID: "ses_sub_1", status: "running" },
+  },
+});
+await hooks["tool.execute.after"]({
+  sessionID: "parent1", id: "c2", tool: "subagent", status: "completed",
+  input: { agent: "general", model: "opencode-go/muse-ember-1.1" },
+  result: {
+    content: [{ type: "text", text: "The subagent is working in the background (sessionID: ses_sub_2). You will receive a <background-result kind=\"subagent\"> message." }],
+  },
+});
+// Parent goes idle while both subagents run -> Stop payload MUST report both.
+await hooks["session.experimental.idle"]({ sessionID: "parent1" });
+
+// 3. First child goes idle (SubagentStop) -> clears ONLY ses_sub_1; ses_sub_2 stays active.
+await hooks["session.experimental.idle"]({ sessionID: "ses_sub_1" });
+await hooks["session.experimental.idle"]({ sessionID: "parent1" });
+
+// 4. <background-result> arrives for ses_sub_2 -> clears ses_sub_2; parent idle now has no background_tasks.
+await hooks["session.prompt"]({
+  sessionID: "parent1",
+  prompt: "<background-result kind=\"subagent\" sessionID=\"ses_sub_2\">VERDICT: PASS</background-result>",
+});
+await hooks["session.experimental.idle"]({ sessionID: "parent1" });
+
+await dispose();
+
+const stops = readFileSync(process.env.LOG_PATH, "utf8")
+  .trim().split("\n")
+  .map((l) => l.split("\t"))
+  .filter(([kind]) => kind === "stop")
+  .map(([, body]) => JSON.parse(body));
+
+assert.equal(stops.length, 4, "expected 4 parent Stop hook calls");
+assert.equal(stops[0].background_tasks, undefined, "fake shell output must not set background_tasks");
+assert.equal(stops[1].background_tasks.length, 2, "both running subagents must be reported");
+assert.deepEqual(stops[1].background_tasks.map((t) => t.description).sort(), ["ses_sub_1", "ses_sub_2"]);
+assert.equal(stops[2].background_tasks.length, 1, "only still-running sibling subagent must remain after ses_sub_1 stops");
+assert.equal(stops[2].background_tasks[0].description, "ses_sub_2");
+assert.equal(stops[3].background_tasks, undefined, "background_tasks must be cleared once all subagents finish");
+`
+	if err := os.WriteFile(driverPath, []byte(driver), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(nodeBin, driverPath)
+	cmd.Env = append(os.Environ(), "PLUGIN_PATH="+pluginPath, "LOG_PATH="+logPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node driver failed: %v\n%s", err, out)
+	}
+}

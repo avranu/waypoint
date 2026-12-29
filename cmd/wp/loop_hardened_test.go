@@ -1333,3 +1333,96 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestHardenedGuidanceSkipsNonRepoAndImprovesHandoff(t *testing.T) {
+	// 1. Non-git directory MUST NOT receive [Waypoint Hardened Coding Mode]
+	// guidance or set HardenedGuidanceSent (prevents pure-prompt pollution).
+	nonRepo := t.TempDir()
+	c, _, _ := newLoopTestCLI(t)
+	const sid = "ses_nonrepo_prompt"
+	rep, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     sid,
+		Cwd:           nonRepo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "Write a Python function task_func(secret_key, template_folder).",
+	}, false)
+	if rep.Context != "" {
+		t.Fatalf("non-repo directory must not receive coding-mode guidance, got: %q", rep.Context)
+	}
+	if cur := c.state.Sessions[sid]; cur != nil && cur.HardenedGuidanceSent {
+		t.Fatalf("non-repo directory must not mark HardenedGuidanceSent=true")
+	}
+
+	// Once inside a real git repo, guidance is injected and loop arms cleanly.
+	repo := initTempGitRepo(t)
+	rep2, _ := evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     sid,
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "Fix SQLite query plan in audit_store.py",
+	}, false)
+	if !strings.Contains(rep2.Context, "[Waypoint Hardened Coding Mode]") {
+		t.Fatalf("git repo prompt should inject hardened coding guidance, got: %q", rep2.Context)
+	}
+
+	// 2. verify-prompt --focus final includes boundary & library-contract assertions.
+	t.Chdir(repo)
+	t.Setenv("OPENCODE", "1")
+	t.Setenv("OPENCODE_SESSION_ID", sid)
+	cVP, vpOut, _ := newLoopTestCLI(t)
+	cVP.state = c.state
+	if err := cmdLoopVerifyPrompt(cVP, []string{"--focus", "final"}); err != nil {
+		t.Fatalf("cmdLoopVerifyPrompt --focus final: %v", err)
+	}
+	if !strings.Contains(vpOut.String(), "Boundary & Library-Contract Assertions") {
+		t.Fatalf("verify-prompt --focus final missing boundary/library-contract guidance:\n%s", vpOut.String())
+	}
+
+	// 3. Inner PASS handoff explicitly names TierMid+ concrete fallback opencode-go/grok-4.7.
+	xdgData := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	t.Setenv("WP_OPENCODE_DB", "")
+	ocDir := filepath.Join(xdgData, "opencode")
+	if err := os.MkdirAll(ocDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT, time_updated INTEGER)`); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO session_v2 VALUES ('ses_ds_handoff', '{"providerID":"opencode-go","id":"deepseek-v4.1-flash"}', ?)`, time.Now().UnixMilli()); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	var recOut strings.Builder
+	c.out = &recOut
+	if err := cmdLoopGround(c, []string{
+		"--summary", "Grounded repo contract",
+		"--contracts", "live-probe: sqlite3 query plan verified",
+	}); err != nil {
+		t.Fatalf("cmdLoopGround: %v", err)
+	}
+	recOut.Reset()
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--verifier-ref", "ses_ds_handoff",
+		"--summary", "Inner check passed",
+		"--evidence", "Live SQLite query plan verified",
+	}); err != nil {
+		t.Fatalf("cmdLoopRecord inner pass: %v", err)
+	}
+	if !strings.Contains(recOut.String(), "opencode-go/gpt-6-luna") || !strings.Contains(recOut.String(), "TierMid+") {
+		t.Fatalf("inner PASS handoff must explicitly name opencode-go/gpt-6-luna and TierMid+, got: %q", recOut.String())
+	}
+}

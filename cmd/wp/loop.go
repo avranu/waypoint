@@ -655,6 +655,12 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			}
 		}
 	}
+	// Do not pollute pure non-repo prompts/chats (e.g. standalone Q&A or
+	// single-function tasks outside any git checkout) with repo-centric coding
+	// mode guidance when no loop is active or armed.
+	if !shouldArm && activeLoop == nil && len(workspaceGitCheckouts(in.Cwd)) == 0 {
+		return ""
+	}
 	// Atomically check-and-set HardenedGuidanceSent under state.lock so
 	// concurrent SessionStart / model-sync / UserPromptSubmit hooks never
 	// double-inject the coding-mode guidance.
@@ -1989,10 +1995,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				}
 				var msg strings.Builder
 				if l.NoProgressStreak >= 2 {
-					fmt.Fprintf(&msg, "Stall detected (%d consecutive failed rounds on the same HEAD; round %d/%d). Stop patching symptoms: diagnose the root architectural cause against real inputs/data, rethink the approach, then re-verify.\n\n", l.NoProgressStreak, l.Round, l.MaxRounds)
+					fmt.Fprintf(&msg, "Stall detected (%d consecutive failed rounds on the same HEAD; round %d/%d). Stop patching symptoms: check active environment/import paths first (e.g. `PYTHONPATH`, venv, `which`, active checkout), diagnose the root architectural cause against real inputs/data, rethink the approach, then re-verify.\n\n", l.NoProgressStreak, l.Round, l.MaxRounds)
 				}
 				if hot := loopHotChurnFiles(l); len(hot) > 0 {
-					fmt.Fprintf(&msg, "Architectural churn detected across rounds in: %s. Stop applying whack-a-mole regex/band-aid patches across commits — step back, unify duplicated parsers/guards into one canonical design, and add property/scaling/call-site integration tests before re-verifying.\n\n", strings.Join(hot, ", "))
+					fmt.Fprintf(&msg, "Architectural churn detected across rounds in: %s. Stop applying whack-a-mole regex/band-aid patches across commits — check active environment/import paths first (e.g. `PYTHONPATH`, venv, active checkout), unify duplicated parsers/guards into one canonical design, and add property/scaling/call-site integration tests before re-verifying.\n\n", strings.Join(hot, ", "))
 				}
 				fmt.Fprintf(&msg, "Verification gate (round %d/%d, HEAD `%s`): do not conclude until a fresh-context, read-only Independent Verifier evaluates this work against the verbatim original goal.\n", l.Round, l.MaxRounds, short7(head))
 				if l.RequireCrossFamily {
@@ -2002,13 +2008,13 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					}
 					msg.WriteString("1. Run `wp loop verify-prompt --focus exploit` (and `--focus spec`) YOURSELF and paste that full prompt verbatim into the verifier (do NOT tell a child verifier to run `wp loop verify-prompt`, because loops are isolated per session).\n")
 					fmt.Fprintf(&msg, "2. Spawn fresh read-only cross-family verification%s:\n", authorHint)
-					msg.WriteString("   - If `delegate_task` is available: run a read-only `opencode-go/deepseek-v4.1-flash` (`driverKind: \"opencode\"`) delegate with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` delegate with `--focus spec`, then end your turn and wait for their completion notifications (do NOT poll `task_status`).\n")
+					msg.WriteString("   - If `delegate_task` or OpenCode's native `subagent` tool is available: run a read-only `opencode-go/deepseek-v4.1-flash` verifier with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` verifier with `--focus spec`, then end your turn and wait for their completion notifications (do NOT poll `task_status`).\n")
 					msg.WriteString("   - Or run synchronously via `wp loop verify-prompt --focus exploit | llm-task adversarial --repo .` (and/or `wp scout`) for cross-family adversarial review.\n")
 				} else {
 					msg.WriteString("1. Run `wp loop verify-prompt` yourself and paste the full prompt verbatim into the verifier.\n")
 					msg.WriteString("2. Spawn a fresh read-only verifier subagent/delegate (prefer a different model family when available) with that exact prompt.\n")
 				}
-				msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <model> --verifier-ref <session-or-thread-id|llm-task> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
+				msg.WriteString("3. Record any FAIL immediately (any verifier model); record PASS using the cross-family verifier (e.g. `opencode-go/deepseek-v4.1-flash`) ONLY after all launched verifiers finish cleanly (do not call `wp loop record --verdict pass` for a same-family verifier): `wp loop record --verdict pass|fail --verifier-model <model> --verifier-ref <session-or-thread-id|llm-task> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
 				msg.WriteString("If it returns `fail`, fix every real gap via TDD, commit, and loop again (the new HEAD will automatically require delta re-verification).")
 				rep = harness.Reply{
 					Event:    harness.EventStop,
@@ -2033,7 +2039,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				var msg strings.Builder
 				fmt.Fprintf(&msg, "Final frontier sign-off gate (round %d/%d, HEAD `%s`): inner verification passed (%s), now complete ONE final frontier-tier verification & goal-alignment check before concluding.\n", l.Round, l.MaxRounds, short7(head), cmpStr(l.LastVerifyModel, "inner"))
 				msg.WriteString("1. Run `wp loop verify-prompt --focus final` YOURSELF and paste that full prompt verbatim into the frontier verifier.\n")
-				msg.WriteString("2. Spawn ONE fresh read-only frontier-tier verifier (`TierMid+`, distinct family from author — prefer `gemini-4-neon` via `driverKind: \"antigravity\"`, or `claude-sonnet-5-6` / `grok-4.7` / `gpt-5.3-codex`), then end your turn and wait for its completion notification (do NOT poll `task_status`).\n")
+				msg.WriteString("2. Spawn ONE fresh read-only frontier-tier verifier (`TierMid+`, distinct family from author — via `delegate_task` with `gemini-4-neon` / `claude-sonnet-5-6` / `gpt-5.3-codex`, OR via OpenCode's native `subagent` tool with `opencode-go/gpt-6-luna`), then end your turn and wait for its completion notification (do NOT poll `task_status`).\n")
 				msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <frontier-model> --verifier-ref <thread-or-session-id> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
 				msg.WriteString("If it finds ANY Critical or High defect or unmet user-intent clause, fix every finding cleanly, commit a new HEAD, re-verify, and re-run frontier sign-off.")
 				rep = harness.Reply{
@@ -2839,6 +2845,7 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 	case "final":
 		b.WriteString("2. **Focus — Final Frontier Ship-Readiness & Literal User-Intent Alignment:** Inner cheap verification has already passed; your job is to catch the final 1–2 subtle Critical/High defects that fast models miss before this ships to a real user:\n" +
 			"   - **Clause-by-clause User-Intent Table:** Break the Verbatim Original Goal into every explicit and implicit requirement clause and verify each is genuinely met end-to-end (zero bait-and-switch, zero silent descoping, zero unverified assumptions).\n" +
+			"   - **Boundary & Library-Contract Assertions:** Probe subtle edge cases fast models miss (empty/tiny/large inputs, default/missing args, upstream behavior quirks, post-`ANALYZE` / cold-cache / config edge cases, exact return types & error contracts).\n" +
 			"   - **Subtle Upstream/Domain/Runtime Blind Spots:** Audit upstream API semantics (e.g. parent/block deletion scope, pagination cursors, schema edge cases against `origin/main` or live docs), container/host environment parity (UTC vs local TZ, stdin piping `bash -s`, temp-file/secret permissions), approval UX (human-verifiable target identity + before/after values, never opaque IDs alone), and fail-closed safety boundaries.\n" +
 			"   - **Ship-Readiness Bar:** Issue `VERDICT: PASS` ONLY if there are **0 Critical and 0 High** defects and you would personally merge and deploy this commit right now. Any subtle bug, secret leak, broken live probe, or unmet user expectation MUST be `VERDICT: FAIL` with exact `file:line` and repro.\n")
 	default:
@@ -3068,7 +3075,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 	}
 	if v == "pass" {
 		if updated.Phase == "frontier_verify" {
-			c.printf("Recorded inner PASS on HEAD %s (verifier: %s). Next: run ONE final frontier-tier verification (`wp loop verify-prompt --focus final`) and record its verdict.\n", short7(head), cmpStr(updated.LastVerifyModel, "self"))
+			c.printf("Recorded inner PASS on HEAD %s (verifier: %s). Next: run ONE final frontier-tier verification (`wp loop verify-prompt --focus final`) with a TierMid+ distinct-family model (via `delegate_task` with `gemini-4-neon`/`claude-sonnet-5-6`/`gpt-5.3-codex`, OR OpenCode `subagent` with explicit `model: \"opencode-go/gpt-6-luna\"` — do NOT omit `model` or reuse same-family) and record its verdict.\n", short7(head), cmpStr(updated.LastVerifyModel, "self"))
 			return nil
 		}
 		c.printf("Recorded PASS on HEAD %s (verifier: %s).\n", short7(head), cmpStr(updated.LastVerifyModel, "self"))
