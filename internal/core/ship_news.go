@@ -79,39 +79,16 @@ func waitKey(task int64, branch string) shipWaitKey {
 
 // shipWaits is the registry of waits, by session and task (or branch).
 type shipWaits struct {
-	mu      sync.Mutex
-	by      map[int64]map[shipWaitKey]*shipWaitEntry
-	timers  map[uint64]*time.Timer
-	nextID  uint64
-	closed  bool
-	lapsing int
-	done    chan struct{}
-	// onLapseWait, set only by tests, is called as waitLapsing is about to
-	// block.
-	onLapseWait func()
+	mu     sync.Mutex
+	by     map[int64]map[shipWaitKey]*shipWaitEntry
+	timers map[uint64]*time.Timer
+	nextID uint64
+	closed bool
 }
 
-// waitLapsing blocks until all currently running lapse callbacks finish.
-// Unlike sync.WaitGroup.Wait, it is safe to call concurrently while timer
-// callbacks may start new lapses (WP-2639).
-func (w *shipWaits) waitLapsing() {
-	for {
-		w.mu.Lock()
-		if w.lapsing == 0 {
-			w.mu.Unlock()
-			return
-		}
-		ch, blocking := w.done, w.onLapseWait
-		w.mu.Unlock()
-		if blocking != nil {
-			blocking()
-		}
-		<-ch
-	}
-}
-
-// close stops pending lapse timers and waits for any in-flight lapse callback
-// so nothing touches the service or DB after shutdown (WP-2639).
+// close stops pending lapse timers and prevents new ones from starting after
+// Service.Close(). Any lapse callback that started before close() already
+// registered on s.bg under w.mu, so Service.Wait() drains it cleanly (WP-2639).
 func (w *shipWaits) close() {
 	w.mu.Lock()
 	w.closed = true
@@ -120,7 +97,6 @@ func (w *shipWaits) close() {
 		delete(w.timers, id)
 	}
 	w.mu.Unlock()
-	w.waitLapsing()
 }
 
 type shipWaitEntry struct {
@@ -346,17 +322,17 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 			e.syncUntil()
 			if hold == 0 {
 				// No linger requested: drop the entry immediately if nothing
-				// else holds it instead of arming a 1s AfterFunc that can race
-				// with Service.Wait() (WP-2639). Calling s.goBG under w.mu
-				// orders s.bg.Add(1) before shipWaits.close() returns.
+				// else holds it instead of arming a 1s AfterFunc timer (WP-2639).
+				// Calling s.goBG under w.mu orders s.bg.Add(1) before
+				// shipWaits.close() returns so Service.Wait() drains it.
 				now := s.now()
 				if e.open == 0 && !now.Before(e.until) && w.by[session][key] == e {
 					delete(w.by[session], key)
 					if len(w.by[session]) == 0 {
 						delete(w.by, session)
 					}
-					if !w.closed && s.bgCtx != nil && s.bgCtx.Err() == nil {
-						s.goBG(func() { s.releaseBatchWaiting(s.bgCtx, session, true) })
+					if !w.closed {
+						s.goBG(func() { s.releaseBatchWaiting(context.Background(), session, true) })
 					}
 				}
 			} else if !w.closed {
@@ -366,41 +342,23 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 				w.nextID++
 				tid := w.nextID
 				w.timers[tid] = time.AfterFunc(hold+shipWaitLapseSlack, func() {
-					s.runShipWaitLapsed(session, tid)
+					w.mu.Lock()
+					delete(w.timers, tid)
+					if w.closed {
+						w.mu.Unlock()
+						return
+					}
+					// Register on s.bg under w.mu so shipWaits.close() cannot
+					// return before Service.Wait() can observe this lapse.
+					s.bg.Add(1)
+					w.mu.Unlock()
+					defer s.bg.Done()
+					s.shipWaitLapsed(context.Background(), session)
 				})
 			}
 			w.mu.Unlock()
 		})
 	}
-}
-
-// runShipWaitLapsed runs the scheduled linger expiry under shipWaits.lapsing
-// rather than calling s.goBG (s.bg.Add) from a timer goroutine, so it never
-// races with Service.Wait() and drains cleanly on Service.Wait() and
-// Service.Close() (WP-2639).
-func (s *Service) runShipWaitLapsed(session int64, timerID uint64) {
-	w := &s.shipWaits
-	w.mu.Lock()
-	delete(w.timers, timerID)
-	if w.closed || s.bgCtx == nil || s.bgCtx.Err() != nil {
-		w.mu.Unlock()
-		return
-	}
-	w.lapsing++
-	if w.done == nil {
-		w.done = make(chan struct{})
-	}
-	w.mu.Unlock()
-	defer func() {
-		w.mu.Lock()
-		w.lapsing--
-		if w.lapsing == 0 && w.done != nil {
-			close(w.done)
-			w.done = nil
-		}
-		w.mu.Unlock()
-	}()
-	s.shipWaitLapsed(s.bgCtx, session)
 }
 
 // shipWaitLapsed drops the session's registrations that ran out and, if any

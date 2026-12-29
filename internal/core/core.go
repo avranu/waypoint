@@ -270,7 +270,7 @@ type Service struct {
 	verifiedCarries      sync.Map     // "prID:headSHA:fromSHA:storedHash" -> positively verified legitimate carry (invalidateFalseCarry)
 	verifiedCarriesCount atomic.Int64 // bounded cap for verifiedCarries
 
-	bg sync.WaitGroup
+	bg bgGroup
 
 	assistants assistantClients
 
@@ -612,8 +612,8 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 // SetClock replaces the clock; for tests.
 func (s *Service) SetClock(f func() time.Time) { s.k.SetClock(f) }
 
-// Close stops queued background work (AI estimates); in-flight deliveries
-// still finish, so call Wait after it.
+// Close stops queued background work (AI estimates) and pending ship-wait
+// timers; in-flight deliveries still finish, so call Wait after it.
 func (s *Service) Close() {
 	s.jobs.stop()
 	s.bgCancel()
@@ -621,10 +621,7 @@ func (s *Service) Close() {
 }
 
 // Wait blocks until background deliveries finish.
-func (s *Service) Wait() {
-	s.bg.Wait()
-	s.shipWaits.waitLapsing()
-}
+func (s *Service) Wait() { s.bg.Wait() }
 
 // Ping checks the database can answer, for health checks.
 func (s *Service) Ping(ctx context.Context) error {
@@ -639,6 +636,51 @@ func (s *Service) BaseURL() string { return strings.TrimRight(s.cfg.BaseURL, "/"
 func (s *Service) now() time.Time { return s.k.Now() }
 
 func (s *Service) nowMS() int64 { return s.k.NowMS() }
+
+// bgGroup tracks background goroutines for Service. Unlike sync.WaitGroup,
+// Add(1) from zero is safe concurrently with Wait so timer callbacks and
+// concurrent request handlers can start background work while Wait runs
+// without triggering a WaitGroup Add/Wait data race (WP-2639).
+type bgGroup struct {
+	mu     sync.Mutex
+	n      int
+	ch     chan struct{} // non-nil while n > 0; closed when n returns to 0
+	onWait func()        // test seam: called just before blocking in Wait
+}
+
+func (g *bgGroup) Add(delta int) {
+	g.mu.Lock()
+	if g.n == 0 && delta > 0 {
+		g.ch = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		g.mu.Unlock()
+		panic("core: negative bgGroup counter")
+	}
+	if g.n == 0 && g.ch != nil {
+		close(g.ch)
+		g.ch = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *bgGroup) Done() { g.Add(-1) }
+
+func (g *bgGroup) Wait() {
+	for {
+		g.mu.Lock()
+		ch, onWait := g.ch, g.onWait
+		g.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		if onWait != nil {
+			onWait()
+		}
+		<-ch
+	}
+}
 
 func (s *Service) goBG(f func()) {
 	s.bg.Add(1)

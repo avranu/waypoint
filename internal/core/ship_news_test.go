@@ -1293,18 +1293,39 @@ func TestPostToSessionHoldsRoundNewsOnReadError(t *testing.T) {
 // untracked time.AfterFunc concurrently with s.Wait(), and Service.Close() must
 // cancel pending lapse timers cleanly.
 func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
-	t.Run("linger false drops immediately without racing Wait", func(t *testing.T) {
+	t.Run("linger false drops immediately, delivers queued news, and does not race Wait", func(t *testing.T) {
 		a, held, round := shipNewsEnv(t)
-		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_stop', 'deferred') WHERE id = ?`, round); err != nil {
+		key := a.queueNews(t, "audit:", round, "findings")
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
 			t.Fatal(err)
 		}
-		for range 20 {
-			got := a.await(held.Key, 50*time.Millisecond)
-			if got.Outcome != ShipNewsEnded {
-				t.Fatalf("got %+v, want %s", got, ShipNewsEnded)
+		a.s.Wait()
+
+		// Hammer Service.Wait() concurrently with hold==0 open/end cycles so
+		// any bg.Add vs bg.Wait race fails under -race, and verify the queued
+		// message is actually released and delivered rather than skipped.
+		stopWait := make(chan struct{})
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			for {
+				a.s.Wait()
+				select {
+				case <-stopWait:
+					return
+				default:
+				}
 			}
-			time.Sleep(5 * time.Millisecond)
+		}()
+
+		for range 20 {
+			end := a.s.openWait(a.session, held.ID, 0)
+			end(false)
 		}
+		close(stopWait)
+		<-waitDone
+		a.s.Wait()
+
 		a.s.shipWaits.mu.Lock()
 		timers := len(a.s.shipWaits.timers)
 		entries := len(a.s.shipWaits.by[a.session])
@@ -1312,10 +1333,26 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 		if timers != 0 || entries != 0 {
 			t.Fatalf("after linger=false: timers=%d entries=%d, want 0/0", timers, entries)
 		}
-		deadline := time.Now().Add(1200 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			a.s.Wait()
-			time.Sleep(time.Millisecond)
+		if st, _ := a.messageState(key); st != MessageSending {
+			t.Fatalf("queued news state after linger=false = %s, want %s", st, MessageSending)
+		}
+
+		// AwaitShipNews ending with ShipNewsEnded also takes the linger=false
+		// path and leaves no pending timers or entries.
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_stop', 'deferred') WHERE id = ?`, round); err != nil {
+			t.Fatal(err)
+		}
+		got := a.await(held.Key, 50*time.Millisecond)
+		if got.Outcome != ShipNewsEnded {
+			t.Fatalf("got %+v, want %s", got, ShipNewsEnded)
+		}
+		a.s.Wait()
+		a.s.shipWaits.mu.Lock()
+		timers = len(a.s.shipWaits.timers)
+		entries = len(a.s.shipWaits.by[a.session])
+		a.s.shipWaits.mu.Unlock()
+		if timers != 0 || entries != 0 {
+			t.Fatalf("after ShipNewsEnded: timers=%d entries=%d, want 0/0", timers, entries)
 		}
 	})
 
@@ -1408,6 +1445,10 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 				close(release)
 			}
 			a.s.Close()
+			a.s.Wait()
+			a.s.bg.mu.Lock()
+			a.s.bg.onWait = nil
+			a.s.bg.mu.Unlock()
 			runnerOnline = oldOnline
 		})
 
@@ -1426,14 +1467,14 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 		// A Wait goroutine that hasn't run yet looks the same as a blocked
 		// one, so require Wait to reach its block on the lapse first.
 		blocked := make(chan struct{}, 1)
-		a.s.shipWaits.mu.Lock()
-		a.s.shipWaits.onLapseWait = func() {
+		a.s.bg.mu.Lock()
+		a.s.bg.onWait = func() {
 			select {
 			case blocked <- struct{}{}:
 			default:
 			}
 		}
-		a.s.shipWaits.mu.Unlock()
+		a.s.bg.mu.Unlock()
 
 		waitDone := make(chan struct{})
 		go func() {
@@ -1463,4 +1504,117 @@ func TestAwaitShipNewsEndDoesNotRaceWithWait(t *testing.T) {
 			t.Fatalf("queued news state immediately after Wait = %s, want %s", st, MessageSending)
 		}
 	})
+
+	// Audit 7199.1: Service.Close() stops queued background work and pending
+	// timers, while in-flight ship-wait deliveries must finish cleanly (not be
+	// aborted mid-batch by s.bgCancel(), which strands session_messages in
+	// state='sending' with no runner_jobs row).
+	for _, tc := range []struct {
+		name   string
+		linger bool
+	}{
+		{name: "Close does not abort in-flight lapse delivery", linger: true},
+		{name: "Close does not abort in-flight immediate hold=0 delivery", linger: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldLinger, oldSlack := shipWaitLinger, shipWaitLapseSlack
+			shipWaitLinger = 10 * time.Millisecond
+			shipWaitLapseSlack = 10 * time.Millisecond
+			t.Cleanup(func() {
+				shipWaitLinger = oldLinger
+				shipWaitLapseSlack = oldSlack
+			})
+
+			a, held, round := shipNewsEnv(t)
+			key := a.queueNews(t, "audit:", round, "findings")
+			if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
+				t.Fatal(err)
+			}
+			a.s.Wait()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			var enqueuedErr error
+			var enqueuedJobID int64
+			a.s.enqueueJobFn = func(ctx context.Context, s *Service, actor *Actor, in RunnerJobInput) (*RunnerJob, error) {
+				if in.Kind == JobMessage {
+					once.Do(func() { close(entered) })
+					<-release
+				}
+				if in.RunnerID == 0 && in.Label != "" {
+					r := s.runnerOnMachine(ctx, in.OwnerID, in.Label)
+					if r == nil {
+						if in.Kind == JobMessage {
+							enqueuedErr = ErrNoRunner
+						}
+						return nil, ErrNoRunner
+					}
+					in.RunnerID, in.Label = r.ID, ""
+				}
+				job, err := s.EnqueueRunnerJob(ctx, actor, in)
+				if in.Kind == JobMessage {
+					enqueuedErr = err
+					if job != nil {
+						enqueuedJobID = job.ID
+					}
+				}
+				return job, err
+			}
+			t.Cleanup(func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+			})
+
+			base := a.clockNow()
+			wallStart := time.Now()
+			a.s.SetClock(func() time.Time { return base.Add(time.Since(wallStart)) })
+
+			end := a.s.openWait(a.session, held.ID, 0)
+			end(tc.linger)
+
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ship-wait delivery did not reach enqueueRunnerJob")
+			}
+
+			// The message is now state='sending' in SQLite; trigger graceful
+			// shutdown (Close -> Wait) while enqueueRunnerJob is mid-flight.
+			closeDone := make(chan struct{})
+			go func() {
+				a.s.Close()
+				a.s.Wait()
+				close(closeDone)
+			}()
+			// Wait until Service.Close() has cancelled s.bgCtx before releasing
+			// the in-flight delivery, reproducing the shutdown race deterministically.
+			select {
+			case <-a.s.bgCtx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("Service.Close did not cancel bgCtx")
+			}
+			close(release)
+			select {
+			case <-closeDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("Service.Close/Wait did not return after releasing in-flight delivery")
+			}
+
+			if enqueuedErr != nil || enqueuedJobID == 0 {
+				st, _ := a.messageState(key)
+				t.Fatalf("in-flight delivery aborted on Close: err=%v jobID=%d message_state=%s", enqueuedErr, enqueuedJobID, st)
+			}
+			var count int
+			if err := a.s.db.R.QueryRow(`SELECT COUNT(*) FROM runner_jobs WHERE id = ? AND kind = ?`, enqueuedJobID, JobMessage).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Fatalf("runner_jobs row count for job %d = %d, want 1", enqueuedJobID, count)
+			}
+		})
+	}
 }
