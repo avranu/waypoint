@@ -20,6 +20,11 @@ const (
 	familyAuditKey      = "review-round:%d:family:%s"
 	familyFloorAuditKey = "review-round:%d:family:%s:floor"
 	familyKeyLike       = "review-round:%:family:%"
+	// crossFamilyCompanionTag identifies the parallel OpenLLMs cross-family
+	// companion audit launched alongside an off-Claude Gemini frontier fallback
+	// (e.g. Helium/Neon + Muse Ember 1.1 / DeepSeek 1214 / Qwen4 via OpenLLMs;
+	// WP-3004).
+	crossFamilyCompanionTag = "cross"
 	// familyRoundSQL extracts the round ID from review-round:<id>:family:<fam>[:floor].
 	familyRoundSQL = `CAST(substr(a.request_key, 14, instr(substr(a.request_key, 14), ':') - 1) AS INTEGER)`
 )
@@ -340,7 +345,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 
 	mm, _, ok := s.councilConfigFor(ctx, st.userID, st.projectID, repo)
 	if !ok {
-		return nil
+		return s.ensureOffClaudeCrossFamilyCompanion(ctx, st, review, b, pr, primaryID, pipeline.MultiModelConfig{ReportOpenLLMs: true}, now)
 	}
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
@@ -349,7 +354,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	roundIdx := s.roundIndexInRun(ctx, review)
 	if !councilRunsForRound(mm, tier, roundIdx, b) {
-		return nil
+		return s.ensureOffClaudeCrossFamilyCompanion(ctx, st, review, b, pr, primaryID, mm, now)
 	}
 
 	var authorModel string
@@ -500,6 +505,90 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		}
 	}
 	return deferred
+}
+
+// ensureOffClaudeCrossFamilyCompanion launches ONE parallel OpenLLMs
+// cross-family companion audit alongside an off-Claude Gemini frontier
+// fallback (e.g., Gemini Helium/Neon + OpenLLMs Muse Ember 1.1 / DeepSeek 1214
+// / Qwen4) when full multi-model council is not active (WP-3004).
+//
+// Rather than hardcoding which non-Claude model has quota or tracking
+// availability in Waypoint, it asks OpenLLMs (`gateway/audit`,
+// `weakest=reviewFloorBar`, `exclude_families=["claude", primaryFamily, ...]`,
+// `paid="fallback"`) so OpenLLMs picks the strongest available cross-family
+// model right now. The companion launches only while the primary audit is
+// actively queued or running (true parallel execution; never serializing a new
+// audit after the primary already finished).
+func (s *Service) ensureOffClaudeCrossFamilyCompanion(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, pr *PullRequest, primaryID int64, mm pipeline.MultiModelConfig, now int64) (deferred []string) {
+	if st == nil || review == nil || primaryID == 0 || quotaSkipOnly(ctx) {
+		return nil
+	}
+	_, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
+	if !preferOffClaude {
+		return nil
+	}
+	var primaryStatus, primaryModel, primaryModels, primaryTargetFamily string
+	var primarySlot int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT status, coalesce(model, ''), coalesce(models, ''), coalesce(target_family, ''), slot FROM code_audits WHERE id = ?`, primaryID).
+		Scan(&primaryStatus, &primaryModel, &primaryModels, &primaryTargetFamily, &primarySlot); err != nil {
+		return nil
+	}
+	if primaryStatus != AuditQueued && primaryStatus != AuditRunning {
+		return nil
+	}
+	if primaryModel == "" {
+		var servedBy string
+		if s.db.R.QueryRowContext(ctx, `SELECT coalesce(served_by, '') FROM gateway_tasks WHERE audit_id = ? AND served_by != '' ORDER BY created_at DESC LIMIT 1`, primaryID).Scan(&servedBy) == nil && servedBy != "" {
+			primaryModel = servedBy
+		}
+	}
+	primaryFamily := councilPrimaryFamily(primaryTargetFamily, primaryModel, primaryModels, primarySlot)
+	if primaryFamily != "gemini" {
+		return nil
+	}
+
+	key := fmt.Sprintf(familyAuditKey, review.id, crossFamilyCompanionTag)
+	var exID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, key).Scan(&exID); err == nil && exID > 0 {
+		return nil
+	}
+	gwModel := AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}
+	if !s.offClaudeRunnableFor(ctx, st.userID, st.projectID, reviewFloorBar, "")(gwModel) {
+		return nil
+	}
+	gwChain := []AgentModel{gwModel}
+	maxGW := mm.MaxConcurrentGateway
+	if maxGW <= 0 {
+		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
+	}
+	if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+		maxGW = gwLim
+	}
+	if s.gatewayInFlightCount(ctx, st.userID) >= maxGW {
+		return []string{crossFamilyCompanionTag}
+	}
+
+	var authorModel string
+	_ = s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, st.sessionID).Scan(&authorModel)
+	_, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
+	if err != nil {
+		s.log.WarnContext(ctx, "off-claude cross-family companion: read autopilot config", "round", review.id, "err", err)
+		return nil
+	}
+	excludeFams := []string{"claude", primaryFamily}
+	if authorFam := modelFamilyOf(authorModel); authorFam != "" && !slices.Contains(excludeFams, authorFam) {
+		excludeFams = append(excludeFams, authorFam)
+	}
+	off := false
+	in := s.buildCouncilInput(st, b, pr, key, "", gwChain, authorModel, reviewFloorBar, lim.reviewText(), s.roundContext(ctx, review), !mm.ReportOpenLLMs, &off)
+	in.excludeFamilies = excludeFams
+	in.gatewayPaid = "fallback"
+	if _, rerr := s.requestRoundAudit(ctx, review, in); rerr != nil {
+		s.log.Info("off-claude cross-family companion: unavailable", "round", review.id, "primary_family", primaryFamily, "err", rerr)
+		return nil
+	}
+	s.log.Info("off-claude cross-family companion: launched parallel OpenLLMs review", "round", review.id, "primary_family", primaryFamily, "exclude_families", excludeFams)
+	return nil
 }
 
 type missingCouncilFamily struct {
@@ -724,6 +813,10 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 		return nil, "", nil
 	}
 
+	stakes, err := s.roundStakes(ctx, review.id)
+	if err != nil {
+		return nil, "", err
+	}
 	var chosen *CodeAudit
 	for _, id := range doneIDs {
 		sa, aerr := s.auditRow(ctx, id)
@@ -734,6 +827,12 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 			return nil, "", aerr
 		}
 		if sa == nil {
+			continue
+		}
+		// Never let a floor-bar sibling or cross-family companion substitute
+		// for a failed high-stakes (trustedAuditBar) frontier primary audit
+		// (WP-3004: never reduce code quality standards on quota exhaustion).
+		if stakes.bar == trustedAuditBar && sa.Weakest != "" && sa.Weakest != trustedAuditBar {
 			continue
 		}
 		if lerr := s.loadFindings(ctx, sa); lerr != nil {
@@ -973,7 +1072,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 			// Primary is itself a promoted council sibling; already counted above.
 			continue
 		}
-		fam := cmp(cmp(si.family, modelFamilyOf(si.model)), "unknown")
+		fam := cmp(modelFamilyOf(si.model), si.family)
+		if si.family != "" && si.family != crossFamilyCompanionTag {
+			fam = cmp(si.family, modelFamilyOf(si.model))
+		}
+		fam = cmp(fam, "unknown")
 		if si.status != AuditDone {
 			telemetry = append(telemetry, sibTelemetry{
 				auditID: si.id,
@@ -997,7 +1100,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		if lerr := s.loadFindings(ctx, sa); lerr != nil {
 			return "", lerr
 		}
-		fam = cmp(cmp(cmp(si.family, sa.targetFamily), modelFamilyOf(sa.Model)), "unknown")
+		if si.family == crossFamilyCompanionTag {
+			fam = cmp(cmp(sa.targetFamily, modelFamilyOf(sa.Model)), crossFamilyCompanionTag)
+		} else {
+			fam = cmp(cmp(cmp(si.family, sa.targetFamily), modelFamilyOf(sa.Model)), "unknown")
+		}
 		telemetry = append(telemetry, sibTelemetry{
 			auditID:       sa.ID,
 			family:        fam,

@@ -204,18 +204,22 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 // calls ("free") never inherit the primary capability bar, paid policy, or
 // exclude list (WP-2870).
 type openLLMsRouting struct {
-	PrimaryModel string
-	Weakest      string
-	Paid         string
-	Priority     string
-	Exclude      []string
+	PrimaryModel    string
+	Weakest         string
+	Paid            string
+	Priority        string
+	Exclude         []string
+	Families        []string
+	ExcludeFamilies []string
 }
 
 func (r openLLMsRouting) active() bool {
 	return strings.TrimSpace(r.Weakest) != "" ||
 		strings.TrimSpace(r.Paid) != "" ||
 		strings.TrimSpace(r.Priority) != "" ||
-		len(r.Exclude) > 0
+		len(r.Exclude) > 0 ||
+		len(r.Families) > 0 ||
+		len(r.ExcludeFamilies) > 0
 }
 
 // openLLMsRoutingProxy is an ephemeral loopback HTTP proxy that injects
@@ -583,6 +587,17 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) 
 		if pr := strings.TrimSpace(r.Priority); pr != "" {
 			routingMap["priority"] = pr
 		}
+		if smallModel {
+			delete(routingMap, "families")
+			delete(routingMap, "exclude_families")
+		} else {
+			if len(r.Families) > 0 {
+				routingMap["families"] = r.Families
+			}
+			if len(r.ExcludeFamilies) > 0 {
+				routingMap["exclude_families"] = r.ExcludeFamilies
+			}
+		}
 	} else {
 		if w := strings.TrimSpace(r.Weakest); w != "" {
 			routingMap["weakest"] = w
@@ -592,6 +607,12 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) 
 		}
 		if pr := strings.TrimSpace(r.Priority); pr != "" {
 			routingMap["priority"] = pr
+		}
+		if len(r.Families) > 0 {
+			routingMap["families"] = r.Families
+		}
+		if len(r.ExcludeFamilies) > 0 {
+			routingMap["exclude_families"] = r.ExcludeFamilies
 		}
 	}
 	if len(routingMap) > 0 {

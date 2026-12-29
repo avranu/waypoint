@@ -62,6 +62,7 @@ var knownModelFamilies = map[string]bool{
 	"deepseek": true,
 	"gpt":      true,
 	"muse":     true,
+	"qwen":     true,
 }
 
 // knownAuditCLIs lists the CLI prefixes accepted by parseAuditModel so
