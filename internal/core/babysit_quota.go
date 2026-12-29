@@ -32,6 +32,25 @@ func isBabysitQuotaWait(wait string) bool {
 		strings.Contains(wait, earlyRoundHeldSep+babysitQuotaWaitPrefix)
 }
 
+// isAnyQuotaWait reports whether wait indicates any provider quota/usage-limit
+// hold (Claude, Antigravity/Gemini, OpenCode, or queued Claude runner hold),
+// used so quota-stalled PRs step out of the merge line and are not treated as
+// healthy auto-stack parents (WP-2585, WP-2589).
+func isAnyQuotaWait(wait string) bool {
+	if wait == "" {
+		return false
+	}
+	if isBabysitQuotaWait(wait) {
+		return true
+	}
+	return strings.Contains(wait, "held for Claude quota") ||
+		strings.HasPrefix(wait, jobQuotaWaitPrefix) ||
+		strings.Contains(wait, "quota is full") ||
+		strings.Contains(wait, "quota is limited") ||
+		strings.Contains(wait, "quota is exhausted") ||
+		strings.Contains(wait, "usage limit is active")
+}
+
 // babysitQuotaWaitText formats a human-readable wait message for a babysit
 // deferred by a Claude quota hold.
 func babysitQuotaWaitText(h *claudeQuotaHold, now time.Time) string {

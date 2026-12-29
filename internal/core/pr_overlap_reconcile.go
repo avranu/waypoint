@@ -1837,11 +1837,19 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			return
 		}
 
-		// Stage 1 is read-only assessment: transition to StageApply/ActionStack
-		// BEFORE retargeting so the EvPRActivity("edited") emitted by
-		// retargetPRForReconcile sees StatusApplying/ActionStack and does not
-		// clear the overlap as stale before Stage 2 runs.
+		// Stage 1 is read-only assessment: before transitioning to StageApply,
+		// guard against automatically stacking an armed CI-green child behind
+		// an unarmed, needs_person, resting, or stalled parent. Downgrade
+		// cleanly to StatusResolved (kept separate) instead of retrying into
+		// needs_person escalation (WP-ADR179).
 		if row.Stage == proverlap.StageAssess {
+			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
+				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
+				s.log.InfoContext(ctx, "downgrading automatic overlap stack behind blocked parent",
+					"overlap", row.ID, "child", childPR.Number, "parent", parentPR.Number, "why", why)
+				s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+				return
+			}
 			note := fmt.Sprintf("retargeted #%d onto %s (#%d); dispatching branch integration on #%d", childPR.Number, parentPR.HeadRef, parentPR.Number, childPR.Number)
 			if !s.transitionOverlapToApply(ctx, row.ID, jobID, projectID, dec, parentPR.ID, childPR.ID, 0, 0, childPR.ID, nil, note) {
 				return
@@ -2018,7 +2026,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				childID = c.ID
 			}
 			if parentID != 0 && childID != 0 {
-				applied, merr := s.setReconcileMergeAfter(ctx, projectID, childID, parentID)
+				applied, skipReason, merr := s.setReconcileMergeAfter(ctx, projectID, childID, parentID)
 				if merr != nil {
 					note := fmt.Sprintf("recording merge-after ordering #%d after #%d failed: %v", dec.ChildPRNumber, dec.ParentPRNumber, merr)
 					if row.Attempts < maxAttemptsForStage(row.Stage) {
@@ -2041,7 +2049,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 					outcomeNote = fmt.Sprintf("kept pull requests separate (ordered #%d to merge after #%d)", dec.ChildPRNumber, dec.ParentPRNumber)
 				} else {
 					parentID, childID = 0, 0
-					outcomeNote = fmt.Sprintf("kept pull requests separate (skipped ordering #%d after #%d: opposite merge wait already exists)", dec.ChildPRNumber, dec.ParentPRNumber)
+					outcomeNote = fmt.Sprintf("kept pull requests separate (skipped ordering #%d after #%d: %s)", dec.ChildPRNumber, dec.ParentPRNumber, cmp(skipReason, "opposite merge wait already exists"))
 				}
 			}
 		}
@@ -2637,9 +2645,6 @@ func (s *Service) retargetPRForReconcile(ctx context.Context, f *Forge, projectI
 	if cur.BaseRef == curParent.HeadRef {
 		return nil
 	}
-	if why := s.prBlockedForAutoParent(ctx, curParent, cur); why != "" {
-		return invalid("refused stacking #%d onto #%d: %s", cur.Number, curParent.Number, why)
-	}
 	rb, ok := s.Forges.(ForgePRRetargeter)
 	if !ok {
 		return errors.New("this forge client can't change a pull request's base")
@@ -2712,10 +2717,14 @@ func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *Pul
 	if parent == nil || child == nil {
 		return ""
 	}
-	// Only guard when the child is already armed and CI-green; if the child
-	// itself is still converging or unarmed, normal ordering applies.
-	if child.ArmedAt == nil || child.CIState != CIPassed {
+	// Only guard when the child is already armed and CI-green on its current
+	// head; if the child itself is still converging or unarmed, normal ordering
+	// applies.
+	if child.ArmedAt == nil || child.CIState != CIPassed || (child.HeadSHA != "" && !sameSHA(child.ciSHA, child.HeadSHA)) {
 		return ""
+	}
+	if parent.SupersededAt != nil {
+		return fmt.Sprintf("parent #%d is superseded", parent.Number)
 	}
 	if parent.ArmedAt == nil {
 		return fmt.Sprintf("parent #%d is unarmed while #%d is armed and green", parent.Number, child.Number)
@@ -2727,6 +2736,9 @@ func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *Pul
 		case BabysitResting:
 			return fmt.Sprintf("parent #%d is resting", parent.Number)
 		case BabysitWorking:
+			if isAnyQuotaWait(b.Wait) {
+				return fmt.Sprintf("parent #%d is held on quota (%s)", parent.Number, excerpt(b.Wait, 80))
+			}
 			// Actively being worked on by a babysitter round; not stalled.
 			return ""
 		}
@@ -2740,28 +2752,30 @@ func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *Pul
 // setReconcileMergeAfter records childID merging after parentID unless parentID
 // already waits on childID (directly or transitively via pr_merge_after, blocks
 // relations, or stacking), or parent is blocked/stalled while child is healthy.
-// Returns applied=false without error when skipped, or an error if the database
-// write fails.
-func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID, parentID int64) (bool, error) {
+// Returns applied=false and a descriptive skipReason when skipped, or an error
+// if the database write fails.
+func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID, parentID int64) (bool, string, error) {
 	if childID == 0 || parentID == 0 || childID == parentID {
-		return false, nil
+		return false, "invalid pair", nil
 	}
 	if parent, err := s.prByID(ctx, s.db.R, parentID); err == nil {
 		if child, err := s.prByID(ctx, s.db.R, childID); err == nil {
 			if why := s.prBlockedForAutoParent(ctx, parent, child); why != "" {
 				s.log.InfoContext(ctx, "skipping automatic reconcile merge_after behind blocked parent",
 					"child", child.Number, "parent", parent.Number, "why", why)
-				return false, nil
+				return false, why, nil
 			}
 		}
 	}
 	var applied bool
+	var skipReason string
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		loop, err := s.mergeLoop(ctx, t, parentID, childID, map[int64][]PRMergeWait{})
 		if err != nil {
 			return err
 		}
 		if loop > 0 {
+			skipReason = "opposite merge wait already exists"
 			return nil
 		}
 		_, err = t.ExecContext(ctx, `INSERT INTO pr_merge_after(pr_id, after_id, created_at, created_by, created_agent)
@@ -2776,9 +2790,9 @@ func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "record merge-after ordering from PR overlap reconciliation", "child", childID, "parent", parentID, "err", err)
-		return false, err
+		return false, "", err
 	}
-	return applied, nil
+	return applied, skipReason, nil
 }
 
 func (s *Service) copyPRIssueLinks(ctx context.Context, fromPR, toPR *PullRequest) {

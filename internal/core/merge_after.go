@@ -450,7 +450,18 @@ func (s *Service) stackRootChain(ctx context.Context, q queryer, pr *PullRequest
 		if perr != nil {
 			return cur.BaseRef, nil, perr
 		}
-		if parent == nil || (parent.State != "open" && parent.State != "draft") || seen[parent.ID] {
+		if parent == nil || seen[parent.ID] {
+			break
+		}
+		if parent.State == "merged" {
+			// Parent already merged (e.g., outside Waypoint or pending retarget);
+			// continue walking through its base so the child still resolves to
+			// the true root base instead of the stale parent head branch.
+			seen[parent.ID] = true
+			cur = parent
+			continue
+		}
+		if parent.State != "open" && parent.State != "draft" {
 			break
 		}
 		seen[parent.ID] = true
@@ -499,10 +510,7 @@ func (s *Service) isEphemeralStackBranch(ctx context.Context, ref lineRef) bool 
 // other than queueable holds (behind/auto-draft) or an open-parent stack wait.
 func (s *Service) hasNonStackBlockingReason(pr *PullRequest, reasons []string) bool {
 	for _, r := range reasons {
-		if queueableReason(pr, r) {
-			continue
-		}
-		if strings.HasPrefix(r, mergeWaitPrefix) && strings.Contains(r, "which it is stacked on") {
+		if queueableReason(pr, r) || isStackWait(r) {
 			continue
 		}
 		return true
@@ -519,12 +527,13 @@ func (s *Service) mergeWaitReasons(ctx context.Context, pr *PullRequest) (reason
 	return s.mergeWaitReasonsForLine(ctx, pr, nil)
 }
 
-// mergeWaitReasonsForLine is mergeWaitReasons that treats open waits (stack
-// parents and explicit merge_after prerequisites) whose target PR is already
-// settled in inLine as satisfied for root merge-line candidate testing
-// (WP-ADR153 pt 3, WP-ADR179). Direct merging (mergeNow / withoutMergeWaits)
-// still calls mergeWaitReasons(nil) so a child never merges before its parent
-// actually merges and retargets onto the root base.
+// mergeWaitReasonsForLine is mergeWaitReasons that treats open stack-parent
+// waits whose parent PR is already settled in inLine as satisfied for root
+// merge-line candidate testing (WP-ADR153 pt 3, WP-ADR179). Non-stack explicit
+// merge_after waits are NOT waived because lineTopoExpand only guarantees
+// topological ordering for stack edges; direct merging (mergeNow /
+// withoutMergeWaits) still calls mergeWaitReasons(nil) so a child never merges
+// before its parent actually merges and retargets onto the root base.
 func (s *Service) mergeWaitReasonsForLine(ctx context.Context, pr *PullRequest, inLine map[int64]bool) (reasons, notes []string) {
 	waits, err := s.mergeAfter(ctx, s.db.R, pr)
 	if err != nil {
@@ -537,9 +546,9 @@ func (s *Service) mergeWaitReasonsForLine(ctx context.Context, pr *PullRequest, 
 		case w.Stack && w.State == "merged":
 			reasons = append(reasons, stackMergedReason(pr, w))
 		case !w.open():
-		case len(inLine) > 0 && inLine[w.PRID]:
-			// Prerequisite is settled in the same root merge line and ordered
-			// ahead of pr in topological candidate order.
+		case w.Stack && len(inLine) > 0 && inLine[w.PRID]:
+			// Stack parent is settled in the same root merge line and placed
+			// strictly ahead of pr by lineTopoExpand.
 		case w.Mutual && !w.Stack:
 			other := "a pull request in another project"
 			if !w.apart {

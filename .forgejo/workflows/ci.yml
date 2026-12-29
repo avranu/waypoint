@@ -61,6 +61,7 @@ jobs:
     outputs:
       run: ${{ steps.tip.outputs.run }}
       tested: ${{ steps.tested.outputs.tested || steps.mergeonly.outputs.tested }}
+      conflict: ${{ steps.conflict.outputs.conflict }}
     steps:
       # A merge line candidate (a push to wp-queue/**) whose heads don't merge
       # says so here, in one light job, and the heavy jobs and the aggregates
@@ -558,16 +559,19 @@ jobs:
             exit 0
           fi
           rc=0
-          out=$(timeout 90 git -C "$tmp/r" merge-tree --write-tree --name-only refs/remotes/o/base refs/remotes/o/head 2>"$tmp/err") || rc=$?
+          out=$(timeout 90 git -C "$tmp/r" merge-tree --write-tree --no-messages refs/remotes/o/base refs/remotes/o/head 2>"$tmp/err") || rc=$?
           if [ "$rc" -eq 0 ]; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
             echo "Clean merge against $BASE."
             exit 0
           fi
           if [ "$rc" -eq 1 ]; then
-            files=$(echo "$out" | tail -n +2 | grep -v '^$' | head -n 10 | tr '\n' ', ' | sed 's/, $//')
+            files=$(echo "$out" | tail -n +2 | awk -F'\t' 'NF>=2 {print $2}' | sort -u | head -n 10 | tr '\n' ', ' | sed 's/, $//')
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
             echo "::error title=Merge conflict::HEAD ($PR_HEAD) conflicts with $BASE${files:+ in: $files}; resolve conflicts before running heavy CI."
             exit 1
           fi
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
           echo "::warning title=Conflict preflight::merge-tree exited $rc ($(tr '\n' ' ' <"$tmp/err" | cut -c1-120)); letting heavy checks run."
           exit 0
 
@@ -605,7 +609,7 @@ jobs:
   backend-shard:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('backend shard {0}', matrix.shard) }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -689,7 +693,7 @@ jobs:
   backend:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'backend' }}
     needs: [current, backend-shard]
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:
@@ -705,7 +709,7 @@ jobs:
   lint:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'lint' }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -828,7 +832,7 @@ jobs:
           web_changed=1
           if [ "$FULL" != true ] && git merge-base origin/main HEAD >/dev/null 2>&1; then
             changed_files=$(git diff --name-only origin/main...HEAD || true)
-            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|\.golangci\.yml|Makefile)$' <<<"$changed_files"; then
+            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|go\.work|\.golangci\.ya?ml|Makefile|\.forgejo/workflows/ci\.yml)$' <<<"$changed_files"; then
               draft_scoped=1
               if ! grep -q '^web/' <<<"$changed_files"; then
                 web_changed=0
@@ -854,10 +858,13 @@ jobs:
             # Measured on main: unbounded peaked at 7.37 GiB (OOM), 2GiB GC-thrashed 34+ min, and as
             # internal/core grew from 489k to 604k+ lines, 3500MiB GC-thrashed under load (WP-2542/WP-2937);
             # 4GiB matches Makefile and stays within the [1GiB, 5GiB] guard.
+            # NOTE: do NOT pass --new-from-rev on draft PRs because deleting the
+            # last caller of an unmodified helper hides `unused` regressions
+            # until the full merge-train candidate (proven by PRs #903, #947, #959).
             if [ "$draft_scoped" -eq 1 ]; then
               if [ "${#changed_go_pkgs[@]}" -gt 0 ]; then
                 echo "Draft fast lint: scoping golangci-lint to ${#changed_go_pkgs[@]} changed package(s)"
-                GOMEMLIMIT=4GiB golangci-lint run --concurrency=2 --new-from-rev=origin/main "${changed_go_pkgs[@]}"
+                GOMEMLIMIT=4GiB golangci-lint run --concurrency=2 "${changed_go_pkgs[@]}"
               else
                 echo "Draft fast lint: no Go files changed; skipping golangci-lint"
               fi
@@ -970,11 +977,11 @@ jobs:
           changed_go_pkgs=()
           if [ "$FULL" != true ] && git merge-base origin/main HEAD >/dev/null 2>&1; then
             changed_files=$(git diff --name-only origin/main...HEAD || true)
-            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|Makefile|internal/wplint/)' <<<"$changed_files"; then
+            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|go\.work|\.golangci\.ya?ml|Makefile|internal/wplint/|\.forgejo/workflows/ci\.yml)$' <<<"$changed_files"; then
               draft_scoped=1
               while IFS= read -r dir; do
                 [ -n "$dir" ] && [ -d "$dir" ] && changed_go_pkgs+=("./$dir")
-              done < <(grep -E '^(cmd|internal)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
+              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
             fi
           fi
           (
@@ -1297,33 +1304,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: coalesce release onto main tip
-        id: tip
-        run: |
-          remote_tip=$(git ls-remote origin refs/heads/main | awk '{print $1}')
-          if [ -n "$remote_tip" ] && [ "$remote_tip" != "$GITHUB_SHA" ]; then
-            echo "::notice title=Release coalesced::main is already at $remote_tip (newer than $GITHUB_SHA); skipping intermediate batch release."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: steps.tip.outputs.run == 'true'
         with:
           go-version-file: go.mod
           cache: false
       - uses: ./.forgejo/actions/go-cache
-        if: steps.tip.outputs.run == 'true'
         with:
           kind: release
       - uses: ./.forgejo/actions/go-mod
-        if: steps.tip.outputs.run == 'true'
       - name: verify module cache
-        if: steps.tip.outputs.run == 'true'
         run: go mod verify
       - name: tag and publish the release
         id: release
-        if: steps.tip.outputs.run == 'true'
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
         run: deploy/release.sh --publish

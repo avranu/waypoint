@@ -96,7 +96,7 @@ func TestPlanLine(t *testing.T) {
 			Cands:   []lineCand{cand(5, candRunning, 1)}}, want: []lineAction{ends(5, endHeadMoved), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}}},
 		{name: "head moved ahead: multi-head candidate ends with head_moved_ahead", snap: lineSnap{
 			Entries: []lineEntry{{PRID: 10, Number: 1, Head: "other"}, e(2)},
-			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMovedAhead), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}, {PRID: 20, Number: 2, SHA: "h2"}}}}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMovedAhead), {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}}}, {Kind: lineStart, Heads: []stackHead{{PRID: 10, Number: 1, SHA: "other"}, {PRID: 20, Number: 2, SHA: "h2"}}}}},
 		// c10851: a head ahead that left the line is passed over, not the end
 		// of the search: the candidate's own head that moved is still found.
 		{name: "own head moved while one ahead left the line: head_moved", snap: lineSnap{
@@ -104,10 +104,10 @@ func TestPlanLine(t *testing.T) {
 			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadMoved), {Kind: lineStart, Heads: []stackHead{{PRID: 20, Number: 2, SHA: "other"}}}}},
 		{name: "head added ahead: candidate ends with head_added_ahead", snap: lineSnap{
 			Entries: []lineEntry{e(3), e(1), e(2)},
-			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadAddedAhead), start(3, 1, 2)}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endHeadAddedAhead), start(3), start(3, 1)}},
 		{name: "order changed: candidate ends", snap: lineSnap{
 			Entries: []lineEntry{e(2), e(1)},
-			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endReordered), start(2, 1)}},
+			Cands:   []lineCand{cand(5, candRunning, 1, 2)}}, want: []lineAction{ends(5, endReordered), start(2), start(2, 1)}},
 		{name: "tip is something else (merged -1): candidate ends", snap: lineSnap{
 			Entries: []lineEntry{e(1)}, Cands: []lineCand{withMerged(cand(5, candRunning, 1), -1)}}, want: []lineAction{ends(5, endBaseMoved), start(1)}},
 		{name: "merged 1 keeps a 3-head candidate valid for the remaining two", snap: lineSnap{
@@ -123,10 +123,10 @@ func TestPlanLine(t *testing.T) {
 			Entries: []lineEntry{e(1), e(2), e(3)}, Saturated: true, BatchDepth: 8}, want: []lineAction{start(1, 2, 3)}},
 		{name: "saturated stops before a branch entry", snap: lineSnap{
 			Entries: []lineEntry{e(1), e(2), e(3), e(4), e(5), branch(e(6)), e(7), e(8)}, Saturated: true, BatchDepth: 8}, want: []lineAction{start(1, 2, 3, 4, 5)}},
-		{name: "not saturated with ten entries starts one batch up to BatchDepth (cap 8)", snap: lineSnap{
-			Entries: []lineEntry{e(1), e(2), e(3), e(4), e(5), e(6), e(7), e(8), e(9), e(10)}, BatchDepth: 8}, want: []lineAction{start(1, 2, 3, 4, 5, 6, 7, 8)}},
-		{name: "not saturated with six entries and BatchDepth 3 starts primary batch and one speculative lookahead", snap: lineSnap{
-			Entries: []lineEntry{e(1), e(2), e(3), e(4), e(5), e(6)}, BatchDepth: 3}, want: []lineAction{start(1, 2, 3), start(1, 2, 3, 4, 5, 6)}},
+		{name: "not saturated with ten entries and clean streak starts one batch up to BatchDepth (cap 8)", snap: lineSnap{
+			Entries: []lineEntry{e(1), e(2), e(3), e(4), e(5), e(6), e(7), e(8), e(9), e(10)}, BatchDepth: 8, CleanStreak: cleanStreakForBatchFirst}, want: []lineAction{start(1, 2, 3, 4, 5, 6, 7, 8)}},
+		{name: "not saturated with six entries, clean streak, and BatchDepth 3 starts primary batch and one speculative lookahead", snap: lineSnap{
+			Entries: []lineEntry{e(1), e(2), e(3), e(4), e(5), e(6)}, BatchDepth: 3, CleanStreak: cleanStreakForBatchFirst}, want: []lineAction{start(1, 2, 3), start(1, 2, 3, 4, 5, 6)}},
 		{name: "saturated with one live starts none", snap: lineSnap{
 			Entries: []lineEntry{e(1), e(2), e(3)}, Saturated: true, BatchDepth: 2, Cands: []lineCand{cand(5, candRunning, 1, 2)}}},
 		{name: "branch front not on the tip is updated", snap: lineSnap{Entries: []lineEntry{branch(e(1)), e(2)}}, want: []lineAction{{Kind: lineUpdate, PR: 10}}},
@@ -135,9 +135,9 @@ func TestPlanLine(t *testing.T) {
 		{name: "branch front on the tip with no run is updated: a held draft is marked ready, which runs the full tier", snap: lineSnap{
 			Entries: []lineEntry{branch(onTip(e(1), false, false)), e(2)}}, want: []lineAction{{Kind: lineUpdate, PR: 10}}},
 		{name: "branch entry at place 2 limits candidates to place 1", snap: lineSnap{Entries: []lineEntry{e(1), branch(e(2)), e(3)}}, want: []lineAction{start(1)}},
-		{name: "default batch depth covers four entries in one batch", snap: lineSnap{Entries: []lineEntry{e(1), e(2), e(3), e(4)}}, want: []lineAction{start(1, 2, 3, 4)}},
+		{name: "default batch depth hedges place 1 and batch of 2 when unsaturated without clean streak", snap: lineSnap{Entries: []lineEntry{e(1), e(2), e(3), e(4)}}, want: []lineAction{start(1), start(1, 2)}},
 		{name: "front on the tip with its full run going gets one batch behind it, no place-1 candidate", snap: lineSnap{
-			Entries: []lineEntry{onTip(e(1), false, true), e(2), e(3)}}, want: []lineAction{start(1, 2, 3)}},
+			Entries: []lineEntry{onTip(e(1), false, true), e(2), e(3)}}, want: []lineAction{start(1, 2)}},
 		{name: "red base: the front alone is started", snap: lineSnap{BaseRed: true, Entries: []lineEntry{e(1), e(2), e(3)}}, want: []lineAction{start(1)}},
 		{name: "red base saturated: the front alone", snap: lineSnap{BaseRed: true, Saturated: true, BatchDepth: 3, Entries: []lineEntry{e(1), e(2), e(3)}}, want: []lineAction{start(1)}},
 		{name: "red base, a candidate failed only what the base fails: it ends base_red and nothing else", snap: lineSnap{BaseRed: true,
@@ -161,7 +161,7 @@ func TestPlanLine(t *testing.T) {
 			Cands:   []lineCand{func() lineCand { c := cand(6, candConflict, 1, 2); c.ConflictPR = 20; return c }()}}, want: []lineAction{eject(2, 6, true)}},
 		{name: "red base: a branch front is updated", snap: lineSnap{BaseRed: true, Entries: []lineEntry{branch(e(1)), e(2)}}, want: []lineAction{{Kind: lineUpdate, PR: 10}}},
 		{name: "urgent front gets urgent candidate while non-urgent behind rides one normal lookahead batch", snap: lineSnap{
-			Entries: []lineEntry{urgentE(e(1)), e(2), e(3)}}, want: []lineAction{startUrgent(1), start(1, 2, 3)}},
+			Entries: []lineEntry{urgentE(e(1)), e(2), e(3)}}, want: []lineAction{startUrgent(1), start(1, 2)}},
 		{name: "saturated urgent front isolates urgent prefix from non-urgent PRs", snap: lineSnap{
 			Entries: []lineEntry{urgentE(e(1)), e(2), e(3)}, Saturated: true, BatchDepth: 4}, want: []lineAction{startUrgent(1)}},
 		{name: "saturated urgent behind non-urgent holder batches through the urgent PR", snap: lineSnap{

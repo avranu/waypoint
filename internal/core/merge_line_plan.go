@@ -62,9 +62,15 @@ type lineSnap struct {
 	Entries  []lineEntry
 	Cands    []lineCand
 	// Saturated: jobs wait for runners, so the line starts one candidate
-	// for its first BatchDepth places instead of one per place.
+	// for its first BatchDepth places instead of two concurrent trains.
 	Saturated  bool
 	BatchDepth int
+	// CleanStreak: consecutive recent non-conflict merged candidates with no
+	// intervening failure (capped at cleanStreakForBatchFirst). When unsaturated
+	// and CleanStreak < cleanStreakForBatchFirst, the planner hedges place 1
+	// with an anchor [1] alongside batch [1..k] so a failure in #2..#k never
+	// stalls the front PR.
+	CleanStreak int
 	// BaseRed: jobs fail on the base's tip; the line tests one place at a
 	// time. FrontFixes: the front is the pull request that fixes them
 	// (lineFixer's), so its failures are its own.
@@ -313,6 +319,21 @@ func planLine(s lineSnap) []lineAction {
 			}
 		}
 	}
+	cancelSupersets := func(failedN int, endReason, why string, failedUrgent bool) {
+		for k := failedN + 1; k <= len(s.Entries); k++ {
+			if sup, ok := by[k]; ok {
+				// Preserve WP-2851 saturated urgent-lane upgrade semantics:
+				// when an urgent prefix fails under saturation alongside a
+				// non-urgent batch, let Step 1 handle urgent_lane upgrades.
+				if failedUrgent && !sup.Urgent && s.Saturated {
+					continue
+				}
+				delete(pendingRerun, k)
+				delete(by, k)
+				acts = append(acts, lineAction{Kind: lineEnd, Cand: sup.ID, Why: why, End: endReason})
+			}
+		}
+	}
 	for n := 1; n <= len(s.Entries) && !ejected; n++ {
 		c, ok := by[n]
 		if !ok || c.State == candRunning {
@@ -321,6 +342,7 @@ func planLine(s lineSnap) []lineAction {
 		switch {
 		case c.State == candConflict:
 			acts = append(acts, lineAction{Kind: lineEject, PR: c.ConflictPR, Cand: c.ID, Conflict: true, Why: "its head doesn't merge onto the pull requests ahead of it or the base"})
+			cancelSupersets(n, endHeadLeftLine, "a candidate ahead conflicted; cancelling larger speculative train", c.Urgent)
 			ejected = true
 		case c.State == candFailed && c.BaseOnly && s.BaseRed && !s.FrontFixes:
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "it failed only what fails on the base's tip", End: endBaseRed})
@@ -335,11 +357,13 @@ func planLine(s lineSnap) []lineAction {
 			switch {
 			case n == 1:
 				acts = append(acts, lineAction{Kind: lineEject, PR: s.Entries[n-1].PRID, Cand: c.ID, Why: "the line's candidate failed on the base's tip with only its head merged"})
+				cancelSupersets(n, endHeadLeftLine, "the front candidate failed; cancelling larger speculative train", c.Urgent)
 				ejected = true
 			case has:
 			default:
 				acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the batch failed; bisecting to isolate the failing change", End: endBatchSplit})
 				delete(by, n)
+				cancelSupersets(n, endLineChanged, "a prefix batch failed; cancelling larger speculative train to bisect", c.Urgent)
 				split[candKey(c.Heads[c.Merged:])] = true
 				mid := max(1, n/2)
 				if bisectMax == 0 || mid < bisectMax {
@@ -409,11 +433,13 @@ func planLine(s lineSnap) []lineAction {
 	}
 	// bisectStart starts the largest untried prefix <= want by halving on
 	// tried/split sets (want -> want/2 -> ... -> 1), keeping candidates strictly
-	// above minExclusive.
-	bisectStart := func(want, minExclusive int, urgent bool) bool {
+	// above minExclusive. Urgency is evaluated per prefix so bisecting a
+	// [normal, urgent] pair starts [normal] on the normal CI lane.
+	bisectStart := func(want, minExclusive int, allowUrgent bool) bool {
 		n := min(want, places)
 		for n > minExclusive {
-			if start(n, urgent) {
+			u := allowUrgent && entriesUrgent(s.Entries[:n])
+			if start(n, u) {
 				return true
 			}
 			if n == 1 {
@@ -437,6 +463,26 @@ func planLine(s lineSnap) []lineAction {
 	}
 	primaryLimit := min(places, depth)
 
+	// Any active rerun, fresh bisection, or prior failed/conflicted prefix on
+	// the current entries suppresses speculative lookahead so we isolate the
+	// failure cleanly without spawning supersets over a failing prefix.
+	rerunning := len(pendingRerun) > 0
+	for _, c := range by {
+		if c.Reran {
+			rerunning = true
+			break
+		}
+	}
+	bisecting := bisectMax > 0
+	if !bisecting {
+		for k := 1; k <= places; k++ {
+			if s.Tried[candKey(entryHeads(s.Entries, k))] {
+				bisecting = true
+				break
+			}
+		}
+	}
+
 	// Step 1: isolate and prioritize urgent entries (ci-urgent or base-recovery
 	// fixer) on the urgent CI lane, upgrading any covering non-urgent candidate
 	// atomically in the same step (WP-2851).
@@ -459,6 +505,7 @@ func planLine(s lineSnap) []lineAction {
 			urgentCover = k
 		}
 	}
+	urgentStarted := false
 	if urgentN > urgentCover {
 		target := 0
 		for k := urgentN; k > urgentCover; k-- {
@@ -473,7 +520,9 @@ func planLine(s lineSnap) []lineAction {
 					endForUrgent(k, c)
 				}
 			}
-			start(target, true)
+			if start(target, true) {
+				urgentStarted = true
+			}
 			if s.Saturated {
 				flushReruns()
 				return acts
@@ -481,45 +530,85 @@ func planLine(s lineSnap) []lineAction {
 		}
 	}
 
-	// Step 2: batch-first primary candidate when no candidate is running yet.
-	// Replaces redundant overlapping [1], [1,2], [1,2,3] fan-outs with one
-	// batch candidate [1..k], bisecting automatically on tried/split prefixes.
-	if len(by) == 0 {
-		want := primaryLimit
-		if urgentN > 0 {
-			want = urgentN
-		}
-		wantUrgent := want > 0 && want <= urgentN && entriesUrgent(s.Entries[:want])
-		if !bisectStart(want, 0, wantUrgent) && frontFullCovers(front) && places > 1 {
-			// Front already has its own full run covering place 1; speculatively
-			// test the batch behind it if unsaturated.
-			if !s.Saturated {
+	// Step 2 & 3: empirically calibrated adaptive merge-train scheduling
+	// (WP-2589, WP-ADR179).
+	//   - Saturated / bisecting / rerunning: 1 primary batch [1..primaryLimit]
+	//     with binary bisection on tried/split prefixes.
+	//   - Unsaturated & CleanStreak >= cleanStreakForBatchFirst (healthy repo):
+	//     batch-first [1..primaryLimit] + 1 non-overlapping lookahead batch
+	//     [1..min(places, maxCover+depth)] (at most 2 concurrent trains).
+	//   - Unsaturated & CleanStreak < cleanStreakForBatchFirst (elevated flake
+	//     or failure risk): hedge front PR with anchor [1] + batch [1..k]
+	//     (at most 2 concurrent trains), so a failure in #2..#k never delays #1.
+	if s.Saturated || bisecting || rerunning {
+		if len(by) == 0 {
+			want := primaryLimit
+			if urgentN > 0 {
+				want = urgentN
+			}
+			if !bisectStart(want, 0, urgentN > 0) && frontFullCovers(front) && places > 1 && !s.Saturated {
 				bisectStart(primaryLimit, 1, false)
 			}
 		}
+		flushReruns()
+		return acts
 	}
 
-	// Step 3: speculative lookahead pipelining when the runner pool has spare
-	// capacity (!Saturated). While the primary batch [1..maxCover] runs, start
-	// at most one lookahead train [1..nextN] covering additional settled PRs
-	// behind it (never re-testing sub-prefixes of the primary batch, and never
-	// speculating while actively bisecting a failure).
-	if !s.Saturated && bisectMax == 0 && len(by) < maxSpeculativeTrains {
-		maxCover := 0
-		if frontFullCovers(front) {
-			maxCover = 1
-		}
-		for k, c := range by {
-			if k > maxCover && c.State == candRunning {
-				maxCover = k
+	if s.CleanStreak >= cleanStreakForBatchFirst {
+		if len(by) == 0 {
+			want := primaryLimit
+			if urgentN > 0 {
+				want = urgentN
+			}
+			if !bisectStart(want, 0, urgentN > 0) && frontFullCovers(front) && places > 1 {
+				bisectStart(primaryLimit, 1, false)
 			}
 		}
-		if maxCover > 0 && maxCover < places {
-			lookahead := min(places, maxCover+depth)
-			if !bisectStart(lookahead, maxCover, false) {
-				// If every halved step above maxCover was tried, try maxCover+1.
-				start(maxCover+1, false)
+		if !urgentStarted && len(by) < maxSpeculativeTrains {
+			maxCover := 0
+			if frontFullCovers(front) {
+				maxCover = 1
 			}
+			for k, c := range by {
+				if k > maxCover && c.State == candRunning {
+					maxCover = k
+				}
+			}
+			if maxCover > 0 && maxCover < places {
+				lookahead := min(places, maxCover+depth)
+				bisectStart(lookahead, maxCover, false)
+			}
+		}
+		flushReruns()
+		return acts
+	}
+
+	// Hedged unsaturated mode: [1] anchor + [1..k] batch (max 2 trains).
+	// When Step 1 already launched an urgent prefix (urgentStarted), the
+	// second speculative train for non-urgent PRs behind it rides on the normal
+	// CI lane (allowUrgent=false) so non-urgent PRs never steal urgent slots.
+	if len(by) < maxSpeculativeTrains && !frontFullCovers(front) {
+		if _, has1 := by[1]; !has1 {
+			start(1, urgentN >= 1 && entriesUrgent(s.Entries[:1]))
+		}
+	}
+	if len(by) < maxSpeculativeTrains && places >= 2 {
+		hasBatch := false
+		for k := range by {
+			if k >= 2 {
+				hasBatch = true
+				break
+			}
+		}
+		if !hasBatch {
+			want := max(primaryLimit, 2)
+			if want > places {
+				want = places
+			}
+			// Step 1 already launched any urgent prefix up to urgentN; the
+			// speculative batch covering non-urgent PRs behind it stays on the
+			// normal CI lane so non-urgent PRs never steal urgent slots (WP-2851).
+			bisectStart(want, 1, false)
 		}
 	}
 

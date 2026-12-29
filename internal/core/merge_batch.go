@@ -12,14 +12,19 @@ const (
 	// poolSatFresh: how long a reading of the pool is trusted.
 	poolSatFresh = 2 * time.Minute
 	// batchDefaultDepth is the initial batch size when a line has no prior
-	// batch history. Adaptive sizing grows up to batchMaxDepth on clean merges
-	// and bisects on failures.
-	batchDefaultDepth = 4
+	// batch history (AIMD grows 2 -> 4 -> 8 on whole-batch merges and bisects
+	// on failure). Empirically calibrated via counterfactual replay so flaky
+	// lines never couple PR #1 into a 4-PR failure.
+	batchDefaultDepth = 2
 	// batchMaxDepth is the most places one batch covers.
 	batchMaxDepth = 8
 	// maxSpeculativeTrains bounds concurrent in-flight merge-line batches when
-	// the runner pool has spare capacity (primary batch + 1 lookahead train).
+	// the runner pool has spare capacity (primary + 1 lookahead or anchor + batch).
 	maxSpeculativeTrains = 2
+	// cleanStreakForBatchFirst is the number of consecutive non-conflict merged
+	// candidates with zero failures required before switching an unsaturated
+	// line from hedged [1] + [1..k] mode to pure batch-first [1..k] + [1..2k].
+	cleanStreakForBatchFirst = 4
 )
 
 // poolVerdict is a reading of whether a forge's runners are saturated.

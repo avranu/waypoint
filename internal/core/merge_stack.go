@@ -428,9 +428,6 @@ func (s *Service) unsettledForLine(ctx context.Context, pr *PullRequest, inLiveC
 	if after, _ := s.mergeWaitReasonsForLine(ctx, pr, inLine); len(after) > 0 {
 		return after[0], after[0] == mergeAfterUnread
 	}
-	if inLiveCand {
-		return "", false
-	}
 	pol, attached, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
 	if err != nil {
 		return "its merge policy couldn't be read", true

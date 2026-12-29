@@ -146,7 +146,7 @@ func TestLineFrontFailsTwiceIsEjected(t *testing.T) {
 		!strings.Contains(todo.Text, "merged onto main at tip-1") || !strings.Contains(todo.Text, "Merge main into the branch first") {
 		t.Errorf("packet of #7: %v %+v", err, todo)
 	}
-	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 8,9" {
+	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 8 8,9" {
 		t.Errorf("candidates made: %q", got)
 	}
 	if !sts[1].Ended || sts[1].EndReason != endHeadLeftLine {
@@ -1668,7 +1668,7 @@ func TestLineBatchDepthFromTheLastEndedBatch(t *testing.T) {
 		rows []end
 		want int
 	}{
-		{"none", nil, 4},
+		{"none", nil, 2},
 		{"merged 2", []end{{stackMerged, 2}}, 4},
 		{"merged 4", []end{{stackMerged, 4}}, 8},
 		{"merged 8", []end{{stackMerged, 8}}, 8},

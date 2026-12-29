@@ -1921,7 +1921,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 				}
 			}
 			wait := s.roundWait(ctx, b.Round, b.JobID)
-			if strings.Contains(wait, "held for Claude quota") && pr.QueuedAt != nil {
+			if isAnyQuotaWait(wait) && pr.QueuedAt != nil {
 				s.leaveQueueWhy(ctx, pr, wait)
 				pr.QueuedAt = nil
 				s.nudgeLine(ctx, pr)
@@ -2208,14 +2208,21 @@ afterQueuedJob:
 	case pr.ArmedAt != nil && mergeWaitIn(rd.Reasons) != "":
 		if root := s.rootLineOf(ctx, pr); root.base != "" && root.base != pr.BaseRef &&
 			pr.CIState == CIPassed && sameSHA(pr.ciSHA, pr.HeadSHA) && !s.hasNonStackBlockingReason(pr, rd.Reasons) {
-			// Stacked PR whose own checks and reviews are settled: keep its
-			// root-line place (if admitted) and wake the root merge line so it
-			// can ride a candidate behind its parent (WP-ADR153 pt 3, WP-ADR179).
-			s.lineChangedAsync(root)
-			if pr.QueuedAt != nil {
+			// Stacked PR whose own checks and reviews are settled: if it is
+			// actively riding a live candidate on the root merge line, reflect
+			// that state without kicking it out; otherwise wake the root line
+			// only on state/wait transitions so we don't spin gathers every tick
+			// while an unsettled parent blocks admission (WP-ADR153 pt 3).
+			if s.inLiveCandidate(ctx, root, pr.ID, pr.HeadSHA) {
 				s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+root.base+" (stacked on "+pr.BaseRef+")")
 				return
 			}
+			wait := mergeWaitIn(rd.Reasons)
+			if b.State != BabysitWatching || b.Wait != wait {
+				s.lineChangedAsync(root)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
 		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, mergeWaitIn(rd.Reasons))

@@ -814,6 +814,11 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		return err
 	}
 	var firstFixerErr error
+	byKey := map[string]int{}
+	var deferredStacked []struct {
+		ref   lineRef
+		armed int
+	}
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
 		if !ok {
@@ -829,12 +834,24 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		}
 		// Stacked PRs whose base is another open/draft PR's ephemeral head
 		// branch ride the root base's merge line (WP-ADR153 pt 3, WP-ADR179);
-		// skip reporting those ephemeral parent branches as stalled merge lines
-		// when nothing merges directly into them.
+		// fold their armed count into their root merge line instead of
+		// reporting each ephemeral parent branch as a separate stalled line.
 		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
-			continue
+			if root := s.rootLineOf(ctx, ref.stub()); root.base != "" && root.base != ref.base {
+				deferredStacked = append(deferredStacked, struct {
+					ref   lineRef
+					armed int
+				}{ref: root, armed: l.Armed})
+				continue
+			}
 		}
+		byKey[ref.key()] = len(d.Lines)
 		d.Lines = append(d.Lines, *l)
+	}
+	for _, st := range deferredStacked {
+		if idx, ok := byKey[st.ref.key()]; ok {
+			d.Lines[idx].Armed += st.armed
+		}
 	}
 	if firstFixerErr != nil {
 		d.Missing = append(d.Missing, "red-base fixer order for the merge lines ("+doctorWhy(firstFixerErr)+")")
