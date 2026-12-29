@@ -816,8 +816,9 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	var firstFixerErr error
 	byKey := map[string]int{}
 	var deferredStacked []struct {
-		ref   lineRef
-		armed int
+		ref     lineRef
+		project string
+		armed   int
 	}
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
@@ -839,9 +840,10 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
 			if root := s.rootLineOf(ctx, ref.stub()); root.base != "" && root.base != ref.base {
 				deferredStacked = append(deferredStacked, struct {
-					ref   lineRef
-					armed int
-				}{ref: root, armed: l.Armed})
+					ref     lineRef
+					project string
+					armed   int
+				}{ref: root, project: key, armed: l.Armed})
 				continue
 			}
 		}
@@ -851,7 +853,18 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	for _, st := range deferredStacked {
 		if idx, ok := byKey[st.ref.key()]; ok {
 			d.Lines[idx].Armed += st.armed
+			continue
 		}
+		// Root branch had 0 direct armed PRs and 0 merges in 24h; materialize
+		// it so armed stacked PRs in quiet repos are never dropped (7262.17).
+		l, fixerErr, err := s.doctorLine(ctx, st.ref, st.project, now, hist[ciRepoKey(st.ref.forge, st.ref.repo)])
+		if err != nil {
+			return err
+		}
+		firstFixerErr = firstErr(firstFixerErr, fixerErr)
+		l.Armed += st.armed
+		byKey[st.ref.key()] = len(d.Lines)
+		d.Lines = append(d.Lines, *l)
 	}
 	if firstFixerErr != nil {
 		d.Missing = append(d.Missing, "red-base fixer order for the merge lines ("+doctorWhy(firstFixerErr)+")")

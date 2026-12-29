@@ -13,8 +13,8 @@ const (
 	poolSatFresh = 2 * time.Minute
 	// batchDefaultDepth is the initial batch size when a line has no prior
 	// batch history (AIMD grows 2 -> 4 -> 8 on whole-batch merges and bisects
-	// on failure). Empirically calibrated via counterfactual replay so flaky
-	// lines never couple PR #1 into a 4-PR failure.
+	// on failure; starting at 2 avoids coupling PR #1 into a 4-PR failure
+	// before a line proves clean, WP-2589).
 	batchDefaultDepth = 2
 	// batchMaxDepth is the most places one batch covers.
 	batchMaxDepth = 8

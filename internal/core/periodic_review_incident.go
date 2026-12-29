@@ -1065,12 +1065,7 @@ func (s *Service) checkUrgentPRAuditStall(
 }
 
 func babysitWaitIndicatesQuota(wait string) bool {
-	lowerWait := strings.ToLower(wait)
-	return isBabysitQuotaWait(wait) ||
-		strings.Contains(lowerWait, "held for claude quota") ||
-		strings.Contains(lowerWait, "usage limit") ||
-		strings.Contains(lowerWait, "quota is") ||
-		strings.Contains(lowerWait, "quotas are")
+	return isAnyQuotaWait(wait)
 }
 
 func cliMatchesQuotaWait(cli string, mentionsClaude, mentionsAntigravity bool) bool {

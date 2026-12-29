@@ -363,7 +363,7 @@ func planLine(s lineSnap) []lineAction {
 			default:
 				acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the batch failed; bisecting to isolate the failing change", End: endBatchSplit})
 				delete(by, n)
-				cancelSupersets(n, endLineChanged, "a prefix batch failed; cancelling larger speculative train to bisect", c.Urgent)
+				cancelSupersets(n, endBatchSplit, "a prefix batch failed; cancelling larger speculative train to bisect", c.Urgent)
 				split[candKey(c.Heads[c.Merged:])] = true
 				mid := max(1, n/2)
 				if bisectMax == 0 || mid < bisectMax {
@@ -485,10 +485,26 @@ func planLine(s lineSnap) []lineAction {
 
 	// Step 1: isolate and prioritize urgent entries (ci-urgent or base-recovery
 	// fixer) on the urgent CI lane, upgrading any covering non-urgent candidate
-	// atomically in the same step (WP-2851).
+	// atomically in the same step (WP-2851). When bisecting or rerunning a
+	// failing prefix, bound urgentScope by primaryLimit (and never start a
+	// larger urgent superset over a pendingRerun candidate; 7262.2).
 	urgentScope := places
-	if s.Saturated {
+	if s.Saturated || bisecting || rerunning {
 		urgentScope = primaryLimit
+	}
+	if bisectMax > 0 && bisectMax < urgentScope {
+		urgentScope = bisectMax
+	}
+	if len(pendingRerun) > 0 {
+		minPending := 0
+		for k := range pendingRerun {
+			if minPending == 0 || k < minPending {
+				minPending = k
+			}
+		}
+		if minPending > 0 && minPending < urgentScope {
+			urgentScope = minPending
+		}
 	}
 	urgentN := 0
 	for i := range urgentScope {

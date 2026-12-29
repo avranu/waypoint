@@ -61,7 +61,6 @@ jobs:
     outputs:
       run: ${{ steps.tip.outputs.run }}
       tested: ${{ steps.tested.outputs.tested || steps.mergeonly.outputs.tested }}
-      conflict: ${{ steps.conflict.outputs.conflict }}
     steps:
       # A merge line candidate (a push to wp-queue/**) whose heads don't merge
       # says so here, in one light job, and the heavy jobs and the aggregates
@@ -118,6 +117,7 @@ jobs:
           fi
       - id: tested
         if: (steps.tip.outputs.run == 'true' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.action == 'edited')
+        continue-on-error: true
         env:
           TOKEN: ${{ github.token }}
           ALT_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -520,13 +520,16 @@ jobs:
           else
             echo "tested=false" >> "$GITHUB_OUTPUT"
           fi
-      # Preflight merge-conflict gate for draft PR pushes (WP-ADR179):
-      # Forgejo suppresses the mergeable flag on WIP: drafts, so conflicted
-      # drafts used to burn 4 heavy runner slots before failing in the merge
-      # line. Check git merge-tree in seconds via treeless/blobless fetch and
-      # fail fast on verified conflicts (fail open on transient fetch doubts).
+      # Preflight merge-conflict gate for PR pushes (WP-ADR179, 7262.3, 7262.6):
+      # Runs for both WIP: drafts (where Forgejo suppresses mergeable) and
+      # non-draft PRs so conflicted PRs fail fast in `current` (~15s) instead of
+      # burning 4-6 heavy runner slots. Only a verified rc=1 merge conflict
+      # fails `current` (all other steps in `current` for pull_request have
+      # continue-on-error: true, and transient fetch/git doubts fail open with
+      # exit 0), so downstream heavy jobs reliably gate on
+      # `!(github.event_name == 'pull_request' && needs.current.result == 'failure')`.
       - id: conflict
-        if: github.event_name == 'pull_request' && github.event.action != 'edited' && startsWith(github.event.pull_request.title, 'WIP:') && steps.mergeonly.outputs.tested != 'true'
+        if: github.event_name == 'pull_request' && github.event.action != 'edited' && steps.mergeonly.outputs.tested != 'true'
         timeout-minutes: 3
         env:
           TOKEN: ${{ github.token }}
@@ -561,17 +564,14 @@ jobs:
           rc=0
           out=$(timeout 90 git -C "$tmp/r" merge-tree --write-tree --no-messages refs/remotes/o/base refs/remotes/o/head 2>"$tmp/err") || rc=$?
           if [ "$rc" -eq 0 ]; then
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
             echo "Clean merge against $BASE."
             exit 0
           fi
           if [ "$rc" -eq 1 ]; then
             files=$(echo "$out" | tail -n +2 | awk -F'\t' 'NF>=2 {print $2}' | sort -u | head -n 10 | tr '\n' ', ' | sed 's/, $//')
-            echo "conflict=true" >> "$GITHUB_OUTPUT"
             echo "::error title=Merge conflict::HEAD ($PR_HEAD) conflicts with $BASE${files:+ in: $files}; resolve conflicts before running heavy CI."
             exit 1
           fi
-          echo "conflict=false" >> "$GITHUB_OUTPUT"
           echo "::warning title=Conflict preflight::merge-tree exited $rc ($(tr '\n' ' ' <"$tmp/err" | cut -c1-120)); letting heavy checks run."
           exit 0
 
@@ -609,7 +609,7 @@ jobs:
   backend-shard:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('backend shard {0}', matrix.shard) }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -679,6 +679,10 @@ jobs:
               -gcflags='modernc.org/mathutil=-race=false' \
               -count=1 -timeout 30m -cover
           else
+            # Draft tier omits -cover instrumentation (NO_COVER=1): benchmarked
+            # 3.88x faster on internal/core (211s -> 54s) while keeping JSON
+            # test evidence; full merge-train candidates and main keep -cover
+            # for ci_coverage reporting (WP-2589, 7262.34/36).
             NO_COVER=1 .forgejo/scripts/gotest-shard.sh "$SHARD" "$SHARDS" -timeout 30m
           fi
       - id: tools
@@ -693,7 +697,7 @@ jobs:
   backend:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'backend' }}
     needs: [current, backend-shard]
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:
@@ -709,7 +713,7 @@ jobs:
   lint:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'lint' }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.outputs.conflict == 'true') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -838,8 +842,8 @@ jobs:
                 web_changed=0
               fi
               while IFS= read -r dir; do
-                [ -n "$dir" ] && [ -d "$dir" ] && changed_go_pkgs+=("./$dir")
-              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
+                [ -n "$dir" ] && [ -d "$dir" ] && compgen -G "$dir/*.go" >/dev/null && changed_go_pkgs+=("./$dir")
+              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | grep -vE '(^|/)testdata(/|$)' | xargs -r -n1 dirname | sort -u)
             fi
           fi
 
@@ -980,8 +984,8 @@ jobs:
             if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|go\.work|\.golangci\.ya?ml|Makefile|internal/wplint/|\.forgejo/workflows/ci\.yml)$' <<<"$changed_files"; then
               draft_scoped=1
               while IFS= read -r dir; do
-                [ -n "$dir" ] && [ -d "$dir" ] && changed_go_pkgs+=("./$dir")
-              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
+                [ -n "$dir" ] && [ -d "$dir" ] && compgen -G "$dir/*.go" >/dev/null && changed_go_pkgs+=("./$dir")
+              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | grep -vE '(^|/)testdata(/|$)' | xargs -r -n1 dirname | sort -u)
             fi
           fi
           (
@@ -1072,6 +1076,9 @@ jobs:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: forgejo-ci-heavy
     timeout-minutes: 30
+    # Each main push scans the full dependency graph (a superset of earlier
+    # commits), and release does not gate on advisories; cancelling superseded
+    # in-flight runs during burst landings saves heavy runner slots (WP-2589).
     concurrency:
       group: advisories-main
       cancel-in-progress: true
@@ -1113,7 +1120,7 @@ jobs:
   e2e-shard:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('e2e shard {0}', matrix.shard) }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 45
     container:
@@ -1274,7 +1281,7 @@ jobs:
   e2e:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'e2e' }}
     needs: [current, e2e-shard]
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') && !startsWith(github.event.pull_request.title, 'WIP:') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:

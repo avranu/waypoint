@@ -1097,3 +1097,134 @@ func lintCrossOrderProblems(src []byte) []string {
 	}
 	return []string{"lint job in ci.yml has no step running both make sast and GOOS=windows cross-check"}
 }
+
+// TestRepoAudit7262_ConflictGateAndDraftScoping verifies 7262.3, 7262.6, 7262.11, and 7262.24:
+//  1. Conflict preflight runs for all pull_request events (not just WIP: drafts)
+//     and heavy jobs skip via needs.current.result == 'failure' (since failed
+//     Forgejo/GHA jobs do not publish outputs), with tested marked continue-on-error.
+//  2. Draft-scoping excludes testdata/ directories and checks that at least one
+//     .go file still exists in each directory before passing it to linters.
+//  3. gotest-shard.sh honors NO_COVER=1 with EVIDENCE=1 (omits -coverprofile and -cover).
+func TestRepoAudit7262_ConflictGateAndDraftScoping(t *testing.T) {
+	skipWithoutForgejo(t)
+	src, err := os.ReadFile("../../.forgejo/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wf struct {
+		Jobs map[string]struct {
+			If    string `yaml:"if"`
+			Steps []struct {
+				ID              string `yaml:"id"`
+				If              string `yaml:"if"`
+				ContinueOnError bool   `yaml:"continue-on-error"`
+				Run             string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		t.Fatal(err)
+	}
+	cur := wf.Jobs["current"]
+	var foundConflict, foundTested bool
+	for _, s := range cur.Steps {
+		if s.ID == "conflict" {
+			foundConflict = true
+			if strings.Contains(s.If, "WIP:") {
+				t.Errorf("steps.conflict must run for non-WIP PRs too (7262.6), got if: %s", s.If)
+			}
+		}
+		if s.ID == "tested" {
+			foundTested = true
+			if !s.ContinueOnError {
+				t.Errorf("steps.tested should have continue-on-error: true so only steps.conflict fails current on pull_request (7262.3)")
+			}
+		}
+	}
+	if !foundConflict || !foundTested {
+		t.Fatalf("missing conflict (%v) or tested (%v) step in current job", foundConflict, foundTested)
+	}
+	for _, jobName := range []string{"backend-shard", "backend", "lint", "e2e-shard", "e2e"} {
+		jobIf := wf.Jobs[jobName].If
+		if !strings.Contains(jobIf, "github.event_name == 'pull_request' && needs.current.result == 'failure'") {
+			t.Errorf("job %q if condition must gate on pull_request && needs.current.result == 'failure' (7262.3): %s", jobName, jobIf)
+		}
+	}
+	// Verify draft_scoped excludes testdata/ and empty .go-less dirs (7262.11).
+	lintJob := wf.Jobs["lint"]
+	scopedSteps := 0
+	for _, s := range lintJob.Steps {
+		if !strings.Contains(s.Run, "draft_scoped=1") {
+			continue
+		}
+		scopedSteps++
+		if !strings.Contains(s.Run, "testdata") {
+			t.Errorf("draft_scoped lint step must exclude testdata/ directories (7262.11)")
+		}
+		if !strings.Contains(s.Run, "*.go") || !strings.Contains(s.Run, "compgen -G") {
+			t.Errorf("draft_scoped lint step must verify directory still contains .go files via compgen -G (7262.11)")
+		}
+	}
+	if scopedSteps < 2 {
+		t.Errorf("expected at least 2 draft_scoped steps in lint job, got %d", scopedSteps)
+	}
+
+	// Verify NO_COVER=1 with EVIDENCE=1 in gotest-shard.sh omits -cover and -coverprofile (7262.24).
+	tmp := t.TempDir()
+	traceFile := filepath.Join(tmp, "go_args.log")
+	stubGo := filepath.Join(tmp, "go")
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("locate go: %v", err)
+	}
+	script := `#!/bin/bash
+set -euo pipefail
+real_go="` + realGo + `"
+if [ "${1:-}" = "list" ]; then
+  exec "$real_go" "$@"
+fi
+echo "GO_CALL: $*" >> "${WP_NOCOVER_TRACE:?}"
+if [ "${1:-}" = "test" ] && [ "${2:-}" = "-c" ]; then
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+  done
+  cat > "$out" <<'EOF'
+#!/bin/bash
+echo "BIN_CALL: $*" >> "${WP_NOCOVER_TRACE:?}"
+exit 0
+EOF
+  chmod +x "$out"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(stubGo, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", ".forgejo/scripts/gotest-shard.sh", "1", "3", "-timeout", "30m")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(),
+		"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WP_NOCOVER_TRACE="+traceFile,
+		"EVIDENCE=1",
+		"NO_COVER=1",
+		"CORE_LANES=1",
+		"WP_LANES=1",
+		"SHARD_JOBS=1",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gotest-shard.sh with NO_COVER=1 failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	trace := string(raw)
+	if strings.Contains(trace, "-cover") {
+		t.Fatalf("expected NO_COVER=1 to omit all -cover/-coverprofile flags, got:\n%s", trace)
+	}
+}

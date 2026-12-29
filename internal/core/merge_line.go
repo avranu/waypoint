@@ -234,14 +234,21 @@ func (s *Service) lineOrderMode(ctx context.Context, prs []*PullRequest, tip str
 // candidates against ArmedAt preemption and protect their members from
 // background audit-queue flapping (WP-ADR179).
 type liveCandPin struct {
-	ID     int64
-	State  string
-	Urgent bool
-	Heads  []stackHead
+	ID           int64
+	State        string
+	Urgent       bool
+	Heads        []stackHead
+	MergedPrefix int // count of leading heads already in state='merged'
 }
 
 // activeCandidatePins reads live running/passed/ready candidates for ref and
-// returns them alongside a map of PRID -> pinned HeadSHA.
+// returns:
+//   - pins: all live candidates (running/passed/ready) with MergedPrefix computed
+//     from pull_requests.state='merged' so pinActiveCandidates rejects dead
+//     candidates whose leading/interior heads left unmerged (7262.8).
+//   - runningHeads: PRID -> HeadSHA ONLY for stackRunning candidates (NOT
+//     stackPassed/stackReady), so audit-flap shielding applies solely while CI
+//     is in flight and never wedges a passed candidate past frontGrace (7262.1).
 func (s *Service) activeCandidatePins(ctx context.Context, ref lineRef) ([]liveCandPin, map[int64]string) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, state, branch, heads FROM queue_stacks
 		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL AND state IN (?, ?, ?)
@@ -252,7 +259,8 @@ func (s *Service) activeCandidatePins(ctx context.Context, ref lineRef) ([]liveC
 	}
 	defer rows.Close()
 	var pins []liveCandPin
-	pinnedHeads := map[int64]string{}
+	runningHeads := map[int64]string{}
+	headIDs := map[int64]bool{}
 	for rows.Next() {
 		var id int64
 		var state, branch, raw string
@@ -270,23 +278,52 @@ func (s *Service) activeCandidatePins(ctx context.Context, ref lineRef) ([]liveC
 			Heads:  heads,
 		})
 		for _, h := range heads {
-			if h.PRID != 0 && h.SHA != "" {
-				pinnedHeads[h.PRID] = h.SHA
+			if h.PRID != 0 {
+				headIDs[h.PRID] = true
+				if state == stackRunning && h.SHA != "" {
+					runningHeads[h.PRID] = h.SHA
+				}
 			}
 		}
 	}
-	return pins, pinnedHeads
+	// Resolve which leading heads in each candidate have already merged so
+	// pinActiveCandidates distinguishes a clean merged prefix from an unmerged
+	// head that left the line (7262.8).
+	if len(headIDs) > 0 {
+		merged := map[int64]bool{}
+		for id := range headIDs {
+			var st string
+			if s.db.R.QueryRowContext(ctx, `SELECT state FROM pull_requests WHERE id = ?`, id).Scan(&st) == nil && st == "merged" {
+				merged[id] = true
+			}
+		}
+		for i := range pins {
+			m := 0
+			for m < len(pins[i].Heads) && merged[pins[i].Heads[m].PRID] {
+				m++
+			}
+			pins[i].MergedPrefix = m
+		}
+	}
+	return pins, runningHeads
 }
 
-// inLiveCandidate reports whether prID at headSHA is currently part of a live
-// merge-line candidate on ref (used by moveStackChild and babysitStepHeld).
+// inLiveCandidate reports whether prID at headSHA is currently part of any live
+// (running, passed, or ready) merge-line candidate on ref (used by
+// moveStackChild and babysitStepHeld).
 func (s *Service) inLiveCandidate(ctx context.Context, ref lineRef, prID int64, headSHA string) bool {
 	if prID == 0 || ref.base == "" {
 		return false
 	}
-	_, pinnedHeads := s.activeCandidatePins(ctx, ref)
-	sha := pinnedHeads[prID]
-	return sha != "" && (headSHA == "" || sameSHA(sha, headSHA))
+	pins, _ := s.activeCandidatePins(ctx, ref)
+	for _, pin := range pins {
+		for _, h := range pin.Heads {
+			if h.PRID == prID && h.SHA != "" && (headSHA == "" || sameSHA(h.SHA, headSHA)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // pinActiveCandidates orders order so that PRs already being tested by live
@@ -317,15 +354,25 @@ func pinActiveCandidates(order []*PullRequest, pins []liveCandPin, fixer int64, 
 	}
 	var valid []validPin
 	for _, pin := range pins {
-		var rem []*PullRequest
-		for _, h := range pin.Heads {
+		if pin.MergedPrefix < 0 || pin.MergedPrefix >= len(pin.Heads) {
+			continue
+		}
+		// Every head after the merged prefix must still be present in order at
+		// its exact tested SHA; any missing/moved leading, interior, or
+		// trailing head invalidates the candidate so we never pin fragments of
+		// a dead candidate or suppress overrides for it (7262.8).
+		rest := pin.Heads[pin.MergedPrefix:]
+		rem := make([]*PullRequest, 0, len(rest))
+		intact := true
+		for _, h := range rest {
 			p := byID[h.PRID]
 			if p == nil || !sameSHA(p.HeadSHA, h.SHA) {
-				continue
+				intact = false
+				break
 			}
 			rem = append(rem, p)
 		}
-		if len(rem) == 0 {
+		if !intact || len(rem) == 0 {
 			continue
 		}
 		// Ensure topological soundness: every stacked PR in rem must have its
@@ -493,7 +540,7 @@ func (s *Service) admitStackedChildren(ctx context.Context, ref lineRef, ls *lin
 			}
 			inLive := pinnedHeads[c.ID] != "" && sameSHA(pinnedHeads[c.ID], c.HeadSHA)
 			why, unread := s.lineStandingFor(ctx, c, inLive, settledIDs)
-			if unread {
+			if unread && inLive {
 				why = ""
 			}
 			if why != "" {
@@ -627,7 +674,12 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 		ls.order = lineTopoExpand(ls.order, childrenOf)
 	}
 	if len(livePins) > 0 && len(ls.order) > 1 {
+		before := slices.Clone(ls.order)
 		ls.order = pinActiveCandidates(ls.order, livePins, fixer, ls.snap.BaseRed, parentOf)
+		if !slices.Equal(before, ls.order) {
+			s.log.InfoContext(ctx, "candidate pin preserved merge-line order",
+				"repo", ref.repo, "base", ref.base, "pins", len(livePins), "front_before", before[0].Number, "front_after", ls.order[0].Number)
+		}
 	}
 	// If pinning changed order[0], recompute front tip/fixer facts so
 	// FrontFixes, frontBehind, and entry[0].Urgent/OnTip match the actual front.
@@ -1469,6 +1521,7 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 	// locked step when the forge tip updates immediately, avoiding inter-PR
 	// wait gaps and re-exposure to sweeps or flaps (WP-ADR179).
 	if burstCand != 0 && burstPR != 0 {
+		burstMerged := 1
 		for range batchMaxDepth - 1 {
 			if ctx.Err() != nil {
 				break
@@ -1500,6 +1553,11 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 				break
 			}
 			burstPR = nextMerge.PR
+			burstMerged++
+		}
+		if burstMerged > 1 {
+			s.log.InfoContext(ctx, "burst-merged batch heads in one step",
+				"repo", ref.repo, "base", ref.base, "candidate", burstCand, "merged", burstMerged)
 		}
 	}
 	if len(acts) > 0 || len(ls.dropped) > 0 {
@@ -1814,7 +1872,14 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		lane = "urgent"
 	}
 	ciUrgentCandidatesTotal.WithLabelValues(lane).Inc()
-	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
+	mode := "hedged"
+	if ls.snap.Saturated {
+		mode = "saturated"
+	} else if ls.snap.CleanStreak >= cleanStreakForBatchFirst {
+		mode = "batch_first"
+	}
+	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent,
+		"mode", mode, "batch_depth", ls.snap.BatchDepth, "clean_streak", ls.snap.CleanStreak, "saturated", ls.snap.Saturated)
 }
 
 // candRerun runs a failed candidate's failed jobs again, once; a forge that

@@ -500,7 +500,373 @@ func TestMergeSpeedNotePoolSaturationUsesPoolCapacity(t *testing.T) {
 	if be.s.poolSaturated(be.ctx, 7) {
 		t.Fatalf("expected forge 7 with 2/4 busy and fresh waiting job NOT to be saturated")
 	}
-	if !strings.Contains(reasonConflict("main"), "main") {
-		t.Fatal("unexpected reasonConflict")
+	// 7262.23: remove unrelated reasonConflict assertion.
+}
+
+// TestAudit7262_RunningAuditOnPassedCandidateGivesWay verifies 7262.1 and 7262.5:
+// a running audit shields a stackRunning candidate from mid-CI flap eviction,
+// but once the candidate passes (stackPassed/stackReady), lineStandingFor no
+// longer skips auditGoingErr so frontGrace expires cleanly and frontGivesWay
+// unblocks #8 behind #7 instead of wedging the merge line for 5h-8h.
+func TestAudit7262_RunningAuditOnPassedCandidateGivesWay(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	p7 := se.pr(7)
+	now := se.clockNow().UnixMilli()
+
+	// Insert a running blocking audit on #7's current head.
+	res, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO runner_jobs(owner_id, kind, state, timeout, started_at, created_at, input)
+		VALUES (?, ?, 'running', 3600, ?, ?, '{}')`, se.admin.User.ID, JobAudit, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := res.LastInsertId()
+	var projID int64
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT id FROM projects LIMIT 1`).Scan(&projID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO code_audits(project_id, pr_id, pr_number, forge_id, repo, target, ref, title, instructions, prompt, models, owner_id, blocking, status, job_id, created_at, request_key)
+		VALUES (?, ?, 7, ?, ?, 'pr', ?, 't', '', '', '[]', ?, 1, 'running', ?, ?, ?)`,
+		projID, p7.ID, p7.ForgeID, p7.Repo, p7.HeadSHA, se.admin.User.ID, jobID, now, "pr-audit:7:"+p7.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 7262.18: unpinned (skipAuditGoing=false) waits on running audit;
+	// pinned running candidate (skipAuditGoing=true) survives mid-CI flap.
+	var rd PRReadiness
+	holdsFalse, err := se.s.reviewHoldsForLine(se.ctx, p7, true, false, &rd)
+	if err != nil || len(holdsFalse) == 0 {
+		t.Fatalf("expected skipAuditGoing=false to report running audit hold, got holds=%v err=%v", holdsFalse, err)
+	}
+	holdsTrue, err := se.s.reviewHoldsForLine(se.ctx, p7, true, true, &rd)
+	if err != nil || len(holdsTrue) != 0 {
+		t.Fatalf("expected skipAuditGoing=true to bypass running audit hold, got holds=%v err=%v", holdsTrue, err)
+	}
+	goingFalse, _, err := se.s.reviewGoingForLine(se.ctx, p7, false)
+	if err != nil || !goingFalse {
+		t.Fatalf("expected reviewGoingForLine(false) to report audit going, got %v err=%v", goingFalse, err)
+	}
+	goingTrue, _, err := se.s.reviewGoingForLine(se.ctx, p7, true)
+	if err != nil || goingTrue {
+		t.Fatalf("expected reviewGoingForLine(true) to bypass audit going, got %v err=%v", goingTrue, err)
+	}
+
+	// Now pass candidate 0 ([7]) while the audit is STILL running.
+	se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
+	se.line()
+
+	// Advance clock past frontGrace (15m) + 1m; #7 MUST give way so #8 advances
+	// instead of wedging the merge line!
+	se.setClock(se.clockNow().Add(frontGrace + time.Minute))
+	se.line()
+	order := se.lineOrderNumbers()
+	if len(order) == 0 || order[0] != 8 {
+		t.Fatalf("expected #7 with stalled running audit past frontGrace to give way and let #8 lead, got line order %v", order)
+	}
+}
+
+// TestAudit7262_UrgentSupersetNotRestartedOnBisectionOrRerun verifies 7262.2 & 7262.4:
+//  1. Failing [1..4] while urgent [1..5] is running cancels [1..5] with endBatchSplit
+//     (NOT endLineChanged, 7262.4) and bisects to [1..2] instead of immediately
+//     restarting [1..5] on the same step (7262.2).
+//  2. First failure on [1..4] (pendingRerun) does NOT launch an urgent superset [1..5].
+func TestAudit7262_UrgentSupersetNotRestartedOnBisectionOrRerun(t *testing.T) {
+	u5 := e(5)
+	u5.Urgent = true
+	entries := []lineEntry{e(1), e(2), e(3), e(4), u5}
+
+	c4 := cand(10, candFailed, 1, 2, 3, 4)
+	c4.Reran = true
+	c5 := cand(11, candRunning, 1, 2, 3, 4, 5)
+	c5.Urgent = true
+
+	acts := planLine(lineSnap{Entries: entries, BatchDepth: 4, Cands: []lineCand{c4, c5}})
+	var end10, end11 string
+	var startLens []int
+	for _, a := range acts {
+		if a.Kind == lineEnd && a.Cand == 10 {
+			end10 = a.End
+		}
+		if a.Kind == lineEnd && a.Cand == 11 {
+			end11 = a.End
+		}
+		if a.Kind == lineStart {
+			startLens = append(startLens, len(a.Heads))
+		}
+	}
+	if end10 != endBatchSplit || end11 != endBatchSplit {
+		t.Fatalf("expected both failed [1..4] and cancelled superset [1..5] to end with endBatchSplit, got end10=%q end11=%q (%+v)", end10, end11, acts)
+	}
+	if len(startLens) != 1 || startLens[0] != 2 {
+		t.Fatalf("expected bisection start len=2 (not restarting urgent [1..5]), got starts=%v (%+v)", startLens, acts)
+	}
+
+	// While [1..4] is on its first failure (pendingRerun), Step 1 must NOT start urgent [1..5].
+	c4First := cand(12, candFailed, 1, 2, 3, 4)
+	actsRerun := planLine(lineSnap{Entries: entries, BatchDepth: 4, Cands: []lineCand{c4First}})
+	if len(actsRerun) != 1 || actsRerun[0].Kind != lineRerun || actsRerun[0].Cand != 12 {
+		t.Fatalf("expected only lineRerun while [1..4] reruns (no urgent superset [1..5]), got %+v", actsRerun)
+	}
+}
+
+// TestAudit7262_PinActiveCandidatesRejectsFragmentedAndTestsTopoAndFixer verifies
+// 7262.8 and 7262.21:
+//  1. A candidate missing an interior head [A, B(missing), C] or unmerged leading
+//     head is NOT a valid pin and must NOT demote an urgent PR.
+//  2. topoOK=false rejects pins where a child appears before its parent.
+//  3. fixer override on a red base precedes a non-passed running pin.
+func TestAudit7262_PinActiveCandidatesRejectsFragmentedAndTestsTopoAndFixer(t *testing.T) {
+	at := func(m int) *time.Time {
+		v := time.Date(2026, 12, 29, 10, m, 0, 0, time.UTC)
+		return &v
+	}
+	mk := func(id int64, num int, sha string, armedMin int, urgent bool) *PullRequest {
+		p := &PullRequest{ID: id, Number: num, HeadSHA: sha, State: "draft", ArmedAt: at(armedMin)}
+		if urgent {
+			p.Labels = []string{CIUrgentLabel}
+		}
+		return p
+	}
+	prA := mk(10, 1, "sha-a", 5, false)
+	prC := mk(30, 3, "sha-c", 6, false)
+	prU := mk(40, 4, "sha-u", 9, true)
+	prF := mk(50, 5, "sha-f", 10, false)
+
+	// 1. Interior missing head B (ID 20) invalidates the passed candidate pin.
+	fragPin := []liveCandPin{{
+		ID:    99,
+		State: stackPassed,
+		Heads: []stackHead{
+			{PRID: prA.ID, Number: 1, SHA: "sha-a"},
+			{PRID: 20, Number: 2, SHA: "sha-b-missing"},
+			{PRID: prC.ID, Number: 3, SHA: "sha-c"},
+		},
+	}}
+	gotFrag := pinActiveCandidates([]*PullRequest{prU, prA, prC}, fragPin, 0, false, nil)
+	if gotFrag[0].ID != prU.ID {
+		t.Fatalf("expected invalidated fragmented pin NOT to suppress urgent PR U, got [%d, %d, %d]", gotFrag[0].Number, gotFrag[1].Number, gotFrag[2].Number)
+	}
+
+	// 2. Unmerged leading missing head B also invalidates the pin (no MergedPrefix).
+	leadMissing := []liveCandPin{{
+		ID:    100,
+		State: stackPassed,
+		Heads: []stackHead{
+			{PRID: 20, Number: 2, SHA: "sha-b-unmerged"},
+			{PRID: prC.ID, Number: 3, SHA: "sha-c"},
+		},
+	}}
+	gotLead := pinActiveCandidates([]*PullRequest{prU, prC}, leadMissing, 0, false, nil)
+	if gotLead[0].ID != prU.ID {
+		t.Fatalf("expected unmerged missing leading head to invalidate pin, got [%d, %d]", gotLead[0].Number, gotLead[1].Number)
+	}
+
+	// 3. topoOK=false (7262.21): child C pinned without its parent A ahead of it is rejected.
+	badTopo := []liveCandPin{{
+		ID:    101,
+		State: stackRunning,
+		Heads: []stackHead{{PRID: prC.ID, Number: 3, SHA: "sha-c"}},
+	}}
+	parentOf := map[int64]int64{prC.ID: prA.ID}
+	gotTopo := pinActiveCandidates([]*PullRequest{prA, prC}, badTopo, 0, false, parentOf)
+	if gotTopo[0].ID != prA.ID || gotTopo[1].ID != prC.ID {
+		t.Fatalf("expected topo-invalid pin [C] without parent A to be rejected, got [%d, %d]", gotTopo[0].Number, gotTopo[1].Number)
+	}
+
+	// 4. Red-base fixer override (7262.21): fixer F precedes running pin [A, C].
+	runPin := []liveCandPin{{
+		ID:    102,
+		State: stackRunning,
+		Heads: []stackHead{{PRID: prA.ID, Number: 1, SHA: "sha-a"}, {PRID: prC.ID, Number: 3, SHA: "sha-c"}},
+	}}
+	gotFix := pinActiveCandidates([]*PullRequest{prF, prA, prC}, runPin, prF.ID, true, nil)
+	if gotFix[0].ID != prF.ID {
+		t.Fatalf("expected red-base fixer F to precede running pin [A, C], got [%d, %d, %d]", gotFix[0].Number, gotFix[1].Number, gotFix[2].Number)
+	}
+}
+
+// TestAudit7262_RenumberStackedChildModifyingParentMigrationNoFalseDuplicate
+// verifies 7262.10: when stacked child P2 modifies a migration file added by
+// open parent P1 (so !onBase[fp] is true), renumberInputs does NOT add fp to
+// P2's Adds and does not trigger a false duplicate clash.
+func TestAudit7262_RenumberStackedChildModifyingParentMigrationNoFalseDuplicate(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := be.clockNow().UnixMilli()
+	ins := func(num int, head, base string) *PullRequest {
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, created_at, updated_at)
+			VALUES (?, 'me/app', ?, 't', 'https://git.example.com/me/app/pulls/1', 'draft', ?, ?, ?, ?, ?, ?)`,
+			be.f.ID, num, head, base, "sha-"+head, now, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		pr, err := be.s.prByID(be.ctx, be.s.db.R, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr.files = []string{"internal/db/migrations/0191_foo.sql"}
+		pr.filesKnown = true
+		return pr
+	}
+	p1 := ins(301, "feat-parent", "main")
+	p2 := ins(302, "feat-child", "feat-parent")
+
+	in, _, sure := be.s.renumberInputs(be.ctx, &renumberTools{}, lineRef{forge: be.f.ID, repo: "me/app", base: "main"},
+		[]string{"internal/db/migrations/*.sql"}, map[string]bool{}, map[int64]int{}, []*PullRequest{p1, p2})
+	if !sure || len(in) != 2 {
+		t.Fatalf("expected sure=true len=2, got sure=%v len=%d", sure, len(in))
+	}
+	if len(in[0].Adds) != 1 || in[0].Adds[0] != "internal/db/migrations/0191_foo.sql" {
+		t.Fatalf("expected parent P1 to own add 0191_foo.sql, got %v", in[0].Adds)
+	}
+	if len(in[1].Adds) != 0 {
+		t.Fatalf("expected stacked child P2 modifying P1's migration NOT to claim duplicate add, got %v", in[1].Adds)
+	}
+}
+
+// TestAudit7262_QuotaWaitClassifierUnifiedAndDirect verifies 7262.14 & 7262.19:
+// isAnyQuotaWait and babysitWaitIndicatesQuota agree across all provider wait
+// strings (case-insensitive) and reject non-quota waits.
+func TestAudit7262_QuotaWaitClassifierUnifiedAndDirect(t *testing.T) {
+	positives := []string{
+		"resting for Claude quota: week pace",
+		"round 2: held for Claude quota (paused; job #9)",
+		"Held for Claude quota: 5h guard",
+		"Antigravity's Gemini quota is full; the next round goes after 05:00 UTC",
+		"Claude Code and Antigravity quotas are full; the next round goes after 05:00 UTC",
+		"OpenCode's usage limit is active; the next round goes after 05:00 UTC",
+		"usage limit reached",
+		"quota is unknown",
+		"ROUND 1: HELD FOR CLAUDE QUOTA",
+	}
+	for _, w := range positives {
+		if !isAnyQuotaWait(w) {
+			t.Errorf("isAnyQuotaWait(%q) = false, want true", w)
+		}
+		if !babysitWaitIndicatesQuota(w) {
+			t.Errorf("babysitWaitIndicatesQuota(%q) = false, want true", w)
+		}
+	}
+	negatives := []string{
+		"",
+		"checks running on abc1234",
+		"waiting for audit #7200 to finish",
+		"merges after #913, which is still a draft",
+		"quiet until 19:54 UTC",
+	}
+	for _, w := range negatives {
+		if isAnyQuotaWait(w) {
+			t.Errorf("isAnyQuotaWait(%q) = true, want false", w)
+		}
+		if babysitWaitIndicatesQuota(w) {
+			t.Errorf("babysitWaitIndicatesQuota(%q) = true, want false", w)
+		}
+	}
+}
+
+// TestAudit7262_LineCleanStreakQuery verifies 7262.20: lineCleanStreak counts
+// consecutive recent non-conflict merged candidates, stops at the first failed
+// row, ignores conflicts, and caps at cleanStreakForBatchFirst.
+func TestAudit7262_LineCleanStreakQuery(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	pr := se.pr(7)
+	ref := lineOf(pr)
+	if got := se.s.lineCleanStreak(se.ctx, ref); got != 0 {
+		t.Fatalf("empty history: got %d, want 0", got)
+	}
+	addRow := func(i int, state string) {
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, branch, commit_sha, state, created_at, ended_at)
+			VALUES (?, ?, ?, ?, 'x', '[]', ?, ?, ?, 1, ?)`,
+			pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, "wp-queue/main/s"+string(rune('a'+i)), "sha"+string(rune('a'+i)), state, 100+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addRow(1, stackFailed)
+	addRow(2, stackMerged)
+	addRow(3, stackConflict) // ignored
+	addRow(4, stackMerged)
+	if got := se.s.lineCleanStreak(se.ctx, ref); got != 2 {
+		t.Fatalf("failed -> merged -> conflict -> merged: got %d, want 2", got)
+	}
+	addRow(5, stackMerged)
+	addRow(6, stackMerged)
+	addRow(7, stackMerged)
+	if got := se.s.lineCleanStreak(se.ctx, ref); got != cleanStreakForBatchFirst {
+		t.Fatalf("5 consecutive merges should cap at %d, got %d", cleanStreakForBatchFirst, got)
+	}
+}
+
+// TestAudit7262_DoctorLinesPreservesArmedStackedPRInQuietRepo verifies 7262.17:
+// when an armed child is stacked on an unarmed parent in a repo with 0 merges
+// in 24h, CIDoctor still reports the armed PR under its root base rather than
+// silently dropping it.
+func TestAudit7262_DoctorLinesPreservesArmedStackedPRInQuietRepo(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := be.clockNow().UnixMilli()
+	// Remove any existing PRs in me/app so main has 0 direct armed PRs and 0 merges.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM pull_requests WHERE repo = 'me/app'`); err != nil {
+		t.Fatal(err)
+	}
+	// Unarmed parent #310 (feat-a -> main), armed child #311 (feat-b -> feat-a).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 310, 'parent', 'https://git.example.com/me/app/pulls/310', 'draft', 'feat-a', 'main', 'sha-a', ?, ?, ?)`,
+		be.f.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 311, 'child', 'https://git.example.com/me/app/pulls/311', 'draft', 'feat-b', 'feat-a', 'sha-b', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	d := &CIDoctor{}
+	vis := func(int64, string) (string, bool) { return "APP", true }
+	if err := be.s.doctorLines(be.ctx, d, be.clockNow(), vis, map[string]*ciRepoData{}); err != nil {
+		t.Fatal(err)
+	}
+	var foundMain bool
+	for _, l := range d.Lines {
+		if l.Base == "main" && l.Armed == 1 {
+			foundMain = true
+		}
+		if l.Base == "feat-a" {
+			t.Fatalf("ephemeral stack branch feat-a should not be reported as its own line: %+v", l)
+		}
+	}
+	if !foundMain {
+		t.Fatalf("expected root line main with Armed=1 for stacked child #311 in quiet repo, got %+v", d.Lines)
+	}
+}
+
+// TestAudit7262_RetargetPreserveFalseAndAbsentParentWaiver verifies 7262.22.
+func TestAudit7262_RetargetPreserveFalseAndAbsentParentWaiver(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	p7 := se.pr(7)
+	p8 := se.pr(8)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET base_ref = ? WHERE id = ?`, p7.HeadRef, p8.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Absent parent (inLine does NOT contain p7.ID): stack wait MUST NOT be waived.
+	reasons, _ := se.s.mergeWaitReasonsForLine(se.ctx, se.pr(8), map[int64]bool{99999: true})
+	if len(reasons) == 0 || !isStackWait(reasons[0]) {
+		t.Fatalf("expected stack wait when parent #7 is absent from inLine, got %v", reasons)
+	}
+	// preserveQueue=false MUST clear queued_at.
+	now := se.clockNow()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET queued_at = ? WHERE id = ?`, now.UnixMilli(), p8.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := se.s.write(se.ctx, SystemActor(), func(t *tx) error {
+		return retargetStackChildBase(se.ctx, t, p8.ID, "main", false, now)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := se.pr(8); got.BaseRef != "main" || got.QueuedAt != nil {
+		t.Fatalf("expected preserveQueue=false to set base_ref=main and clear queued_at, got base=%q queued=%v", got.BaseRef, got.QueuedAt)
 	}
 }

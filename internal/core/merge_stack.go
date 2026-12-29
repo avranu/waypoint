@@ -395,20 +395,19 @@ func (s *Service) unsettled(ctx context.Context, pr *PullRequest) (why string, u
 func (s *Service) unsettledForLine(ctx context.Context, pr *PullRequest, inLiveCand bool, inLine map[int64]bool) (why string, unread bool) {
 	// A head that owes its audit is asked for it now, not at the ready mark
 	// the line gives it: that audit's findings start a round whose push ends
-	// the candidate that got it there (WP-1852). Once the row exists, the
-	// audit going and its findings hold it below; where nothing would create
-	// the audit (auditOwed) or the request is refused it is settled without.
-	if !inLiveCand {
-		waiting, err := s.requestHeadAudit(ctx, pr)
-		if err != nil {
-			if readFault(err) {
-				s.log.WarnContext(ctx, "read whether a pull request's head owes an audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
-			}
-			return "its audits couldn't be read", true
+	// the candidate that got it there (WP-1852). Always call requestHeadAudit
+	// even when inLiveCand is true (it is a no-op once an audit row exists on
+	// this HeadSHA, and guarantees newly-owed audits are still requested;
+	// 7262.5).
+	waiting, err := s.requestHeadAudit(ctx, pr)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read whether a pull request's head owes an audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		if waiting {
-			return "its head hasn't been audited yet", false
-		}
+		return "its audits couldn't be read", true
+	}
+	if waiting {
+		return "its head hasn't been audited yet", false
 	}
 	going, why, err := s.reviewGoingForLine(ctx, pr, inLiveCand)
 	if err != nil {

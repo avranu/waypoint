@@ -153,7 +153,7 @@ func (s *Service) renumberOnPR(ctx context.Context, e *Event) {
 		if err != nil || pr.BaseRef == "" || (pr.State != "open" && pr.State != "draft") || pr.SupersededAt != nil {
 			return
 		}
-		ref := lineOf(pr)
+		ref := s.rootLineOf(ctx, pr)
 		members, err := s.lineMembers(ctx, ref)
 		if err != nil {
 			return
@@ -190,6 +190,9 @@ func (s *Service) sweepRenumber(ctx context.Context) {
 	for _, ref := range refs {
 		if ctx.Err() != nil {
 			return
+		}
+		if s.isEphemeralStackBranch(ctx, ref) {
+			continue
 		}
 		if members, err := s.lineMembers(ctx, ref); err != nil || len(members) > 0 {
 			continue
@@ -460,6 +463,11 @@ func (s *Service) renumberBase(ctx context.Context, rt *renumberTools, ref lineR
 // when some pull request's numbers could not be read.
 func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lineRef, pats []string, onBase map[string]bool, place map[int64]int, prs []*PullRequest) (in []numbering.PR, byID map[int64]*PullRequest, sure bool) {
 	byID = map[int64]*PullRequest{}
+	// openPRsOn returns parents before stacked children; track numbered files
+	// introduced by each open branch (including inherited ancestor adds) so a
+	// stacked child modifying its parent's migration is not misclassified as a
+	// duplicate add against main (7262.10).
+	addedByHead := map[string]map[string]bool{}
 	for _, p := range prs {
 		byID[p.ID] = p
 		s.loadPRFiles(ctx, p)
@@ -475,10 +483,19 @@ func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lin
 		if i, ok := place[p.ID]; ok {
 			rp.Place = i
 		}
+		var parentAdds map[string]bool
+		if p.BaseRef != ref.base {
+			parentAdds = addedByHead[p.BaseRef]
+		}
 		var diffLoaded bool
 		var addedInDiff map[string]bool
 		for _, fp := range adds {
 			if !matchesAny(pats, fp) {
+				continue
+			}
+			if parentAdds[fp] {
+				// File was introduced by an open stack ancestor (not by p);
+				// modifying it in the child is not a duplicate-number add.
 				continue
 			}
 			if !onBase[fp] || fromHead {
@@ -496,6 +513,16 @@ func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lin
 			if addedInDiff[fp] {
 				rp.Adds = append(rp.Adds, fp)
 			}
+		}
+		if p.HeadRef != "" && (len(parentAdds) > 0 || len(rp.Adds) > 0) {
+			own := make(map[string]bool, len(parentAdds)+len(rp.Adds))
+			for fp := range parentAdds {
+				own[fp] = true
+			}
+			for _, fp := range rp.Adds {
+				own[fp] = true
+			}
+			addedByHead[p.HeadRef] = own
 		}
 		in = append(in, rp)
 	}
