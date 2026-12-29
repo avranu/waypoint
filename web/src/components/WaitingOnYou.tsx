@@ -1,12 +1,15 @@
+import { useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import clsx from 'clsx'
 import {
   BookOpenCheck,
+  ChevronDown,
   ChevronRight,
   CircleCheckBig,
   Globe,
   PencilRuler,
+  Scale,
   Webhook,
 } from 'lucide-react'
 import {
@@ -42,6 +45,57 @@ export function RequestAge({ r }: { r: Pick<WRequest, 'created_at'> }) {
   )
 }
 
+function WaitingRequestRow({
+  r,
+  onOpen,
+  className,
+}: {
+  r: WRequest
+  onOpen: (ref: string) => void
+  className: string
+}) {
+  return (
+    <li>
+      <button onClick={() => onOpen(r.ref)} className={className}>
+        <span
+          className={clsx(
+            'flex size-8 shrink-0 items-center justify-center rounded-lg [&>svg]:size-4',
+            isOldRequest(r) ? 'bg-sunken text-muted' : 'bg-accent-soft text-fg',
+          )}
+        >
+          {requestIcon[r.kind]}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span
+            className={clsx(
+              'block truncate text-[14px] font-medium',
+              isOldRequest(r) && 'text-muted',
+            )}
+          >
+            {r.title}
+          </span>
+          <span className="block truncate text-[13px] text-muted">
+            {kindLabel[r.kind]}
+            {r.agent ? ` · ${r.agent.split('/').pop()}` : ''}
+            {r.session ? ` · ${r.session.machine}` : ''}
+            {r.project ? ` · ${r.project.key}` : ''}
+            {r.auto && (
+              <>
+                {' · '}
+                <span title="Filed automatically from the end of the agent's turn">auto</span>
+              </>
+            )}
+          </span>
+        </span>
+        <RequestSafetyBadge safety={r.safety} />
+        <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
+        <RequestAge r={r} />
+        <ChevronRight className="size-4 shrink-0 text-subtle" />
+      </button>
+    </li>
+  )
+}
+
 export function WaitingOnYou({
   w,
   onOpen,
@@ -51,139 +105,166 @@ export function WaitingOnYou({
   onOpen: (ref: string) => void
   className?: string
 }) {
+  const [flaggedOpen, setFlaggedOpen] = useState(false)
   const row =
     'flex w-full items-center gap-3 border-b border-line px-4 py-3 text-left last:border-b-0 hover:bg-hover'
+  const hasPrimary =
+    w.requests.length > 0 ||
+    (w.hooks?.length ?? 0) > 0 ||
+    w.design > 0 ||
+    w.review > 0 ||
+    (w.closes ?? 0) > 0 ||
+    (w.outside ?? 0) > 0 ||
+    (w.outside_pulls ?? 0) > 0
+  const flagged = w.flagged_requests ?? []
+  const flaggedCount = w.flagged_count ?? flagged.length
   return (
-    <section aria-label="Waiting on you" className={clsx(className)}>
-      <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">
-        Waiting on you
-      </h2>
-      <ul className="overflow-hidden rounded-xl border border-line bg-panel">
-        {w.requests.map((r) => (
-          <li key={r.id}>
-            <button onClick={() => onOpen(r.ref)} className={row}>
-              <span
-                className={clsx(
-                  'flex size-8 shrink-0 items-center justify-center rounded-lg [&>svg]:size-4',
-                  isOldRequest(r) ? 'bg-sunken text-muted' : 'bg-accent-soft text-fg',
-                )}
-              >
-                {requestIcon[r.kind]}
+    <>
+      {hasPrimary && (
+        <section aria-label="Waiting on you" className={clsx(className)}>
+          <h2 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-subtle">
+            Waiting on you
+          </h2>
+          <ul className="overflow-hidden rounded-xl border border-line bg-panel">
+            {w.requests.map((r) => (
+              <WaitingRequestRow key={r.id} r={r} onOpen={onOpen} className={row} />
+            ))}
+            {w.hooks?.length > 0 && <HooksRow hooks={w.hooks} className={row} />}
+            {w.design > 0 && (
+              <li>
+                <Link to="/design/review" className={row}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
+                    <PencilRuler />
+                  </span>
+                  <span className="min-w-0 flex-1 text-[14px]">
+                    {plural(w.design, 'design note or edit', 'design notes and edits')} to approve
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-subtle" />
+                </Link>
+              </li>
+            )}
+            {w.review > 0 && (
+              <li>
+                <Link to="/search" search={{ q: 'is:unreviewed', mode: 'issues' }} className={row}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
+                    <BookOpenCheck />
+                  </span>
+                  <span className="min-w-0 flex-1 text-[14px]">
+                    {plural(
+                      w.review,
+                      'piece of agent-written text',
+                      'pieces of agent-written text',
+                    )}{' '}
+                    to review
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-subtle" />
+                </Link>
+              </li>
+            )}
+            {(w.closes ?? 0) > 0 && (
+              <li>
+                <Link to="/catch-up" className={row}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
+                    <CircleCheckBig />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[14px]">
+                      {plural(w.closes ?? 0, 'task')} agents finished, not looked at yet
+                    </span>
+                    <span className="block text-[13px] text-muted">
+                      Catch up on them one at a time: what changed, screenshots, where to try it.
+                    </span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-subtle" />
+                </Link>
+              </li>
+            )}
+            {(w.outside ?? 0) > 0 && (
+              <li>
+                <Link to="/search" search={{ q: 'is:outside', mode: 'issues' }} className={row}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-4">
+                    <Globe />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[14px]">
+                      {plural(w.outside ?? 0, 'issue', 'issues')} with text from outside to approve
+                    </span>
+                    <span className="block text-[13px] text-muted">
+                      Written on a forge by people who aren't Waypoint people; agents can't see it
+                      yet.
+                    </span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-subtle" />
+                </Link>
+              </li>
+            )}
+            {(w.outside_pulls ?? 0) > 0 && (
+              <li>
+                <Link to="/agents" search={{ tab: 'pulls' }} className={row}>
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-4">
+                    <Globe />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[14px]">
+                      {plural(w.outside_pulls ?? 0, 'pull request', 'pull requests')} with text from
+                      outside to approve
+                    </span>
+                    <span className="block text-[13px] text-muted">
+                      Marked From outside: no agent or bot touches them until you approve.
+                    </span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-subtle" />
+                </Link>
+              </li>
+            )}
+          </ul>
+        </section>
+      )}
+      {flaggedCount > 0 && (
+        <section aria-label="Flagged by adversarial review" className={clsx(className)}>
+          <div className="overflow-hidden rounded-xl border border-line bg-panel">
+            <button
+              type="button"
+              aria-expanded={flaggedOpen}
+              onClick={() => setFlaggedOpen((v) => !v)}
+              className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-hover"
+            >
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-3.5">
+                <Scale />
               </span>
               <span className="min-w-0 flex-1">
-                <span
-                  className={clsx(
-                    'block truncate text-[14px] font-medium',
-                    isOldRequest(r) && 'text-muted',
-                  )}
-                >
-                  {r.title}
+                <span className="block text-[13px] font-medium text-fg">
+                  {plural(flaggedCount, 'request')} held by adversarial review
                 </span>
-                <span className="block truncate text-[13px] text-muted">
-                  {kindLabel[r.kind]}
-                  {r.agent ? ` · ${r.agent.split('/').pop()}` : ''}
-                  {r.session ? ` · ${r.session.machine}` : ''}
-                  {r.project ? ` · ${r.project.key}` : ''}
-                  {r.auto && (
-                    <>
-                      {' · '}
-                      <span title="Filed automatically from the end of the agent's turn">auto</span>
-                    </>
-                  )}
+                <span className="block text-[12px] text-muted">
+                  Flagged as concerns or misdirected; active agents were notified to revise. Click
+                  to inspect or decide anyway.
                 </span>
               </span>
-              <RequestSafetyBadge safety={r.safety} />
-              <AdversarialReviewBadge review={r.adversarial_review} open={r.state === 'open'} />
-              <RequestAge r={r} />
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
+              {flaggedOpen ? (
+                <ChevronDown className="size-4 shrink-0 text-subtle" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0 text-subtle" />
+              )}
             </button>
-          </li>
-        ))}
-        {w.hooks?.length > 0 && <HooksRow hooks={w.hooks} className={row} />}
-        {w.design > 0 && (
-          <li>
-            <Link to="/design/review" className={row}>
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
-                <PencilRuler />
-              </span>
-              <span className="min-w-0 flex-1 text-[14px]">
-                {plural(w.design, 'design note or edit', 'design notes and edits')} to approve
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
-            </Link>
-          </li>
-        )}
-        {w.review > 0 && (
-          <li>
-            <Link to="/search" search={{ q: 'is:unreviewed', mode: 'issues' }} className={row}>
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
-                <BookOpenCheck />
-              </span>
-              <span className="min-w-0 flex-1 text-[14px]">
-                {plural(w.review, 'piece of agent-written text', 'pieces of agent-written text')} to
-                review
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
-            </Link>
-          </li>
-        )}
-        {(w.closes ?? 0) > 0 && (
-          <li>
-            <Link to="/catch-up" className={row}>
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-muted [&>svg]:size-4">
-                <CircleCheckBig />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-[14px]">
-                  {plural(w.closes ?? 0, 'task')} agents finished, not looked at yet
-                </span>
-                <span className="block text-[13px] text-muted">
-                  Catch up on them one at a time: what changed, screenshots, where to try it.
-                </span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
-            </Link>
-          </li>
-        )}
-        {(w.outside ?? 0) > 0 && (
-          <li>
-            <Link to="/search" search={{ q: 'is:outside', mode: 'issues' }} className={row}>
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-4">
-                <Globe />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-[14px]">
-                  {plural(w.outside ?? 0, 'issue', 'issues')} with text from outside to approve
-                </span>
-                <span className="block text-[13px] text-muted">
-                  Written on a forge by people who aren't Waypoint people; agents can't see it yet.
-                </span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
-            </Link>
-          </li>
-        )}
-        {(w.outside_pulls ?? 0) > 0 && (
-          <li>
-            <Link to="/agents" search={{ tab: 'pulls' }} className={row}>
-              <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-warn/15 text-warn [&>svg]:size-4">
-                <Globe />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="block text-[14px]">
-                  {plural(w.outside_pulls ?? 0, 'pull request', 'pull requests')} with text from
-                  outside to approve
-                </span>
-                <span className="block text-[13px] text-muted">
-                  Marked From outside: no agent or bot touches them until you approve.
-                </span>
-              </span>
-              <ChevronRight className="size-4 shrink-0 text-subtle" />
-            </Link>
-          </li>
-        )}
-      </ul>
-    </section>
+            {flaggedOpen && flagged.length > 0 && (
+              <>
+                <ul className="border-t border-line">
+                  {flagged.map((r) => (
+                    <WaitingRequestRow key={r.id} r={r} onOpen={onOpen} className={row} />
+                  ))}
+                </ul>
+                {flaggedCount > flagged.length && (
+                  <p className="border-t border-line px-4 py-2 text-[12px] text-subtle">
+                    Showing the newest {flagged.length} of {flaggedCount} held requests.
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+    </>
   )
 }
 

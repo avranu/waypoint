@@ -127,8 +127,8 @@ async function run(width, scheme) {
 
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("DELETE FROM requests WHERE project_id IS NULL OR number > 5");
   db.exec("UPDATE requests SET state = 'open', decision = '', answer = '', note = '', decided_by = NULL, decided_at = NULL, delivered_at = NULL, snoozed_until = NULL, error = '', result = '{}', apply_path = '' WHERE number <= 5");
-  db.exec("DELETE FROM requests WHERE number > 5");
   db.exec("DELETE FROM request_reviews");
   const changeReq = db.prepare("SELECT id FROM requests WHERE kind = 'change' AND number = 2").get();
   if (changeReq) {
@@ -202,22 +202,40 @@ async function run(width, scheme) {
   db.close();
 
   const waiting = await api("GET", "/waiting");
-  ok(waiting.requests.length === 5 && waiting.total >= 5, `${tag} API: ${waiting.requests.length} requests wait on robin`);
+  ok(
+    waiting.requests.length === 3 &&
+      waiting.flagged_requests?.length === 2 &&
+      waiting.flagged_count === 2 &&
+      waiting.total >= 3,
+    `${tag} API: ${waiting.requests.length} clear + ${waiting.flagged_count} flagged requests (total=${waiting.total})`,
+  );
 
   await page.goto(base + "/inbox");
   const section = page.getByRole("region", { name: "Waiting on you" });
   await section.waitFor();
-  ok((await section.getByRole("button").count()) === 5, `${tag} five requests under Waiting on you`);
-  ok(await section.locator("[data-review-verdict='concerns']").isVisible(), `${tag} adversarial review concerns badge shows on waiting row`);
-  ok(await section.locator("[data-review-verdict='misdirected']").isVisible(), `${tag} adversarial review misdirected badge shows on waiting row`);
+  ok((await section.getByRole("button").count()) === 3, `${tag} three clear requests under Waiting on you`);
   ok(await section.getByText("Which database should the new tests use?").isVisible(), `${tag} the question is listed`);
-  ok(await section.getByText(/File change · claude-code · box · RQ/).isVisible(), `${tag} each row says who, where and which project`);
+  ok(
+    (await section.locator("[data-review-verdict='concerns']").count()) === 0 &&
+      (await section.locator("[data-review-verdict='misdirected']").count()) === 0,
+    `${tag} concerns and misdirected requests are held out of the primary Waiting on you list`,
+  );
+  const flaggedSection = page.getByRole("region", { name: "Flagged by adversarial review" });
+  await flaggedSection.waitFor();
+  const flaggedToggle = flaggedSection.getByRole("button", { name: /2 requests held by adversarial review/ });
+  ok((await flaggedToggle.getAttribute("aria-expanded")) === "false", `${tag} flagged requests disclosure starts collapsed`);
+  await flaggedToggle.click();
+  ok((await flaggedToggle.getAttribute("aria-expanded")) === "true", `${tag} flagged requests disclosure expands on click`);
+  ok(await flaggedSection.locator("[data-review-verdict='concerns']").isVisible(), `${tag} adversarial review concerns badge shows in flagged disclosure`);
+  ok(await flaggedSection.locator("[data-review-verdict='misdirected']").isVisible(), `${tag} adversarial review misdirected badge shows in flagged disclosure`);
+  ok(await flaggedSection.getByText(/File change · claude-code · box · RQ/).isVisible(), `${tag} each flagged row says who, where and which project`);
+  await flaggedToggle.click();
   const badge = await page.locator("aside a[href='/inbox'], nav a[href='/inbox']").filter({ visible: true }).first().innerText();
   const unread = (await api("GET", "/inbox")).summary.live_unread;
   const expected = waiting.total + unread;
   ok(
-    badge.match(/\d+/)?.[0] === String(expected) && waiting.total >= 5,
-    `${tag} the Inbox badge counts them (${JSON.stringify(badge)}; ${waiting.total} waiting + ${unread} unread)`,
+    badge.match(/\d+/)?.[0] === String(expected) && waiting.total >= 3,
+    `${tag} the Inbox badge counts clear waiting + unread only (${JSON.stringify(badge)}; ${waiting.total} waiting + ${unread} unread)`,
   );
   await shot("inbox");
   await overflow("inbox");
@@ -245,7 +263,7 @@ async function run(width, scheme) {
   ok(got.state === "answered" && got.answer === "postgres" && got.decided_by?.username === "robin", `${tag} the answer reached the server: ${got.state} ${got.answer}`);
   await page.keyboard.press("Escape");
   await sheet.waitFor({ state: "hidden" });
-  await page.waitForFunction(() => document.querySelectorAll("section[aria-label='Waiting on you'] li button").length === 4);
+  await page.waitForFunction(() => document.querySelectorAll("section[aria-label='Waiting on you'] li button").length === 2);
   ok(true, `${tag} the answered request left the waiting list at once`);
 
   await page.goto(base + "/requests/RQ:R-2");

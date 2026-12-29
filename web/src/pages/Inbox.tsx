@@ -542,9 +542,10 @@ export function InboxPage() {
           }
         />
         <AssistantsWaiting />
-        {waiting && (waiting.total > 0 || (waiting.closes ?? 0) > 0) && (
-          <WaitingOnYou w={waiting} onOpen={setRequest} />
-        )}
+        {waiting &&
+          (waiting.total > 0 || (waiting.closes ?? 0) > 0 || (waiting.flagged_count ?? 0) > 0) && (
+            <WaitingOnYou w={waiting} onOpen={setRequest} />
+          )}
         {inbox.isPending ? (
           <Loading />
         ) : inbox.isError ? (
