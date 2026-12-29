@@ -551,14 +551,23 @@ func TestReviewFloorBarIncludesQwen4AndLegacyCompatibility(t *testing.T) {
 		t.Fatalf("tool completion routing.weakest = %#v, want array matching %q", got, reviewFloorBar)
 	}
 
-	// parkGatewayBar never parks floor bars (current or legacy), and
-	// gatewayMeetsBar always keeps them open (7106.9).
+	// WP-2999 / Audit 7213.11 / 7287.4 (supersedes 7106.9): parkGatewayBar parks
+	// review floor bars briefly (floorBarParkDuration = 5m, shorter than
+	// gatewayRefusedFor = 30m) so a transient floor outage fails fast to local
+	// fallback without tripping global backpressure, then re-opens automatically.
+	now := e.clockNow()
 	for _, floorBar := range []string{reviewFloorBar, legacyReviewFloorBar} {
-		e.s.parkGatewayBar(e.ctx, &CodeAudit{ID: 1, Weakest: floorBar}, 999)
-		if !e.s.gatewayMeetsBar(floorBar, "") {
-			t.Errorf("gatewayMeetsBar(%q) = false after parkGatewayBar, want true", floorBar)
+		e.setClock(now)
+		e.s.parkGatewayBar(e.ctx, &CodeAudit{ID: 1, Weakest: floorBar, targetFamily: "gemini"}, 0)
+		if e.s.gatewayMeetsBar(floorBar, "gemini") {
+			t.Errorf("gatewayMeetsBar(%q) = true immediately after parkGatewayBar, want false for floorBarParkDuration", floorBar)
+		}
+		e.setClock(now.Add(floorBarParkDuration + time.Second))
+		if !e.s.gatewayMeetsBar(floorBar, "gemini") {
+			t.Errorf("gatewayMeetsBar(%q) = false after floorBarParkDuration elapsed, want true", floorBar)
 		}
 	}
+	e.setClock(now)
 
 	// Legacy code_audits rows stored with "deepseek-v4.1-flash" are adopted by
 	// prAuditAtHead for a reviewFloorBar round (7106.8).

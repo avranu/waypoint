@@ -10,7 +10,13 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
-const deferredResumeJobTimeout = 5400 // 90m: matches shipWaitDefault so headless audit + ship does not time out (Audit 7269.1)
+// DefaultShipWait is the default pre-PR ship wait timeout shared with cmd/wp
+// (shipWaitDefault) and used as the headless deferred-resume JobAgent timeout
+// so audit + ship does not time out prematurely (Audit 7269.1, 7287.7).
+const (
+	DefaultShipWait          = 90 * time.Minute
+	deferredResumeJobTimeout = int(DefaultShipWait / time.Second)
+)
 
 type dueQuotaFollowup struct {
 	issueID      int64

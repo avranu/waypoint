@@ -137,11 +137,17 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 			if s == "" {
 				return true, ""
 			}
-			// Any path-like string (absolute, home, traversal, or relative path
-			// containing a separator) must resolve within confineRoot so relative
-			// symlinks under unlisted keys cannot bypass confinement (Audit 7213.14).
+			// Any path-like string (absolute, home, traversal, relative path
+			// containing a separator, or bare relative name that exists as an
+			// entry/symlink in root) must resolve within confineRoot so symlinks
+			// under unlisted keys cannot bypass confinement (Audit 7213.14, 7287.6).
 			if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "~") || strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") {
 				return checkPath(s)
+			}
+			if !strings.ContainsAny(s, " \t\r\n") {
+				if _, lerr := os.Lstat(filepath.Join(root, s)); lerr == nil {
+					return checkPath(s)
+				}
 			}
 			return true, ""
 		case []any:

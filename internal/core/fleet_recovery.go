@@ -200,6 +200,10 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	// of reset_at and hold_until), and also recovers In Progress tasks whose
 	// prior automated continuation job failed, cancelled, expired, or finished
 	// 'done' without shipping a PR (Audit 7213.7, 7213.8, 7269.1, 7269.3).
+	// Recovery grace windows (Audit 7287.7):
+	// - 2m after a headless JobAgent finishes 'done' without shipping (allows PR webhook/sync to settle)
+	// - 10m after a detached JobSession finishes 'done' (allows interactive CLI to register spawned_by_job)
+	// - 20m session heartbeat staleness cutoff (matches Detector C dead-session threshold)
 	doneGraceMS := now.Add(-2 * time.Minute).UnixMilli()
 	sessionStartGraceMS := now.Add(-10 * time.Minute).UnixMilli()
 	staleSessCutoff := now.Add(-20 * time.Minute).UnixMilli()

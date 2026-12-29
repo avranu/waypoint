@@ -135,6 +135,7 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		{"glob FollowSymlinks true", "find_by_name", map[string]any{"SearchDirectory": work, "FollowSymlinks": true}},
 		{"grep unknown key outside path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": outside}},
 		{"grep unknown key relative symlink path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape_dir/secret.txt"}},
+		{"grep unknown key bare relative symlink", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape_dir"}},
 	}
 	// Plant an escaping directory symlink AFTER buildDriver to prove the hook
 	// itself resolves relative symlink paths under unlisted keys (Audit 7213.14).

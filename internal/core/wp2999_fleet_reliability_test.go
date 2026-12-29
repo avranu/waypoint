@@ -1546,23 +1546,23 @@ func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSe
 	}
 
 	// 3. Headless RunnerJob actor (RunnerJob != 0, Session == 0) MUST NOT bypass pre-PR audit
-	//    on a quota-deferred branch head, even after pushing a new commit (HeadSHA != deferSHA) (7269.1).
+	//    on a quota-deferred branch head, even after pushing a new commit (HeadSHA != deferSHA) (7269.1, 7287.2).
 	headlessActor := &Actor{User: be.admin.User, Agent: "claude", RunnerJob: 99}
 	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
 		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
 		HeadSHA: "shaorig123", Title: "Original feature", Issue: orig.Key,
-	}); err == nil {
-		t.Fatalf("OpenPullRequest allowed headless RunnerJob to bypass pre-PR audit on quota-deferred branch (7269.1)")
+	}); err == nil || !strings.Contains(err.Error(), "post-reset adversarial audit") {
+		t.Fatalf("OpenPullRequest(shaorig123) = %v, want post-reset adversarial audit refusal (7269.1, 7287.2)", err)
 	}
 	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
 		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
 		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
-	}); err == nil {
-		t.Fatalf("OpenPullRequest allowed headless RunnerJob to bypass pre-PR audit after pushing a new commit (7269.1)")
+	}); err == nil || !strings.Contains(err.Error(), "post-reset adversarial audit") {
+		t.Fatalf("OpenPullRequest(shanewcommit456) = %v, want post-reset adversarial audit refusal (7269.1, 7287.2)", err)
 	}
 
-	// 4. Empty-diff (commit_count = 0) audit MUST NOT satisfy the gate, while a real completed
-	//    post-reset branch audit on shanewcommit456 allows opening and links onto the PR (7269.1).
+	// 4. Empty-diff (commit_count = 0) audit and audits with open critical/high findings MUST NOT
+	//    satisfy the gate, while a clean completed post-reset branch audit allows opening (7269.1, 7287.2, 7287.3).
 	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
 	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
 		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shanewcommit456', 'main', ?, 0, 'done', 0, ?, ?)`,
@@ -1572,12 +1572,29 @@ func TestWP2999_Audit7269_DeferredResumeTargetsOriginalTaskAndEnforcesAuditAndSe
 	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
 		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
 		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
-	}); err == nil {
-		t.Fatalf("OpenPullRequest accepted commit_count=0 empty audit as post-reset audit (7269.1)")
+	}); err == nil || !strings.Contains(err.Error(), "post-reset adversarial audit") {
+		t.Fatalf("OpenPullRequest(commit_count=0) = %v, want post-reset adversarial audit refusal (7269.1, 7287.2)", err)
 	}
-	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
+	// Completed post-reset audit with an open HIGH finding must still be blocked (7287.3).
+	ares, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
 		VALUES (?, ?, ?, 'branch', 'wp/orig-task', 'shanewcommit456', 'main', ?, 0, 'done', 2, ?, ?)`,
-		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), be.admin.User.ID, now.UnixMilli()); err != nil {
+		be.p.ID, be.f.ID, be.repo.Repo, string(modelsRaw), be.admin.User.ID, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	highAuditID, _ := ares.LastInsertId()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, severity, state, path, title, problem)
+		VALUES (?, 1, 'high', 'open', 'a.go', 'Open high finding blocks ship', 'Fix me')`, highAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: "wp/orig-task", Base: "main",
+		HeadSHA: "shanewcommit456", Title: "Original feature", Issue: orig.Key,
+	}); err == nil || !strings.Contains(err.Error(), "post-reset adversarial audit") {
+		t.Fatalf("OpenPullRequest(open high finding) = %v, want post-reset adversarial audit refusal (7287.3)", err)
+	}
+	// Mark the high finding fixed -> now the post-reset audit is clean and opens the PR.
+	if _, err := be.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, highAuditID); err != nil {
 		t.Fatal(err)
 	}
 	openRes, err := be.s.OpenPullRequest(be.ctx, headlessActor, OpenPRInput{
@@ -1868,5 +1885,45 @@ func TestWP2999_Audit7269_DetectorCRecognizesCarriedPrePRBranchAuditToSHA(t *tes
 	}
 	if cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID); cur.ArmedAt == nil {
 		t.Fatalf("green WipAuto draft with carried pre-PR branch audit was not armed (7269.7)")
+	}
+}
+
+func TestWP2999_Audit7287_OpencodeNoBarEventuallyReachesLimitCap(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	pr := be.open()
+	be.arm(pr.Number)
+	be.start(pr)
+	b := be.babysit()
+
+	jobIn, _ := json.Marshal(AgentJob{CLI: "opencode", Model: "openllms/code"})
+	for try := range opencodeNoBarLimitTries {
+		jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at)
+			VALUES (?, ?, 'babysit', 'opencode', ?, 'failed', 300, 'babysit', ?, ?)`,
+			be.admin.User.ID, JobAgent, string(jobIn), b.ID, now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid, _ := jres.LastInsertId()
+		b.Rounds = append(b.Rounds, BabysitRound{N: try + 1, Job: jid, SHA: pr.HeadSHA})
+		if ok := be.s.uncountLimitedRound(be.ctx, b, jid, "no_model_at_bar: nothing at the quality bar", json.RawMessage(jobIn)); !ok {
+			t.Fatalf("try %d/%d should have been uncounted, got false", try+1, opencodeNoBarLimitTries)
+		}
+		now = now.Add(35 * time.Minute)
+		be.setClock(now)
+	}
+	// The next persistent unknown-reset no_model_at_bar failure MUST hit the cap and return false
+	// so it counts toward needs_person escalation (Audit 7287.1).
+	jresLast, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, source_id, created_at)
+		VALUES (?, ?, 'babysit', 'opencode', ?, 'failed', 300, 'babysit', ?, ?)`,
+		be.admin.User.ID, JobAgent, string(jobIn), b.ID, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastJID, _ := jresLast.LastInsertId()
+	b.Rounds = append(b.Rounds, BabysitRound{N: opencodeNoBarLimitTries + 1, Job: lastJID, SHA: pr.HeadSHA})
+	if ok := be.s.uncountLimitedRound(be.ctx, b, lastJID, "no_model_at_bar: nothing at the quality bar", json.RawMessage(jobIn)); ok {
+		t.Fatalf("persistent OpenLLMs no_model_at_bar exceeded opencodeNoBarLimitTries=%d without counting toward needs_person (7287.1)", opencodeNoBarLimitTries)
 	}
 }

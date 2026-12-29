@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -17,7 +18,7 @@ import (
 // moves the call to the background after the --check run and the push have
 // already used time, so the bound is what is left of shipWaitMax (shipLeft).
 const (
-	shipWaitDefault = 90 * time.Minute
+	shipWaitDefault = core.DefaultShipWait
 	shipWaitMax     = shipBgFresh - 5*time.Minute
 )
 
