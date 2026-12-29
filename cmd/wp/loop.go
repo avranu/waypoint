@@ -26,16 +26,12 @@ import (
 )
 
 const (
-	defaultLoopMaxRounds       = 6
-	maxLoopMaxRounds           = 25
-	loopDoneRetention          = 7 * 24 * time.Hour
-	loopAbandonedRetention     = 30 * 24 * time.Hour
-	loopMaxStageNudges         = 3
-	loopCheckOutputMaxBytes    = 4096
-	loopDeployProbeTimeout     = 2500 * time.Millisecond
-	loopFileChurnWarnThreshold = 2
-	loopMaxChurnFilesReported  = 5
-	defaultAutoLoopGoal        = "Complete the user's request thoroughly and verify all literal requirements against real code and tests."
+	loopDoneRetention       = 7 * 24 * time.Hour
+	loopAbandonedRetention  = 30 * 24 * time.Hour
+	loopMaxStageNudges      = 3
+	loopCheckOutputMaxBytes = 4096
+	loopDeployProbeTimeout  = 2500 * time.Millisecond
+	defaultAutoLoopGoal     = "Complete the user's request thoroughly and verify all literal requirements against real code and tests."
 )
 
 var loopTaskKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
@@ -44,86 +40,129 @@ var loopTaskKeyRE = lazyre.New(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
 type loopRoundRecord struct {
 	Round         int       `json:"round"`
 	HeadSHA       string    `json:"head_sha,omitempty"`
+	PrevHeadSHA   string    `json:"prev_head_sha,omitempty"`
+	TreeSHA       string    `json:"tree_sha,omitempty"`
+	ChangedFiles  []string  `json:"changed_files,omitempty"`
+	AddedSkips    []string  `json:"added_skips,omitempty"`
 	Verdict       string    `json:"verdict"` // "pass" | "fail"
 	VerifierModel string    `json:"verifier_model,omitempty"`
 	VerifierRef   string    `json:"verifier_ref,omitempty"`
 	Summary       string    `json:"summary"`
 	Evidence      string    `json:"evidence,omitempty"`
 	Gaps          string    `json:"gaps,omitempty"`
+	DriftFlagged  bool      `json:"drift_flagged,omitempty"`
 	At            time.Time `json:"at"`
 }
 
 // sessionLoop tracks a progressive-disclosure self-driving verification loop
 // (/ralph, /do, wp loop start, or auto-armed hardened session) for one
-// session/checkout (WP-2537).
+// session/checkout (WP-2537, WP-2732).
 type sessionLoop struct {
-	ID                     string            `json:"id"`
-	SessionID              string            `json:"session_id,omitempty"`
-	HumanArmed             bool              `json:"human_armed,omitempty"`
-	AutoArmed              bool              `json:"auto_armed,omitempty"`
-	AutoOnMutation         bool              `json:"auto_on_mutation,omitempty"`
-	Mode                   string            `json:"mode"` // "ralph" | "do" | "auto"
-	TaskKey                string            `json:"task_key,omitempty"`
-	TaskFetched            bool              `json:"task_fetched,omitempty"`
-	TaskExtra              string            `json:"task_extra,omitempty"`
-	OriginalGoal           string            `json:"original_goal"`
-	Cwd                    string            `json:"cwd"`
-	Top                    string            `json:"top,omitempty"`
-	Status                 string            `json:"status"` // "active" | "passed" | "stopped" | "exhausted"
-	Phase                  string            `json:"phase"`  // "work" | "verify" | "ship" | "deploy" | "exhausted_notice" | "done"
-	Round                  int               `json:"round"`
-	MaxRounds              int               `json:"max_rounds"`
-	TotalNudges            int               `json:"total_nudges,omitempty"`
-	StageNudgeKey          string            `json:"stage_nudge_key,omitempty"`
-	StageNudges            int               `json:"stage_nudges,omitempty"`
-	NoProgressStreak       int               `json:"no_progress_streak,omitempty"`
-	StartHead              string            `json:"start_head,omitempty"`
-	StartHeads             map[string]string `json:"start_heads,omitempty"`
-	StartDirtyHash         string            `json:"start_dirty_hash,omitempty"`
-	StartDirtyHashes       map[string]string `json:"start_dirty_hashes,omitempty"`
-	LastFailHead           string            `json:"last_fail_head,omitempty"`
-	LastRoundHead          string            `json:"last_round_head,omitempty"`
-	FileFailCounts         map[string]int    `json:"file_fail_counts,omitempty"`
-	RequireGrounding       bool              `json:"require_grounding,omitempty"`
-	GroundedAt             time.Time         `json:"grounded_at,omitzero"`
-	GroundingSummary       string            `json:"grounding_summary,omitempty"`
-	GroundingContracts     string            `json:"grounding_contracts,omitempty"`
-	GroundingFile          string            `json:"grounding_file,omitempty"`
-	GroundingVerifiedCount int               `json:"grounding_verified_count,omitempty"`
-	RequireDiffHygiene     bool              `json:"require_diff_hygiene,omitempty"`
-	LastHygieneSHA         string            `json:"last_hygiene_sha,omitempty"`
-	DiffHygieneBlocks      int               `json:"diff_hygiene_blocks,omitempty"`
-	RequireCrossFamily     bool              `json:"require_cross_family,omitempty"`
-	RequireFrontierSignoff bool              `json:"require_frontier_signoff,omitempty"`
-	AuthorModel            string            `json:"author_model,omitempty"`
-	CheckCmd               string            `json:"check_cmd,omitempty"`
-	CheckFileRel           string            `json:"check_file_rel,omitempty"`
-	CheckFileSHA256        string            `json:"check_file_sha256,omitempty"`
-	LastCheckSHA           string            `json:"last_check_sha,omitempty"`
-	LastCheckPassed        bool              `json:"last_check_passed,omitempty"`
-	LastCheckOutput        string            `json:"last_check_output,omitempty"`
-	LastCheckAt            time.Time         `json:"last_check_at,omitzero"`
-	NoVerifier             bool              `json:"no_verifier,omitempty"`
-	LastVerifySHA          string            `json:"last_verify_sha,omitempty"`
-	LastVerifyVerdict      string            `json:"last_verify_verdict,omitempty"`
-	LastVerifyModel        string            `json:"last_verify_model,omitempty"`
-	LastVerifyRef          string            `json:"last_verify_ref,omitempty"`
-	LastVerifyProof        string            `json:"last_verify_proof,omitempty"`
-	LastVerifySummary      string            `json:"last_verify_summary,omitempty"`
-	LastFrontierSHA        string            `json:"last_frontier_sha,omitempty"`
-	LastFrontierPassed     bool              `json:"last_frontier_passed,omitempty"`
-	LastFrontierModel      string            `json:"last_frontier_model,omitempty"`
-	LastFrontierRef        string            `json:"last_frontier_ref,omitempty"`
-	LastFrontierProof      string            `json:"last_frontier_proof,omitempty"`
-	RequireShip            bool              `json:"require_ship,omitempty"`
-	ShippedHead            string            `json:"shipped_head,omitempty"`
-	DeployURL              string            `json:"deploy_url,omitempty"`
-	VerifiedDeploySHA      string            `json:"verified_deploy_sha,omitempty"`
-	DeployWarnedSHA        string            `json:"deploy_warned_sha,omitempty"`
-	LedgerRecorded         bool              `json:"ledger_recorded,omitempty"`
-	History                []loopRoundRecord `json:"history,omitempty"`
-	StartedAt              time.Time         `json:"started_at"`
-	UpdatedAt              time.Time         `json:"updated_at"`
+	ID                     string             `json:"id"`
+	SessionID              string             `json:"session_id,omitempty"`
+	HumanArmed             bool               `json:"human_armed,omitempty"`
+	AutoArmed              bool               `json:"auto_armed,omitempty"`
+	AutoOnMutation         bool               `json:"auto_on_mutation,omitempty"`
+	Mode                   string             `json:"mode"` // "ralph" | "do" | "auto"
+	TaskKey                string             `json:"task_key,omitempty"`
+	TaskFetched            bool               `json:"task_fetched,omitempty"`
+	TaskExtra              string             `json:"task_extra,omitempty"`
+	OriginalGoal           string             `json:"original_goal"`
+	Cwd                    string             `json:"cwd"`
+	Top                    string             `json:"top,omitempty"`
+	Status                 string             `json:"status"` // "active" | "passed" | "stopped" | "exhausted"
+	Phase                  string             `json:"phase"`  // "work" | "verify" | "frontier_verify" | "ship" | "deploy" | "exhausted_notice" | "done"
+	Round                  int                `json:"round"`
+	MaxRounds              int                `json:"max_rounds,omitempty"`
+	MaxRoundsExplicit      bool               `json:"max_rounds_explicit,omitempty"`
+	TotalNudges            int                `json:"total_nudges,omitempty"`
+	StageNudgeKey          string             `json:"stage_nudge_key,omitempty"`
+	StageNudges            int                `json:"stage_nudges,omitempty"`
+	NoProgressStreak       int                `json:"no_progress_streak,omitempty"`
+	StartHead              string             `json:"start_head,omitempty"`
+	StartHeads             map[string]string  `json:"start_heads,omitempty"`
+	StartDirtyHash         string             `json:"start_dirty_hash,omitempty"`
+	StartDirtyHashes       map[string]string  `json:"start_dirty_hashes,omitempty"`
+	LastFailHead           string             `json:"last_fail_head,omitempty"`
+	RequireGrounding       bool               `json:"require_grounding,omitempty"`
+	GroundedAt             time.Time          `json:"grounded_at,omitzero"`
+	GroundingSummary       string             `json:"grounding_summary,omitempty"`
+	GroundingContracts     string             `json:"grounding_contracts,omitempty"`
+	GroundingFile          string             `json:"grounding_file,omitempty"`
+	GroundingVerifiedCount int                `json:"grounding_verified_count,omitempty"`
+	RequireDiffHygiene     bool               `json:"require_diff_hygiene,omitempty"`
+	LastHygieneSHA         string             `json:"last_hygiene_sha,omitempty"`
+	DiffHygieneBlocks      int                `json:"diff_hygiene_blocks,omitempty"`
+	RequireCrossFamily     bool               `json:"require_cross_family,omitempty"`
+	RequireFrontierSignoff bool               `json:"require_frontier_signoff,omitempty"`
+	AuthorModel            string             `json:"author_model,omitempty"`
+	CheckCmd               string             `json:"check_cmd,omitempty"`
+	CheckFileRel           string             `json:"check_file_rel,omitempty"`
+	CheckFileSHA256        string             `json:"check_file_sha256,omitempty"`
+	LastCheckSHA           string             `json:"last_check_sha,omitempty"`
+	LastCheckPassed        bool               `json:"last_check_passed,omitempty"`
+	LastCheckOutput        string             `json:"last_check_output,omitempty"`
+	LastCheckAt            time.Time          `json:"last_check_at,omitzero"`
+	CheckFailStreak        int                `json:"check_fail_streak,omitempty"`
+	CheckSameErrStreak     int                `json:"check_same_err_streak,omitempty"`
+	LastCheckErrDigest     string             `json:"last_check_err_digest,omitempty"`
+	LastCheckFailHead      string             `json:"last_check_fail_head,omitempty"`
+	CheckHistory           []loopCheckRecord  `json:"check_history,omitempty"`
+	NoVerifier             bool               `json:"no_verifier,omitempty"`
+	LastVerifySHA          string             `json:"last_verify_sha,omitempty"`
+	LastVerifyVerdict      string             `json:"last_verify_verdict,omitempty"`
+	LastVerifyModel        string             `json:"last_verify_model,omitempty"`
+	LastVerifyRef          string             `json:"last_verify_ref,omitempty"`
+	LastVerifyProof        string             `json:"last_verify_proof,omitempty"`
+	LastVerifySummary      string             `json:"last_verify_summary,omitempty"`
+	LastFrontierSHA        string             `json:"last_frontier_sha,omitempty"`
+	LastFrontierPassed     bool               `json:"last_frontier_passed,omitempty"`
+	LastFrontierModel      string             `json:"last_frontier_model,omitempty"`
+	LastFrontierRef        string             `json:"last_frontier_ref,omitempty"`
+	LastFrontierProof      string             `json:"last_frontier_proof,omitempty"`
+	RequireShip            bool               `json:"require_ship,omitempty"`
+	ShippedHead            string             `json:"shipped_head,omitempty"`
+	DeployURL              string             `json:"deploy_url,omitempty"`
+	VerifiedDeploySHA      string             `json:"verified_deploy_sha,omitempty"`
+	DeployWarnedSHA        string             `json:"deploy_warned_sha,omitempty"`
+	LedgerRecorded         bool               `json:"ledger_recorded,omitempty"`
+	VerifyLadder           loopLadder         `json:"verify_ladder,omitempty"`
+	CheckLadder            loopLadder         `json:"check_ladder,omitempty"`
+	StageLadder            loopLadder         `json:"stage_ladder,omitempty"`
+	UnverifiedLadder       loopLadder         `json:"unverified_ladder,omitempty"`
+	IgnoredStage           string             `json:"ignored_stage,omitempty"`
+	IgnoredStageHead       string             `json:"ignored_stage_head,omitempty"`
+	IgnoredStageStreak     int                `json:"ignored_stage_streak,omitempty"`
+	UnverifiedStopStreak   int                `json:"unverified_stop_streak,omitempty"`
+	Interventions          []loopIntervention `json:"interventions,omitempty"`
+	History                []loopRoundRecord  `json:"history,omitempty"`
+	StartedAt              time.Time          `json:"started_at"`
+	UpdatedAt              time.Time          `json:"updated_at"`
+}
+
+func (l *sessionLoop) maxInterventionLevel() int {
+	if l == nil {
+		return loopInterventionNone
+	}
+	return max(l.VerifyLadder.Level, max(l.CheckLadder.Level, max(l.StageLadder.Level, l.UnverifiedLadder.Level)))
+}
+
+// legacyDefaultLoopMaxRounds was the old hardcoded default before WP-2732.
+const legacyDefaultLoopMaxRounds = 6
+
+// effectiveMaxRounds returns the user-requested round cap when explicitly set,
+// or 0 (unlimited, governed by progress/churn signals). Legacy state entries
+// carrying the old hardcoded default (6) without MaxRoundsExplicit become
+// unlimited, while any other legacy stored cap (which only a user could have
+// passed via --max-rounds) is preserved.
+func (l *sessionLoop) effectiveMaxRounds() int {
+	if l == nil || l.MaxRounds <= 0 {
+		return 0
+	}
+	if !l.MaxRoundsExplicit && l.MaxRounds == legacyDefaultLoopMaxRounds {
+		return 0
+	}
+	return l.MaxRounds
 }
 
 var loopCmd = &command{
@@ -196,12 +235,20 @@ func init() {
 			run:      cmdLoopVerifyPrompt,
 		},
 		{
-			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT]",
+			name: "record", args: "--verdict pass|fail --summary TEXT --evidence TEXT [--verifier-model M] [--verifier-ref REF] [--gaps TEXT] [--drift]",
 			summary: "record an independent verifier verdict pinned to current HEAD",
 			examples: []string{
 				`wp loop record --verdict pass --verifier-model claude-sonnet-5-5 --summary "Verified end-to-end" --evidence "Ran .waypoint/verify: 4/4 passed"`,
 			},
 			run: cmdLoopRecord,
+		},
+		{
+			name: "reassess", aliases: []string{"pivot"}, args: "--summary TEXT [--handoff-model M]",
+			summary: "record an architectural reassessment or cross-family handoff checkpoint",
+			examples: []string{
+				`wp loop reassess --summary "Replaced regex parsing with AST walk after heuristic churn" --handoff-model gemini-4-neon`,
+			},
+			run: cmdLoopReassess,
 		},
 		{
 			name: "metrics", args: "[--model FAMILY] [--days N] [--json]",
@@ -417,7 +464,7 @@ func hardenedCompactionContext(l *sessionLoop, cwd string) string {
 		}
 		runDir, _, _ := resolveLoopRepo(l, cwd)
 		if head := gitCurrentHead(runDir); head != "" {
-			fmt.Fprintf(&b, "- Current HEAD: `%s` (round %d/%d)\n", short7(head), l.Round, l.MaxRounds)
+			fmt.Fprintf(&b, "- Current HEAD: `%s` (%s)\n", short7(head), formatLoopRound(l))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -707,7 +754,6 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 			_, _ = c.armLoop(in.SessionID, in.Cwd, loopStartOpts{
 				Mode:                   "auto",
 				Goal:                   armGoal,
-				MaxRounds:              defaultLoopMaxRounds,
 				RequireGrounding:       true,
 				RequireDiffHygiene:     true,
 				RequireCrossFamily:     true,
@@ -923,87 +969,6 @@ func gitCurrentHead(dir string) string {
 		return ""
 	}
 	return strings.TrimSpace(gitHead(dir))
-}
-
-func gitChangedFiles(dir, baseSHA, headSHA string) []string {
-	if dir == "" || headSHA == "" {
-		return nil
-	}
-	var args []string
-	if baseSHA != "" && baseSHA != headSHA {
-		args = []string{"-C", dir, "diff", "--name-only", baseSHA + ".." + headSHA}
-	} else {
-		args = []string{"-C", dir, "diff-tree", "--no-commit-id", "--name-only", "-r", headSHA}
-	}
-	out, err := exec.Command("git", args...).Output() // #nosec G204 -- fixed git subcommand
-	if err != nil {
-		return nil
-	}
-	var files []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.TrimSpace(line)
-		if f == "" || seen[f] {
-			continue
-		}
-		seen[f] = true
-		files = append(files, f)
-	}
-	return files
-}
-
-func loopHotChurnFiles(l *sessionLoop) []string {
-	if l == nil || len(l.FileFailCounts) == 0 {
-		return nil
-	}
-	type pair struct {
-		file  string
-		count int
-	}
-	var hot []pair
-	for f, n := range l.FileFailCounts {
-		if n >= loopFileChurnWarnThreshold {
-			hot = append(hot, pair{file: f, count: n})
-		}
-	}
-	sort.Slice(hot, func(i, j int) bool {
-		if hot[i].count != hot[j].count {
-			return hot[i].count > hot[j].count
-		}
-		return hot[i].file < hot[j].file
-	})
-	if len(hot) > loopMaxChurnFilesReported {
-		hot = hot[:loopMaxChurnFilesReported]
-	}
-	out := make([]string, 0, len(hot))
-	for _, p := range hot {
-		out = append(out, fmt.Sprintf("%s (%d failed rounds)", p.file, p.count))
-	}
-	return out
-}
-
-// hasModelToken reports whether tok appears in s on non-alphanumeric delimiter
-// boundaries (so "ember" matches "muse-ember-1.1" or "ember-2", never "member";
-// Audit 7144.27).
-func hasModelToken(s, tok string) bool {
-	isAlphaNum := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-	}
-	for off := 0; off < len(s); {
-		idx := strings.Index(s[off:], tok)
-		if idx < 0 {
-			return false
-		}
-		start := off + idx
-		end := start + len(tok)
-		leftOK := start == 0 || !isAlphaNum(s[start-1])
-		rightOK := end == len(s) || !isAlphaNum(s[end])
-		if leftOK && rightOK {
-			return true
-		}
-		off = start + 1
-	}
-	return false
 }
 
 // modelFamily normalizes a provider/model identifier into its coarse model
@@ -1239,12 +1204,11 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 		dir = abs
 	}
 	top := checkoutOf(dir)
-	maxR := opts.MaxRounds
-	if maxR <= 0 {
-		maxR = defaultLoopMaxRounds
-	}
-	if maxR > maxLoopMaxRounds {
-		maxR = maxLoopMaxRounds
+	maxR := 0
+	maxRExplicit := false
+	if opts.MaxRounds > 0 {
+		maxR = opts.MaxRounds
+		maxRExplicit = true
 	}
 	mode := opts.Mode
 	if mode == "" {
@@ -1341,6 +1305,7 @@ func (c *cli) armLoop(sessionID, dir string, opts loopStartOpts) (*sessionLoop, 
 			Phase:                  "work",
 			Round:                  1,
 			MaxRounds:              maxR,
+			MaxRoundsExplicit:      maxRExplicit,
 			StartHead:              head,
 			StartHeads:             startHeads,
 			StartDirtyHash:         startDirtyHash,
@@ -1421,11 +1386,11 @@ func (c *cli) fetchTaskGoal(taskKey, extra string, timeout time.Duration) (goal 
 func loopRunwayContext(l *sessionLoop) string {
 	var b strings.Builder
 	if l.Mode == "do" && l.TaskKey != "" {
-		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d, task `%s`).\n", l.Mode, l.Round, l.MaxRounds, l.TaskKey)
+		fmt.Fprintf(&b, "Loop active (`%s`, %s, task `%s`).\n", l.Mode, formatLoopRound(l), l.TaskKey)
 		fmt.Fprintf(&b, "Start by claiming `%s` (`wp next %s --no-worktree` if already in a worktree, otherwise `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
 		b.WriteString("Own the task end-to-end: solve root causes directly, prove behavior with real tests (failing before fix, passing after) and real end-to-end verification (not just mocks), and finish only when the task author would genuinely be satisfied.")
 	} else {
-		fmt.Fprintf(&b, "Loop active (`%s`, round %d/%d).\n", l.Mode, l.Round, l.MaxRounds)
+		fmt.Fprintf(&b, "Loop active (`%s`, %s).\n", l.Mode, formatLoopRound(l))
 		b.WriteString("Own this goal end-to-end: reproduce the real problem, fix root causes directly, verify the actual end-user journey (not just unit tests or synthetic mocks), and finish only when the requester would genuinely be satisfied.")
 	}
 	if l.RequireGrounding {
@@ -1470,7 +1435,6 @@ func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
 func parseLoopPromptFlags(mode, rest string) (loopStartOpts, error) {
 	opts := loopStartOpts{
 		Mode:        mode,
-		MaxRounds:   defaultLoopMaxRounds,
 		RequireShip: mode == "do",
 	}
 	s := strings.TrimSpace(rest)
@@ -1516,7 +1480,7 @@ func parseLoopPromptFlags(mode, rest string) (loopStartOpts, error) {
 			s = strings.TrimSpace(rem2)
 		case strings.HasPrefix(tok, "--max-rounds="):
 			n, err := strconv.Atoi(strings.TrimPrefix(tok, "--max-rounds="))
-			if err != nil || n < 1 {
+			if err != nil || n < 0 {
 				return opts, fmt.Errorf("invalid --max-rounds %q", tok)
 			}
 			opts.MaxRounds = n
@@ -1524,7 +1488,7 @@ func parseLoopPromptFlags(mode, rest string) (loopStartOpts, error) {
 		case tok == "--max-rounds":
 			val, rem2 := splitNextShellToken(strings.TrimSpace(rem))
 			n, err := strconv.Atoi(val)
-			if err != nil || n < 1 {
+			if err != nil || n < 0 {
 				return opts, fmt.Errorf("invalid --max-rounds %q", val)
 			}
 			opts.MaxRounds = n
@@ -1628,7 +1592,7 @@ func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Repl
 			stopped := c.stopLoop(in.SessionID, in.Cwd, true)
 			msg := "Waypoint loop: no active loop in this session."
 			if stopped != nil {
-				msg = fmt.Sprintf("Waypoint loop: stopped %s loop (%s, round %d/%d).", stopped.Mode, stopped.ID, stopped.Round, stopped.MaxRounds)
+				msg = fmt.Sprintf("Waypoint loop: stopped %s loop (%s, %s).", stopped.Mode, stopped.ID, formatLoopRound(stopped))
 			}
 			return harness.Reply{
 				Event:      harness.EventUserPromptSubmit,
@@ -1693,14 +1657,14 @@ func loopSlashHelp(mode string) string {
 		return `Waypoint /do — claim, implement, independently verify, and ship a task end-to-end.
   /do WP-123 [extra guidance]
   /do --hardened WP-123 [extra guidance]
-  /do --max-rounds 8 --check "./.waypoint/verify" WP-123
+  /do --check "./.waypoint/verify" WP-123
   /do --no-ship WP-123
   /do status | stop`
 	}
 	return `Waypoint /ralph — progressive-disclosure self-verifying loop (works across Claude Code & Antigravity).
   /ralph <PROMPT>
   /ralph --hardened <PROMPT>
-  /ralph --max-rounds 8 --check "./.waypoint/verify" <PROMPT>
+  /ralph --check "./.waypoint/verify" <PROMPT>
   /ralph --deploy-url http://127.0.0.1:21205/api/health <PROMPT>
   /ralph status | stop`
 }
@@ -1741,6 +1705,23 @@ func (c *cli) stopLoop(sessionID, dir string, fromHook bool) *sessionLoop {
 	return stopped
 }
 
+// clearLoopGateProgress clears ignored-gate streaks and unverified-Stop
+// alternation counters once an actual loop gate action executes. Dirty-tree
+// executions do not clear the "dirty" gate (or unverified-Stop streak on check)
+// so uncommitted work cannot bypass git-hygiene enforcement.
+func clearLoopGateProgress(l *sessionLoop, executedStage string, cleanTree bool) {
+	if l.IgnoredStage == executedStage || (cleanTree && l.IgnoredStage == "dirty") {
+		l.IgnoredStage = ""
+		l.IgnoredStageHead = ""
+		l.IgnoredStageStreak = 0
+		l.StageLadder = loopLadder{}
+	}
+	if cleanTree || executedStage != "check" {
+		l.UnverifiedStopStreak = 0
+		l.UnverifiedLadder = loopLadder{}
+	}
+}
+
 // recordLoopShip records that wp ship opened/updated a PR at current HEAD for
 // an active loop and reports whether unmet gates still remain.
 func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
@@ -1749,6 +1730,12 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 	}
 	var toRecord *sessionLoop
 	now := time.Now()
+	c.stateMu.Lock()
+	_, curSnap := findLoopKeyForCLI(&c.state, sessionID, dir, true)
+	c.stateMu.Unlock()
+	runDir, top, _ := resolveLoopRepo(curSnap, dir)
+	head := gitCurrentHead(cmpStr(top, runDir))
+	dirty := top != "" && gitDirty(top)
 	_ = c.updateState(func(s *State) {
 		k, l := findLoopKeyForCLI(s, sessionID, dir, true)
 		if l == nil {
@@ -1759,11 +1746,15 @@ func (c *cli) recordLoopShip(sessionID, dir string) (activeAndUnmet bool) {
 			delete(s.Loops, k)
 			k = sessionID
 		}
-		runDir, _, _ := resolveLoopRepo(l, dir)
-		head := gitCurrentHead(runDir)
+		if l.Top != "" && (top == "" || !samePath(l.Top, top)) {
+			rd, t, _ := resolveLoopRepo(l, dir)
+			head = gitCurrentHead(cmpStr(t, rd))
+			dirty = t != "" && gitDirty(t)
+		}
 		if head != "" {
 			l.ShippedHead = head
 		}
+		clearLoopGateProgress(l, "ship", !dirty)
 		l.UpdatedAt = now
 		s.Loops[k] = l
 		if loopHasUnmetGates(l, head) {
@@ -1833,9 +1824,13 @@ func loopHasUnmetGates(l *sessionLoop, head string) bool {
 }
 
 // evalLoopStop enforces the progressive-disclosure loop state machine at Stop
-// time. Every stage is strictly bounded (per-(stage,head) cap + total cap),
-// and any exhaustion routes through exhausted_notice so the user always sees
-// an honest non-completion report instead of silent fail-open or infinite loop.
+// time (WP-2537, WP-2732). Instead of stopping healthy work at an arbitrary
+// hardcoded round cap, loops run while making genuine forward progress and
+// intervene along a graduated ladder (ground -> architectural reassessment &
+// cross-family handoff -> fail-closed stop/escalation) only when deterministic
+// churn, stagnation, oscillation, or task-deviation signals trip (or if the
+// user explicitly passed --max-rounds N, or a gate is ignored repeatedly on
+// the exact same HEAD).
 func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 	if in.AgentID != "" {
 		return harness.Reply{}
@@ -1882,7 +1877,6 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					TaskKey:                taskKey,
 					TaskFetched:            fetched,
 					Goal:                   goal,
-					MaxRounds:              defaultLoopMaxRounds,
 					RequireGrounding:       true,
 					RequireDiffHygiene:     true,
 					RequireCrossFamily:     true,
@@ -1954,22 +1948,18 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		return harness.Reply{}
 	}
 	dirty = effectiveDirty
+	repoDir := cmpStr(top, workDir)
 
-	// Run deterministic diff-hygiene checks BEFORE taking state.lock so
-	// subprocess syntax checks (`bash -n`, `python3`) never block other
-	// concurrent wp hook invocations.
-	hygieneChecked := false
-	var hygieneFindings []diffHygieneFinding
-	var hygieneErr error
-	if cur.RequireDiffHygiene && !dirty && head != "" && cur.LastHygieneSHA != head &&
-		(!cur.RequireGrounding || !cur.GroundedAt.IsZero()) {
-		hygieneBase := cmpStr(cur.StartHead, discoveredStartHead)
-		hygieneFindings, hygieneErr = evalDiffHygiene(cmpStr(top, workDir), hygieneBase, head)
-		if hygieneErr != nil {
-			hygieneFindings = append(hygieneFindings, diffHygieneFinding{
+	// Run deterministic diff-hygiene checks, loop health analysis, and DeployURL
+	// probes BEFORE taking state.lock so git/syntax subprocesses and network I/O
+	// never block other concurrent wp hook invocations.
+	runHygiene := func(base string) []diffHygieneFinding {
+		findings, herr := evalDiffHygiene(repoDir, base, head)
+		if herr != nil {
+			findings = append(findings, diffHygieneFinding{
 				Rule:    "diff-hygiene-error",
 				File:    "(git)",
-				Message: hygieneErr.Error(),
+				Message: herr.Error(),
 			})
 		}
 		for _, mr := range mutatedRepos {
@@ -1980,20 +1970,27 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				continue
 			}
 			if sf, serr := evalDiffHygiene(mr.Repo, mr.StartHead, mr.Head); serr != nil {
-				hygieneFindings = append(hygieneFindings, diffHygieneFinding{
+				findings = append(findings, diffHygieneFinding{
 					Rule:    "diff-hygiene-error",
 					File:    filepath.Base(mr.Repo),
 					Message: serr.Error(),
 				})
 			} else {
-				hygieneFindings = append(hygieneFindings, sf...)
+				findings = append(findings, sf...)
 			}
 		}
+		return findings
+	}
+	hygieneChecked := false
+	var hygieneFindings []diffHygieneFinding
+	if cur.RequireDiffHygiene && !dirty && head != "" && cur.LastHygieneSHA != head &&
+		(!cur.RequireGrounding || !cur.GroundedAt.IsZero()) {
+		hygieneFindings = runHygiene(cmpStr(cur.StartHead, discoveredStartHead))
 		hygieneChecked = true
 	}
 
-	// Probe DeployURL BEFORE taking state.lock so network I/O never blocks
-	// other concurrent wp hook invocations.
+	health := analyzeLoopHealth(cur, repoDir, head)
+
 	var deployLiveCommit string
 	var deployProbeErr error
 	deployProbed := false
@@ -2050,27 +2047,23 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Loop stopped without independent sign-off (%s). Do NOT claim the goal is complete. Report honestly: (1) what was verified, (2) the exact remaining blockers/gaps, and (3) what decision or input the user needs to provide.",
+						"Loop stopped without independent sign-off (%s). Do NOT claim the goal is complete. Report honestly: (1) what was verified vs unverified, (2) the exact remaining blockers/signals and architectural root cause, and (3) concrete next options (handoff to a fresh agent/model family, architectural rethink, or user decision).",
 						why,
 					),
 				}
 			}
 
-			maxTotalNudges := max(l.MaxRounds*4, 8)
+			// Honor an explicit user-supplied --max-rounds budget if set, while
+			// never stranding an already-verified HEAD before ship/deploy.
 			alreadyVerifiedHead := !dirty && (l.NoVerifier || (l.LastVerifyVerdict == "pass" && (head == "" || l.LastVerifySHA == head) && (!l.RequireFrontierSignoff || (l.LastFrontierPassed && (head == "" || l.LastFrontierSHA == head)))))
-			if l.Round > l.MaxRounds && !alreadyVerifiedHead {
-				failClosed(fmt.Sprintf("reached max rounds %d/%d", l.MaxRounds, l.MaxRounds))
+			if maxR := l.effectiveMaxRounds(); maxR > 0 && l.Round > maxR && !alreadyVerifiedHead {
+				failClosed(fmt.Sprintf("reached user-requested --max-rounds %d/%d", maxR, maxR))
 				return
 			}
 
-			// trackNudge enforces bounded per-(stage,head) and global nudge budgets
-			// only when a gate is actually unmet (so a clean pass after the last
-			// allowed nudge still succeeds cleanly).
+			// trackNudge bounds consecutive ignored nudges on the EXACT SAME
+			// (stage, head) with zero state change (never a cross-round cap).
 			trackNudge := func(stage string) bool {
-				if l.TotalNudges >= maxTotalNudges {
-					failClosed(fmt.Sprintf("reached nudge cap %d without converging", maxTotalNudges))
-					return false
-				}
 				nKey := stage + ":" + head
 				if l.StageNudgeKey != nKey {
 					l.StageNudgeKey = nKey
@@ -2085,9 +2078,90 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				return true
 			}
 
+			// advanceTrack steps a single orthogonal intervention ladder cleanly
+			// via the shared stepLoopLadder state machine.
+			advanceTrack := func(lad *loopLadder, evidence int, h loopHealthReport, isVerify bool) (string, bool) {
+				banner, _, stopped := stepLoopLadder(l, lad, evidence, head, h, now, true, isVerify)
+				if stopped {
+					failClosed(formatLoopStopEscalationReason(l, head, h))
+					return "", true
+				}
+				return banner, false
+			}
+
+			// noteIgnoredStage tracks two orthogonal gate-compliance ladders:
+			//   - StageLadder: consecutive Stops ignoring the same gate stage
+			//     (unconditionally resets on stage switch or dirty HEAD advance).
+			//   - UnverifiedLadder: consecutive Stops across any stages without
+			//     completing a gate action.
+			noteIgnoredStage := func(stage string) (string, bool) {
+				l.UnverifiedStopStreak++
+				switch {
+				case stage == "dirty" && l.IgnoredStage == "dirty" && head != "" && head != l.IgnoredStageHead:
+					l.IgnoredStageHead = head
+					l.IgnoredStageStreak = 1
+					l.StageLadder = loopLadder{}
+				case l.IgnoredStage == stage:
+					l.IgnoredStageStreak++
+				default:
+					l.IgnoredStage = stage
+					l.IgnoredStageHead = head
+					l.IgnoredStageStreak = 1
+					l.StageLadder = loopLadder{}
+				}
+				var prefix string
+				var bestLevel int
+				var combinedSigs []loopHealthSignal
+				if l.IgnoredStageStreak >= loopIgnoredStageThreshold {
+					sig := loopHealthSignal{
+						Kind:   loopSigIgnoredGate,
+						Source: "gate",
+						Detail: fmt.Sprintf("%s gate was not executed across %d consecutive Stops", stage, l.IgnoredStageStreak),
+					}
+					combinedSigs = append(combinedSigs, sig)
+					sh := loopHealthReport{Tripped: true, Signals: []loopHealthSignal{sig}, TriedFamilies: health.TriedFamilies}
+					p, lvl, stopped := stepLoopLadder(l, &l.StageLadder, l.IgnoredStageStreak, head, sh, now, true, false)
+					if stopped {
+						failClosed(formatLoopStopEscalationReason(l, head, sh))
+						return "", true
+					}
+					if lvl > bestLevel {
+						bestLevel = lvl
+						prefix = p
+					}
+				}
+				if l.UnverifiedStopStreak >= loopUnverifiedStopThreshold {
+					sig := loopHealthSignal{
+						Kind:   loopSigIgnoredGate,
+						Source: "gate",
+						Detail: fmt.Sprintf("%d consecutive Stops without completing check, verification, or ship", l.UnverifiedStopStreak),
+					}
+					combinedSigs = append(combinedSigs, sig)
+					uh := loopHealthReport{Tripped: true, Signals: []loopHealthSignal{sig}, TriedFamilies: health.TriedFamilies}
+					p, lvl, stopped := stepLoopLadder(l, &l.UnverifiedLadder, l.UnverifiedStopStreak, head, uh, now, true, false)
+					if stopped {
+						failClosed(formatLoopStopEscalationReason(l, head, uh))
+						return "", true
+					}
+					if lvl > bestLevel || (lvl == bestLevel && len(combinedSigs) > 1) {
+						bestLevel = lvl
+						if len(combinedSigs) > 1 {
+							prefix = formatInterventionPrefix(bestLevel, l, loopHealthReport{Tripped: true, Signals: combinedSigs, TriedFamilies: health.TriedFamilies})
+						} else {
+							prefix = p
+						}
+					}
+				}
+				return prefix, false
+			}
+
 			// Stage A0: Grounding gate — verify upstream contracts & literal requirements.
 			if l.RequireGrounding && l.GroundedAt.IsZero() {
 				l.Phase = "work"
+				prefix, stopped := noteIgnoredStage("ground")
+				if stopped {
+					return
+				}
 				if !trackNudge("ground") {
 					return
 				}
@@ -2096,8 +2170,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Grounding gate (round %d/%d): before verification, record your verified literal requirements and upstream/runtime contracts (exact `file:line` citations or live probes — never guesses) via `wp loop ground --summary \"...\" --contracts \"...\"`.",
-						l.Round, l.MaxRounds,
+						"%sGrounding gate (%s): before verification, record your verified literal requirements and upstream/runtime contracts (exact `file:line` citations or live probes — never guesses) via `wp loop ground --summary \"...\" --contracts \"...\"`.",
+						prefix, formatLoopRound(l),
 					),
 				}
 				return
@@ -2106,6 +2180,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			// Stage A1: Git hygiene gate — commit cleanly before verification.
 			if dirty {
 				l.Phase = "work"
+				prefix, stopped := noteIgnoredStage("dirty")
+				if stopped {
+					return
+				}
 				if !trackNudge("dirty") {
 					return
 				}
@@ -2122,8 +2200,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Uncommitted changes remain in `%s` (loop round %d/%d). Inspect `git status` / `git diff`, run relevant tests, and commit cleanly before concluding.",
-						dirtyDesc, l.Round, l.MaxRounds,
+						"%sUncommitted changes remain in `%s` (%s). Inspect `git status` / `git diff`, run relevant tests, and commit cleanly before concluding.",
+						prefix, dirtyDesc, formatLoopRound(l),
 					),
 				}
 				return
@@ -2142,11 +2220,16 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 				if len(hygieneFindings) > 0 {
 					l.Phase = "work"
 					l.DiffHygieneBlocks++
+					prefix, stopped := noteIgnoredStage("hygiene")
+					if stopped {
+						return
+					}
 					if !trackNudge("hygiene") {
 						return
 					}
 					var hb strings.Builder
-					fmt.Fprintf(&hb, "Deterministic diff-hygiene gate failed on HEAD `%s` (round %d/%d):\n", short7(head), l.Round, l.MaxRounds)
+					hb.WriteString(prefix)
+					fmt.Fprintf(&hb, "Deterministic diff-hygiene gate failed on HEAD `%s` (%s):\n", short7(head), formatLoopRound(l))
 					for _, f := range hygieneFindings {
 						fmt.Fprintf(&hb, "- %s\n", f.String())
 					}
@@ -2160,11 +2243,22 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					return
 				}
 				l.LastHygieneSHA = head
+				clearLoopGateProgress(l, "hygiene", !dirty)
 			}
 
 			// Stage A2b: Deterministic reality probe / check pinned to current HEAD.
 			if l.CheckCmd != "" && (!l.LastCheckPassed || (head != "" && l.LastCheckSHA != head)) {
 				l.Phase = "work"
+				prefix, stopped := noteIgnoredStage("check")
+				if stopped {
+					return
+				}
+				if prefix == "" && !l.LastCheckPassed && l.CheckFailStreak > 0 && health.hasCheckBlocking() {
+					prefix, stopped = advanceTrack(&l.CheckLadder, l.CheckFailStreak, health.filterSource("check"), false)
+					if stopped {
+						return
+					}
+				}
 				if !trackNudge("check") {
 					return
 				}
@@ -2173,27 +2267,32 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Before concluding (round %d/%d), run `wp loop check` to execute `%s` against current HEAD `%s`. Fix any real failure and re-run until it passes on a clean commit.",
-						l.Round, l.MaxRounds, l.CheckCmd, short7(head),
+						"%sBefore concluding (%s), run `wp loop check` to execute `%s` against current HEAD `%s`. Fix any real failure and re-run until it passes on a clean commit.",
+						prefix, formatLoopRound(l), l.CheckCmd, short7(head),
 					),
 				}
 				return
 			}
 
-			// Stage B: Progressive disclosure of fresh-context independent verification.
+			// Stage B1: Progressive disclosure of fresh-context independent verification.
 			if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
 				l.Phase = "verify"
+				prefix, stopped := noteIgnoredStage("verify")
+				if stopped {
+					return
+				}
+				if prefix == "" {
+					prefix, stopped = advanceTrack(&l.VerifyLadder, l.Round, health.filterSource("verify"), true)
+					if stopped {
+						return
+					}
+				}
 				if !trackNudge("verify") {
 					return
 				}
 				var msg strings.Builder
-				if l.NoProgressStreak >= 2 {
-					fmt.Fprintf(&msg, "Stall detected (%d consecutive failed rounds on the same HEAD; round %d/%d). Stop patching symptoms: check active environment/import paths first (e.g. `PYTHONPATH`, venv, `which`, active checkout), diagnose the root architectural cause against real inputs/data, rethink the approach, then re-verify.\n\n", l.NoProgressStreak, l.Round, l.MaxRounds)
-				}
-				if hot := loopHotChurnFiles(l); len(hot) > 0 {
-					fmt.Fprintf(&msg, "Architectural churn detected across rounds in: %s. Stop applying whack-a-mole regex/band-aid patches across commits — check active environment/import paths first (e.g. `PYTHONPATH`, venv, active checkout), unify duplicated parsers/guards into one canonical design, and add property/scaling/call-site integration tests before re-verifying.\n\n", strings.Join(hot, ", "))
-				}
-				fmt.Fprintf(&msg, "Verification gate (round %d/%d, HEAD `%s`): do not conclude until a fresh-context, read-only Independent Verifier evaluates this work against the verbatim original goal.\n", l.Round, l.MaxRounds, short7(head))
+				msg.WriteString(prefix)
+				fmt.Fprintf(&msg, "Verification gate (%s, HEAD `%s`): do not conclude until a fresh-context, read-only Independent Verifier evaluates this work against the verbatim original goal.\n", formatLoopRound(l), short7(head))
 				if l.RequireCrossFamily {
 					authorHint := ""
 					if l.AuthorModel != "" {
@@ -2203,11 +2302,12 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					fmt.Fprintf(&msg, "2. Spawn fresh read-only cross-family verification%s:\n", authorHint)
 					msg.WriteString("   - If `delegate_task` or OpenCode's native `subagent` tool is available: run a read-only `opencode-go/deepseek-v4.1-flash` verifier with `--focus exploit` AND a fresh read-only `opencode-go/muse-ember-1.1` verifier with `--focus spec`, then end your turn and wait for their completion notifications (do NOT poll `task_status`).\n")
 					msg.WriteString("   - Or run synchronously via `wp loop verify-prompt --focus exploit | llm-task adversarial --repo .` (and/or `wp scout`) for cross-family adversarial review.\n")
+					msg.WriteString("3. Record any FAIL immediately (any verifier model); record PASS using the cross-family verifier (e.g. `opencode-go/deepseek-v4.1-flash`) ONLY after all launched verifiers finish cleanly (do not call `wp loop record --verdict pass` for a same-family verifier): `wp loop record --verdict pass|fail --verifier-model <model> --verifier-ref <session-or-thread-id|llm-task> --summary \"...\" --evidence \"...\" [--gaps \"...\"] [--drift]`.\n")
 				} else {
 					msg.WriteString("1. Run `wp loop verify-prompt` yourself and paste the full prompt verbatim into the verifier.\n")
 					msg.WriteString("2. Spawn a fresh read-only verifier subagent/delegate (prefer a different model family when available) with that exact prompt.\n")
+					msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <model> --summary \"...\" --evidence \"...\" [--gaps \"...\"] [--drift]`.\n")
 				}
-				msg.WriteString("3. Record any FAIL immediately (any verifier model); record PASS using the cross-family verifier (e.g. `opencode-go/deepseek-v4.1-flash`) ONLY after all launched verifiers finish cleanly (do not call `wp loop record --verdict pass` for a same-family verifier): `wp loop record --verdict pass|fail --verifier-model <model> --verifier-ref <session-or-thread-id|llm-task> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
 				msg.WriteString("If it returns `fail`, fix every real gap via TDD, commit, and loop again (the new HEAD will automatically require delta re-verification).")
 				rep = harness.Reply{
 					Event:    harness.EventStop,
@@ -2226,14 +2326,19 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			// alignment and eliminate remaining subtle Critical/High defects.
 			if !l.NoVerifier && l.RequireFrontierSignoff && (!l.LastFrontierPassed || (head != "" && l.LastFrontierSHA != head)) {
 				l.Phase = "frontier_verify"
+				prefix, stopped := noteIgnoredStage("frontier")
+				if stopped {
+					return
+				}
 				if !trackNudge("frontier") {
 					return
 				}
 				var msg strings.Builder
-				fmt.Fprintf(&msg, "Final frontier sign-off gate (round %d/%d, HEAD `%s`): inner verification passed (%s), now complete ONE final frontier-tier verification & goal-alignment check before concluding.\n", l.Round, l.MaxRounds, short7(head), cmpStr(l.LastVerifyModel, "inner"))
+				msg.WriteString(prefix)
+				fmt.Fprintf(&msg, "Final frontier sign-off gate (%s, HEAD `%s`): inner verification passed (%s), now complete ONE final frontier-tier verification & goal-alignment check before concluding.\n", formatLoopRound(l), short7(head), cmpStr(l.LastVerifyModel, "inner"))
 				msg.WriteString("1. Run `wp loop verify-prompt --focus final` YOURSELF and paste that full prompt verbatim into the frontier verifier.\n")
 				msg.WriteString("2. Spawn ONE fresh read-only frontier-tier verifier (`TierMid+`, distinct family from author — via `delegate_task` with `gemini-4-neon` / `claude-sonnet-5-6` / `gpt-5.3-codex`, OR via OpenCode's native `subagent` tool with `opencode-go/gpt-6-luna`), then end your turn and wait for its completion notification (do NOT poll `task_status`).\n")
-				msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <frontier-model> --verifier-ref <thread-or-session-id> --summary \"...\" --evidence \"...\" [--gaps \"...\"]`.\n")
+				msg.WriteString("3. Record its honest verdict with `wp loop record --verdict pass|fail --verifier-model <frontier-model> --verifier-ref <thread-or-session-id> --summary \"...\" --evidence \"...\" [--gaps \"...\"] [--drift]`.\n")
 				msg.WriteString("If it finds ANY Critical or High defect or unmet user-intent clause, fix every finding cleanly, commit a new HEAD, re-verify, and re-run frontier sign-off.")
 				rep = harness.Reply{
 					Event:    harness.EventStop,
@@ -2247,6 +2352,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			// Stage C1: Delivery gate — ship when required (/do or --require-ship).
 			if l.RequireShip && (head == "" || l.ShippedHead != head) {
 				l.Phase = "ship"
+				prefix, stopped := noteIgnoredStage("ship")
+				if stopped {
+					return
+				}
 				if !trackNudge("ship") {
 					return
 				}
@@ -2259,8 +2368,8 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					RawEvent: in.RawEvent,
 					Decision: "continue",
 					Reason: fmt.Sprintf(
-						"Independent verification passed on HEAD `%s`. Now ship via `%s` (and resolve any pre-PR review findings).",
-						short7(head), shipHint,
+						"%sIndependent verification passed on HEAD `%s`. Now ship via `%s` (and resolve any pre-PR review findings).",
+						prefix, short7(head), shipHint,
 					),
 				}
 				return
@@ -2272,10 +2381,6 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 					l.VerifiedDeploySHA = head
 				} else if l.DeployWarnedSHA != head {
 					l.Phase = "deploy"
-					if l.TotalNudges >= maxTotalNudges {
-						failClosed(fmt.Sprintf("deploy not live at HEAD %s (nudge cap reached)", short7(head)))
-						return
-					}
 					l.DeployWarnedSHA = head
 					l.TotalNudges++
 					liveDesc := "unreachable"
@@ -2318,14 +2423,7 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 		if !needHygieneRetry {
 			break
 		}
-		hygieneFindings, hygieneErr = evalDiffHygiene(cmpStr(top, workDir), hygieneRetryBase, head)
-		if hygieneErr != nil {
-			hygieneFindings = append(hygieneFindings, diffHygieneFinding{
-				Rule:    "diff-hygiene-error",
-				File:    "(git)",
-				Message: hygieneErr.Error(),
-			})
-		}
+		hygieneFindings = runHygiene(hygieneRetryBase)
 		hygieneChecked = true
 	}
 	if ledgerLoop != nil {
@@ -2406,7 +2504,7 @@ func commitMatches(live, head string) bool {
 func cmdLoopStart(c *cli, args []string) error {
 	fs := c.flags()
 	taskKey := fs.String("task", "", "Waypoint task `KEY` (captures task title + description as immutable goal)")
-	maxRounds := fs.Int("max-rounds", defaultLoopMaxRounds, "maximum fix/verify rounds before failing closed")
+	maxRounds := fs.Int("max-rounds", 0, "optional user round budget (0 = unlimited, governed by progress/churn signals)")
 	checkCmd := fs.String("check", "", "deterministic check or reality-probe `CMD` (auto-discovers .waypoint/verify if omitted)")
 	requireShip := fs.Bool("require-ship", false, "require wp ship on verified HEAD before exiting")
 	noShip := fs.Bool("no-ship", false, "do not require wp ship even with --task")
@@ -2420,6 +2518,9 @@ func cmdLoopStart(c *cli, args []string) error {
 	rest, err := c.parse(fs, args)
 	if err != nil {
 		return err
+	}
+	if *maxRounds < 0 {
+		return fmt.Errorf("invalid --max-rounds %d", *maxRounds)
 	}
 	wd, _ := os.Getwd()
 	sid := c.loopSessionID(wd)
@@ -2515,14 +2616,16 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 	if l == nil {
 		return "No active verification loop in this session/checkout. Start one with `/ralph <PROMPT>`, `/do <KEY>`, or `wp loop start`."
 	}
-	runDir, _, startHead := resolveLoopRepo(l, wd)
-	head := gitCurrentHead(runDir)
+	runDir, top, startHead := resolveLoopRepo(l, wd)
+	repoDir := cmpStr(top, runDir)
+	head := gitCurrentHead(repoDir)
+	health := analyzeLoopHealth(l, repoDir, head)
 	var b strings.Builder
 	owner := ""
 	if l.HumanArmed {
 		owner = ", user-armed"
 	}
-	fmt.Fprintf(&b, "Loop %s (%s%s) — %s [phase: %s, round %d/%d]\n", l.ID, l.Mode, owner, l.Status, l.Phase, l.Round, l.MaxRounds)
+	fmt.Fprintf(&b, "Loop %s (%s%s) — %s [phase: %s, %s]\n", l.ID, l.Mode, owner, l.Status, l.Phase, formatLoopRound(l))
 	if l.TaskKey != "" {
 		fmt.Fprintf(&b, "Task: %s\n", l.TaskKey)
 	}
@@ -2554,6 +2657,14 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 			hState = "PASS on HEAD"
 		}
 		fmt.Fprintf(&b, "Diff hygiene: %s\n", hState)
+	}
+	if health.Tripped {
+		fmt.Fprintf(&b, "Health: ATTENTION (level %d) — %s\n", l.maxInterventionLevel(), strings.Join(health.signalKinds(), ", "))
+		if len(health.HotFiles) > 0 {
+			fmt.Fprintf(&b, "Hot files: %s\n", strings.Join(health.HotFiles[:min(len(health.HotFiles), 5)], ", "))
+		}
+	} else {
+		fmt.Fprintf(&b, "Health: converging (no round cap; bounded by progress & churn signals)\n")
 	}
 	if l.CheckCmd != "" {
 		checkState := "not run on HEAD"
@@ -2601,9 +2712,6 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 			fmt.Fprintf(&b, "Frontier sign-off: %s\n", fState)
 		}
 	}
-	if hot := loopHotChurnFiles(l); len(hot) > 0 {
-		fmt.Fprintf(&b, "Churn warning: %s\n", strings.Join(hot, ", "))
-	}
 	if l.RequireShip {
 		shipState := "pending"
 		if head != "" && l.ShippedHead == head {
@@ -2617,6 +2725,12 @@ func formatLoopStatus(l *sessionLoop, wd string) string {
 			depState = "live at HEAD"
 		}
 		fmt.Fprintf(&b, "Deploy gate (%s): %s\n", l.DeployURL, depState)
+	}
+	if len(l.Interventions) > 0 {
+		fmt.Fprintf(&b, "Interventions (%d):\n", len(l.Interventions))
+		for _, iv := range l.Interventions {
+			fmt.Fprintf(&b, "  L%d [%s] R%d %s: %s\n", iv.Level, iv.Action, iv.Round, short7(iv.HeadSHA), iv.Summary)
+		}
 	}
 	if len(l.History) > 0 {
 		fmt.Fprintf(&b, "History (%d round%s):\n", len(l.History), plural(len(l.History)))
@@ -2720,6 +2834,8 @@ func cmdLoopGround(c *cli, args []string) error {
 	if verr != nil {
 		return verr
 	}
+	_, top, _ := resolveLoopRepo(cur, wd)
+	dirty := top != "" && gitDirty(top)
 	var updated *sessionLoop
 	err := c.updateState(func(s *State) {
 		k, l := findLoopKeyForCLI(s, sid, wd, true)
@@ -2734,6 +2850,7 @@ func cmdLoopGround(c *cli, args []string) error {
 		l.GroundingVerifiedCount = verifiedCitations
 		l.StageNudgeKey = ""
 		l.StageNudges = 0
+		clearLoopGateProgress(l, "ground", !dirty)
 		l.UpdatedAt = now
 		s.Loops[k] = l
 		cp := *l
@@ -2813,6 +2930,7 @@ func cmdLoopCheck(c *cli, args []string) error {
 						}
 					}
 					cur.LastHygieneSHA = head
+					clearLoopGateProgress(cur, "hygiene", !dirty)
 					cur.UpdatedAt = time.Now()
 					s.Loops[k] = cur
 				}
@@ -2858,7 +2976,8 @@ func cmdLoopCheck(c *cli, args []string) error {
 	cmd.Stderr = io.MultiWriter(c.err, &buf)
 	runErr := cmd.Run()
 	passed := runErr == nil
-	tail := buf.String()
+	rawOut := buf.String()
+	tail := rawOut
 	if len(tail) > loopCheckOutputMaxBytes {
 		tail = "…\n" + tail[len(tail)-loopCheckOutputMaxBytes:]
 	}
@@ -2866,6 +2985,19 @@ func cmdLoopCheck(c *cli, args []string) error {
 	pinnedSHA := head
 	if dirty {
 		pinnedSHA = ""
+	}
+	errDigest := ""
+	checkTree := ""
+	errCount := 0
+	hasErrCount := false
+	var errRefs []string
+	if !passed {
+		errDigest = normalizeCheckErrorDigest(rawOut)
+		errCount, hasErrCount = extractCheckErrorCount(rawOut)
+		errRefs = extractCheckErrorRefs(rawOut)
+		if !dirty {
+			checkTree = gitCurrentTree(cmpStr(top, runDir))
+		}
 	}
 	_ = c.updateState(func(s *State) {
 		k, cur := findLoopKeyForCLI(s, sid, wd, true)
@@ -2877,11 +3009,57 @@ func cmdLoopCheck(c *cli, args []string) error {
 			cur.CheckFileRel = ""
 			cur.CheckFileSHA256 = ""
 		}
+		now := time.Now()
 		cur.LastCheckSHA = pinnedSHA
 		cur.LastCheckPassed = passed && !dirty
 		cur.LastCheckOutput = strings.TrimSpace(tail)
-		cur.LastCheckAt = time.Now()
-		cur.UpdatedAt = time.Now()
+		cur.LastCheckAt = now
+		clearLoopGateProgress(cur, "check", !dirty)
+		if passed && !dirty {
+			cur.CheckFailStreak = 0
+			cur.CheckSameErrStreak = 0
+			cur.LastCheckErrDigest = ""
+			cur.LastCheckFailHead = ""
+			cur.CheckHistory = nil
+			cur.CheckLadder = loopLadder{}
+		} else if !passed {
+			prevCheckHead := cur.StartHead
+			for i := len(cur.CheckHistory) - 1; i >= 0; i-- {
+				if h := cur.CheckHistory[i].HeadSHA; h != "" && h != pinnedSHA {
+					prevCheckHead = h
+					break
+				}
+			}
+			countChanged := false
+			if hasErrCount && len(cur.CheckHistory) > 0 {
+				prev := cur.CheckHistory[len(cur.CheckHistory)-1]
+				if prev.HasErrorCount && errCount != prev.ErrorCount {
+					countChanged = true
+				}
+			}
+			cur.CheckFailStreak++
+			if !countChanged && errDigest != "" && errDigest == cur.LastCheckErrDigest {
+				cur.CheckSameErrStreak++
+			} else {
+				cur.CheckSameErrStreak = 1
+				cur.LastCheckErrDigest = errDigest
+			}
+			cur.LastCheckFailHead = pinnedSHA
+			cur.CheckHistory = append(cur.CheckHistory, loopCheckRecord{
+				HeadSHA:       pinnedSHA,
+				PrevHeadSHA:   prevCheckHead,
+				TreeSHA:       checkTree,
+				ErrDigest:     errDigest,
+				ErrorCount:    errCount,
+				HasErrorCount: hasErrCount,
+				ErrorRefs:     errRefs,
+				At:            now,
+			})
+			if len(cur.CheckHistory) > loopMaxCheckHistory {
+				cur.CheckHistory = cur.CheckHistory[len(cur.CheckHistory)-loopMaxCheckHistory:]
+			}
+		}
+		cur.UpdatedAt = now
 		s.Loops[k] = cur
 	})
 	if !passed {
@@ -2967,9 +3145,11 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 			})
 		}
 	}
-	runDir, _, startHead := resolveLoopRepo(l, wd)
-	head := gitCurrentHead(runDir)
-	diffStat := gitDiffStat(runDir, startHead)
+	runDir, top, startHead := resolveLoopRepo(l, wd)
+	repoDir := cmpStr(top, runDir)
+	head := gitCurrentHead(repoDir)
+	diffStat := gitDiffStat(repoDir, startHead)
+	health := analyzeLoopHealth(l, repoDir, head)
 
 	var b strings.Builder
 	b.WriteString("# Independent Verification Assignment (Read-Only, Fresh Context)\n\n")
@@ -2988,7 +3168,7 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 		}
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "- Loop round: %d/%d\n", l.Round, l.MaxRounds)
+	fmt.Fprintf(&b, "- Loop progress: %s\n", formatLoopRound(l))
 	if l.CheckCmd != "" {
 		checkStatus := "NOT PASSED on HEAD"
 		if l.LastCheckPassed && l.LastCheckSHA == head {
@@ -3015,6 +3195,31 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 			b.WriteString(gf + "\n" + l.GroundingContracts + "\n" + gf + "\n")
 		}
 	}
+	if health.Tripped {
+		b.WriteString("\n## Loop Health & Churn Context (Check Root Cause, Not Symptom Nits)\n")
+		b.WriteString("Deterministic signals detected across earlier failed rounds:\n")
+		for _, ln := range health.summaryLines(6) {
+			fmt.Fprintf(&b, "- %s\n", ln)
+		}
+		if len(health.HotFiles) > 0 {
+			fmt.Fprintf(&b, "- Hot files: %s\n", strings.Join(health.HotFiles[:min(len(health.HotFiles), 5)], ", "))
+		}
+		b.WriteString("Evaluate whether current HEAD actually fixed the **architectural root cause** rather than layering another symptom patch or drifting away from the Original Goal.\n")
+	}
+	if len(l.Interventions) > 0 {
+		var pivots []loopIntervention
+		for _, iv := range l.Interventions {
+			if iv.Action == "pivot" {
+				pivots = append(pivots, iv)
+			}
+		}
+		if len(pivots) > 0 {
+			b.WriteString("\n## Recorded Architectural Reassessments / Handoffs\n")
+			for _, pv := range pivots {
+				fmt.Fprintf(&b, "- Round %d (`%s`): %s\n", pv.Round, short7(pv.HeadSHA), pv.Summary)
+			}
+		}
+	}
 	if len(l.History) > 0 {
 		b.WriteString("\n## Prior Round Findings (Verify Fixed Without Ignoring New Gaps)\n")
 		for _, h := range l.History {
@@ -3024,9 +3229,6 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 			}
 			b.WriteByte('\n')
 		}
-	}
-	if hot := loopHotChurnFiles(l); len(hot) > 0 {
-		fmt.Fprintf(&b, "\n## Architectural Churn Alert\nRepeated failed rounds touched: %s. Check whether the author is stacking band-aid patches instead of fixing the underlying canonical architecture.\n", strings.Join(hot, ", "))
 	}
 	b.WriteString("\n## Evaluation Rules (Anti-Proxy-Substitution & Anti-Bait-and-Switch)\n" +
 		"1. **Strict read-only:** Do NOT modify tracked repository files or live production databases. Throwaway repro scripts in `/tmp` are strongly encouraged (clean up after).\n")
@@ -3048,14 +3250,14 @@ func cmdLoopVerifyPrompt(c *cli, args []string) error {
 			"3. **Upstream & runtime contract grounding:** Verify claims about external libraries, binaries, config keys, APIs, or sibling services against actual `origin/main` or pinned source (including exhaustive cleanup/prune/bypass sweeps) — never trust code comments asserting \"verified\".\n" +
 			"4. **Call-site wiring, real-producer tests & systems boundaries:** Trace every new guard, mapping, or policy from real caller entrypoints (catching dead keys, ordering bugs, unpinned config, production-scale truncation dropping target items, string-grep/toy-fixture/stdout-only tests). Execute concrete adversarial repros: O(delta) vs O(N²) growth, scalar+list JSON bounds, untrusted boundaries (symlinks/TOCTOU, dir-flip, long filenames/paths, U+2028/surrogates/invalid UTF-8/deep JSON/corrupt DEFLATE), shell traps (`grep -q CHANGED`, `2>/dev/null`, `curl --config` injection, raw JSON grep), broad per-item fault isolation, and operational lifecycle (*fresh install, existing-host update, container recreate, alerting*).\n")
 	}
-	b.WriteString("5. **Separate observed reality from assumptions & delivery states:** Explicitly distinguish (a) directly observed real-flow evidence, (b) unit/mock coverage, and (c) unverified dependencies; check for undecided `wp audit` rounds or stale sibling docs; never conflate `verified_local`, `pr_open`, `merged`, and `live_deployed`.\n" +
+	b.WriteString("5. **Separate observed reality from assumptions, delivery states & goal drift:** Explicitly distinguish (a) directly observed real-flow evidence, (b) unit/mock coverage, and (c) unverified dependencies; check for undecided `wp audit` rounds or stale sibling docs; never conflate `verified_local`, `pr_open`, `merged`, and `live_deployed`; and call out scope drift, weakened/skipped tests, or whack-a-mole symptom patches (include `--drift` on FAIL if the work deviated from the Original Goal).\n" +
 		"6. **Fail closed on any real user-facing gap:** Issue `VERDICT: PASS` ONLY if you have concrete evidence that the literal Original Goal is satisfied with zero blocking defects. Otherwise issue `VERDICT: FAIL` with exact reproduction steps and file:line evidence.\n\n" +
 		"## Required Output Format\n" +
 		"- `VERDICT: PASS` or `VERDICT: FAIL`\n" +
 		"- `EVIDENCE:` concise bullet list of exact commands/checks run and observed results\n" +
 		"- `GAPS:` concrete remaining defects or unverified real-journey gaps (or `none`)\n" +
 		"- Exact recording command for the orchestrator:\n" +
-		"  `wp loop record --verdict <pass|fail> --verifier-model <your-model> [--verifier-ref <thread-or-subagent-id>] --summary \"<one-line verdict>\" --evidence \"<concrete observed evidence>\" [--gaps \"<remaining gaps>\"]`\n")
+		"  `wp loop record --verdict <pass|fail> --verifier-model <your-model> [--verifier-ref <thread-or-subagent-id>] --summary \"<one-line verdict>\" --evidence \"<concrete observed evidence>\" [--gaps \"<remaining gaps>\"] [--drift]`\n")
 	c.println(b.String())
 	return nil
 }
@@ -3068,6 +3270,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 	verifierModel := fs.String("verifier-model", "", "`MODEL` that performed independent verification")
 	verifierRef := fs.String("verifier-ref", "", "child thread/subagent `ID` of the independent verifier")
 	gaps := fs.String("gaps", "", "remaining gaps `TEXT` (for fail)")
+	drift := fs.Bool("drift", false, "verifier flagged task deviation, scope drift, or test weakening")
 	shaFlag := fs.String("sha", "", "expected HEAD commit `SHA`")
 	selfVerify := fs.Bool("self-verify", false, "human-only escape hatch when no independent verifier is available")
 	if _, err := c.parse(fs, args); err != nil {
@@ -3087,7 +3290,9 @@ func cmdLoopRecord(c *cli, args []string) error {
 		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
 	}
 	runDir, top, startHead := resolveLoopRepo(cur, wd)
-	head := gitCurrentHead(cmpStr(top, runDir))
+	repoDir := cmpStr(top, runDir)
+	head := gitCurrentHead(repoDir)
+	dirty := top != "" && gitDirty(top)
 	if *shaFlag != "" && head != "" && !commitMatches(*shaFlag, head) {
 		return fmt.Errorf("HEAD is %s, does not match --sha %s", short7(head), *shaFlag)
 	}
@@ -3100,7 +3305,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 		if cur.RequireGrounding && cur.GroundedAt.IsZero() {
 			return errors.New("cannot record PASS before Stage-0 grounding is recorded (run `wp loop ground --summary ... --contracts ...` first)")
 		}
-		if top != "" && gitDirty(top) {
+		if dirty {
 			return errors.New("cannot record PASS with uncommitted changes in the working tree; commit first and re-verify")
 		}
 		if cur.CheckCmd != "" && (!cur.LastCheckPassed || (head != "" && cur.LastCheckSHA != head)) {
@@ -3153,16 +3358,28 @@ func cmdLoopRecord(c *cli, args []string) error {
 		}
 	}
 
-	var failedFiles []string
+	// Collect git forensics BEFORE taking state.lock so subprocesses never hold the lock.
+	baseHead := cmpStr(cur.StartHead, startHead)
+	prevHead := baseHead
+	if n := len(cur.History); n > 0 && cur.History[n-1].HeadSHA != "" {
+		prevHead = cur.History[n-1].HeadSHA
+	}
+	treeSHA := gitCurrentTree(repoDir)
+	changedFiles := gitAgentRoundFiles(repoDir, prevHead, head)
+	// Check test skips across StartHead..HEAD (falling back to prevHead) so an
+	// added skip stays flagged across subsequent failing rounds until removed.
+	var addedSkips []string
 	if v == "fail" && head != "" {
-		base := cmpStr(cur.LastRoundHead, startHead)
-		failedFiles = gitChangedFiles(cmpStr(top, runDir), base, head)
-		if len(failedFiles) == 0 && startHead != "" && startHead != head {
-			failedFiles = gitChangedFiles(cmpStr(top, runDir), startHead, head)
+		skipBase := cmpStr(baseHead, prevHead)
+		if skipBase != head {
+			if testDiff := gitAgentTestDiff(repoDir, skipBase, head); testDiff != "" {
+				addedSkips = detectAddedTestSkips(testDiff)
+			}
 		}
 	}
 
 	var updated *sessionLoop
+	parallelSameHeadFail := false
 	err := c.updateState(func(s *State) {
 		k, l := findLoopKeyForCLI(s, sid, wd, true)
 		if l == nil {
@@ -3176,7 +3393,7 @@ func cmdLoopRecord(c *cli, args []string) error {
 		if model == "" && *selfVerify {
 			model = "self-verified"
 		}
-		parallelSameHeadFail := false
+		parallelSameHeadFail = false
 		if v == "fail" && head != "" && head == l.LastFailHead && model != "" {
 			seenDifferent := false
 			seenSame := false
@@ -3203,12 +3420,17 @@ func cmdLoopRecord(c *cli, args []string) error {
 		l.History = append(l.History, loopRoundRecord{
 			Round:         recRound,
 			HeadSHA:       head,
+			PrevHeadSHA:   prevHead,
+			TreeSHA:       treeSHA,
+			ChangedFiles:  changedFiles,
+			AddedSkips:    addedSkips,
 			Verdict:       v,
 			VerifierModel: recordedModel,
 			VerifierRef:   strings.TrimSpace(*verifierRef),
 			Summary:       strings.TrimSpace(*summary),
 			Evidence:      strings.TrimSpace(*evidence),
 			Gaps:          strings.TrimSpace(*gaps),
+			DriftFlagged:  *drift && v == "fail",
 			At:            now,
 		})
 		if !inStageB2 {
@@ -3223,6 +3445,11 @@ func cmdLoopRecord(c *cli, args []string) error {
 		}
 		l.StageNudgeKey = ""
 		l.StageNudges = 0
+		gateStage := "verify"
+		if inStageB2 {
+			gateStage = "frontier"
+		}
+		clearLoopGateProgress(l, gateStage, !dirty)
 		l.UpdatedAt = now
 		if v == "fail" {
 			l.LastFrontierPassed = false
@@ -3233,21 +3460,24 @@ func cmdLoopRecord(c *cli, args []string) error {
 					l.NoProgressStreak = 1
 				}
 				l.LastFailHead = head
-				if len(failedFiles) > 0 {
-					if l.FileFailCounts == nil {
-						l.FileFailCounts = map[string]int{}
-					}
-					for _, f := range failedFiles {
-						l.FileFailCounts[f]++
-					}
-				}
-				l.LastRoundHead = head
 				l.Round++
 			}
 			l.Phase = "work"
 		} else {
 			l.NoProgressStreak = 0
-			l.LastRoundHead = head
+			l.CheckFailStreak = 0
+			l.CheckSameErrStreak = 0
+			l.LastCheckErrDigest = ""
+			l.LastCheckFailHead = ""
+			l.CheckHistory = nil
+			l.VerifyLadder = loopLadder{}
+			l.CheckLadder = loopLadder{}
+			l.StageLadder = loopLadder{}
+			l.UnverifiedLadder = loopLadder{}
+			l.IgnoredStage = ""
+			l.IgnoredStageHead = ""
+			l.IgnoredStageStreak = 0
+			l.UnverifiedStopStreak = 0
 			effectiveFrontierModel := cmpStr(verifiedModel, model)
 			if *selfVerify || verifierSatisfiesFrontierTier(l.AuthorModel, effectiveFrontierModel) {
 				l.LastFrontierSHA = head
@@ -3273,6 +3503,54 @@ func cmdLoopRecord(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
+
+	// On FAIL, run deterministic loop health analysis outside the lock and surface
+	// immediate Level 1 (ground) or Level 2 (architectural reassessment/handoff)
+	// guidance so the agent sees it before making another patch. Advisory-only
+	// signals (e.g. file_churn/hunk_churn alone while closing different gaps) print
+	// hotspot guidance without advancing InterventionLevel. Sustained clean rounds
+	// decay active interventions cleanly back to Level 0.
+	var health loopHealthReport
+	var escalatedNotice string
+	if v == "fail" && updated != nil {
+		health = analyzeLoopHealth(updated, repoDir, head)
+		vHealth := health.filterSource("verify")
+		if vHealth.hasVerifyBlocking() {
+			_ = c.updateState(func(s *State) {
+				k, l := findLoopKeyForCLI(s, sid, wd, true)
+				if l == nil {
+					return
+				}
+				escalatedNotice, _, _ = stepLoopLadder(l, &l.VerifyLadder, l.Round, head, vHealth, time.Now(), false, true)
+				s.Loops[k] = l
+				cp := *l
+				updated = &cp
+			})
+		} else {
+			if vHealth.Tripped {
+				escalatedNotice = fmt.Sprintf("Advisory hotspot note (%s): %s.\n",
+					strings.Join(vHealth.signalKinds(), ", "), strings.Join(vHealth.summaryLines(2), "; "))
+			}
+			if !parallelSameHeadFail {
+				_ = c.updateState(func(s *State) {
+					k, l := findLoopKeyForCLI(s, sid, wd, true)
+					if l == nil {
+						return
+					}
+					if l.VerifyLadder.Level > loopInterventionNone {
+						l.VerifyLadder.CleanStreak++
+						if l.VerifyLadder.CleanStreak >= loopCleanRoundsToDecay && l.Round > l.VerifyLadder.LastEvidence {
+							l.VerifyLadder = loopLadder{}
+						}
+					}
+					s.Loops[k] = l
+					cp := *l
+					updated = &cp
+				})
+			}
+		}
+	}
+
 	if c.asJSON {
 		b, _ := json.Marshal(updated)
 		return c.emit(b, nil)
@@ -3288,13 +3566,80 @@ func cmdLoopRecord(c *cli, args []string) error {
 		}
 		return nil
 	}
-	c.printf("Recorded FAIL on HEAD %s — advancing to round %d/%d.\n", short7(head), updated.Round, updated.MaxRounds)
-	if updated.NoProgressStreak >= 2 {
-		c.println("Stall warning: 2+ failed rounds on the same HEAD — diagnose root architectural cause before patching again.")
+	c.printf("Recorded FAIL on HEAD %s — advancing to %s.\n", short7(head), formatLoopRound(updated))
+	if escalatedNotice != "" {
+		c.println("")
+		c.println(strings.TrimRight(escalatedNotice, "\n"))
+	} else if health.Tripped {
+		c.printf("Loop health signals: %s\n", strings.Join(health.signalKinds(), ", "))
 	}
-	if hot := loopHotChurnFiles(updated); len(hot) > 0 {
-		c.printf("Architectural churn warning (%s): stop patching symptoms across commits — unify into one canonical design with property/integration tests.\n", strings.Join(hot, ", "))
+	return nil
+}
+
+func cmdLoopReassess(c *cli, args []string) error {
+	fs := c.flags()
+	summary := fs.String("summary", "", "what failed architecturally and how the new approach or handoff addresses it `TEXT`")
+	handoffModel := fs.String("handoff-model", "", "optional fresh model or agent you consulted or handed off to (recorded for cross-family tracking) `MODEL`")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
 	}
+	sum := strings.TrimSpace(*summary)
+	if len(sum) < 10 {
+		return c.usage("--summary is required (at least 10 chars describing the architectural reassessment or handoff)")
+	}
+	hm := strings.TrimSpace(*handoffModel)
+	if hm != "" {
+		sum = fmt.Sprintf("%s (handoff/consult: %s)", sum, hm)
+	}
+	wd, _ := os.Getwd()
+	sid := c.loopSessionID(wd)
+	_, cur := findLoopKeyForCLI(&c.state, sid, wd, true)
+	if cur == nil {
+		return errors.New("no active verification loop; start one with `wp loop start` or `/ralph`")
+	}
+	runDir, top, _ := resolveLoopRepo(cur, wd)
+	head := gitCurrentHead(cmpStr(top, runDir))
+	var updated *sessionLoop
+	err := c.updateState(func(s *State) {
+		k, l := findLoopKeyForCLI(s, sid, wd, true)
+		if l == nil {
+			return
+		}
+		now := time.Now()
+		if l.CheckLadder.Level == loopInterventionGround && !l.LastCheckPassed {
+			l.CheckLadder.Level = loopInterventionReassess
+			l.CheckLadder.LastEvidence = l.CheckFailStreak
+			l.CheckLadder.LastHead = head
+			l.CheckLadder.CleanStreak = 0
+		}
+		if l.VerifyLadder.Level < loopInterventionReassess && (l.VerifyLadder.Level > loopInterventionNone || l.CheckLadder.Level == loopInterventionNone) {
+			l.VerifyLadder.Level = loopInterventionReassess
+			l.VerifyLadder.LastEvidence = l.Round
+			l.VerifyLadder.LastHead = head
+			l.VerifyLadder.CleanStreak = 0
+		}
+		appendLoopIntervention(l, loopIntervention{
+			Level:        max(l.maxInterventionLevel(), loopInterventionReassess),
+			Action:       "pivot",
+			Round:        l.Round,
+			HeadSHA:      head,
+			HandoffModel: hm,
+			Summary:      sum,
+			At:           now,
+		})
+		l.UpdatedAt = now
+		s.Loops[k] = l
+		cp := *l
+		updated = &cp
+	})
+	if err != nil {
+		return err
+	}
+	if c.asJSON {
+		b, _ := json.Marshal(updated)
+		return c.emit(b, nil)
+	}
+	c.printf("Recorded architectural reassessment/handoff checkpoint on %s (HEAD %s).\n", formatLoopRound(updated), short7(head))
 	return nil
 }
 
@@ -3315,6 +3660,6 @@ func cmdLoopStop(c *cli, args []string) error {
 		c.println("No active verification loop in this session/checkout.")
 		return nil
 	}
-	c.printf("Stopped %s loop %s (round %d/%d).\n", stopped.Mode, stopped.ID, stopped.Round, stopped.MaxRounds)
+	c.printf("Stopped %s loop %s (%s).\n", stopped.Mode, stopped.ID, formatLoopRound(stopped))
 	return nil
 }
