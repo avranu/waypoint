@@ -671,7 +671,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		return err
 	}
 	if resetDetected {
-		s.clearPoolSpentOnReset(uid, pool)
+		s.clearPoolSpentOnReset(ctx, uid, pool)
 	}
 	if hit != nil {
 		h := *hit

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -42,7 +43,7 @@ func TestQuotaResetNotificationAndGotify(t *testing.T) {
 	post := func(pool, session string, five, seven, monthly *QuotaWindow) {
 		t.Helper()
 		if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
-			Machine:  "chiron",
+			Machine:  "devhost",
 			Pool:     pool,
 			Session:  session,
 			FiveHour: five,
@@ -174,7 +175,7 @@ func TestQuotaResetClearsRoutingAndBabysitLimits(t *testing.T) {
 
 	// Record 100% Antigravity Gemini usage and active babysit + auditSpent holds until weekEnd.
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: weekEnd.UnixMilli()},
@@ -204,7 +205,7 @@ func TestQuotaResetClearsRoutingAndBabysitLimits(t *testing.T) {
 	// Unexpected mid-week reset: Gemini drops 100% -> 1% while weekEnd is unchanged.
 	be.setClock(now.Add(15 * time.Minute))
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 1, ResetsAt: weekEnd.UnixMilli()},
@@ -232,7 +233,7 @@ func TestQuotaResetClearsRoutingAndBabysitLimits(t *testing.T) {
 	t5 := be.clockNow()
 	fiveEnd := t5.Add(3 * time.Hour)
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravity3P,
 		Session:  "agy-usage",
 		FiveHour: &QuotaWindow{Percent: 100, ResetsAt: fiveEnd.UnixMilli()},
@@ -243,7 +244,7 @@ func TestQuotaResetClearsRoutingAndBabysitLimits(t *testing.T) {
 	be.s.auditSpent.note(t5, uid, assessorCLI, antigravitySonnetAuditModel.Model)
 	be.setClock(t5.Add(5 * time.Minute))
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravity3P,
 		Session:  "agy-usage",
 		FiveHour: &QuotaWindow{Percent: 100, ResetsAt: fiveEnd.UnixMilli()},
@@ -268,7 +269,7 @@ func TestBabysitAntigravityLimitEndsAtQuotaReset(t *testing.T) {
 	now := be.clockNow()
 	weekEnd := now.Add(3 * 24 * time.Hour).Truncate(time.Minute)
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: weekEnd.UnixMilli()},
@@ -287,7 +288,7 @@ func TestBabysitAntigravityLimitEndsAtQuotaReset(t *testing.T) {
 	// Unexpected mid-week reset arrives via RecordQuota: 100% -> 2% with same weekEnd.
 	be.setClock(now.Add(10 * time.Minute))
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 2, ResetsAt: weekEnd.UnixMilli()},
@@ -310,7 +311,7 @@ func TestJobEscalationClearsLimitRefusalOnQuotaReset(t *testing.T) {
 
 	// Record 100% Gemini quota before a failed Antigravity job hits the weekly limit.
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 100, ResetsAt: weekEnd.UnixMilli()},
@@ -340,7 +341,7 @@ func TestJobEscalationClearsLimitRefusalOnQuotaReset(t *testing.T) {
 	// Mid-period Gemini quota reset arrives: 100% -> 2% with same weekEnd.
 	be.setClock(now.Add(15 * time.Minute))
 	if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-		Machine:  "chiron",
+		Machine:  "devhost",
 		Pool:     QuotaPoolAntigravityGemini,
 		Session:  "agy-usage",
 		SevenDay: &QuotaWindow{Percent: 2, ResetsAt: weekEnd.UnixMilli()},
@@ -373,5 +374,171 @@ func TestJobEscalationClearsLimitRefusalOnQuotaReset(t *testing.T) {
 	}
 	if !until.After(t2) {
 		t.Fatalf("model-not-found refusal should stay active after reset, got %v", until)
+	}
+}
+
+func TestQuotaResetOutOfOrderSampleDetectsReset(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	uid := e.me.User.ID
+	t0 := e.clockNow()
+	weekEnd := t0.Add(4 * 24 * time.Hour).UnixMilli()
+
+	// Minute 0: 2%.
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 2, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Minute 20: 3% (no drop yet).
+	e.setClock(t0.Add(20 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 3, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cooldown recorded at minute 15 (before the reset at minute 20).
+	e.s.auditSpent.noteUntil(t0.Add(15*time.Minute), msTime(weekEnd), uid, assessorCLI, assessorModel)
+
+	// Minute 30: delayed 80% reading from minute 10 arrives out of order.
+	// Chronological sequence becomes 2% (t0) -> 80% (t10) -> 3% (t20), confirming a reset at t20.
+	e.setClock(t0.Add(30 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		At:       t0.Add(10 * time.Minute).UnixMilli(),
+		SevenDay: &QuotaWindow{Percent: 80, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	list, _, err := e.s.ListNotifications(e.ctx, e.me, false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Notification
+	for _, n := range list {
+		if n.Kind == NotifyQuotaReset {
+			got = append(got, n)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("reset notices after out-of-order peak = %d, want 1", len(got))
+	}
+	if !strings.Contains(got[0].Body, "Dropped from 80% to 3%") {
+		t.Errorf("unexpected notice body = %q", got[0].Body)
+	}
+	if u := e.s.auditSpentPoolUntil(e.ctx, uid, QuotaPoolAntigravityGemini, e.clockNow()); !u.IsZero() {
+		t.Fatalf("pre-reset cooldown should be cleared, still active until %v", u)
+	}
+}
+
+func TestQuotaResetDelayedReadingPreservesNewerCooldown(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	uid := e.me.User.ID
+	t0 := e.clockNow()
+	weekEnd := t0.Add(4 * 24 * time.Hour).UnixMilli()
+
+	// Minute 0: 80% reading.
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 80, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Minute 20: new cooldown recorded AFTER the minute-10 reset.
+	t20 := t0.Add(20 * time.Minute)
+	cooldownUntil := t20.Add(time.Hour)
+	e.setClock(t20)
+	e.s.auditSpent.noteUntil(t20, cooldownUntil, uid, assessorCLI, assessorModel)
+
+	// Minute 30: delayed 2% reading from minute 10 arrives, confirming a reset at t10.
+	e.setClock(t0.Add(30 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		At:       t0.Add(10 * time.Minute).UnixMilli(),
+		SevenDay: &QuotaWindow{Percent: 2, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The cooldown recorded at minute 20 postdates the minute-10 reset and must hold.
+	if got := e.s.auditSpentPoolUntil(e.ctx, uid, QuotaPoolAntigravityGemini, e.clockNow()); !got.Equal(cooldownUntil) {
+		t.Fatalf("newer cooldown after delayed reset = %v, want %v", got, cooldownUntil)
+	}
+	if !e.s.auditModelSpent(e.ctx, uid, antigravityAuditModel, e.clockNow()) {
+		t.Fatal("auditModelSpent should stay true for cooldown recorded after delayed reset")
+	}
+}
+
+func TestAuditSpentClearPoolIfMatchPreservesReplacement(t *testing.T) {
+	var tr auditSpentTracker
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	oldUntil := now.Add(time.Hour)
+	newAt := now.Add(time.Minute)
+	newUntil := now.Add(2 * time.Hour)
+
+	tr.noteUntil(now, oldUntil, 42, assessorCLI, assessorModel)
+	// Simulate concurrent replacement before clearPoolIfMatch runs.
+	tr.noteUntil(newAt, newUntil, 42, assessorCLI, assessorModel)
+
+	if tr.clearPoolIfMatch(42, QuotaPoolAntigravityGemini, oldUntil, now) {
+		t.Fatal("clearPoolIfMatch must not delete a replaced cooldown entry")
+	}
+	if got := tr.poolUntil(newAt, 42, QuotaPoolAntigravityGemini); !got.Equal(newUntil) {
+		t.Fatalf("replacement cooldown = %v, want %v", got, newUntil)
+	}
+	if !tr.clearPoolIfMatch(42, QuotaPoolAntigravityGemini, newUntil, newAt) {
+		t.Fatal("clearPoolIfMatch should delete when entry still matches")
+	}
+	if got := tr.poolUntil(newAt, 42, QuotaPoolAntigravityGemini); !got.IsZero() {
+		t.Fatalf("cooldown after matching clear = %v, want zero", got)
+	}
+}
+
+func TestBabysitLimitedPoolsClosesRowsBeforeResetQuery(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+	uid := be.admin.User.ID
+	now := be.clockNow()
+	weekEnd := now.Add(4 * 24 * time.Hour)
+
+	limitsJSON, _ := json.Marshal(map[string]cliLimit{
+		QuotaPoolAntigravityGemini: {Until: weekEnd.UnixMilli(), At: now.UnixMilli()},
+	})
+	if _, err := be.s.db.W.Exec(`UPDATE babysits SET cli_limits = ? WHERE id = ?`, string(limitsJSON), b.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restrict the reader pool to 1 connection: nesting limitWasResetForPool while
+	// the babysits rows cursor is still open would deadlock until ctx expires.
+	be.s.db.R.SetMaxOpenConns(1)
+	defer be.s.db.R.SetMaxOpenConns(4)
+
+	ctx, cancel := context.WithTimeout(be.ctx, 2*time.Second)
+	defer cancel()
+	held, err := be.s.babysitLimitedPools(ctx, uid, now)
+	if err != nil {
+		t.Fatalf("babysitLimitedPools with 1 reader conn failed: %v", err)
+	}
+	if !held[QuotaPoolAntigravityGemini] {
+		t.Fatalf("expected %s to remain held without reset, got %+v", QuotaPoolAntigravityGemini, held)
 	}
 }

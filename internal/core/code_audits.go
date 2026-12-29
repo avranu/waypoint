@@ -2442,15 +2442,19 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 // ends, clearing and returning zero if a mid-window quota reset happened after
 // the cooldown was recorded (WP-2998).
 func (s *Service) auditSpentPoolUntil(ctx context.Context, owner int64, pool string, now time.Time) time.Time {
-	until, at, ok := s.auditSpent.activeEntryPool(now, owner, pool)
-	if !ok {
-		return time.Time{}
+	for range 2 {
+		until, at, ok := s.auditSpent.activeEntryPool(now, owner, pool)
+		if !ok {
+			return time.Time{}
+		}
+		if owner == 0 || !knownQuotaPool(pool) || !s.limitWasResetForPool(ctx, s.db.R, owner, pool, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}, now) {
+			return until
+		}
+		if s.auditSpent.clearPoolIfMatch(owner, pool, until, at) {
+			return time.Time{}
+		}
 	}
-	if owner != 0 && knownQuotaPool(pool) && s.limitWasResetForPool(ctx, s.db.R, owner, pool, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}, now) {
-		s.auditSpent.clearPool(owner, pool)
-		return time.Time{}
-	}
-	return until
+	return s.auditSpent.poolUntil(now, owner, pool)
 }
 
 func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
@@ -5774,10 +5778,19 @@ func (t *auditSpentTracker) activeEntryPool(now time.Time, ownerID int64, pool s
 	return e.until, e.at, true
 }
 
-func (t *auditSpentTracker) clearPool(ownerID int64, pool string) {
+func (t *auditSpentTracker) clearPoolIfMatch(ownerID int64, pool string, until, at time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.until, auditSpentPoolMapKey{ownerID: ownerID, pool: pool})
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return true
+	}
+	if e.until.Equal(until) && e.at.Equal(at) {
+		delete(t.until, k)
+		return true
+	}
+	return false
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {

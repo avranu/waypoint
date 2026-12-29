@@ -320,12 +320,16 @@ func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.T
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	held := map[string]bool{}
+	type poolLimit struct {
+		pool  string
+		limit cliLimit
+	}
+	var active []poolLimit
 	nowMS := now.UnixMilli()
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		var limits map[string]cliLimit
@@ -351,13 +355,25 @@ func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.T
 			default:
 				continue
 			}
-			if knownQuotaPool(pool) && s.limitWasResetForPool(ctx, s.db.R, uid, pool, l, now) {
-				continue
-			}
-			held[pool] = true
+			active = append(active, poolLimit{pool: pool, limit: l})
 		}
 	}
-	return held, rows.Err()
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, pl := range active {
+		if held[pl.pool] {
+			continue
+		}
+		if knownQuotaPool(pl.pool) && s.limitWasResetForPool(ctx, s.db.R, uid, pl.pool, pl.limit, now) {
+			continue
+		}
+		held[pl.pool] = true
+	}
+	return held, nil
 }
 
 // ResolveModelSelect lists the models that may take work of the request's role

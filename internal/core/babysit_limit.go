@@ -421,12 +421,6 @@ func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model 
 	return "", 0
 }
 
-// limitWasReset: the Claude quota window of uid's that limit l waits for was
-// reset since the round stopped, and has room again.
-func (s *Service) limitWasReset(ctx context.Context, uid int64, l cliLimit) bool {
-	return s.limitWasResetForPool(ctx, s.db.R, uid, QuotaPoolClaude, l, s.now())
-}
-
 // limitWasResetForPool reports whether uid's quota in pool was reset mid-window
 // after limit l was recorded (l.At) and now has room again (WP-2998).
 //

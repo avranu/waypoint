@@ -74,18 +74,24 @@ func (s *Service) guardResetsOnRead(ctx context.Context, uid int64, c *QuotaGuar
 	return nil
 }
 
-// quotaWindowMightReset reports whether a new sample at pct for (uid, pool,
-// span, resetsAt) could possibly confirm a mid-window reset (there is already
-// a sample in the same window at least quotaResetAlertDrop points higher).
+// quotaWindowMightReset reports whether a new sample at (at, pct) for (uid,
+// pool, span, resetsAt) could possibly confirm a mid-window reset: either
+// there is already a sample in the same window at least quotaResetAlertDrop
+// points higher, or the sample arrives out of order (predating a stored sample
+// in the same window whose chronological evaluation it can alter).
 func quotaWindowMightReset(ctx context.Context, q queryer, uid int64, pool, span string, resetsAt, at int64, pct float64) (bool, error) {
 	hourMS := time.Hour.Milliseconds()
 	since := min(at, resetsAt) - quotaLength(span).Milliseconds() - hourMS
 	var peak sql.NullFloat64
-	err := q.QueryRowContext(ctx, `SELECT max(percent) FROM quota_samples
+	var maxAt sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT max(percent), max(at) FROM quota_samples
 		WHERE user_id = ? AND pool = ? AND span = ? AND resets_at >= ? AND resets_at <= ? AND at >= ?`,
-		uid, pool, span, resetsAt-hourMS, resetsAt+hourMS, since).Scan(&peak)
+		uid, pool, span, resetsAt-hourMS, resetsAt+hourMS, since).Scan(&peak, &maxAt)
 	if err != nil {
 		return false, err
+	}
+	if maxAt.Valid && maxAt.Int64 > at {
+		return true, nil
 	}
 	return peak.Valid && peak.Float64-pct >= quotaResetAlertDrop, nil
 }
@@ -175,8 +181,12 @@ func formatQuotaResetNotice(pool, span string, wasPct, nowPct float64, resetsAt,
 	return title, body
 }
 
-func (s *Service) clearPoolSpentOnReset(uid int64, pool string) {
-	s.auditSpent.clearPool(uid, pool)
+// clearPoolSpentOnReset re-evaluates any active auditSpent cooldown for
+// (uid, pool) against committed quota history, atomically clearing it only
+// when the detected reset postdates the cooldown and no active window remains
+// exhausted.
+func (s *Service) clearPoolSpentOnReset(ctx context.Context, uid int64, pool string) {
+	s.auditSpentPoolUntil(ctx, uid, pool, s.now())
 }
 
 func formatQuotaRemaining(d time.Duration) string {
