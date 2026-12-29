@@ -18,7 +18,7 @@ const (
 	opencodeFleetNoBarCooldown = 5 * time.Minute
 
 	// defaultNoBarCooldown is the bounded fallback cooldown applied when a
-	// gateway returns HTTP 503 no_model_at_bar without a usable Retry-After
+	// gateway audit refusal returns no_model_at_bar without a usable Retry-After
 	// header (WP-2999).
 	defaultNoBarCooldown = 5 * time.Minute
 

@@ -277,11 +277,16 @@ func TestWP2999_L1_NoModelAtBarBackpressureAndUsageGuardBounds(t *testing.T) {
 	now := time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)
 	e.setClock(now)
 
-	// 1. 503 no_model_at_bar WITHOUT Retry-After still parks in noteWait.
-	le := &llmError{status: http.StatusServiceUnavailable, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: "nothing at the quality bar"}
-	waitErr := e.s.noteWait(aiContext(e.ctx, "review"), 42, "review,free", le)
-	if waitErr == nil || waitErr.why != "busy" || !waitErr.until.Equal(now.Add(defaultNoBarCooldown)) {
-		t.Fatalf("noteWait(503 no_model_at_bar without Retry-After) = %+v, want busy cooldown +5m", waitErr)
+	// 1. Headerless 503 no_model_at_bar preserves noteWait == nil (so
+	// request_review same-family fallback and bot_runs errProvidersDown
+	// recovery keep working), while explicit Retry-After parks cleanly.
+	leHeaderless := &llmError{status: http.StatusServiceUnavailable, errCode: gatewayNoModelAtBar, hasEnvelope: true, body: "nothing at the quality bar"}
+	if waitErr := e.s.noteWait(aiContext(e.ctx, "review"), 42, "review,free", leHeaderless); waitErr != nil {
+		t.Fatalf("noteWait(headerless 503 no_model_at_bar) = %+v, want nil", waitErr)
+	}
+	leRetry := &llmError{status: http.StatusServiceUnavailable, errCode: gatewayNoModelAtBar, hasEnvelope: true, retryAfter: 5 * time.Minute, body: "nothing at the quality bar"}
+	if waitErr := e.s.noteWait(aiContext(e.ctx, "review"), 42, "review,free", leRetry); waitErr == nil || waitErr.why != "busy" || !waitErr.until.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("noteWait(503 no_model_at_bar with Retry-After) = %+v, want busy cooldown +5m", waitErr)
 	}
 
 	// 2. gwHealth.noteCreateRefused engages backpressure on no_model_at_bar.
