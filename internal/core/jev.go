@@ -551,11 +551,12 @@ func jevModelUnavailable(le *llmError) bool {
 	}
 	b := strings.ToLower(le.body)
 	if le.status == http.StatusForbidden {
-		if strings.Contains(b, "jev") || strings.Contains(b, "may not use") {
+		if strings.Contains(b, jevModel) || strings.Contains(b, "may not use") {
 			return true
 		}
 		typ, code, ok := le.envelope()
-		return ok && (typ == "permission_error" || code == "permission") && strings.Contains(b, "model")
+		return ok && (typ == "permission_error" || code == "permission") &&
+			(strings.Contains(b, "model") || strings.Contains(b, "jev"))
 	}
 	if le.status != http.StatusBadRequest {
 		return false

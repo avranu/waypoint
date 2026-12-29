@@ -43,10 +43,11 @@ func surplusRouting(prefix string) *gatewayRouting {
 // answered.
 func surplusRefusal(err error) bool {
 	var le *llmError
-	if !errors.As(err, &le) || le.dailyQuota() {
-		return false
+	if errors.As(err, &le) {
+		return !le.dailyQuota() && le.status >= 400 && le.status != 413
 	}
-	return le.status >= 400 && le.status != 413
+	var me *modelError
+	return errors.As(err, &me) && me.noModelAtBar()
 }
 
 // surplusRefusalWait returns the minimum cooldown for the nth consecutive

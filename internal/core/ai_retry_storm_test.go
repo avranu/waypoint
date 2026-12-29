@@ -202,6 +202,46 @@ func TestJevRetryAfterEscalatesAndSerializesProbes(t *testing.T) {
 			t.Fatalf("403 jev-latest probe 2: err=%v wait=%v, want 1h", err, wait)
 		}
 	})
+
+	t.Run("403 envelope permission check avoids loose jev substring false positives", func(t *testing.T) {
+		e := newEnv(t)
+		var mu sync.Mutex
+		body := `{"error":{"message":"project jev-ops forbidden","type":"auth_error","code":"forbidden"}}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/systemone" {
+				http.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			b := body
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(b))
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		qs := map[string]jevQuestion{"q": {Type: "noul", Instructions: "Risky?"}}
+
+		// Unrelated auth_error 403 whose message happens to contain "jev" must NOT park jev-latest.
+		_, _, err := e.s.decide(e.ctx, "task_safety", "state", qs)
+		var wait *aiWaitError
+		if errors.As(err, &wait) {
+			t.Fatalf("unrelated 403 with 'jev' substring parked jev-latest: %v", wait)
+		}
+
+		// Structured permission_error mentioning "model" MUST park jev-latest.
+		mu.Lock()
+		body = `{"error":{"message":"model access denied for this key","type":"permission_error","code":"permission"}}`
+		mu.Unlock()
+		t0 := e.clockNow()
+		_, _, err = e.s.decide(e.ctx, "task_safety", "state", qs)
+		if !errors.As(err, &wait) || wait.until.Sub(t0) != stockQuotaWait {
+			t.Fatalf("permission_error model 403: err=%v wait=%v, want %v", err, wait, stockQuotaWait)
+		}
+	})
 }
 
 // TestSurplusRefusalEnforcesFloorAndEscalatesBackoff verifies that a gateway
@@ -301,10 +341,89 @@ func TestSurplusRefusalEnforcesFloorAndEscalatesBackoff(t *testing.T) {
 	mu.Lock()
 	refuse = true
 	mu.Unlock()
+	// Post-recovery refusal with Retry-After=1s resets to surplusRetry (15m).
 	t4 := e.clockNow()
 	err = callSurplus()
 	if !errors.As(err, &wait) || wait.why != "surplus" || wait.until.Sub(t4) != surplusRetry {
 		t.Fatalf("post-recovery refusal err=%v wait=%v, want reset to %v", err, wait, surplusRetry)
+	}
+
+	// Concurrent refusal while already parked must not double-count the streak
+	// (next refusal after the park expires must still see streak 2 = 30m, not 1h).
+	pid := e.s.gatewayID(e.ctx)
+	wConcurrent := e.s.noteSurplusRefusal(pid, &llmError{status: http.StatusServiceUnavailable, retryAfter: time.Second})
+	if wConcurrent.until.Sub(t4) != surplusRetry {
+		t.Fatalf("concurrent active-park refusal wait = %v, want %v (no double-count)", wConcurrent.until.Sub(t4), surplusRetry)
+	}
+
+	// Longer gateway Retry-After (45m) is honored over the 30m streak-2 floor,
+	// and Retry-After > 1h (2h) is capped at maxBusyWait (1h).
+	e.setClock(wait.until.Add(time.Second))
+	mu.Lock()
+	retryHeader = "2700" // 45m
+	mu.Unlock()
+	t5 := e.clockNow()
+	err = callSurplus()
+	if !errors.As(err, &wait) || wait.why != "surplus" || wait.until.Sub(t5) != 45*time.Minute {
+		t.Fatalf("longer Retry-After 45m: err=%v wait=%v, want 45m", err, wait)
+	}
+
+	e.setClock(wait.until.Add(time.Second))
+	mu.Lock()
+	retryHeader = "7200" // 2h -> capped at 1h
+	mu.Unlock()
+	t6 := e.clockNow()
+	err = callSurplus()
+	if !errors.As(err, &wait) || wait.why != "surplus" || wait.until.Sub(t6) != maxBusyWait {
+		t.Fatalf("long Retry-After 2h cap: err=%v wait=%v, want %v", err, wait, maxBusyWait)
+	}
+}
+
+// TestStreamedSurplusNoModelAtBarUsesSurplusFloor verifies that an HTTP 200
+// SSE in-stream no_model_at_bar on a non-safety surplus caller is treated as a
+// surplus refusal (15m -> 30m escalating floor, why="surplus", surplusAllowed=false)
+// rather than falling back to the 5m busy park in noteWait.
+func TestStreamedSurplusNoModelAtBarUsesSurplusFloor(t *testing.T) {
+	e := newEnv(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"error\":{\"type\":\"api_error\",\"code\":\"no_model_at_bar\",\"message\":\"nothing at the quality bar could answer\"}}\n\n"))
+	}))
+	t.Cleanup(srv.Close)
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+	chain := []ChainModel{{ProviderID: pid, Model: gatewayFreeRoute}}
+	ctx := withGatewayRouting(aiContext(e.ctx, "prep"), surplusRouting("wp-prep-"))
+	var out struct {
+		Points int `json:"points"`
+	}
+
+	t0 := e.clockNow()
+	_, _, err := e.s.runChain(ctx, chain, estimateSystem, "x", estimateSchema, &out, time.Minute)
+	var wait *aiWaitError
+	if !errors.As(err, &wait) || wait.why != "surplus" {
+		t.Fatalf("streamed surplus refusal 1 err = %v, want surplus *aiWaitError", err)
+	}
+	if d := wait.until.Sub(t0); d != surplusRetry {
+		t.Fatalf("streamed surplus refusal 1 wait = %v, want %v", d, surplusRetry)
+	}
+	if e.s.surplusAllowed(e.ctx) {
+		t.Fatal("surplusAllowed = true after streamed surplus no_model_at_bar; want false")
+	}
+
+	e.setClock(wait.until.Add(time.Second))
+	t1 := e.clockNow()
+	_, _, err = e.s.runChain(ctx, chain, estimateSystem, "x", estimateSchema, &out, time.Minute)
+	if !errors.As(err, &wait) || wait.why != "surplus" || wait.until.Sub(t1) != 30*time.Minute {
+		t.Fatalf("streamed surplus refusal 2 err=%v wait=%v, want 30m", err, wait)
 	}
 }
 
@@ -383,47 +502,100 @@ func TestStreamedNoModelAtBarParksAndStopsVerifyFindingsLoop(t *testing.T) {
 		if !errors.As(err, &wait) || hits.Load() != before {
 			t.Fatalf("2nd review call during park: err=%v hits %d->%d, want 0 new hits", err, before, hits.Load())
 		}
-	})
-
-	t.Run("verifyFindings stops immediately on first no_model_at_bar instead of looping all findings", func(t *testing.T) {
-		var hits atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/v1/chat/completions" {
-				http.NotFound(w, r)
-				return
-			}
-			hits.Add(1)
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("data: {\"error\":{\"type\":\"api_error\",\"code\":\"no_model_at_bar\",\"message\":\"nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer\"}}\n\n"))
-		}))
-		t.Cleanup(srv.Close)
-
-		se := newShipEnv(t, "github")
-		se.s.LLM = gatewayClient()
-		if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		// 3. Safety-floor routing hitting streamed no_model_at_bar parks with
+		// floorMiss=true (so normalWaits is NOT set for surplus/other callers),
+		// and with perRequestExclude=true runAIAnswer returns *noModelAtBarError.
+		e2 := newEnv(t)
+		e2.s.LLM = gatewayClient()
+		if err := e2.s.EnsureLLMGateway(e2.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
 			t.Fatal(err)
 		}
-		pid := se.s.gatewayID(se.ctx)
-		chain := []ChainModel{{ProviderID: pid, Model: gatewayReviewRoute}, {ProviderID: pid, Model: gatewayFreeRoute}}
+		pid2 := e2.s.gatewayID(e2.ctx)
+		chain2 := []ChainModel{{ProviderID: pid2, Model: gatewayFreeRoute}}
+		sfCtx := withGatewayRouting(aiContext(e2.ctx, "safety"), &gatewayRouting{prefix: "wp-sf-", paid: "never", weakest: reviewFloorBar, safetyFloor: true})
+		_, _, err = e2.s.runChain(sfCtx, chain2, estimateSystem, "x", estimateSchema, &out, time.Minute)
+		if !errors.As(err, &wait) || wait.why != "busy" {
+			t.Fatalf("safetyFloor streamed no_model_at_bar err = %v, want busy *aiWaitError", err)
+		}
+		if e2.s.normalWaits(pid2) {
+			t.Fatal("safetyFloor streamed no_model_at_bar set normalWaits; want floorMiss=true isolation")
+		}
+		if w := e2.s.askParkedTask(pid2, gatewayFreeRoute, "", "safety"); w == nil {
+			t.Fatal("safetyFloor streamed no_model_at_bar did not park its own route")
+		}
+		e2.setClock(wait.until.Add(time.Second))
+		exCtx := withGatewayRouting(aiContext(e2.ctx, "safety"), &gatewayRouting{prefix: "wp-sf-ex-", paid: "never", weakest: reviewFloorBar, safetyFloor: true, perRequestExclude: true})
+		_, _, err = e2.s.runAIAnswer(exCtx, "safety", chain2, estimateSystem, "x", estimateSchema, &out)
+		var nb *noModelAtBarError
+		if !errors.As(err, &nb) {
+			t.Fatalf("perRequestExclude streamed no_model_at_bar runAIAnswer err = %v, want *noModelAtBarError", err)
+		}
+	})
 
-		var rows []*findingRow
-		for i := 1; i <= 4; i++ {
-			path := fmt.Sprintf("f%d.go", i)
-			se.sg.fileAt["1111111aaaa:"+path] = "before\n"
-			se.sg.fileAt["2222222bbbb:"+path] = "after\n"
-			rows = append(rows, &findingRow{
-				BotFinding: BotFinding{ID: int64(i), Path: path, State: FindingOpen, Severity: "high", Claim: "bug"},
-				headSHA:    "1111111aaaa",
+	t.Run("verifyFindings stops immediately on first no_model_at_bar or busy aiWaitError instead of looping all findings", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			wantOutcome string
+			respond     func(w http.ResponseWriter)
+		}{
+			{
+				name:        "streamed no_model_at_bar",
+				wantOutcome: "no_model_at_bar",
+				respond: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte("data: {\"error\":{\"type\":\"api_error\",\"code\":\"no_model_at_bar\",\"message\":\"nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer\"}}\n\n"))
+				},
+			},
+			{
+				name:        "busy 503 with Retry-After",
+				wantOutcome: "server",
+				respond: func(w http.ResponseWriter) {
+					w.Header().Set("Retry-After", "300")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"unavailable","message":"gateway overloaded"}}`))
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/chat/completions" {
+						http.NotFound(w, r)
+						return
+					}
+					hits.Add(1)
+					tc.respond(w)
+				}))
+				t.Cleanup(srv.Close)
+
+				se := newShipEnv(t, "github")
+				se.s.LLM = gatewayClient()
+				if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+					t.Fatal(err)
+				}
+				pid := se.s.gatewayID(se.ctx)
+				chain := []ChainModel{{ProviderID: pid, Model: gatewayReviewRoute}, {ProviderID: pid, Model: gatewayFreeRoute}}
+
+				var rows []*findingRow
+				for i := 1; i <= 4; i++ {
+					path := fmt.Sprintf("f%d.go", i)
+					se.sg.fileAt["1111111aaaa:"+path] = "before\n"
+					se.sg.fileAt["2222222bbbb:"+path] = "after\n"
+					rows = append(rows, &findingRow{
+						BotFinding: BotFinding{ID: int64(i), Path: path, State: FindingOpen, Severity: "high", Claim: "bug"},
+						headSHA:    "1111111aaaa",
+					})
+				}
+				run := &BotRun{ID: 77, PR: &PullRequest{Repo: "me/app", ForgeID: se.f.ID}}
+				out := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+				if got := hits.Load(); got != 1 {
+					t.Fatalf("verifyFindings made %d LLM requests across 4 findings after %s, want 1", got, tc.name)
+				}
+				if len(out.log) != 1 || out.log[0].Outcome != tc.wantOutcome {
+					t.Fatalf("verifyFindings log = %+v, want 1 %s attempt", out.log, tc.wantOutcome)
+				}
 			})
-		}
-		run := &BotRun{ID: 77, PR: &PullRequest{Repo: "me/app", ForgeID: se.f.ID}}
-		out := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
-		if got := hits.Load(); got != 1 {
-			t.Fatalf("verifyFindings made %d LLM requests across 4 findings after no_model_at_bar, want 1", got)
-		}
-		if len(out.log) != 1 || out.log[0].Outcome != "no_model_at_bar" {
-			t.Fatalf("verifyFindings log = %+v, want 1 no_model_at_bar attempt", out.log)
 		}
 	})
 }

@@ -174,8 +174,7 @@ func classifyModelError(err error) string {
 	case errors.As(err, &me):
 		m := strings.ToLower(me.Error())
 		switch {
-		case strings.EqualFold(me.code, gatewayNoModelAtBar) || strings.Contains(m, gatewayNoModelAtBar) ||
-			strings.Contains(m, "nothing at the quality bar") || strings.Contains(m, "no model at the"):
+		case me.noModelAtBar():
 			return "no_model_at_bar"
 		case strings.Contains(m, "rate limit") || strings.Contains(m, "too many requests") || strings.Contains(m, "quota") ||
 			strings.Contains(m, "usage exceeded") || strings.Contains(m, "cooling down") || strings.Contains(m, "at a limit"):
