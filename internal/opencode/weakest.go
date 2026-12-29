@@ -1,6 +1,9 @@
 package opencode
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // MaxWeakestModels matches OpenLLMs's llm.MaxWeakest cap on routing.weakest
 // entries.
@@ -76,21 +79,22 @@ func NormalizeWeakest(raw string) string {
 }
 
 // WeakestJSONValue encodes raw for OpenLLMs's routing.weakest JSON field via
-// ParseWeakest (single parser for one syntax): nil when empty or invalid, a
-// JSON string for a single valid model (preserving wire compatibility), or a
-// []string JSON array when multiple valid models are listed (matching
-// OpenLLMs's llm.Weakest.UnmarshalJSON).
-func WeakestJSONValue(raw string) any {
+// ParseWeakest (single parser for one syntax): (nil, nil) when empty, a JSON
+// string for a single valid model (preserving wire compatibility), a []string
+// JSON array when multiple valid models are listed (matching OpenLLMs's
+// llm.Weakest.UnmarshalJSON), or an error when raw is non-empty and invalid so
+// wire encoders fail closed instead of silently dropping the quality bar.
+func WeakestJSONValue(raw string) (any, error) {
 	models, ok := ParseWeakest(raw)
 	if !ok {
-		return nil
+		return nil, fmt.Errorf("invalid routing.weakest %q", raw)
 	}
 	switch len(models) {
 	case 0:
-		return nil
+		return nil, nil
 	case 1:
-		return models[0]
+		return models[0], nil
 	default:
-		return models
+		return models, nil
 	}
 }

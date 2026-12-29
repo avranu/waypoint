@@ -971,7 +971,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
-		if a.Weakest == "" {
+		if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 			a.Weakest = reviewFloorBar
 		}
 	} else if isReviewFloorBar(a.Weakest) {

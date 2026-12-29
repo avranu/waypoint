@@ -653,7 +653,7 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 	aCopy.chain = slices.Clone(in.chain)
 	aCopy.Weakest = in.weakest
 	if slices.Contains(aCopy.chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
-		if aCopy.Weakest == "" {
+		if aCopy.Weakest == "" || isReviewFloorBar(aCopy.Weakest) {
 			aCopy.Weakest = reviewFloorBar
 		}
 	} else if isReviewFloorBar(aCopy.Weakest) {
@@ -1050,6 +1050,35 @@ type prAuditPeerInfo struct {
 	extraExclude   []string // exclude glob when peer served_by isn't in gatewayFamilies (Audit #2850.6)
 }
 
+// isGatewayRouteOrPurposeName reports whether low (already lowercased and
+// stripped of display/gateway prefixes) is a known OpenLLMs route or purpose
+// name rather than a concrete served model ID.
+func isGatewayRouteOrPurposeName(low string) bool {
+	switch low {
+	case "free", "audit", "review", "review-verify", "verify", "code", "prep",
+		"extract", "extract/safety", "extract/judge",
+		"auto", "fast", "best", "smart", "cheap", "reasoning", "default":
+		return true
+	}
+	return false
+}
+
+// filterValidGatewayGlobs keeps only patterns accepted by cleanGatewayExclude
+// (matching gatewayGlobRE, deduplicated, capped at maxExcludes).
+func filterValidGatewayGlobs(globs []string) []string {
+	var out []string
+	for _, g := range globs {
+		if !gatewayGlobRE.MatchString(g) || slices.Contains(out, g) {
+			continue
+		}
+		out = append(out, g)
+		if len(out) >= maxExcludes {
+			break
+		}
+	}
+	return out
+}
+
 // unknownModelExcludeGlobs returns gateway exclude globs for a model name whose
 // family is outside gatewayFamilies. When safetyExtraFamilies recognizes the
 // model leaf (e.g. "nvidia/qwen/qwen4-35b-a3b", "ollama-eshu/.../Qwen4-...",
@@ -1057,20 +1086,43 @@ type prAuditPeerInfo struct {
 // "nvidia/inkling-2-mini"), it returns that model family's globs (e.g. "*qwen*",
 // "*glm*", "*minimax*", "*inkling*") so paired audits exclude the same model
 // family across providers without blocking unrelated families on the same host
-// (WP-2977). For truly unrecognized names, it falls back to the vendor/model
-// glob ("qwen/qwen3-max" -> "*qwen*").
+// (WP-2977). For truly unrecognized concrete model names, it falls back to the
+// vendor/model glob ("qwen/qwen3-max" -> "*qwen*"). Every returned glob passes
+// gatewayGlobRE so cleanGatewayExclude never rejects the job, and unresolved
+// OpenLLMs route/purpose names return nil rather than emitting route-wide globs
+// like "*free*".
 func unknownModelExcludeGlobs(name string) []string {
-	if globs, ok := safetyCrossFamilyExcludes(name); ok && len(globs) > 0 {
-		return globs
+	raw := stripSafetyModelPrefix(name)
+	low := strings.ToLower(raw)
+	for _, pfx := range []string{GatewayCLI + "/", "openllms/"} {
+		if strings.HasPrefix(low, pfx) {
+			raw = raw[len(pfx):]
+			low = low[len(pfx):]
+			break
+		}
 	}
-	s := strings.ToLower(strings.TrimSpace(name))
-	if s == "" {
+	if low == "" || isGatewayRouteOrPurposeName(low) {
 		return nil
 	}
-	if prefix, _, ok := strings.Cut(s, "/"); ok && prefix != "" {
-		return []string{"*" + prefix + "*"}
+	if globs, ok := safetyCrossFamilyExcludes(raw); ok && len(globs) > 0 {
+		return filterValidGatewayGlobs(globs)
 	}
-	return []string{"*" + s + "*"}
+	// If safetyModelFamilies recognized the model but safetyCrossFamilyExcludes
+	// refused (e.g. combined globs exceeded maxExcludes), do not fall back to a
+	// host-wide prefix glob like "*nvidia*".
+	if len(safetyModelFamilies(raw)) > 0 {
+		return nil
+	}
+	if prefix, _, ok := strings.Cut(low, "/"); ok && prefix != "" {
+		if globs := filterValidGatewayGlobs([]string{"*" + prefix + "*"}); len(globs) > 0 {
+			return globs
+		}
+		return filterValidGatewayGlobs([]string{prefix})
+	}
+	if globs := filterValidGatewayGlobs([]string{"*" + low + "*"}); len(globs) > 0 {
+		return globs
+	}
+	return filterValidGatewayGlobs([]string{low})
 }
 
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so

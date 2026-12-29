@@ -235,7 +235,11 @@ func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) stre
 		return trustedAuditBar
 	}
 	rev := resolve(strength.Parse(trimmed, ""))
-	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
+	// Use legacyReviewFloorBar ("deepseek-v4.1-flash") rather than
+	// reviewFloorBar so Tier-1 reviewers don't invite unranked qwen4-35b-a3b
+	// models that adjudicateStageMaxRounds immediately rejects (!arbStrength.Known())
+	// and escalates to strongVerifierBar.
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, legacyReviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRoutingWith(stageID int64, reviewerModel string, resolve func(strength.Model) strength.Model) *gatewayRouting {

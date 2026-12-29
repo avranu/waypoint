@@ -566,7 +566,11 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 		if a.priority != "" {
 			routing["priority"] = a.priority
 		}
-		if w := opencode.WeakestJSONValue(a.weakest); w != nil {
+		w, err := opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
+		if w != nil {
 			routing["weakest"] = w
 		}
 		if len(routing) > 0 {

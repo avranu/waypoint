@@ -3391,6 +3391,10 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 			{"gemini-4-neon", "gpt-5.2-codex", "gemini-4-neon"},
 			{"vendor/qwen3-coder-480b", "gemini-4-neon", "gemini-4-neon"},
 			{"claude-haiku-4-5-high", "grok-4.7-medium", trustedAuditBar},
+			// Tier-1 reviewers use legacyReviewFloorBar ("deepseek-v4.1-flash"), not
+			// reviewFloorBar, so unranked qwen4-35b-a3b isn't invited and rejected (7131.4).
+			{"deepseek-v4.1-flash", "gemini-3-flash", legacyReviewFloorBar},
+			{"claude-haiku-5-5", "deepseek-v4.1-flash", legacyReviewFloorBar},
 		} {
 			t.Run(tc.reviewer, func(t *testing.T) {
 				a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")

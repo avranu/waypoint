@@ -305,7 +305,7 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 // no_model_at_bar answer parks its bar, for the one family it was aimed at or,
 // with family "", for any (parkGatewayBar).
 func gatewayBarKey(bar, family string) string {
-	return gatewayRefusalKey("bar:"+strings.ToLower(strings.TrimSpace(bar)), family)
+	return gatewayRefusalKey("bar:"+canonicalWeakestKey(bar), family)
 }
 
 // parkGatewayBar keeps low-quota routing from counting the gateway as

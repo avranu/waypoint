@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // MaxRejectionEvidence and MaxFindingNote are how long, in characters, the
@@ -123,7 +124,63 @@ func findingFinder(ctx context.Context, q queryer, audit int64, n int) (finder, 
 		}
 		return strength.Model{}, strength.Model{}, nil
 	}
-	return resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), createdAt), resolveStrengthAtQ(ctx, q, strength.Parse(weakest, ""), createdAt), nil
+	return resolveStrengthAtQ(ctx, q, strength.Parse(model, ""), createdAt), resolveWeakestBarAtQ(ctx, q, weakest, createdAt), nil
+}
+
+// resolveWeakestBarAtQ resolves a stored code_audits.weakest bar (single model
+// or comma-separated list of models) to its effective strength.Model. OpenLLMs
+// evaluates a weakest list as the weakest model in the list, so each entry is
+// parsed and resolved individually (preventing family-precedence inflation or
+// effort-suffix leakage across commas). When all entries are ranked, the
+// weakest ranked entry wins. When a list mixes ranked and unranked entries
+// (e.g. reviewFloorBar = "deepseek-v4.1-flash, qwen4-35b-a3b" vs
+// "claude-opus-5-5, qwen4-35b-a3b"), a ranked entry at or below TierMid keeps
+// the bounded floor (so unranked non-free finders aren't falsely escalated to
+// TierFlagship), whereas a ranked entry above TierMid yields to the unranked
+// entry so the list never inflates the bar to TierFlagship/TierApex.
+func resolveWeakestBarAtQ(ctx context.Context, q queryer, weakest string, createdAt int64) strength.Model {
+	trimmed := strings.TrimSpace(weakest)
+	if trimmed == "" {
+		return strength.Model{}
+	}
+	entries, ok := opencode.ParseWeakest(trimmed)
+	if !ok || len(entries) == 0 {
+		for _, p := range strings.Split(trimmed, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				entries = append(entries, s)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return strength.Model{}
+	}
+	var weakestKnown strength.Model
+	hasKnown := false
+	var firstUnknown strength.Model
+	hasUnknown := false
+	for _, e := range entries {
+		m := resolveStrengthAtQ(ctx, q, strength.Parse(e, ""), createdAt)
+		if !m.Known() {
+			if !hasUnknown {
+				firstUnknown = m
+				hasUnknown = true
+			}
+			continue
+		}
+		if !hasKnown {
+			weakestKnown = m
+			hasKnown = true
+			continue
+		}
+		if v, _ := strength.Compare(m, weakestKnown); v == strength.Weaker ||
+			(strength.FinderDominates(weakestKnown, m) && !strength.FinderDominates(m, weakestKnown)) {
+			weakestKnown = m
+		}
+	}
+	if hasKnown && (!hasUnknown || weakestKnown.Tier() <= strength.TierMid) {
+		return weakestKnown
+	}
+	return firstUnknown
 }
 
 // strongestSessionModel returns the strongest model recorded for a session

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -640,5 +641,275 @@ func TestReviewFloorBarIncludesQwen4AndLegacyCompatibility(t *testing.T) {
 		if slices.Contains(globs, "*nvidia*") || slices.Contains(globs, "*ollama-eshu*") {
 			t.Errorf("unknownModelExcludeGlobs(%q) = %v, must not exclude whole host provider", model, globs)
 		}
+		if _, err := cleanGatewayExclude(globs); err != nil {
+			t.Errorf("cleanGatewayExclude(unknownModelExcludeGlobs(%q)) failed: %v", model, err)
+		}
 	}
+}
+
+// TestAudit7131WeakestAndExcludeInvariants proves every Audit #7131 defect fix:
+//   - 7131.1: invalid non-empty weakest fails closed across CreateTask,
+//     openaiComplete, CompleteWithTools, and GatewayHelperChat (zero upstream calls).
+//   - 7131.2: findingFinder parses comma-separated weakest lists per-entry and
+//     resolves the weakest bar without inflating to higher-precedence families
+//     or leaking effort suffixes across commas.
+//   - 7131.3: unknownModelExcludeGlobs never emits >100-char/invalid-leading-char
+//     globs, never emits route-wide globs like "*free*", and passes cleanGatewayExclude.
+//   - 7131.6: prepareAudit (RerunAudit) and preparePairedSecondAudit upgrade
+//     legacyReviewFloorBar to reviewFloorBar.
+//   - 7131.7: isReviewFloorBar, sameAuditBar, and gatewayBarKey are order-,
+//     case-, and whitespace-insensitive.
+func TestAudit7131WeakestAndExcludeInvariants(t *testing.T) {
+	// 7131.1: Wire encoders fail closed on invalid non-empty weakest with zero upstream calls.
+	t.Run("wire_encoders_fail_closed_on_invalid_weakest", func(t *testing.T) {
+		g := &fakeGateway{answer: `{"points": 5, "confidence": "medium", "reason": "ok"}`, served: "deepseek-v4.1-flash"}
+		e, chain := floorEnv(t, g)
+		badBar := "deepseek-v4.1-flash,"
+		var out struct {
+			Points int `json:"points"`
+		}
+
+		// openaiComplete via runChain
+		badCtx := withGatewayRouting(aiContext(e.ctx, "review"), &gatewayRouting{prefix: "wp-bad", paid: "fallback", weakest: badBar})
+		if _, _, err := e.s.runChain(badCtx, chain, estimateSystem, "x", estimateSchema, &out, time.Minute); err == nil {
+			t.Fatalf("openaiComplete accepted invalid weakest %q", badBar)
+		}
+
+		// CompleteWithTools via runChain
+		badToolCtx := withLLMTools(badCtx, &llmToolConfig{
+			tools: []ToolDef{{Name: "ping", Description: "ping", Parameters: map[string]any{"type": "object"}}},
+			exec:  func(_ context.Context, _ string, _ json.RawMessage) string { return "pong" },
+		})
+		if _, _, err := e.s.runChain(badToolCtx, chain, estimateSystem, "x", estimateSchema, &out, time.Minute); err == nil {
+			t.Fatalf("CompleteWithTools accepted invalid weakest %q", badBar)
+		}
+
+		// CreateTask via httpLLM
+		pid := e.s.gatewayID(e.ctx)
+		prov, err := e.s.aiProvider(e.ctx, pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.LLM.(*httpLLM).CreateTask(e.ctx, prov, gatewayTaskSpec{Model: "audit", Prompt: "x", Weakest: badBar}, strings.NewReader("tar"), 3); err == nil {
+			t.Fatalf("CreateTask accepted invalid weakest %q", badBar)
+		}
+
+		g.mu.Lock()
+		nCalls := len(g.bodies)
+		g.mu.Unlock()
+		if nCalls != 0 {
+			t.Fatalf("invalid weakest still sent %d upstream HTTP requests, want 0", nCalls)
+		}
+	})
+
+	// 7131.2: findingFinder parses comma-separated weakest lists without family
+	// precedence inflation or cross-comma effort leakage.
+	t.Run("finding_finder_comma_separated_weakest_bar", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Bar test", Agent: "claude"})
+		a.grokPR(iss.ID, 11, "sha11")
+		var forgeID int64
+		if err := a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 11`).Scan(&forgeID); err != nil {
+			t.Fatal(err)
+		}
+		sonnet := strength.Parse("claude-sonnet-5-5", "")
+		for _, tc := range []struct {
+			name        string
+			model       string
+			weakest     string
+			wantBarFam  string
+			wantBarName string
+			wantEffort  string
+			wantSonnet  strength.Verdict
+			wantVBar    string
+		}{
+			{
+				name:        "floor_with_opus_does_not_inflate",
+				model:       "nvidia/qwen/qwen4-35b-a3b",
+				weakest:     "deepseek-v4.1-flash, claude-opus-5-5",
+				wantBarFam:  "deepseek-flash",
+				wantBarName: "deepseek-v4.1-flash",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+			{
+				name:        "opus_with_floor_reversed",
+				model:       "nvidia/qwen/qwen4-35b-a3b",
+				weakest:     "claude-opus-5-5, deepseek-v4.1-flash",
+				wantBarFam:  "deepseek-flash",
+				wantBarName: "deepseek-v4.1-flash",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+			{
+				name:        "review_floor_bar_keeps_bounded_tier1",
+				model:       "nvidia/qwen/qwen4-35b-a3b",
+				weakest:     reviewFloorBar,
+				wantBarFam:  "deepseek-flash",
+				wantBarName: "deepseek-v4.1-flash",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+			{
+				name:        "opus_with_unranked_free_floor_does_not_inflate_to_opus",
+				model:       "opencode/qwen4-35b-a3b-free",
+				weakest:     "claude-opus-5-5, qwen4-35b-a3b",
+				wantBarFam:  "",
+				wantBarName: "qwen4-35b-a3b",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+			{
+				name:        "effort_suffix_does_not_leak_across_comma",
+				model:       "nvidia/qwen/qwen4-35b-a3b",
+				weakest:     "claude-haiku-5-5, gemini-4-neon-high",
+				wantBarFam:  "haiku",
+				wantBarName: "claude-haiku-5-5",
+				wantEffort:  "",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+			{
+				name:        "sonnet_and_opus_resolves_single_weakest_model_name",
+				model:       "nvidia/qwen/qwen4-35b-a3b",
+				weakest:     "claude-sonnet-5-5, claude-opus-5-5",
+				wantBarFam:  "sonnet",
+				wantBarName: "claude-sonnet-5-5",
+				wantSonnet:  strength.AtLeast,
+				wantVBar:    trustedAuditBar,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, weakest, owner_id, created_at)
+					VALUES (?, ?, 'acme/app', 'branch', 'main', 'done', ?, ?, ?, 0)`,
+					a.p.ID, forgeID, tc.model, tc.weakest, a.admin.User.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				audID, _ := res.LastInsertId()
+				if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem) VALUES (?, 1, 'Finding', 'a.go', 1, 'high', 'bug')`, audID); err != nil {
+					t.Fatal(err)
+				}
+				finder, bar, err := findingFinder(a.ctx, a.s.db.R, audID, 1)
+				if err != nil {
+					t.Fatalf("findingFinder: %v", err)
+				}
+				if bar.Family != tc.wantBarFam || bar.Name != tc.wantBarName || bar.Effort != tc.wantEffort {
+					t.Fatalf("bar = %+v, want family=%q name=%q effort=%q", bar, tc.wantBarFam, tc.wantBarName, tc.wantEffort)
+				}
+				if v, reason := strength.CompareWithBar(sonnet, finder, bar); v != tc.wantSonnet {
+					t.Fatalf("CompareWithBar(sonnet, %v, %v) = (%v, %q), want %v", finder, bar, v, reason, tc.wantSonnet)
+				}
+				if gotVBar := strength.VerifierBar(finder, bar, trustedAuditBar, trustedAuditBar, strongVerifierBar, arbiterWeakestModelName); gotVBar != tc.wantVBar {
+					t.Fatalf("VerifierBar = %q, want %q", gotVBar, tc.wantVBar)
+				}
+			})
+		}
+	})
+
+	// 7131.3: unknownModelExcludeGlobs always returns cleanGatewayExclude-valid
+	// globs and never emits route-wide globs like "*free*" or host-wide fallbacks.
+	t.Run("unknown_model_exclude_globs_always_valid_and_safe", func(t *testing.T) {
+		for _, route := range []string{"free", "extract/safety", "extract/judge", "gateway/free", "openllms/audit", "review-verify", "code", "prep", "auto"} {
+			if got := unknownModelExcludeGlobs(route); len(got) != 0 {
+				t.Errorf("unknownModelExcludeGlobs(%q) = %v, want nil for route/purpose name", route, got)
+			}
+		}
+		// >32-glob multi-family string must not fall back to host-prefix glob "*nvidia*".
+		manyFams := "nvidia/claude-gpt-gemini-grok-deepseek-mistral-qwen-kimi-glm-llama-minimax-mimo-inkling-solar-flint-nemotron-sealion-gemma-cohere-phi-granite-step-doubao-hunyuan-yi"
+		if got := unknownModelExcludeGlobs(manyFams); len(got) != 0 {
+			t.Errorf("unknownModelExcludeGlobs(manyFams) = %v, want nil (must not emit *nvidia*)", got)
+		}
+		for _, edge := range []string{
+			"qwen4-" + strings.Repeat("a", 94),
+			"nvidia/qwen/" + strings.Repeat("a", 95),
+			"-qwen4",
+			".qwen4-35b-a3b",
+			strings.Repeat("z", 100),
+			"custom-org/" + strings.Repeat("b", 100),
+			"bad model with spaces",
+		} {
+			got := unknownModelExcludeGlobs(edge)
+			if _, err := cleanGatewayExclude(got); err != nil {
+				t.Errorf("cleanGatewayExclude(unknownModelExcludeGlobs(%q) = %v) failed: %v", edge, got, err)
+			}
+		}
+		// 100-char qwen4 name still keeps "*qwen*" even when "*/"+last exceeds 100 chars.
+		if got := unknownModelExcludeGlobs("qwen4-" + strings.Repeat("a", 94)); !slices.Contains(got, "*qwen*") {
+			t.Errorf("long qwen4 exclude = %v, want *qwen*", got)
+		}
+		if got := unknownModelExcludeGlobs("-qwen4"); !slices.Contains(got, "*qwen*") {
+			t.Errorf("leading-dash qwen4 exclude = %v, want *qwen*", got)
+		}
+	})
+
+	// 7131.6: Rerunning a legacy floor audit and preparePairedSecondAudit upgrade
+	// legacyReviewFloorBar to reviewFloorBar.
+	t.Run("rerun_and_paired_second_upgrade_legacy_floor_bar", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		prep1 := &preparedAudit{
+			audit: &CodeAudit{
+				projectID: a.p.ID,
+				Repo:      "acme/app",
+				Target:    "pr",
+				Ref:       "sha1",
+			},
+		}
+		p2 := preparePairedSecondAudit(prep1, AuditInput{
+			chain:   []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			weakest: legacyReviewFloorBar,
+		})
+		if p2 == nil || p2.audit.Weakest != reviewFloorBar {
+			t.Fatalf("preparePairedSecondAudit(legacyReviewFloorBar) weakest = %q, want %q", p2.audit.Weakest, reviewFloorBar)
+		}
+
+		// prepareAudit upgrades legacyReviewFloorBar when gateway is in the chain.
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Rerun test", Agent: "claude"})
+		a.grokPR(iss.ID, 12, "sha12")
+		a.s.LLM = &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		prep, _, err := a.s.prepareAudit(a.ctx, a.admin, AuditInput{
+			Project: a.p.Key,
+			Repo:    "acme/app",
+			Target:  "pr",
+			PR:      12,
+			chain:   []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			weakest: legacyReviewFloorBar,
+		})
+		if err != nil {
+			t.Fatalf("prepareAudit: %v", err)
+		}
+		if prep.audit.Weakest != reviewFloorBar {
+			t.Fatalf("prepareAudit(legacyReviewFloorBar) weakest = %q, want %q", prep.audit.Weakest, reviewFloorBar)
+		}
+	})
+
+	// 7131.7: Order-, case-, and whitespace-insensitive weakest bar comparisons and keys.
+	t.Run("order_and_whitespace_insensitive_bar_comparisons", func(t *testing.T) {
+		for _, floor := range []string{
+			reviewFloorBar,
+			legacyReviewFloorBar,
+			"qwen4-35b-a3b, deepseek-v4.1-flash",
+			"  QWEN4-35B-A3B , deepseek-v4.1-flash  ",
+			"deepseek-v4.1-flash,deepseek-v4.1-flash,qwen4-35b-a3b",
+		} {
+			if !isReviewFloorBar(floor) {
+				t.Errorf("isReviewFloorBar(%q) = false, want true", floor)
+			}
+			if !sameAuditBar(floor, reviewFloorBar) || !sameAuditBar(floor, legacyReviewFloorBar) {
+				t.Errorf("sameAuditBar(%q, floor) = false, want true", floor)
+			}
+		}
+		if !sameAuditBar("a,b", "a, b") || !sameAuditBar("b, a", "a, b") || !sameAuditBar("a, a, b", "B, A") {
+			t.Fatalf("sameAuditBar failed order/whitespace/dedup equivalence")
+		}
+		k1 := gatewayBarKey("a,b", "deepseek")
+		k2 := gatewayBarKey("a, b", "deepseek")
+		k3 := gatewayBarKey("b, a", "deepseek")
+		if k1 != k2 || k2 != k3 {
+			t.Fatalf("gatewayBarKey mismatch: %q vs %q vs %q", k1, k2, k3)
+		}
+	})
 }

@@ -60,30 +60,38 @@ func TestParseAndValidateWeakest(t *testing.T) {
 func TestWeakestJSONValue(t *testing.T) {
 	t.Parallel()
 
-	if v := WeakestJSONValue(""); v != nil {
-		t.Fatalf("empty = %#v, want nil", v)
+	if v, err := WeakestJSONValue(""); err != nil || v != nil {
+		t.Fatalf("empty = (%#v, %v), want (nil, nil)", v, err)
 	}
-	if v := WeakestJSONValue("   "); v != nil {
-		t.Fatalf("whitespace = %#v, want nil", v)
+	if v, err := WeakestJSONValue("   "); err != nil || v != nil {
+		t.Fatalf("whitespace = (%#v, %v), want (nil, nil)", v, err)
 	}
 
 	// Single entry serializes as a JSON string (wire compatibility).
-	b1, err := json.Marshal(WeakestJSONValue("grok-4.7-medium"))
+	v1, err := WeakestJSONValue("grok-4.7-medium")
+	if err != nil {
+		t.Fatalf("single WeakestJSONValue err = %v", err)
+	}
+	b1, err := json.Marshal(v1)
 	if err != nil || string(b1) != `"grok-4.7-medium"` {
 		t.Fatalf("single = %s, err=%v; want \"grok-4.7-medium\"", b1, err)
 	}
 
 	// Multiple entries serialize as a JSON string array for OpenLLMs llm.Weakest.
-	b2, err := json.Marshal(WeakestJSONValue("deepseek-v4.1-flash, qwen4-35b-a3b"))
+	v2, err := WeakestJSONValue("deepseek-v4.1-flash, qwen4-35b-a3b")
+	if err != nil {
+		t.Fatalf("multi WeakestJSONValue err = %v", err)
+	}
+	b2, err := json.Marshal(v2)
 	if err != nil || string(b2) != `["deepseek-v4.1-flash","qwen4-35b-a3b"]` {
 		t.Fatalf("multi = %s, err=%v; want [\"deepseek-v4.1-flash\",\"qwen4-35b-a3b\"]", b2, err)
 	}
 
-	// Malformed inputs rejected by ParseWeakest must return nil rather than
-	// silently dropping empty items or forwarding invalid names (7106.1).
+	// Malformed inputs rejected by ParseWeakest must return an error so wire
+	// encoders fail closed instead of silently stripping routing.weakest (7131.1).
 	for _, bad := range []string{"a,,b", "a,", ",x", "../bad", "deepseek-v4.1-flash, ;bad"} {
-		if v := WeakestJSONValue(bad); v != nil {
-			t.Errorf("WeakestJSONValue(%q) = %#v, want nil", bad, v)
+		if v, err := WeakestJSONValue(bad); err == nil || v != nil {
+			t.Errorf("WeakestJSONValue(%q) = (%#v, %v), want (nil, error)", bad, v, err)
 		}
 	}
 }

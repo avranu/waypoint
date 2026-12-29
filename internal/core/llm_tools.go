@@ -112,6 +112,15 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 		{"role": "user", "content": prompt},
 	}
 
+	var weakestVal any
+	if a := gatewayAskOf(ctx); a != nil {
+		var err error
+		weakestVal, err = opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
 	buildBody := func(withTools, withRespFormat, plainJSON, withStreamOpts bool) map[string]any {
 		body := map[string]any{
 			"model":      model,
@@ -148,8 +157,8 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			if a.priority != "" {
 				routing["priority"] = a.priority
 			}
-			if w := opencode.WeakestJSONValue(a.weakest); w != nil {
-				routing["weakest"] = w
+			if weakestVal != nil {
+				routing["weakest"] = weakestVal
 			}
 			if len(routing) > 0 {
 				body["routing"] = routing

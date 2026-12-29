@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -36,18 +37,42 @@ const qwen4FloorModel = "qwen4-35b-a3b"
 // eligible without introducing unnecessary no_model_at_bar 503s.
 const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
 
+// canonicalWeakestKey returns an order-, case-, and whitespace-insensitive
+// canonical key for a weakest model bar (deduplicating repeated entries).
+// Falls back to lowercased trimmed text when bar is empty or invalid.
+func canonicalWeakestKey(bar string) string {
+	models, ok := opencode.ParseWeakest(bar)
+	if !ok || len(models) == 0 {
+		return strings.ToLower(strings.TrimSpace(bar))
+	}
+	norm := make([]string, len(models))
+	for i, m := range models {
+		norm[i] = strings.ToLower(m)
+	}
+	slices.Sort(norm)
+	norm = slices.Compact(norm)
+	return strings.Join(norm, ", ")
+}
+
+var (
+	canonicalReviewFloorBar       = canonicalWeakestKey(reviewFloorBar)
+	canonicalLegacyReviewFloorBar = canonicalWeakestKey(legacyReviewFloorBar)
+)
+
 // isReviewFloorBar reports whether weakest is the current reviewFloorBar or
-// its historical single-model predecessor (legacyReviewFloorBar), so existing
-// DB rows keep their floor classification across deploys.
+// its historical single-model predecessor (legacyReviewFloorBar), regardless
+// of entry order or whitespace, so existing DB rows and equivalent bar lists
+// keep their floor classification across deploys.
 func isReviewFloorBar(weakest string) bool {
-	w := strings.ToLower(opencode.NormalizeWeakest(weakest))
-	return w == strings.ToLower(reviewFloorBar) || w == strings.ToLower(legacyReviewFloorBar)
+	w := canonicalWeakestKey(weakest)
+	return w == canonicalReviewFloorBar || w == canonicalLegacyReviewFloorBar
 }
 
 // sameAuditBar reports whether two stored or computed audit bars represent the
-// same quality tier, treating legacyReviewFloorBar and reviewFloorBar as equal.
+// same quality tier (order- and whitespace-insensitive), treating
+// legacyReviewFloorBar and reviewFloorBar as equal.
 func sameAuditBar(a, b string) bool {
-	if a == b {
+	if canonicalWeakestKey(a) == canonicalWeakestKey(b) {
 		return true
 	}
 	return isReviewFloorBar(a) && isReviewFloorBar(b)

@@ -554,6 +554,16 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Fatalf("startOpenLLMsRoutingProxy with cancelled ctx: %v", err)
 	}
 	px2.Close()
+
+	// Invalid non-empty weakest fails closed at proxy startup and in
+	// injectOpenLLMsRouting rather than forwarding an unbarred request (7131.1).
+	if pxBad, err := startOpenLLMsRoutingProxy(context.Background(), openLLMsConfig{BaseURL: upstream.URL + "/v1", APIKey: realSecret}, openLLMsRouting{Weakest: "deepseek-v4.1-flash,"}); err == nil {
+		pxBad.Close()
+		t.Fatalf("startOpenLLMsRoutingProxy accepted invalid weakest")
+	}
+	if _, _, err := injectOpenLLMsRouting([]byte(`{"model":"code"}`), openLLMsRouting{Weakest: "deepseek-v4.1-flash, ;bad"}); err == nil {
+		t.Fatalf("injectOpenLLMsRouting accepted invalid weakest")
+	}
 }
 
 func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {

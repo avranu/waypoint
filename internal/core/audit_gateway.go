@@ -219,7 +219,11 @@ func (r readerCloser) Close() error { return r.close() }
 func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTaskSpec, archive io.Reader, size int64) (*gatewayTask, error) {
 	routing := map[string]any{"paid": cmp(spec.Paid, "fallback")}
 	task := map[string]any{"model": spec.Model, "prompt": spec.Prompt, "profile": "readonly", "timeout_seconds": spec.Timeout, "routing": routing}
-	if w := opencode.WeakestJSONValue(spec.Weakest); w != nil {
+	w, err := opencode.WeakestJSONValue(spec.Weakest)
+	if err != nil {
+		return nil, err
+	}
+	if w != nil {
 		routing["weakest"] = w
 	}
 	if spec.Priority != "" {
@@ -496,9 +500,9 @@ func gatewayExcludeForFamilies(families []string) []string {
 // globs when keepFamily != "gpt", 13 + 16 + 3 = 32 stays within the gateway's
 // 32-glob limit (Audit #2493.40, #2518.8).
 var gatewayExtraNonCouncilGlobs = []string{
-	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*mimo*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
-	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
+	"*inkling*", "*step-*", "*solar*", "*flint*", "*sealion*",
 }
 
 var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}

@@ -341,6 +341,14 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 	}
 
 	model, fallbacks, names, bar := gatewayHelperAsk(req.Role, j.in.Helpers, exts, defaultModel)
+	var weakestVal any
+	if slices.Contains(exts, GatewayRouting) {
+		var werr error
+		weakestVal, werr = opencode.WeakestJSONValue(bar)
+		if werr != nil {
+			return nil, kernel.Invalid("%s", werr)
+		}
+	}
 	aiCtx := aiContext(ctx, "audit_helper:"+req.Role)
 	if w := s.aiWait(aiCtx, p.ID, names); w != nil {
 		kind := "rate_limit"
@@ -388,8 +396,8 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 	}
 	if slices.Contains(exts, GatewayRouting) {
 		routing := map[string]any{"paid": "never"}
-		if w := opencode.WeakestJSONValue(bar); w != nil {
-			routing["weakest"] = w
+		if weakestVal != nil {
+			routing["weakest"] = weakestVal
 		}
 		body["routing"] = routing
 	}
