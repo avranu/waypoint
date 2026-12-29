@@ -389,7 +389,7 @@ func TestAuditFootprintRoutesToNonScarceGatewayChain(t *testing.T) {
 		// openLLMsAuditRouting also forces paid="never" for routine check/footprint
 		// purposes even if Weakest is empty (WP-2870).
 		for _, purpose := range []string{AuditCheck, AuditFootprint} {
-			if _, paid, _ := openLLMsAuditRouting(&CodeAudit{Purpose: purpose}); paid != "never" {
+			if _, paid, _, _, _ := openLLMsAuditRouting(&CodeAudit{Purpose: purpose}); paid != "never" {
 				t.Errorf("openLLMsAuditRouting(%q, empty weakest) paid = %q, want never", purpose, paid)
 			}
 		}
