@@ -2722,6 +2722,36 @@ func TestLineLateUrgentUpgradesRunningCandidate(t *testing.T) {
 	}
 }
 
+// c12442: while a member's branch is moving nothing starts, so a running
+// candidate isn't ended just to restart it on the urgent lane either.
+func TestLineUrgentUpgradeWaitsForAMovingHead(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	se.labelUrgent(7)
+	ref := lineRef{forge: se.pr(7).ForgeID, repo: se.pr(7).Repo, base: "main"}
+	ls, err := se.s.lineGather(se.ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prs, err := se.s.openPRsOn(se.ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := renumberKey(ls.order, prs)
+	renumberSeen.Store(se.s.lineRunKey(ref), renumberMemo{tip: ls.tip, rest: key, until: se.s.nowMS() + renumberRetry, moved: true})
+	se.line()
+	if sts := se.stacks(); len(sts) != 1 || sts[0].Ended {
+		t.Fatalf("stacks while a head moves = %+v, want the running candidate kept", sts)
+	}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+	se.line()
+	if sts := se.stacks(); len(sts) != 2 || sts[0].EndReason != endUrgentLane || !sts[1].urgent() {
+		t.Errorf("stacks once it settled = %+v, want the urgent replacement", sts)
+	}
+}
+
 // WP-2851: SetPRUrgent on an armed, queued PR immediately nudges the merge line
 // to upgrade its running non-urgent candidate without waiting for the sweep.
 func TestSetPRUrgentTriggersImmediateCandidateUpgrade(t *testing.T) {

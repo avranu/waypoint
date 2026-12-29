@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -52,9 +53,102 @@ func ciRefWantsUrgent(r CIRef) bool {
 	}
 }
 
+type urgentLaneCounts struct {
+	routed int
+	missed int
+}
+
+type forgeUrgentState uint8
+
+const (
+	forgeUrgentNo forgeUrgentState = iota
+	forgeUrgentYes
+	forgeUrgentUnknown
+)
+
+// forgeUrgentCapability reports whether a forge's runner pool advertises
+// forgejo-ci-urgent, or forgeUrgentUnknown when no configured/reported pool
+// exists and live runner discovery failed transiently.
+func forgeUrgentCapability(hosts []CIHost, configured []CIPoolRunner, rr ciRunners) forgeUrgentState {
+	var forgeRunners []ActionRunner
+	if rr.err == nil {
+		forgeRunners = rr.list
+	}
+	_, runners := ciPoolModel(configured, forgeRunners, 1)
+	if rp := reportedPool(hosts, configured, 1); rp != nil {
+		runners = rp
+	} else if len(configured) == 0 && rr.err != nil {
+		if errors.Is(rr.err, errRunnersHidden) || noActions(rr.err) {
+			return forgeUrgentNo
+		}
+		return forgeUrgentUnknown
+	}
+	for _, rn := range runners {
+		if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+			return forgeUrgentYes
+		}
+	}
+	return forgeUrgentNo
+}
+
+// urgentLaneRepoCounts computes active routed/missed urgent runs for one repo
+// on an urgent-lane forge. ok is false when this repo's snapshot data is
+// incomplete (ActionRuns failed, ActionJobs failed for an urgent run, or PR
+// labels were unread for a PR run without event_payload), signaling the caller
+// to retain this repo's last complete reading rather than clobbering it or
+// freezing unrelated repos.
+func urgentLaneRepoCounts(d *ciRepoData, snap *ciSnapshot) (urgentLaneCounts, bool) {
+	if d.err != nil && d.jobs == nil {
+		return urgentLaneCounts{}, false
+	}
+	fid := d.ref.forge.ID
+	var out urgentLaneCounts
+	for _, run := range d.active {
+		ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
+			eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
+		if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
+			ref.PR = &pr
+		}
+		if snap.prsUnread && !run.EventHasPR && (run.Event == "pull_request" || run.Event == "pull_request_target") {
+			return urgentLaneCounts{}, false
+		}
+		if !ciRefWantsUrgent(ref) {
+			continue
+		}
+		jobs, ok := d.jobs[run.ID]
+		if !ok {
+			return urgentLaneCounts{}, false
+		}
+		if runTerminalFailed(jobs) {
+			continue
+		}
+		var active, urgent bool
+		for _, j := range jobs {
+			if (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
+				continue
+			}
+			active = true
+			if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+				urgent = true
+			}
+		}
+		if !active {
+			continue
+		}
+		if urgent {
+			out.routed++
+		} else {
+			out.missed++
+		}
+	}
+	return out, true
+}
+
 // noteUrgentLaneMetrics updates waypoint_ci_urgent_lane_runs from the full,
-// unfiltered fleet snapshot so per-actor visibility filters and failed reads
-// never clobber global telemetry (WP-2851).
+// unfiltered fleet snapshot, caching the last complete (routed, missed) counts
+// per repo in ciBoardCache so a partial read failure on one repo or forge
+// preserves that repo's last reading without clobbering it to 0 or freezing
+// unrelated healthy repos (WP-2851).
 func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 	if snap == nil {
 		return
@@ -64,77 +158,65 @@ func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
 		s.log.WarnContext(ctx, "read CI hosts for urgent-lane metrics", "err", err)
 		return
 	}
-	urgentForge := map[int64]bool{}
+	forgeState := map[int64]forgeUrgentState{}
 	for _, d := range snap.repos {
 		if d == nil || d.ref.forge == nil {
 			continue
 		}
 		fid := d.ref.forge.ID
-		if urgentForge[fid] {
+		if _, seen := forgeState[fid]; seen {
 			continue
 		}
-		var forgeRunners []ActionRunner
-		if rr := snap.runners[fid]; rr.err == nil {
-			forgeRunners = rr.list
+		forgeState[fid] = forgeUrgentCapability(hosts[fid], snap.pools[fid], snap.runners[fid])
+	}
+	activeKeys := make(map[string]bool, len(snap.repos))
+	updates := make(map[string]urgentLaneCounts, len(snap.repos))
+	failed := 0
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil {
+			continue
 		}
-		_, runners := ciPoolModel(snap.pools[fid], forgeRunners, 1)
-		if rp := reportedPool(hosts[fid], snap.pools[fid], 1); rp != nil {
-			runners = rp
-		}
-		for _, rn := range runners {
-			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
-				urgentForge[fid] = true
-				break
+		fid := d.ref.forge.ID
+		k := ciRepoKey(fid, d.ref.repo)
+		activeKeys[k] = true
+		switch forgeState[fid] {
+		case forgeUrgentUnknown:
+			delete(updates, k)
+			failed++
+		case forgeUrgentNo:
+			updates[k] = urgentLaneCounts{}
+		case forgeUrgentYes:
+			if cnt, ok := urgentLaneRepoCounts(d, snap); ok {
+				updates[k] = cnt
+			} else {
+				delete(updates, k)
+				failed++
 			}
 		}
 	}
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.urgentLane == nil {
+		c.urgentLane = map[string]urgentLaneCounts{}
+	}
+	for k, cnt := range updates {
+		c.urgentLane[k] = cnt
+	}
+	pruned := false
+	for k := range c.urgentLane {
+		if !activeKeys[k] {
+			delete(c.urgentLane, k)
+			pruned = true
+		}
+	}
+	if len(updates) == 0 && failed > 0 && !pruned {
+		return
+	}
 	var routed, missed int
-	for _, d := range snap.repos {
-		if d == nil || d.ref.forge == nil || !urgentForge[d.ref.forge.ID] {
-			continue
-		}
-		// If ActionRuns failed (or the forge had no token), d.jobs is nil and
-		// d.active is incomplete; keep the last complete gauge reading.
-		if d.err != nil && d.jobs == nil {
-			return
-		}
-		fid := d.ref.forge.ID
-		for _, run := range d.active {
-			ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
-				eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
-			if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
-				ref.PR = &pr
-			}
-			if !ciRefWantsUrgent(ref) {
-				continue
-			}
-			jobs, ok := d.jobs[run.ID]
-			if !ok {
-				// ActionJobs failed for this urgent run; keep the last complete gauge.
-				return
-			}
-			if runTerminalFailed(jobs) {
-				continue
-			}
-			var active, urgent bool
-			for _, j := range jobs {
-				if (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
-					continue
-				}
-				active = true
-				if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
-					urgent = true
-				}
-			}
-			if !active {
-				continue
-			}
-			if urgent {
-				routed++
-			} else {
-				missed++
-			}
-		}
+	for _, cnt := range c.urgentLane {
+		routed += cnt.routed
+		missed += cnt.missed
 	}
 	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
 	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(missed))

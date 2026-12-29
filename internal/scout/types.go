@@ -88,11 +88,14 @@ type DedupConfig struct {
 	Threshold int    `json:"threshold,omitempty"`
 }
 
-// ModelSpec identifies a CLI driver and model name.
+// ModelSpec identifies a CLI driver, model name, and optional routing metadata.
 type ModelSpec struct {
-	Raw   string `json:"raw"`
-	CLI   string `json:"cli"`
-	Model string `json:"model"`
+	Raw            string `json:"raw"`
+	CLI            string `json:"cli"`
+	Model          string `json:"model"`
+	Effort         string `json:"effort,omitempty"`
+	GatewayWeakest string `json:"gateway_weakest,omitempty"`
+	GatewayPaid    string `json:"gateway_paid,omitempty"`
 }
 
 // Canonical returns a stable "<cli>/<model>" identifier.
