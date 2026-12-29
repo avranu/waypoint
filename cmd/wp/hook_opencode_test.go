@@ -803,8 +803,8 @@ func TestCrossHarnessNativeSearchChainNudge(t *testing.T) {
 		}
 	})
 
-	// 2. Antigravity: grep_search + find_by_name + read_file + read_file + list_dir
-	// defers search-chain nudge to PreInvocation.
+	// 2. Antigravity: grep_search + find_by_name + read_file + read_file + grep_search
+	// defers search-chain nudge to PreInvocation; bare list_dir calls do not trigger it.
 	t.Run("antigravity", func(t *testing.T) {
 		c := newC()
 		const conv = "conv-agy-chain-1"
@@ -816,7 +816,7 @@ func TestCrossHarnessNativeSearchChainNudge(t *testing.T) {
 			{"find_by_name", map[string]any{"SearchDirectory": repo, "Pattern": "*merge*"}},
 			{"read_file", map[string]any{"Path": filepath.Join(repo, "a.go")}},
 			{"read_file", map[string]any{"Path": filepath.Join(repo, "b.go")}},
-			{"list_dir", map[string]any{"DirectoryPath": repo}},
+			{"grep_search", map[string]any{"Query": "claimFor", "SearchPath": repo}},
 		}
 		for i, st := range steps {
 			pre := runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
@@ -837,6 +837,36 @@ func TestCrossHarnessNativeSearchChainNudge(t *testing.T) {
 		}, false)
 		if !strings.Contains(inv, "wp code find") {
 			t.Fatalf("antigravity PreInvocation missing deferred search-chain nudge: %s", inv)
+		}
+
+		// Bare list_dir calls must not count as searches or trigger the search-chain nudge.
+		const convList = "conv-agy-listdir-only"
+		listSteps := []struct {
+			name string
+			args map[string]any
+		}{
+			{"list_dir", map[string]any{"DirectoryPath": repo}},
+			{"list_dir", map[string]any{"DirectoryPath": filepath.Join(repo, "sub")}},
+			{"read_file", map[string]any{"Path": filepath.Join(repo, "a.go")}},
+			{"read_file", map[string]any{"Path": filepath.Join(repo, "b.go")}},
+			{"read_file", map[string]any{"Path": filepath.Join(repo, "c.go")}},
+		}
+		for _, st := range listSteps {
+			_ = runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
+				"conversationId": convList,
+				"workspacePaths": []string{repo},
+				"hookEventName":  "PreToolUse",
+				"toolCall":       map[string]any{"id": "tc", "name": st.name, "args": st.args},
+			}, false)
+		}
+		invList := runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, map[string]any{
+			"conversationId": convList,
+			"workspacePaths": []string{repo},
+			"hookEventName":  "PreInvocation",
+			"invocationNum":  2,
+		}, false)
+		if strings.Contains(invList, "wp code find") {
+			t.Fatalf("antigravity bare list_dir calls triggered search-chain nudge: %s", invList)
 		}
 	})
 
@@ -883,5 +913,62 @@ func TestCrossHarnessNativeSearchChainNudge(t *testing.T) {
 				t.Fatalf("gemini 5th step AfterTool missing search-chain nudge: %s", post)
 			}
 		}
+
+		// Bare list_directory calls must not count as searches or trigger the search-chain nudge.
+		const sessList = "ses-gem-listdir-only"
+		listSteps := []struct {
+			tool  string
+			input map[string]any
+		}{
+			{"list_directory", map[string]any{"dir_path": repo}},
+			{"list_directory", map[string]any{"dir_path": filepath.Join(repo, "sub")}},
+			{"read_file", map[string]any{"file_path": filepath.Join(repo, "a.go")}},
+			{"read_file", map[string]any{"file_path": filepath.Join(repo, "b.go")}},
+			{"read_file", map[string]any{"file_path": filepath.Join(repo, "c.go")}},
+		}
+		for _, st := range listSteps {
+			_ = runHarnessHook(t, c, "gemini-cli", harness.KindPreTool, map[string]any{
+				"session_id":      sessList,
+				"cwd":             repo,
+				"hook_event_name": "BeforeTool",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-gm-list",
+				"tool_input":      st.input,
+			}, false)
+			post := runHarnessHook(t, c, "gemini-cli", harness.KindPostTool, map[string]any{
+				"session_id":      sessList,
+				"cwd":             repo,
+				"hook_event_name": "AfterTool",
+				"tool_name":       st.tool,
+				"tool_use_id":     "call-gm-list",
+				"tool_input":      st.input,
+				"tool_response":   "ok",
+			}, false)
+			if strings.Contains(post, "wp code find") {
+				t.Fatalf("gemini bare list_directory triggered search-chain nudge on %s: %s", st.tool, post)
+			}
+		}
 	})
+}
+
+func TestClassifierGrepGlobCamelCaseAliases(t *testing.T) {
+	grepEv := harness.Event{
+		ToolName:  harness.ToolGrep,
+		Cwd:       "/work/default",
+		ToolInput: json.RawMessage(`{"Query":"MergeReady","SearchPath":"/work/target/internal"}`),
+	}
+	grepCalls := canonicalClassifierCalls(grepEv)
+	if len(grepCalls) != 1 || grepCalls[0].Args["SearchPath"] != "/work/target/internal" {
+		t.Fatalf("Grep SearchPath = %+v, want /work/target/internal", grepCalls)
+	}
+
+	globEv := harness.Event{
+		ToolName:  harness.ToolGlob,
+		Cwd:       "/work/default",
+		ToolInput: json.RawMessage(`{"Pattern":"*.go","SearchDirectory":"/work/target/cmd"}`),
+	}
+	globCalls := canonicalClassifierCalls(globEv)
+	if len(globCalls) != 1 || globCalls[0].Args["SearchDirectory"] != "/work/target/cmd" {
+		t.Fatalf("Glob SearchDirectory = %+v, want /work/target/cmd", globCalls)
+	}
 }

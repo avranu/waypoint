@@ -32,7 +32,11 @@ func TestChainStep(t *testing.T) {
 		{"Grep", "   ", "", ""},
 		{"Glob", "**/*.go", "", stepFind},
 		{"Glob", "*nudge*", "cmd/wp", stepFind},
-		{"Glob", "", "cmd/wp", stepFind},
+		{"Glob", "[ab].go", "", stepFind},
+		{"Glob", "cmd/wp/nudge.go", "", stepLook},
+		{"Glob", "Makefile", "", stepLook},
+		{"Glob", "*.go", "internal/core/merge.go", stepLook},
+		{"Glob", "", "cmd/wp", ""},
 		{"Glob", "", "", ""},
 		{"Bash", `wp code find MergeReady`, "", stepWP},
 		{"Bash", `cd x; wp brief "how do merges work"`, "", stepWP},
@@ -178,7 +182,8 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 		t.Errorf("6th call re-fired after done: %q", again)
 	}
 
-	// 2. Single-file Grep lookups and patternless Grep calls do not count as repo-wide finds.
+	// 2. Single-file Grep/Glob lookups, patternless Grep, and bare directory-listing
+	// Glob calls do not count as repo-wide finds and must not false-fire.
 	for i := range 6 {
 		out := send(c, "s-singlefile", "Grep", map[string]any{
 			"pattern": "func ",
@@ -190,6 +195,56 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 		if out := send(c, "s-nopattern", "Grep", map[string]any{"glob": "*.go"}); out != "" {
 			t.Fatalf("patternless Grep %d false-fired: %q", i+1, out)
 		}
+		if out := send(c, "s-listdir", "Glob", map[string]any{"DirectoryPath": repo}); out != "" {
+			t.Fatalf("bare directory Glob %d false-fired: %q", i+1, out)
+		}
+		if out := send(c, "s-pathonly-glob", "Glob", map[string]any{"path": repo}); out != "" {
+			t.Fatalf("path-only Glob %d false-fired: %q", i+1, out)
+		}
+		if out := send(c, "s-literal-glob", "Glob", map[string]any{"pattern": "cmd/wp/nudge.go"}); out != "" {
+			t.Fatalf("literal-file Glob %d false-fired: %q", i+1, out)
+		}
+		if out := send(c, "s-makefile-glob", "Glob", map[string]any{"pattern": "Makefile"}); out != "" {
+			t.Fatalf("literal Makefile Glob %d false-fired: %q", i+1, out)
+		}
+	}
+
+	// 2b. Per-harness field aliases for Grep/Glob (Claude, OpenCode, Antigravity, Gemini)
+	// trigger on directory searches and stay quiet on single-file targets.
+	for _, tc := range []struct {
+		name  string
+		tool  string
+		input map[string]any
+		want  bool
+	}{
+		{"antigravity_grep_dir", "Grep", map[string]any{"Query": "MergeReady", "SearchPath": dotDir}, true},
+		{"antigravity_grep_file", "Grep", map[string]any{"Query": "MergeReady", "SearchPath": filepath.Join(repo, "a.go")}, false},
+		{"gemini_grep_dir", "Grep", map[string]any{"pattern": "MergeReady", "dir_path": repo}, true},
+		{"gemini_glob_dir", "Glob", map[string]any{"pattern": "**/*.go", "dir_path": repo}, true},
+		{"antigravity_find_by_name", "Glob", map[string]any{"Pattern": "*merge*", "SearchDirectory": repo}, true},
+		{"glob_key_alias", "Glob", map[string]any{"glob": "*.go", "directory": repo}, true},
+		{"nonexistent_dotted_grep", "Grep", map[string]any{"pattern": "MergeReady", "path": filepath.Join(repo, "missing.pkg")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcCLI := &cli{dir: t.TempDir()}
+			sess := "s-alias-" + tc.name
+			var got string
+			// Send the candidate call twice (so a stepFind reaches chainFinds=2) plus three Reads.
+			for range 2 {
+				if out := send(tcCLI, sess, tc.tool, tc.input); out != "" {
+					got = out
+				}
+			}
+			for range 3 {
+				if out := send(tcCLI, sess, "Read", map[string]any{"file_path": filepath.Join(repo, "a.go")}); out != "" {
+					got = out
+				}
+			}
+			fired := strings.Contains(got, "wp code find")
+			if fired != tc.want {
+				t.Errorf("%s: fired=%v (%q), want %v", tc.name, fired, got, tc.want)
+			}
+		})
 	}
 
 	// 3. A single repo-wide Grep plus Reads (< chainFinds=2) must not fire.
@@ -220,6 +275,13 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 	for _, call := range calls {
 		if out := send(cOff, "s-arm-off", call.tool, call.input); out != "" {
 			t.Fatalf("expSearchNudge=off fired on %s: %q", call.tool, out)
+		}
+	}
+
+	// 6. Claude hook matcher stays derived from the same tool list as isNudgeTool.
+	for _, tool := range strings.Split(nudgeToolMatcher, "|") {
+		if !isNudgeTool(tool) {
+			t.Errorf("nudgeToolMatcher includes %q which isNudgeTool rejects", tool)
 		}
 	}
 }

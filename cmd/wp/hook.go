@@ -97,7 +97,7 @@ var claudeHooks = []claudeHook{
 	{event: "ConfigChange", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "InstructionsLoaded", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{async: true}},
-	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: "Bash|Read|Monitor|Grep|Glob", timeout: hookNudgeTimeout}},
+	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: nudgeToolMatcher, timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},
 	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: hookGuardTimeout}},
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},

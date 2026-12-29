@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,14 +170,23 @@ type nudgeStat struct {
 	Last  time.Time `json:"last"`
 }
 
+// nudgeTools is the single source of truth for PreToolUse tools evaluated by
+// evalHookNudge and matched by Claude Code's hookNudge entry.
+var (
+	nudgeTools = []string{
+		harness.ToolBash,
+		harness.ToolRead,
+		harness.ToolMonitor,
+		harness.ToolGrep,
+		harness.ToolGlob,
+	}
+	nudgeToolMatcher = strings.Join(nudgeTools, "|")
+)
+
 // isNudgeTool reports whether PreToolUse events for tool name should be
 // evaluated by evalHookNudge.
 func isNudgeTool(name string) bool {
-	switch name {
-	case harness.ToolBash, harness.ToolRead, harness.ToolMonitor, harness.ToolGrep, harness.ToolGlob:
-		return true
-	}
-	return false
+	return slices.Contains(nudgeTools, name)
 }
 
 // evalHookNudge evaluates one PreToolUse(Bash|Read|Monitor|Grep|Glob) event and
@@ -187,44 +197,24 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 		return harness.Reply{}, nil
 	}
 	var ti struct {
-		Command         string  `json:"command"`
-		FilePath        string  `json:"file_path"`
-		Limit           int     `json:"limit"`
-		Bg              bool    `json:"run_in_background"`
-		Timeout         float64 `json:"timeout"`
-		Pattern         string  `json:"pattern"`
-		Query           string  `json:"query"`
-		Glob            string  `json:"glob"`
-		Path            string  `json:"path"`
-		SearchPath      string  `json:"search_path"`
-		SearchPathCC    string  `json:"SearchPath"`
-		DirPath         string  `json:"dir_path"`
-		Directory       string  `json:"directory"`
-		SearchDir       string  `json:"search_directory"`
-		SearchDirCC     string  `json:"SearchDirectory"`
-		DirectoryPath   string  `json:"directory_path"`
-		DirectoryPathCC string  `json:"DirectoryPath"`
+		Command  string  `json:"command"`
+		FilePath string  `json:"file_path"`
+		Limit    int     `json:"limit"`
+		Bg       bool    `json:"run_in_background"`
+		Timeout  float64 `json:"timeout"`
 	}
-	if json.Unmarshal(in.ToolInput, &ti) != nil {
-		return harness.Reply{}, nil
-	}
-	searchPath := firstNonEmpty(ti.Path, ti.FilePath, ti.SearchPath, ti.SearchPathCC, ti.DirPath, ti.Directory, ti.SearchDir, ti.SearchDirCC, ti.DirectoryPath, ti.DirectoryPathCC)
-	var searchPat string
-	switch in.ToolName {
-	case harness.ToolGrep:
-		searchPat = firstNonEmpty(ti.Pattern, ti.Query)
-		if searchPat == "" {
+	stepCmd, stepPath := "", ""
+	if in.ToolName == harness.ToolGrep || in.ToolName == harness.ToolGlob {
+		pat, path, ok := extractSearchArgs(in.ToolName, in.ToolInput)
+		if !ok || pat == "" {
 			return harness.Reply{}, nil
 		}
-	case harness.ToolGlob:
-		searchPat = firstNonEmpty(ti.Pattern, ti.Glob)
-		if searchPat == "" && searchPath == "" {
+		stepCmd, stepPath = pat, path
+	} else {
+		if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "") {
 			return harness.Reply{}, nil
 		}
-	default:
-		if ti.Command == "" && ti.FilePath == "" {
-			return harness.Reply{}, nil
-		}
+		stepCmd, stepPath = ti.Command, ti.FilePath
 	}
 	cwd := in.Cwd
 	if cwd == "" {
@@ -286,17 +276,8 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 			r = &nudgeRule{kind: kind, text: text}
 		}
 	}
-	stepCmd, stepPath := ti.Command, ti.FilePath
-	if in.ToolName == harness.ToolGrep || in.ToolName == harness.ToolGlob {
-		stepCmd, stepPath = searchPat, searchPath
-		if in.ToolName == harness.ToolGrep && stepPath != "" {
-			if fi, err := os.Stat(bigReadPath(stepPath, cwd)); err == nil && fi.IsDir() {
-				stepPath = ""
-			}
-		}
-	}
 	canTell := r == nil && !refused && !isNoBashRunnerJob() && c.sessionArm(cwd, in.SessionID, expSearchNudge) != "off"
-	if !ti.Bg && c.chainNudge(&in, cwd, chainStep(in.ToolName, stepCmd, stepPath), canTell) {
+	if !ti.Bg && c.chainNudge(&in, cwd, chainStepIn(in.ToolName, stepCmd, stepPath, cwd), canTell) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}
 	const picReason = "a picture from this project's checkouts or scratchpads, a task's attachments, or wp shot (WP-1137)"
