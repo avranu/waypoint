@@ -300,6 +300,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		WHERE b.ended_at IS NULL AND b.state = ? AND coalesce(b.job_id, 0) = 0
 			AND p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL
 			AND (b.wait LIKE ? OR b.wait LIKE ? OR b.wait LIKE '%OpenLLMs%')
+			AND b.wait NOT LIKE '%quota guard%'
 		ORDER BY b.updated_at ASC LIMIT 50`,
 		BabysitResting, babysitQuotaWaitPrefix+"%", "%"+earlyRoundHeldSep+babysitQuotaWaitPrefix+"%")
 	if err != nil {

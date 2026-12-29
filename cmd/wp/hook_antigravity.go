@@ -116,7 +116,7 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 		"fixed_strings": true, "FixedStrings": true, "case_insensitive": true, "CaseInsensitive": true,
 		"case_sensitive": true, "CaseSensitive": true, "is_regex": true, "IsRegex": true,
 		"max_depth": true, "MaxDepth": true, "type": true, "Type": true,
-		"full_path": true, "FullPath": true, "start_line": true, "StartLine": true,
+		"start_line": true, "StartLine": true,
 		"end_line": true, "EndLine": true, "offset": true, "limit": true,
 		"byte_offset": true, "ByteOffset": true, "context_lines": true, "ContextLines": true,
 		"before_context": true, "BeforeContext": true, "after_context": true, "AfterContext": true,

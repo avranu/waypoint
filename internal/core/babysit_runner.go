@@ -256,14 +256,22 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 	}
 	openLLMsReadyNow := hasOpenLLMsOnline && opencodeLimit == "" && !opencodeFleetBlocked
 
-	// Primary CLI can run right now (ready, not limited, not quota-exhausted, not pace-held).
-	if primaryReady && primaryLimit == "" && !claudeExhausted && !claudePaceHeld {
+	// Primary CLI can run right now (ready, not limited, not quota-exhausted, not held).
+	if primaryReady && primaryLimit == "" && !claudeExhausted && claudeHold == nil {
 		return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
 	}
 
-	// Tier 1 fallback: OpenLLMs capability-bar routing via opencode.
+	// Tier 1 fallback: free-only OpenLLMs capability-bar routing via opencode
+	// (applies under any WP-2460 hold including live PauseGuard; WP-2870).
 	if openLLMsReadyNow {
 		return roundFallback{cli: "opencode", model: opencode.OpenLLMsCode, fellBack: true, runners: runners, hasRunners: true}
+	}
+
+	// Live PauseGuard (runaway-spend emergency brake) rests cleanly when Tier 1
+	// free-only OpenLLMs is unavailable instead of cascading to Tier 2 paid/local
+	// pools (WP-2460, WP-2999).
+	if !claudeExhausted && claudeHold != nil && claudeHold.Kind == PauseGuard {
+		return roundFallback{cli: plannedCLI, runners: runners, hasRunners: true}
 	}
 
 	if opencodeLimit != "" {
