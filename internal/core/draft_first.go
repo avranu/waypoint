@@ -382,7 +382,7 @@ func (s *Service) markReadyWith(ctx context.Context, pr *PullRequest, st *queueS
 		return nil
 	})
 	if err != nil {
-		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "ready", err)
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "ready", err, nil)
 	}
 	return err
 }

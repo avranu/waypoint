@@ -151,20 +151,7 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 			// auto-merge (and suppresses armByLabel when automerge label is
 			// present) so neither the merge line nor the forge webhook re-arms
 			// or promotes it (#7228.7, #7260.4).
-			cur, err := s.prByID(ctx, t, pr.ID)
-			if err != nil {
-				return err
-			}
-			hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
-				state = 'draft', ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
-				armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
-				armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
-				arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
-				WHERE id = ? AND state = 'open' AND outside = 0`, hasAutoLabel, pr.ID); err != nil {
-				return err
-			}
-			if err := closeLineSpan(ctx, t, pr.ID, s.now(), "marked draft"); err != nil {
+			if err := s.holdDraftedPR(ctx, t, pr.ID); err != nil {
 				return err
 			}
 		} else {
@@ -181,7 +168,17 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 		unlockMerge()
 	}
 	if err != nil {
-		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, evName, err)
+		var after func(context.Context)
+		if draft {
+			// The forge read brings back the state alone: the hold on
+			// promoting and merging it is Waypoint's to record again.
+			after = func(bg context.Context) {
+				if err := s.write(bg, actor, func(t *tx) error { return s.holdDraftedPR(bg, t, pr.ID) }); err != nil {
+					s.log.WarnContext(bg, "hold drafted pull request after reconciling", "repo", pr.Repo, "number", pr.Number, "err", err)
+				}
+			}
+		}
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, evName, err, after)
 		return nil, err
 	}
 	if draft {
@@ -192,11 +189,31 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 	return s.GetPullRequest(ctx, actor, pr.ID)
 }
 
+// holdDraftedPR records a person's or agent's explicit draft: it clears
+// wip_auto and disarms and unqueues auto-merge.
+func (s *Service) holdDraftedPR(ctx context.Context, t *tx, prID int64) error {
+	cur, err := s.prByID(ctx, t, prID)
+	if err != nil {
+		return err
+	}
+	hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+	if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
+		state = 'draft', ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
+		armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
+		armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
+		arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
+		WHERE id = ? AND state IN ('open', 'draft') AND outside = 0`, hasAutoLabel, prID); err != nil {
+		return err
+	}
+	return closeLineSpan(ctx, t, prID, s.now(), "marked draft")
+}
+
 // reconcilePRFromForgeAsync triggers a best-effort background sync of a PR
-// from the forge when a forge mutation succeeded before a local DB write
-// failed (#7228.8, #7228.9, #7228.33).
-func (s *Service) reconcilePRFromForgeAsync(ctx context.Context, f *Forge, repo string, number int, action string, writeErr error) {
-	s.log.WarnContext(ctx, "local DB write failed after forge PR mutation; reconciling from forge",
+// from the forge when a forge mutation succeeded, in whole or in part, without
+// Waypoint recording it (#7228.8, #7228.9, #7228.33). after, if given, runs
+// once the forge's state is recorded.
+func (s *Service) reconcilePRFromForgeAsync(ctx context.Context, f *Forge, repo string, number int, action string, writeErr error, after func(context.Context)) {
+	s.log.WarnContext(ctx, "forge PR mutation not recorded; reconciling from forge",
 		"action", action, "repo", repo, "number", number, "err", writeErr)
 	if f == nil {
 		return
@@ -216,6 +233,10 @@ func (s *Service) reconcilePRFromForgeAsync(ctx context.Context, f *Forge, repo 
 		}
 		if _, err := s.recordPR(bg, f, repo, fresh, false); err != nil {
 			s.log.WarnContext(bg, "record reconciled pull request failed", "action", action, "repo", repo, "number", number, "err", err)
+			return
+		}
+		if after != nil {
+			after(bg)
 		}
 	})
 }

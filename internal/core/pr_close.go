@@ -21,7 +21,10 @@ import (
 var prCloseAssessSchema = prcloseassess.Schema
 
 const (
-	prCloseAssessTimeout  = 45 * time.Second
+	prCloseAssessTimeout = 45 * time.Second
+	// prCloseAssessBudget bounds the whole chain, fallbacks included, inside
+	// the CLI's deadline for wp pr close.
+	prCloseAssessBudget   = 3 * time.Minute
 	minAgentCloseReason   = 15
 	closedBotRunPrefix    = "Closed: "
 	prCloseChoiceApprove  = "Close pull request"
@@ -377,7 +380,7 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 	if err != nil {
 		unlockBabysit()
 		unlockClose()
-		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "close", err)
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "close", err, nil)
 		return nil, err
 	}
 	unlockClose()
@@ -466,6 +469,14 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 			}
 		}
 		if fresh, gerr := prc.GetPR(bg, f, pr.Repo, pr.Number); gerr == nil && fresh != nil && fresh.State == "closed" {
+			// The forge's close takes no head, so a push can land between the
+			// check above and the close.
+			if asAgent && wantHead != "" && fresh.HeadSHA != "" && !sameSHA(fresh.HeadSHA, wantHead) {
+				moved := fmt.Sprintf("its head moved from %s to %s while it was being closed, so the new commits were not reviewed: reopen it on the forge if they matter", short(wantHead), short(fresh.HeadSHA))
+				warnings = append(warnings, moved)
+				s.audit(bg, actor, AuditEntry{Action: "pr.close.head_moved", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+					Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: moved, About: actor.AgentName()})
+			}
 			if _, rerr := s.recordPR(bg, f, pr.Repo, fresh, false); rerr != nil {
 				s.log.WarnContext(bg, "record closed pull request", "repo", pr.Repo, "number", pr.Number, "err", rerr)
 			}
@@ -506,6 +517,11 @@ func (s *Service) priorPRCloseRequest(ctx context.Context, prID int64, headSHA s
 		var pkey, rstate, dec string
 		if err := rows.Scan(&num, &pkey, &rstate, &dec); err != nil {
 			return "", "", err
+		}
+		// closeOpenPRCloseRequests dismissed it because the pull request
+		// ended: nobody decided to keep it open.
+		if dec == "pr_closed" {
+			continue
 		}
 		code := requestRef(pkey, num)
 		if dec == "keep_open" || rstate == RequestDismissed || rstate == RequestDenied {
@@ -848,6 +864,8 @@ func (s *Service) assessAgentPRClose(ctx context.Context, actor *Actor, f *Forge
 	)
 
 	var ans prcloseassess.Answer
+	callCtx, cancelCall := context.WithTimeout(callCtx, prCloseAssessBudget)
+	defer cancelCall()
 	used, _, err := s.runChain(callCtx, filtered, prcloseassess.SystemPrompt, prompt, prCloseAssessSchema, &ans, prCloseAssessTimeout)
 	if err != nil {
 		return prcloseassess.Verdict{}, fmt.Errorf("independent PR close assessment unavailable: %s", kernel.Excerpt(err.Error(), 160))
@@ -883,6 +901,7 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 			Agent:       actor.Agent,
 			Session:     actor.Session,
 			RunnerJob:   actor.RunnerJob,
+			Scope:       actor.Scope,
 			Permissions: PermissionSet{PermRequestsCreate: true, PermRequestsRead: true},
 		}
 	}
@@ -927,10 +946,8 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 		}},
 		Followup: "never",
 		Force:    true,
-		ClosesWhen: []WatchInput{{
-			Kind:   WatchPRMerged,
-			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
-		}},
+		// No ClosesWhen watch: it matches repo#number on every forge.
+		// closeOpenPRCloseRequests dismisses this when this pull request ends.
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "file PR close review request", "repo", pr.Repo, "number", pr.Number, "err", err)
@@ -939,6 +956,14 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 	if _, err := s.db.W.ExecContext(ctx, `INSERT OR REPLACE INTO pr_close_requests(request_id, pr_id, head_sha, reason, decision) VALUES (?, ?, ?, ?, '')`,
 		r.ID, pr.ID, pr.HeadSHA, reason); err != nil {
 		s.log.WarnContext(ctx, "link pr_close_requests row", "request", r.ID, "pr", pr.ID, "err", err)
+		// Unlinked, answering it would close nothing: take it back.
+		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, cerr := s.closeStaleRequestTx(ctx, t, r.ID, "Closed automatically: it couldn't be linked to its pull request, so answering it would not close anything.")
+			return cerr
+		}); werr != nil {
+			s.log.WarnContext(ctx, "dismiss unlinked PR close request", "request", r.ID, "pr", pr.ID, "err", werr)
+		}
+		return "", "PR was not closed, and filing a human review request failed: could not link it to the pull request"
 	}
 	return r.Ref, ""
 }

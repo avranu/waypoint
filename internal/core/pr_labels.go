@@ -92,22 +92,20 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 	if f.token == "" {
 		return nil, invalid("the forge has no API token; add one in Admin → Forges")
 	}
+	// GitLab takes its labels as one comma-separated list, so "a,automerge"
+	// would add automerge past the guard above.
+	if f.Kind == "gitlab" && slices.ContainsFunc(slices.Concat(add, remove), func(l string) bool { return strings.Contains(l, ",") }) {
+		return nil, invalid("a GitLab label name can't contain a comma: give each label on its own")
+	}
+	projects, err := s.botProjects(ctx, f.ID, pr.Repo)
+	if err != nil {
+		return nil, err
+	}
 	if err := cl.ChangePRLabels(ctx, f, pr.Repo, pr.Number, add, remove); err != nil {
+		// Adds go first on some forges, so a failed removal leaves them made.
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "label", err, nil)
 		return nil, fmt.Errorf("label %s#%d: %w", pr.Repo, pr.Number, err)
 	}
-
-	// Apply add before remove locally to match httpForgeClient.ChangePRLabels
-	// order on GitHub and Forgejo (#7260.7).
-	labels := slices.Clone(pr.Labels)
-	for _, a := range add {
-		if !slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, a) }) {
-			labels = append(labels, a)
-		}
-	}
-	for _, rem := range remove {
-		labels = slices.DeleteFunc(labels, func(l string) bool { return strings.EqualFold(l, rem) })
-	}
-	lb, _ := json.Marshal(labels)
 
 	var parts []string
 	if len(add) > 0 {
@@ -119,8 +117,38 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 	detail := fmt.Sprintf("updated labels (%s) on “%s”", strings.Join(parts, "; "), excerpt(pr.Title, 120))
 
 	err = s.write(ctx, actor, func(t *tx) error {
+		// Start from the row as it is now, not as read before the forge call:
+		// another label change or a forge sync may have landed since.
+		cur, err := s.prByID(ctx, t, pr.ID)
+		if err != nil {
+			return err
+		}
+		// Apply add before remove to match httpForgeClient.ChangePRLabels
+		// order on GitHub and Forgejo (#7260.7).
+		labels := slices.Clone(cur.Labels)
+		for _, a := range add {
+			if !slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, a) }) {
+				labels = append(labels, a)
+			}
+		}
+		for _, rem := range remove {
+			labels = slices.DeleteFunc(labels, func(l string) bool { return strings.EqualFold(l, rem) })
+		}
+		lb, err := json.Marshal(labels)
+		if err != nil {
+			return err
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
+		}
+		// Recorded here, the forge's webhook sees nothing new, so the labelled
+		// event is this write's to emit.
+		next := *cur
+		next.Labels = labels
+		for _, l := range addedLabels(cur, &next) {
+			for _, pid := range projects {
+				t.emit(&Event{Kind: EvPRLabeled, ProjectID: pid, New: l, Data: prEventData(&next, map[string]any{"label": l})})
+			}
 		}
 		t.audit(AuditEntry{Action: "pr.label", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: actor.AgentName()})
@@ -128,7 +156,7 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 		return nil
 	})
 	if err != nil {
-		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "label", err)
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "label", err, nil)
 		return nil, err
 	}
 	if slices.ContainsFunc(add, func(l string) bool { return strings.EqualFold(l, CIUrgentLabel) }) && pr.ArmedAt != nil && pr.QueuedAt != nil {

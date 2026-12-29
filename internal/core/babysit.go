@@ -712,9 +712,10 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 		startedAgent := babysitStartedAgent(actor)
 		var id int64
 		if err := t.QueryRowContext(ctx, `INSERT INTO babysits(pr_id, state, max_rounds, max_repeats, model, owner_id, owner_project_id, started_by, started_agent, started_via, session_id,
-			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking, stopped_by_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+			coalesce((SELECT stopped_by_agent FROM babysits WHERE pr_id = ? ORDER BY id DESC LIMIT 1), 0)) RETURNING id`,
 			pr.ID, BabysitWatching, babysitMaxRounds, babysitMaxRepeats, model, owner, ownerProject, by, startedAgent, via, session, pr.HeadSHA,
-			"starting", now, now, now, notify, blocking).Scan(&id); err != nil {
+			"starting", now, now, now, notify, blocking, pr.ID).Scan(&id); err != nil {
 			return err
 		}
 		if started, err = scanBabysit(t.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, id)); err != nil {
@@ -3972,9 +3973,10 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 // a Claude quota hold, WP-2460), it would run once the hold clears, and left
 // running it would burn tokens on a pull request nobody babysits any more and
 // post verdicts nobody reads (WP-2620). A job already ended is left as it is,
-// so ending twice cancels nothing twice.
+// so ending twice cancels nothing twice. An agent stop's comment hold that the
+// babysit carries stays: only a person clears it.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
-	return s.endBabysitWithStopper(ctx, b, pr, state, reason, false)
+	return s.endBabysitWithStopper(ctx, b, pr, state, reason, b.StoppedByAgent)
 }
 
 func (s *Service) endBabysitWithStopper(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string, stoppedByAgent bool) error {

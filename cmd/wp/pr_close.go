@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 )
 
 var prCloseCmd = &command{
@@ -66,7 +67,8 @@ func cmdPRClose(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/close", d.ID), map[string]any{"reason": text})
+	// An agent's close waits for an assessment with model fallbacks.
+	raw, err := c.callTimeout(5*time.Minute, "POST", fmt.Sprintf("/api/v1/pulls/%d/close", d.ID), map[string]any{"reason": text})
 	if err != nil {
 		return err
 	}

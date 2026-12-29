@@ -48,7 +48,8 @@ func TestAssessorMeetsStrength(t *testing.T) {
 	if ok, _ := AssessorMeetsStrength(neon, true); !ok {
 		t.Errorf("gemini-4-neon should meet flagship bar")
 	}
-	for _, weak := range []strength.Model{sonnet54, haiku, unknown} {
+	sonnet56low := strength.Parse("claude-sonnet-5-6", "low")
+	for _, weak := range []strength.Model{sonnet54, sonnet56low, haiku, unknown} {
 		if ok, _ := AssessorMeetsStrength(weak, false); ok {
 			t.Errorf("%s should NOT meet close assessor bar", weak)
 		}

@@ -150,6 +150,11 @@ func AssessorMeetsStrength(assessor strength.Model, requireFlagship bool) (bool,
 	if v, reason := strength.Compare(assessor, MinCompetentModel); v == strength.Weaker {
 		return false, fmt.Sprintf("assessor model %s is below %s (%s)", assessor, MinCompetentModel, reason)
 	}
+	// Compare ranks version before effort, so a newer mid-tier model on low
+	// effort passes it.
+	if assessor.Tier() == strength.TierMid && EffortBelowMedium(assessor.Effort) {
+		return false, fmt.Sprintf("assessor model %s reasoning effort is below medium", assessor)
+	}
 	return true, ""
 }
 

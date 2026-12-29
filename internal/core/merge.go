@@ -1227,6 +1227,17 @@ func (s *Service) mergeNow(ctx context.Context, actor *Actor, pr *PullRequest, i
 	if cur, err = s.prByID(ctx, s.db.R, pr.ID); err != nil {
 		return "", err
 	}
+	// The read above may have found the pull request retargeted onto a base
+	// agents don't merge into, since MergePR checked the stored one.
+	if !in.armed && isPRGateAgent(actor) {
+		byHand, err := s.agentMergePolicyRefusal(ctx, cur)
+		if err != nil {
+			return "", s.heldRead(ctx, pr, "check whether the repo merges by hand", "the repo's merge policy couldn't be read", err)
+		}
+		if byHand != "" {
+			return "", invalid("%s", byHand)
+		}
+	}
 	// a review or comment whose sync is still waiting for the rest of its
 	// burst holds the merge like any other
 	if unread, _ := s.reviewNews(cur.ID); unread {

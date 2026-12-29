@@ -535,11 +535,26 @@ func TestAudit7228Regressions(t *testing.T) {
 			t.Fatalf("babysitBlocks = false after competent agent StopBabysit")
 		}
 		// 7228.13 regression check: restarting an agent-stopped babysit keeps babysitBlocks true while active and after another agent stop.
-		if _, err := be.s.StartBabysit(be.ctx, neon, pr.ID, BabysitInput{Via: "cli"}); err != nil {
+		restarted, err := be.s.StartBabysit(be.ctx, neon, pr.ID, BabysitInput{Via: "cli"})
+		if err != nil {
 			t.Fatalf("restart babysit: %v", err)
 		}
 		if !be.s.babysitBlocks(be.ctx, pr.ID) {
 			t.Fatalf("babysitBlocks = false while restarted babysit is active")
+		}
+		// Waypoint ending the restarted run itself waives nothing either.
+		row, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.endBabysit(be.ctx, restarted, row, BabysitStopped, "closed without merging"); err != nil {
+			t.Fatalf("endBabysit: %v", err)
+		}
+		if !be.s.babysitBlocks(be.ctx, pr.ID) {
+			t.Fatalf("babysitBlocks = false after Waypoint ended the restarted babysit")
+		}
+		if _, err := be.s.StartBabysit(be.ctx, neon, pr.ID, BabysitInput{Via: "cli"}); err != nil {
+			t.Fatalf("restart babysit again: %v", err)
 		}
 		if _, err := be.s.StopBabysit(be.ctx, neon, pr.ID); err != nil {
 			t.Fatalf("second agent StopBabysit: %v", err)
