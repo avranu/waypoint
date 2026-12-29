@@ -421,6 +421,9 @@ func takeBackRound(b *Babysit, i int) BabysitRound {
 	b.Rounds = slices.Delete(b.Rounds, i, i+1)
 	b.Round, b.RoundSHA = 0, ""
 	if prev := lastRound(b); prev != nil {
+		if r.ChurnDiagnose && prev.Reply == churnDiagnoseWakeReply {
+			prev.Reply = ""
+		}
 		b.Round, b.RoundSHA = prev.N, prev.SHA
 	}
 	restoreStreaks(b, r)

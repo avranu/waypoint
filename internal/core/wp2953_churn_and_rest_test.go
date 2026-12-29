@@ -35,11 +35,11 @@ func runnerJobState(t *testing.T, be *bsEnv, jobID int64) string {
 }
 
 // WP-2953: When an armed babysat PR hits CHURN HOLD after pre-churn Assessor
-// rounds already exhausted the assessor cap (as on Jess/waypoint#882 and #943),
-// Waypoint must dispatch a bounded one-shot architectural diagnosis round on
-// the babysitter instead of resting silently — cap strictly to 1 attempt per
-// churn escalation and escalate to a person if unresolved, while allowing 1
-// fresh diagnosis if post-diagnosis churn re-trips a new escalation.
+// rounds already exhausted the assessor cap, Waypoint must dispatch a bounded
+// one-shot architectural diagnosis round on the babysitter instead of resting
+// silently — cap strictly to 1 attempt per churn escalation and escalate to a
+// person if unresolved, while allowing 1 fresh diagnosis if post-diagnosis
+// churn re-trips a new escalation.
 func TestChurnHoldAutoDispatchesOneShotDiagnosisWhenPreChurnAssessorsExhausted(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -418,6 +418,19 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		if st := runnerJobState(t, be, jobID); st != "cancelled" {
 			t.Fatalf("expected do-not-merge label to cancel running diagnosis job #%d, got state=%q", jobID, st)
 		}
+		// c12584: Withdrawing the diagnosis must undo the synthetic Reply on
+		// the prior resting round so the next sweep while do-not-merge is still
+		// present keeps the rest intact and does NOT dispatch an ordinary
+		// assessor round.
+		b := be.babysit()
+		if len(b.Rounds) != 1 || b.Rounds[0].Reply != "" {
+			t.Fatalf("expected withdrawn diagnosis to clear synthetic Reply on prior resting round (c12584), got rounds=%+v", b.Rounds)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 1 {
+			t.Fatalf("expected no ordinary assessor round dispatched while do-not-merge holds withdrawn rest (c12584), got %d jobs", got)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '[]' WHERE id = ?`, pr.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -428,6 +441,81 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 			b := be.babysit()
 			t.Fatalf("expected removing do-not-merge after cancelling running diagnosis job to dispatch a fresh diagnosis job (7012.2), got %d jobs (state=%q wait=%q)",
 				got, b.State, b.Wait)
+		}
+	})
+
+	t.Run("cancelPreservesDiagnosisCompletedConcurrently", func(t *testing.T) {
+		be, pr, jobID := setupDiagnoseRound(t)
+		// Simulate the race (c12582): caller read job as 'running', then the
+		// runner finished the job with a held_patch before cancellation ran.
+		resRaw, _ := json.Marshal(map[string]any{
+			"answer":     "Fixed CI workflow",
+			"held_patch": "diff --git a/.forgejo/workflows/ci.yml b/.forgejo/workflows/ci.yml\n--- a/.forgejo/workflows/ci.yml\n+++ b/.forgejo/workflows/ci.yml\n@@ -1 +1 @@\n-old\n+new\n",
+			"held_files": []string{".forgejo/workflows/ci.yml"},
+			"held_all":   true,
+		})
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`,
+			string(resRaw), be.clockNow().UnixMilli(), jobID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		pr = be.pr(pr.Number)
+		staleRunning := &RunnerJob{ID: jobID, State: "running"}
+		if be.s.cancelHeldChurnDiagnosisJob(be.ctx, b, pr, staleRunning) {
+			t.Fatalf("expected cancelHeldChurnDiagnosisJob to return false when job already finished (c12582)")
+		}
+		if b.JobID != jobID || len(b.Rounds) != 2 {
+			t.Fatalf("expected completed diagnosis job and round preserved on race (c12582), got jobID=%d rounds=%d", b.JobID, len(b.Rounds))
+		}
+		be.s.recordRoundOutcome(be.ctx, b.ID, jobID)
+		r := lastRound(be.babysit())
+		if r == nil || r.Held == nil || len(r.Held.Files) != 1 {
+			t.Fatalf("expected recordRoundOutcome to preserve held_patch after concurrent completion (c12582), got round=%+v", r)
+		}
+	})
+
+	t.Run("diagnosisSnapshotsStreaksBeforeDispatch", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		be.push(pr.HeadSHA)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-30 * time.Minute),
+			Assessor: true, Parked: "pre-churn park", ParkSHA: pr.HeadSHA,
+			RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+			"streaks": `{"ci / test":2}`, "prev_streaks": `{"ci / test":1}`,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		jobs := be.jobs()
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 diagnosis job, got %d", len(jobs))
+		}
+		// Withdraw the queued diagnosis job; streaks must stay at 2, not revert to 1 (c12585).
+		be.disarm(pr.Number)
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		b = be.babysit()
+		if got := b.streaks["ci / test"]; got != 2 {
+			t.Fatalf("expected withdrawing diagnosis round to preserve current streak 2 (c12585), got %d (streaks=%v prev=%q)", got, b.streaks, b.prevStreaks)
 		}
 	})
 
@@ -530,13 +618,25 @@ func TestChurnHoldDiagnosisLifecycleCancelHeldPatchMergeGateAndUncount(t *testin
 		}
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
+		// c12583: Immediately after the runner fault, fault_until backoff MUST
+		// prevent re-dispatching inside the backoff window.
+		if got := len(be.jobs()); got != 1 {
+			b := be.babysit()
+			t.Fatalf("expected runner-fault backoff to block immediate re-dispatch (c12583), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		if got := len(be.jobs()); got != 1 {
+			b := be.babysit()
+			t.Fatalf("expected runner-fault backoff to hold on repeat sweep before fault_until (c12583), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+		}
 		be.setClock(be.clockNow().Add(20 * time.Minute))
 		be.runnerOnline()
 		be.s.CheckBabysits(be.ctx)
 		be.s.Wait()
 		if got := len(be.jobs()); got != 2 {
 			b := be.babysit()
-			t.Fatalf("expected runner-faulted diagnosis round to be uncounted and retried (7012.6), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
+			t.Fatalf("expected runner-faulted diagnosis round to be uncounted and retried after backoff (7012.6, c12583), got %d jobs (state=%q wait=%q)", got, b.State, b.Wait)
 		}
 	})
 
@@ -910,11 +1010,11 @@ func TestChurnHoldAutoDiagnosisRespectsHumanOutsideAndTrustBoundaryHolds(t *test
 	})
 }
 
-// WP-2953: Reproduces Jess/waypoint#910 — a resting PR whose only failing check
-// came from an obsolete merge-queue candidate push run (while all pull_request
-// checks passed on the PR's own branch) must stay resting while main has not
-// moved, and deterministically wake and sync onto main as soon as main advances
-// past the failed candidate's base SHA, with zero LLM rounds.
+// WP-2953: A resting PR whose only failing check came from an obsolete
+// merge-queue candidate push run (while all pull_request checks passed on the
+// PR's own branch) must stay resting while main has not moved, and
+// deterministically wake and sync onto main as soon as main advances past the
+// failed candidate's base SHA, with zero LLM rounds.
 func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -999,7 +1099,7 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 		ref:    "refs/heads/main",
 		before: oldMain,
 		after:  newMain,
-		pusher: "jess",
+		pusher: "robin",
 	})
 	within(t, "base advance wakes resting PR", be.s.Wait)
 
@@ -1016,6 +1116,179 @@ func TestMainAdvanceWakesRestingPROnObsoleteCandidatePushCheck(t *testing.T) {
 	if len(allAgentJobs(t, be)) != 0 {
 		t.Fatalf("expected 0 LLM rounds when syncing past obsolete candidate failure, got %d", len(allAgentJobs(t, be)))
 	}
+}
+
+// WP-2953 (c12580, c12581):
+//   - c12580: obsoleteCandidateBaseSHA must match the PR (including multi-head
+//     candidates) before applying any row limit, so >20 newer unrelated failed
+//     candidates on the same base branch never hide this PR's failed candidate.
+//   - c12581: candidate-mirrored failures whose description contains "cancel"
+//     (e.g. base branch "cancel-release") must not be filtered out by
+//     cancelledCheck in unparkBaseRed on either the obsolete-candidate or
+//     base-parked paths.
+func TestObsoleteCandidateWakeWithManyUnrelatedFailuresAndCancelBaseName(t *testing.T) {
+	t.Run("multiHeadCandidateSurvives25NewerUnrelatedFailures", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := openPRWithBase(be, "main")
+		be.start(pr)
+
+		now := be.clockNow()
+		const oldMain = "03da0c0old1"
+		const newMain = "wp2919new22"
+
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?,?,?,?,?,?)
+			 ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha, pushed_at = excluded.pushed_at`,
+			pr.ForgeID, pr.Repo, "main", oldMain, "older000000", now.Add(-3*time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// Multi-head candidate where another PR is row pr_id, and our PR is in
+		// heads JSON.
+		otherRes, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, base_ref, head_sha, author, url, created_at, updated_at)
+			 VALUES (?,?,99,'Batch sibling PR','open','feat-99','main','otherhead99','me','https://git.example.com/me/app/pulls/99',?,?)`,
+			pr.ForgeID, pr.Repo, now.UnixMilli(), now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, _ := otherRes.LastInsertId()
+		headsJSON, _ := json.Marshal([]stackHead{
+			{PRID: otherID, Number: 99, SHA: "otherhead99"},
+			{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA},
+		})
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ForgeID, pr.Repo, "main", otherID, oldMain, string(headsJSON), 1,
+			"waypoint/stack/main/batch-7", "candsha7777", stackFailed, "ci / backend shard 1 (push) failed",
+			now.Add(-2*time.Hour).UnixMilli(), now.Add(-110*time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// Insert 25 newer unrelated failed candidates on the same base branch.
+		for i := 1; i <= 25; i++ {
+			otherHeads, _ := json.Marshal([]stackHead{{PRID: otherID, Number: 99, SHA: "unrel000000"}})
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				pr.ForgeID, pr.Repo, "main", otherID, oldMain, string(otherHeads), 0,
+				"waypoint/stack/main/unrel", "unrelcand", stackFailed, "unrelated failure",
+				now.Add(-time.Duration(100-i)*time.Minute).UnixMilli(), now.Add(-time.Duration(99-i)*time.Minute).UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		be.sg.setChecks(pr.HeadSHA,
+			CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+			CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: candFailDescPrefix + "#7"},
+		)
+		if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		b := be.babysit()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-time.Hour), Assessor: true,
+			Checks: []string{"ci / backend shard 1 (push)"}, Parked: "didn't settle",
+			ParkSHA: pr.HeadSHA, ParkedChecks: []string{"ci / backend shard 1 (push)"},
+			Class: RoundNothingPushed, WorkClass: RoundCIConflict,
+			RestedAt: now.Add(-30 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "robin"})
+		within(t, "base advance wakes PR past 25 newer unrelated failures", be.s.Wait)
+
+		if be.sg.updated() != 1 {
+			b = be.babysit()
+			t.Fatalf("expected multi-head candidate to wake despite 25 newer unrelated failures (c12580), updates=%d state=%q wait=%q", be.sg.updated(), b.State, b.Wait)
+		}
+	})
+
+	t.Run("cancelBaseBranchNameNotDroppedByCancelledCheck", func(t *testing.T) {
+		for _, mode := range []string{"obsoleteCandidate", "baseParked"} {
+			t.Run(mode, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				pr := openPRWithBase(be, "cancel-release")
+				be.start(pr)
+
+				now := be.clockNow()
+				const oldBase = "03da0c0can1"
+				const newBase = "wp2919can22"
+
+				if _, err := be.s.db.W.ExecContext(be.ctx,
+					`INSERT INTO branch_activity(forge_id, repo, branch, head_sha, before_sha, pushed_at) VALUES (?,?,?,?,?,?)
+					 ON CONFLICT(forge_id, repo, branch) DO UPDATE SET head_sha = excluded.head_sha, before_sha = excluded.before_sha, pushed_at = excluded.pushed_at`,
+					pr.ForgeID, pr.Repo, "cancel-release", oldBase, "older000000", now.Add(-2*time.Hour).UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "obsoleteCandidate" {
+					headsJSON, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: pr.HeadSHA}})
+					if _, err := be.s.db.W.ExecContext(be.ctx,
+						`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, created_at, ended_at)
+						 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+						pr.ForgeID, pr.Repo, "cancel-release", pr.ID, oldBase, string(headsJSON), 0,
+						"waypoint/stack/cancel-release/7", "candcan1111", stackFailed, "ci / backend shard 1 (push) failed",
+						now.Add(-90*time.Minute).UnixMilli(), now.Add(-80*time.Minute).UnixMilli()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				be.sg.setChecks(pr.HeadSHA,
+					CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+					CommitCheck{
+						Name:        "ci / backend shard 1 (push)",
+						State:       CheckFailed,
+						Description: candFailDescPrefix + "#7 on cancel-release",
+					},
+				)
+				if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				ledgerClass := RoundCIConflict
+				workClass := RoundCIConflict
+				if mode == "baseParked" {
+					ledgerClass = RoundBase
+					workClass = RoundBase
+				}
+				b := be.babysit()
+				b.Rounds = []BabysitRound{{
+					N: 1, SHA: pr.HeadSHA, At: now.Add(-time.Hour), Assessor: true,
+					Checks: []string{"ci / backend shard 1 (push)"}, Parked: "didn't settle",
+					ParkSHA: pr.HeadSHA, ParkedChecks: []string{"ci / backend shard 1 (push)"},
+					Class: RoundNothingPushed, WorkClass: workClass,
+					Ledger:   []LedgerEntry{{ID: "ci / backend shard 1 (push)", Kind: "check", Class: ledgerClass}},
+					RestedAt: now.Add(-30 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+				}}
+				b.Round, b.RoundSHA = 1, pr.HeadSHA
+				raw, _ := json.Marshal(b.Rounds)
+				if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+				be.sg.behind = map[string]bool{pr.HeadSHA: true}
+
+				be.sg.setChecks(newBase, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
+				be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/cancel-release", before: oldBase, after: newBase, pusher: "robin"})
+				within(t, "cancel-release advance wakes PR", be.s.Wait)
+
+				if be.sg.updated() != 1 {
+					b = be.babysit()
+					t.Fatalf("expected cancel-release base advance to wake %s PR (c12581), updates=%d state=%q wait=%q", mode, be.sg.updated(), b.State, b.Wait)
+				}
+			})
+		}
+	})
 }
 
 // WP-2953 (6955.16): When main advances to an unsettled/pending tip — whether
@@ -1109,7 +1382,7 @@ func TestMainAdvanceWaitsWhileNewBaseTipStillPendingThenWakesWhenMainTurnsGreen(
 				ref:    "refs/heads/main",
 				before: oldMain,
 				after:  newMain,
-				pusher: "jess",
+				pusher: "robin",
 			})
 			within(t, "pending main push", be.s.Wait)
 			if be.sg.updated() != 0 {
@@ -1206,7 +1479,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
 		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
-		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "robin"})
 		within(t, "main push with own PR failure", be.s.Wait)
 
 		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
@@ -1262,7 +1535,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
 		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
-		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "robin"})
 		within(t, "main push with own PR push failure", be.s.Wait)
 
 		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
@@ -1329,7 +1602,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
 		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
-		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "robin"})
 		within(t, "main push with own PR push failure + stale candidate", be.s.Wait)
 
 		if b = be.babysit(); b.State != BabysitResting || be.sg.updated() != 0 {
@@ -1391,7 +1664,7 @@ func TestMainAdvanceDoesNotWakeRestingPROnOwnBranchFailureOrHumanQuestion(t *tes
 		be.sg.behind = map[string]bool{pr.HeadSHA: true}
 
 		be.sg.setChecks(newMain, CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckSuccess})
-		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "jess"})
+		be.s.onPush(be.ctx, be.f, &forgeEvent{repo: pr.Repo, ref: "refs/heads/main", before: oldMain, after: newMain, pusher: "robin"})
 		within(t, "main push with human question", be.s.Wait)
 
 		if b = be.babysit(); b.State != BabysitNeedsPerson || be.sg.updated() != 0 {

@@ -69,7 +69,7 @@ func dropSuperseded(checks []CommitCheck) []CommitCheck {
 	}
 	out := checks[:0:0]
 	for _, c := range checks {
-		if job, ok := jobOf(c.Name); ok && c.State == CheckFailed && ran[job] && cancelledCheck(c.Description) {
+		if job, ok := jobOf(c.Name); ok && c.State == CheckFailed && ran[job] && cancelledCheck(c.Description) && !strings.HasPrefix(c.Description, candFailDescPrefix) {
 			continue
 		}
 		out = append(out, c)

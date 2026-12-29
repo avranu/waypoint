@@ -43,7 +43,10 @@ func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest,
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, base_sha, heads FROM queue_stacks
 		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ?
-		ORDER BY id DESC LIMIT 20`, pr.ForgeID, pr.Repo, pr.BaseRef, stackFailed)
+		  AND (pr_id = ? OR (json_valid(heads) AND EXISTS (
+		    SELECT 1 FROM json_each(heads) WHERE CAST(json_extract(value, '$.pr_id') AS INTEGER) = ?
+		  )))
+		ORDER BY id DESC LIMIT 20`, pr.ForgeID, pr.Repo, pr.BaseRef, stackFailed, pr.ID, pr.ID)
 	if err != nil {
 		return "", false, err
 	}
@@ -333,7 +336,7 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 	var failed []string
 	var failedChecks []PRCheck
 	for _, c := range checks {
-		if c.State == CheckFailed && !cancelledCheck(c.Description) {
+		if c.State == CheckFailed && (isMergeQueueCandidateCheck(c) || !cancelledCheck(c.Description)) {
 			failed = append(failed, c.Name)
 			failedChecks = append(failedChecks, c)
 		}

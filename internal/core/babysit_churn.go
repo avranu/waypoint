@@ -35,6 +35,11 @@ const (
 	// the diagnosis prompt (twice prchurn.RenderAssessorSection's 12 KB default
 	// to retain full multi-round history on heavily churning PRs).
 	churnDiagnoseTimeline = 24_000
+
+	// churnDiagnoseWakeReply is the synthetic reply written onto an interrupted
+	// resting round when automatic CHURN HOLD diagnosis wakes it. Cleared by
+	// takeBackRound if the diagnosis round is withdrawn or uncounted (c12584).
+	churnDiagnoseWakeReply = "Woken for automatic one-shot CHURN HOLD architectural diagnosis."
 )
 
 // churnHumanHoldLabels and churnHumanHoldTitleMarkers are the explicit human
@@ -148,11 +153,13 @@ func isChurnDiagnoseRound(b *Babysit, jobID int64) bool {
 	return false
 }
 
-// cancelHeldChurnDiagnosisJob withdraws or cancels an active ChurnDiagnose
-// round job if the PR was disarmed or marked with an explicit human hold
-// (do-not-merge / [hold]) after the round was queued or started, taking back
-// the uncompleted round so re-arming or removing the hold still gets its
-// clean attempt (WP-2953, audits 6955.2, 7012.2).
+// cancelHeldChurnDiagnosisJob atomically cancels an active (queued or running)
+// ChurnDiagnose round job if the PR was disarmed or marked with an explicit
+// human hold (do-not-merge / [hold]), taking back the uncompleted round only
+// when cancellation actually ended the job so a concurrently completed
+// diagnosis (including any held_patch) is preserved and re-arming or removing
+// the hold still gets its clean attempt (WP-2953, audits 6955.2, 7012.2,
+// c12582, c12584).
 func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, pr *PullRequest, job *RunnerJob) bool {
 	if b == nil || pr == nil || job == nil || !isChurnDiagnoseRound(b, b.JobID) {
 		return false
@@ -167,37 +174,48 @@ func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, p
 		return false
 	}
 	jobID := b.JobID
-	if s.withdrawRound(ctx, b, pr, jobID, "Withdrawn: "+why, babysitRoundsWithdrawn, true) {
-		s.setState(ctx, b, pr, BabysitWatching, why)
-		return true
-	}
-	// If the job already reached a terminal state before withdrawal ran, let
-	// babysitStepHeld record its outcome normally.
-	if fresh, err := lookupRunnerJob(ctx, s, jobID); err == nil && fresh != nil && fresh.State != "queued" && fresh.State != "running" {
-		return false
-	}
-	// Otherwise (for example, a running job that already acted on a comment),
-	// still cancel immediately for the explicit disarm/hold and take back the
-	// uncompleted ChurnDiagnose round so it does not burn the epoch.
-	s.cancelStepJob(context.WithoutCancel(ctx), jobID, why)
 	nb := &Babysit{Rounds: slices.Clone(b.Rounds), Round: b.Round, RoundSHA: b.RoundSHA, streaks: maps.Clone(b.streaks), prevStreaks: b.prevStreaks}
 	if i := slices.IndexFunc(nb.Rounds, func(r BabysitRound) bool { return r.Job == jobID }); i >= 0 {
 		takeBackRound(nb, i)
 	}
 	roundsRaw, _ := json.Marshal(nb.Rounds)
 	streaksRaw, _ := json.Marshal(nb.streaks)
-	if err := s.setBabysit(ctx, b, map[string]any{
-		"job_id":    nil,
-		"round":     nb.Round,
-		"round_sha": nb.RoundSHA,
-		"rounds":    string(roundsRaw),
-		"streaks":   string(streaksRaw),
-	}); err != nil && readFault(err) {
-		s.log.WarnContext(ctx, "clear cancelled churn diagnosis job", "pr", pr.ID, "job", jobID, "err", err)
-	} else {
-		b.Rounds, b.Round, b.RoundSHA, b.streaks = nb.Rounds, nb.Round, nb.RoundSHA, nb.streaks
+	now := s.now()
+	cancelled := false
+	wctx := context.WithoutCancel(ctx)
+	err := s.write(wctx, SystemActor(), func(t *tx) error {
+		cancelled = false
+		ended, err := t.endRunnerJob(wctx, jobID, "cancelled", nil, nil, "Withdrawn: "+why)
+		if err != nil || !ended {
+			return err
+		}
+		res, err := t.ExecContext(wctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, wait_at = ?, updated_at = ? WHERE id = ? AND job_id = ?`,
+			nb.Round, nb.RoundSHA, string(roundsRaw), string(streaksRaw), now.UnixMilli(), now.UnixMilli(), b.ID, jobID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		projectID, err := s.attachedProject(wctx, t, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return err
+		}
+		cancelled = true
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: b.State, Data: prEventData(pr, map[string]any{"babysit": b.ID, "withdrawn": jobID})})
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "cancel held churn diagnosis job", "pr", pr.ID, "job", jobID, "err", err)
+		return false
 	}
-	b.JobID = 0
+	if !cancelled {
+		return false
+	}
+	b.Rounds, b.Round, b.RoundSHA, b.streaks, b.JobID, b.WaitSince = nb.Rounds, nb.Round, nb.RoundSHA, nb.streaks, 0, now
+	babysitRoundsWithdrawn.Inc()
+	s.log.Info("babysit round withdrawn", "state", job.State, "pr", pr.ID, "job", jobID, "old_head", short(b.RoundSHA), "new_head", short(pr.HeadSHA), "why", "Withdrawn: "+why)
+	s.kickRunners()
 	s.setState(ctx, b, pr, BabysitWatching, why)
 	return true
 }
@@ -276,6 +294,9 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
 		return 0, false
 	}
+	if s.faultWait(ctx, b) != "" {
+		return 0, false
+	}
 
 	fb := s.resolveRoundFallbackInfo(ctx, b, pr, rungAssessor)
 	if fb.fallbackWait != "" || fb.runnersErr != nil {
@@ -302,6 +323,9 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 		gatewayPaid = "never"
 	} else {
 		cli = assessorCLI
+	}
+	if s.roundRunnerWaitFor(ctx, b, pr, cli, model) != "" {
+		return 0, false
 	}
 
 	f, err := s.forgeByID(ctx, pr.ForgeID)
@@ -364,7 +388,7 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	// takes over cleanly in b.Rounds.
 	prevRounds := slices.Clone(b.Rounds)
 	if n := len(prevRounds); n > 0 && prevRounds[n-1].Parked != "" && prevRounds[n-1].Reply == "" {
-		prevRounds[n-1].Reply = "Woken for automatic one-shot CHURN HOLD architectural diagnosis."
+		prevRounds[n-1].Reply = churnDiagnoseWakeReply
 	}
 	round := BabysitRound{
 		N:             b.Round + 1,
@@ -382,11 +406,12 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	}
 	nextRounds := append(prevRounds, round)
 	roundsRaw, _ := json.Marshal(nextRounds)
+	prevStreaksRaw, _ := json.Marshal(b.streaks)
 
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if _, err := t.ExecContext(ctx,
-			`UPDATE babysits SET round = ?, round_sha = ?, job_id = ?, rounds = ?, updated_at = ? WHERE id = ?`,
-			round.N, pr.HeadSHA, job.ID, string(roundsRaw), s.nowMS(), b.ID); err != nil {
+			`UPDATE babysits SET round = ?, round_sha = ?, job_id = ?, rounds = ?, prev_streaks = ?, updated_at = ? WHERE id = ?`,
+			round.N, pr.HeadSHA, job.ID, string(roundsRaw), string(prevStreaksRaw), s.nowMS(), b.ID); err != nil {
 			return err
 		}
 		t.Audit(AuditEntry{
@@ -422,7 +447,7 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	}
 
 	b.Rounds = nextRounds
-	b.Round, b.RoundSHA, b.JobID = round.N, pr.HeadSHA, job.ID
+	b.Round, b.RoundSHA, b.JobID, b.prevStreaks = round.N, pr.HeadSHA, job.ID, string(prevStreaksRaw)
 	s.log.InfoContext(ctx, "dispatched one-shot architectural diagnosis round for CHURN HOLD PR",
 		"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "round", round.N, "job", job.ID, "epoch", epoch)
 	s.stepOutOfLine(ctx, pr, false, churnHoldReason(pr.Number))
