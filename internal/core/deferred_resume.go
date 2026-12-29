@@ -130,7 +130,7 @@ func (s *Service) resumeOneQuotaFollowup(ctx context.Context, d dueQuotaFollowup
 	if d.repo != "" && d.branch != "" {
 		var prID, prUpdatedMS int64
 		var prState, prHeadSHA string
-		err := s.db.R.QueryRowContext(ctx, `SELECT id, state, head_sha, updated_at FROM pull_requests
+		err := s.db.R.QueryRowContext(ctx, `SELECT id, state, head_sha, coalesce(merged_at, updated_at) FROM pull_requests
 			WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft', 'merged') AND outside = 0
 			ORDER BY id DESC LIMIT 1`, d.repo, d.branch).Scan(&prID, &prState, &prHeadSHA, &prUpdatedMS)
 		if err == nil && prMatchesDeferredFollowup(prID, prState, prHeadSHA, prUpdatedMS, d.eventPRID, d.headSHA, d.createdAtMS) {

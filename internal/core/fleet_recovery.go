@@ -236,7 +236,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		if item.Repo != "" && item.Branch != "" {
 			var prID, prUpdatedMS int64
 			var prState, prHeadSHA string
-			if perr := s.db.R.QueryRowContext(ctx, `SELECT id, state, head_sha, updated_at FROM pull_requests
+			if perr := s.db.R.QueryRowContext(ctx, `SELECT id, state, head_sha, coalesce(merged_at, updated_at) FROM pull_requests
 				WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft', 'merged') AND outside = 0
 				ORDER BY id DESC LIMIT 1`, item.Repo, item.Branch).Scan(&prID, &prState, &prHeadSHA, &prUpdatedMS); perr == nil && prID != 0 {
 				if prMatchesDeferredFollowup(prID, prState, prHeadSHA, prUpdatedMS, eventPRID, item.HeadSHA, eventCreatedMS) {

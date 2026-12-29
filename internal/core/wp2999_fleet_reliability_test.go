@@ -1034,6 +1034,91 @@ func TestWP2999_Audit7213_UnreviewedAndNoArmDraftsNotAutoArmed(t *testing.T) {
 	}
 }
 
+func TestWP2999_Audit7213_NoArmPersistedOnExistingPRAndHeldReview(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+
+	// Enable AutoMerge on the repo.
+	if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1 WHERE id = ?`, be.repo.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Existing unarmed WipAuto draft PR with clean CI + completed audit:
+	//    calling OpenPullRequest with NoArm: true MUST persist arm_declined = 1
+	//    so Layer 2 Detector C never auto-arms it (Audit 7213.3).
+	pr := be.open()
+	oldAt := now.Add(-45 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = NULL, arm_declined = 0, ci_state = ?, updated_at = ? WHERE id = ?`,
+		CIPassed, oldAt, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: "claude", Model: "sonnet"}})
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, pr_id, forge_id, repo, target, ref, base, models, slot, status, owner_id, created_at)
+		VALUES (?, ?, ?, ?, 'pr', ?, 'main', ?, 0, 'done', ?, ?)`,
+		be.p.ID, pr.ID, pr.ForgeID, pr.Repo, pr.HeadSHA, string(modelsRaw), be.admin.User.ID, oldAt); err != nil {
+		t.Fatal(err)
+	}
+
+	openRes, err := be.s.OpenPullRequest(be.ctx, be.admin, OpenPRInput{
+		Project: be.p.Key, Repo: be.repo.Repo, Head: pr.HeadRef, Base: "main",
+		HeadSHA: pr.HeadSHA, Title: pr.Title, Review: ShipSkip, Reason: "already audited", NoArm: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenPullRequest(existing, NoArm:true): %v", err)
+	}
+	var declined int
+	if err := be.s.db.R.QueryRow(`SELECT coalesce(arm_declined, 0) FROM pull_requests WHERE id = ?`, pr.ID).Scan(&declined); err != nil {
+		t.Fatal(err)
+	}
+	if declined != 1 {
+		t.Fatalf("OpenPullRequest(existing, NoArm:true) left arm_declined=%d, want 1", declined)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 auto-armed existing draft after OpenPullRequest(NoArm:true): rep=%+v", rep)
+	}
+
+	// 2. Held pre-PR review round with bp.NoArm=true MUST NOT arm via shipArm,
+	//    and carryDeferredBeforePR MUST preserve NoArm across deferrals.
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'open', armed_at = NULL, arm_declined = 1 WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	openRes.Pull.State = "open"
+	sh := &shipRun{
+		r:        &roundRow{id: 1, projectID: be.p.ID},
+		bp:       &beforePR{Project: be.p.Key, Repo: be.repo.Repo, Branch: pr.HeadRef, Base: "main", NoArm: true},
+		in:       shipRoundIn{},
+		reviewed: true,
+		actor:    be.admin,
+		res:      openRes,
+	}
+	be.s.shipArm(be.ctx, sh)
+	after2, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after2.ArmedAt != nil {
+		t.Fatalf("shipArm armed PR #%d despite bp.NoArm=true", pr.ID)
+	}
+
+	// 3. carryDeferredBeforePR preserves NoArm from a deferred skipped round.
+	issCarry := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Carry NoArm"})
+	prevBP, _ := json.Marshal(beforePR{
+		Project: be.p.Key, Repo: be.repo.Repo, Branch: "wp/carry-no-arm", Base: "main",
+		NoArm: true, QuotaDeferred: true,
+	})
+	if _, err := be.s.db.W.Exec(`INSERT INTO work_log(user_id, project_id, issue_id, kind, state, before_pr, created_at, updated_at)
+		VALUES (?, ?, ?, 'review', ?, ?, ?, ?)`,
+		be.admin.User.ID, be.p.ID, issCarry.ID, RoundSkipped, string(prevBP), oldAt, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	carried := beforePR{Project: be.p.Key, Repo: be.repo.Repo, Branch: "wp/carry-no-arm", Base: "main"}
+	be.s.carryDeferredBeforePR(be.ctx, &carried, false, issCarry.ID)
+	if !carried.NoArm {
+		t.Fatalf("carryDeferredBeforePR dropped NoArm=true")
+	}
+}
+
 func TestWP2999_Audit7213_AntigravityJobAuditIsConfinedAndFeatureGated(t *testing.T) {
 	e := newEnv(t)
 	e.s.Forges = &prForge{}

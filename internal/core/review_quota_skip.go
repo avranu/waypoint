@@ -860,6 +860,9 @@ func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, exist
 	if !bp.Urgent && !existing {
 		bp.Urgent = prev.Urgent
 	}
+	if !bp.NoArm && prev.NoArm {
+		bp.NoArm = true
+	}
 }
 
 // quotaDeferredRound reports whether review round id was deferred for low or
@@ -2617,6 +2620,9 @@ func (s *Service) reconcileQuotaFollowupsForBranch(ctx context.Context, pr *Pull
 		key       string
 	}
 	prUpdatedMS := pr.UpdatedAt.UnixMilli()
+	if pr.State == "merged" && pr.MergedAt != nil {
+		prUpdatedMS = pr.MergedAt.UnixMilli()
+	}
 	seen := map[int64]bool{}
 	var todo []item
 	for rows.Next() {

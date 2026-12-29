@@ -654,6 +654,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 			s.log.WarnContext(ctx, "decline auto-merge on an unreviewed release", "pr", existing, "err", derr)
 		}
+	} else if in.NoArm && len(res.OtherTasks) == 0 {
+		// Persist explicit --no-arm even when reusing an existing draft PR or
+		// retrying after a CreatePR error so Layer 2 never auto-arms it (Audit 7213.3).
+		if err := s.write(ctx, actor, func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, existing)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "record --no-arm on existing pull request", "pr", existing, "err", err)
+		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
 	if res.Notice != "" {
