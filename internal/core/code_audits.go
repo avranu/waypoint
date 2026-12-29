@@ -971,10 +971,10 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
-		if a.Weakest == "" {
+		if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 			a.Weakest = reviewFloorBar
 		}
-	} else if a.Weakest == reviewFloorBar {
+	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
@@ -1479,8 +1479,8 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			in.GatewayExclude = exclude
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
-			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
-				in.GatewayWeakest = a.Weakest
+			if !isReviewFloorBar(a.Weakest) || isGatewayRouteModel(m) {
+				in.GatewayWeakest = currentAuditBar(a.Weakest)
 			}
 			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
 				in.GatewayPaid = "never"
@@ -2284,14 +2284,37 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 }
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
-// bar: all built-in bars (empty, reviewFloorBar, elevatedAuditBar,
-// trustedAuditBar) and any haiku/sonnet bar, but NOT custom bars explicitly
-// demanding a stronger model (e.g. Opus or o3).
+// bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
+// elevatedAuditBar, trustedAuditBar), any individual model listed in
+// reviewFloorBar, and any weakest list containing a model satisfied by Sonnet,
+// but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
+	if isReviewFloorBar(weakest) {
+		return true
+	}
 	w := strings.ToLower(strings.TrimSpace(weakest))
 	switch w {
-	case "", strings.ToLower(reviewFloorBar), strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+	case "", strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
 		return true
+	}
+	models, ok := opencode.ParseWeakest(weakest)
+	if !ok {
+		return false
+	}
+	if len(models) > 1 {
+		for _, m := range models {
+			if sonnetMeetsBar(m) {
+				return true
+			}
+		}
+		return false
+	}
+	if floorModels, ok := opencode.ParseWeakest(reviewFloorBar); ok {
+		for _, fm := range floorModels {
+			if strings.EqualFold(w, fm) {
+				return true
+			}
+		}
 	}
 	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")
 }
@@ -5565,7 +5588,7 @@ func auditSpentPoolKey(cli, model string) string {
 // family excludes (WP-2538, WP-2723).
 func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
 	if a.Weakest != "" {
-		weakest = a.Weakest
+		weakest = currentAuditBar(a.Weakest)
 		paid = "fallback"
 	}
 	if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
