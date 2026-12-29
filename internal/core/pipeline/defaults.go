@@ -16,8 +16,9 @@ const (
 	defaultHelperModel = "haiku"
 	// DefaultJudgmentModel is the default model for judgment and judge-stage checks.
 	DefaultJudgmentModel = "sonnet"
-	// DefaultCrossFamilyModel is the default model floor for cross-family server-side
-	// transcript judgment checks (WP-1936; matches core.reviewFloorBar).
+	// DefaultCrossFamilyModel is the default model floor sentinel for cross-family
+	// server-side transcript judgment checks (WP-1936); on a routes-capable
+	// gateway it maps to core.reviewFloorBar (WP-2977).
 	DefaultCrossFamilyModel = "deepseek-v4.1-flash"
 
 	// DefaultLoopMaxRounds matches core's reviewRoundsCap (high emergency failsafe, WP-2392).
@@ -62,6 +63,7 @@ var knownModelFamilies = map[string]bool{
 	"deepseek": true,
 	"gpt":      true,
 	"muse":     true,
+	"qwen":     true,
 }
 
 // knownAuditCLIs lists the CLI prefixes accepted by parseAuditModel so
