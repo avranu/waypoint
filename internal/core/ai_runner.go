@@ -28,6 +28,10 @@ func reviewCLIError(cli string) string {
 	return fmt.Sprintf("%s can't be confined to the checkout yet, so it isn't used to read pull requests; use one of %s or a provider model", cli, strings.Join(reviewCLIs, ", "))
 }
 
+// botRunSource is the runner_jobs.source for PR bot review/reply runs
+// enqueued from ai_runner.go.
+const botRunSource = "bot_run"
+
 // runnerCallMin is the least a runner entry may take: a checkout plus a CLI
 // reading it is slower than a model call. The run's own limit still bounds it.
 var runnerCallMin = 15 * time.Minute
@@ -462,7 +466,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		key = fmt.Sprintf("botrun#%d#%d#fb#%d", sc.runID, sc.attempt, sc.seq.Add(1))
 	}
 	queued, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: sc.owner, ProjectID: sc.projectID, Input: raw,
-		Source: "bot_run", SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
+		Source: botRunSource, SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
 	switch {
 	case errors.Is(err, ErrNoRunner):
 		return fail("unavailable", noRunnerMsg, nil)
