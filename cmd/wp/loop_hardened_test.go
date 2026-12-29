@@ -1234,4 +1234,102 @@ func TestAudit7105LoopAndModelHardening(t *testing.T) {
 			t.Fatalf("cmdLoopRecord must record DB-verified model, not spoofed CLI flag (7123.8): %+v", recL)
 		}
 	})
+
+	// Audit #7132 regressions: 7132.1, 7132.4, 7132.6, 7132.7.
+	t.Run("7132-audit-regressions", func(t *testing.T) {
+		// 7132.1: grep -qx CHANGED (its own recommended fix!) MUST NOT be flagged by evalDiffHygiene.
+		repo := initTempGitRepo(t)
+		base := gitCurrentHead(repo)
+		head := commitFile(t, repo, "deploy.sh", "#!/usr/bin/env bash\nset -euo pipefail\nif echo \"$out\" | grep -qx CHANGED; then echo ok; fi\n", "exact line grep")
+		findings, err := evalDiffHygiene(repo, base, head)
+		if err != nil || len(findings) != 0 {
+			t.Fatalf("grep -qx CHANGED must NOT trigger shell-grep-changed-substr (7132.1), got findings=%v err=%v", findings, err)
+		}
+
+		// 7132.4: Follow-up prompt on ReadOnlyReviewSession MUST NOT arm a loop or inject coding guidance.
+		if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("wip\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cRO, _, _ := newLoopTestCLI(t)
+		const roSid = "ses_ro_followup_7132"
+		_, _ = evalHookEvent(cRO, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     roSid,
+			Cwd:           repo,
+			Model:         "",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Act as the review sub-agent for this task.",
+		}, false)
+		followRep, _ := evalHookEvent(cRO, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     roSid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Also check cmd/wp/refuse.go",
+		}, false)
+		if followRep.Context != "" {
+			t.Fatalf("follow-up prompt on ReadOnlyReviewSession must not inject guidance (7132.4), got: %q", followRep.Context)
+		}
+		if stopRep := cRO.evalLoopStop(hookEventInput{Harness: "opencode", SessionID: roSid, Cwd: repo, Model: "opencode-go/muse-ember-1.1", HookEventName: harness.EventStop}); stopRep.Decision != "" {
+			t.Fatalf("follow-up on ReadOnlyReviewSession must not trap Stop (7132.4), got: %+v", stopRep)
+		}
+
+		// 7132.7: SessionStart resume/model-sync after explicit stopLoop MUST NOT re-arm.
+		cStop, _, _ := newLoopTestCLI(t)
+		const stopSid = "ses_stopped_7132"
+		_, _ = evalHookEvent(cStop, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     stopSid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Implement feature X",
+		}, false)
+		cStop.stopLoop(stopSid, repo, false)
+		_, _ = evalHookEvent(cStop, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     stopSid,
+			Cwd:           repo,
+			Source:        "resume",
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventSessionStart,
+		}, false)
+		if _, active := findLoopKey(&cStop.state, stopSid, repo, true); active != nil {
+			t.Fatalf("SessionStart resume after stopLoop must not re-arm (7132.7), got: %+v", active)
+		}
+
+		// 7132.6: cmdLoopStart without --author-model resolves active session model from opencode.db.
+		xdgData := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		t.Setenv("WP_OPENCODE_DB", "")
+		ocDir := filepath.Join(xdgData, "opencode")
+		if err := os.MkdirAll(ocDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT, time_updated INTEGER)`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(`INSERT INTO session_v2 VALUES ('ses_start_7132', '{"providerID":"opencode-go","id":"muse-ember-1.1"}', ?)`, time.Now().UnixMilli()); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		cStart, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", "ses_start_7132")
+		if err := cmdLoopStart(cStart, []string{"--hardened", "Fix bug cleanly"}); err != nil {
+			t.Fatalf("cmdLoopStart: %v", err)
+		}
+		_, startL := findLoopKey(&cStart.state, "ses_start_7132", repo, true)
+		if startL == nil || startL.AuthorModel != "opencode-go/muse-ember-1.1" {
+			t.Fatalf("cmdLoopStart must resolve AuthorModel from opencode.db when --author-model omitted (7132.6), got: %+v", startL)
+		}
+	})
 }

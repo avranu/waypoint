@@ -1230,11 +1230,42 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 				"from_cache":           true,
 			},
 		},
+		{
+			name: "lsp-cache-miss-resource-7132-2",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  "/projects/app",
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7132-2-lsp",
+				"permission_action":    "lsp",
+				"permission_resources": []string{"file:///etc/passwd"},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
+		{
+			name: "list-empty-cwd-7132-2",
+			payload: map[string]any{
+				"session_id":           sess,
+				"cwd":                  "",
+				"hook_event_name":      "PermissionEvaluate",
+				"tool_use_id":          "call-7132-2-empty-cwd",
+				"permission_action":    "list",
+				"permission_resources": []string{},
+				"permission_effect":    "allow",
+				"from_cache":           false,
+			},
+		},
 	} {
 		out := runHarnessHook(t, newC(), "opencode", harness.KindPermission, tc.payload, false)
 		if !strings.Contains(out, `"decision":"ask"`) {
-			t.Fatalf("7123.5 %s = %s, want ask", tc.name, out)
+			t.Fatalf("7123.5/7132.2 %s = %s, want ask", tc.name, out)
 		}
+	}
+
+	// Audit 7132.8: resolvePathForSafetyInDir preserves root "/" baseDir.
+	if got, ok := resolvePathForSafetyInDir("tmp/foo", "/"); !ok || !strings.HasPrefix(got, "/") {
+		t.Fatalf("7132.8 resolvePathForSafetyInDir(tmp/foo, /) = (%q, %v), want absolute path", got, ok)
 	}
 
 	// Audit 7123.6: Wildcard "*" on non-path scopes, query globs on codesearch, and %25 in file:// URIs MUST preserve allow ({}).
@@ -1316,6 +1347,14 @@ func TestOpenCodeFullAccessSafetyHardeningAudit7105(t *testing.T) {
 		`sh -c 'cd / && rm -rf "$tmp"'`,
 		`sh -c -- 'cd / && rm -rf "$tmp"'`,
 		`bash -lc -- 'rm -rf /'`,
+		`bash -o pipefail -c 'cd / && rm -rf "$tmp"'`,
+		`bash -c -o pipefail 'rm -rf /'`,
+		`sh +e -c 'rm -rf /'`,
+		`rm -rf /tmp/..`,
+		`rm -rf /.`,
+		`rm -rf /etc/.`,
+		`rm -rf /tmp/foo/../$dir`,
+		`cd /tmp/.. && rm -rf build`,
 	} {
 		p := map[string]any{
 			"session_id":      sess,

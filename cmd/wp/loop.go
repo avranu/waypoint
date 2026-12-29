@@ -539,6 +539,19 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 		})
 		return ""
 	}
+	if in.HookEventName == harness.EventSessionStart && in.Source == "clear" {
+		_ = c.updateState(func(s *State) {
+			if cur := s.Sessions[in.SessionID]; cur != nil {
+				cur.ReadOnlyReviewSession = false
+				cur.HardenedGuidanceSent = false
+			}
+		})
+	} else if curSess := c.state.Sessions[in.SessionID]; curSess != nil && curSess.ReadOnlyReviewSession {
+		// Once a session starts as a read-only reviewer/scout, follow-up
+		// prompts, PostCompact, or resume/model-sync events must never inject
+		// coding-mode guidance or arm a coding loop (Audit 7132.4).
+		return ""
+	}
 	if !modelNeedsHardenedHarness(hookModel) {
 		return ""
 	}
@@ -574,8 +587,8 @@ func (c *cli) maybeArmHardenedSession(in hookEventInput, hookModel string, isPro
 		// prior completed turn, and upgrade any active /ralph or /do loop that
 		// started before the model was known.
 		prev := c.state.Loops[in.SessionID]
-		blockedByExhausted := activeLoop == nil && prev != nil && prev.Status == "exhausted" && in.Source != "clear"
-		if !blockedByExhausted && (p == "" || (!strings.HasPrefix(p, "<task-notification>") &&
+		blockedByPrior := activeLoop == nil && prev != nil && (prev.Status == "exhausted" || prev.Status == "stopped") && in.Source != "clear"
+		if !blockedByPrior && (p == "" || (!strings.HasPrefix(p, "<task-notification>") &&
 			!strings.HasPrefix(p, "Delegated task ") &&
 			!isSessionCommand(p) &&
 			!core.IsKeepWarmPing(p))) {
@@ -2229,6 +2242,12 @@ func cmdLoopStart(c *cli, args []string) error {
 		taskExtra = goal
 		goal, fetched = c.fetchTaskGoal(*taskKey, taskExtra, 0)
 	}
+	effAuthor := strings.TrimSpace(*authorModel)
+	if effAuthor == "" && sid != "" {
+		if hName := activeHarnessNameFromEnv(); hName != "" {
+			effAuthor, _ = harnessSessionModel(hName, sid, "")
+		}
+	}
 	l, err := c.armLoop(sid, wd, loopStartOpts{
 		Mode:                   mode,
 		TaskKey:                *taskKey,
@@ -2244,7 +2263,7 @@ func cmdLoopStart(c *cli, args []string) error {
 		RequireDiffHygiene:     *hardened,
 		RequireCrossFamily:     *crossFamily || *hardened,
 		RequireFrontierSignoff: *frontierSignoff || *hardened,
-		AuthorModel:            *authorModel,
+		AuthorModel:            effAuthor,
 		HumanArmed:             !isAgent,
 	})
 	if err != nil {
@@ -2258,6 +2277,21 @@ func cmdLoopStart(c *cli, args []string) error {
 	c.println("")
 	c.println(loopRunwayContext(l))
 	return nil
+}
+
+func activeHarnessNameFromEnv() string {
+	switch {
+	case os.Getenv("OPENCODE") != "" || os.Getenv("OPENCODE_SESSION_ID") != "":
+		return "opencode"
+	case os.Getenv("CLAUDECODE") != "" || os.Getenv("CLAUDE_SESSION_ID") != "":
+		return "claude"
+	case os.Getenv("ANTIGRAVITY_AGENT") != "" || os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "":
+		return "antigravity"
+	case os.Getenv("CODEX_SANDBOX") != "":
+		return "codex"
+	default:
+		return ""
+	}
 }
 
 func cmdLoopStatus(c *cli, args []string) error {

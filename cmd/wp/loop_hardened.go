@@ -41,7 +41,7 @@ var (
 	reWorldTempRedirect = regexp.MustCompile(`>\s*"?\$[{]?tmp[}]?\.[A-Za-z0-9_-]+"?`)
 	reCurlArgvSecret    = regexp.MustCompile(`\bcurl\b[^\n#]*(?:-H|--header)\s+['"][^'"]*(?:Authorization|X-Api-Key|Api-Key)[^'"]*\$`)
 	reDockerLogsNoStdEr = regexp.MustCompile(`\bdocker\s+logs\b[^\n#]*2>/dev/null`)
-	reGrepChangedSubstr = regexp.MustCompile(`\bgrep\s+-[a-zA-Z]*q[a-zA-Z]*\s+['"]?CHANGED['"]?(?:\s|$|;|&&|\|\|)`)
+	reGrepChangedSubstr = regexp.MustCompile(`\bgrep\s+(-[a-zA-Z]*q[a-zA-Z]*)\s+['"]?CHANGED['"]?(?:\s|$|;|&&|\|\|)`)
 	reDoneEchoMask      = regexp.MustCompile(`\bdone\s*;\s*echo\b`)
 	reShellSetE         = regexp.MustCompile(`\bset\s+-[a-zA-Z]*e`)
 	reJSONLSplitlines   = regexp.MustCompile(`\.decode\([^)]*\)\.splitlines\(\)`)
@@ -150,7 +150,10 @@ func evalDiffHygiene(repoDir, baseSHA, headSHA string) ([]diffHygieneFinding, er
 				addFinding("shell-docker-logs-drop-stderr", curFile, lineNo,
 					`docker logs writes container stderr to its own stderr; 2>/dev/null discards half the log stream — capture 2>&1`)
 			}
-			if reGrepChangedSubstr.MatchString(added) {
+			if m := reGrepChangedSubstr.FindStringSubmatch(added); len(m) == 2 &&
+				!strings.ContainsAny(m[1], "xw") &&
+				!strings.Contains(added, "--line-regexp") &&
+				!strings.Contains(added, "--word-regexp") {
 				addFinding("shell-grep-changed-substr", curFile, lineNo,
 					`grep -q CHANGED matches "UNCHANGED" as a substring; match exact line/value (e.g. grep -qx CHANGED or [[ $out == CHANGED ]])`)
 			}

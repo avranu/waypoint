@@ -968,13 +968,38 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 		// Non-path scopes may carry wildcard "*" in PermissionResources; only
 		// verify ev.Cwd and any explicit path/URI fields in tool_input.
 		return !hasSensitiveToolInputPaths(ev, false, home)
-	case "lsp", "codesearch":
-		// PermissionResources for codesearch/lsp can be query strings or "*";
-		// validate all nested ToolInput/RawToolInput paths/URIs against the same
-		// safe-directory boundary as external_directory (and ev.Cwd when absent).
-		paths := collectToolInputPathCandidates(ev)
+	case "lsp":
+		// Inspect both ToolInput/RawToolInput paths/URIs and non-wildcard
+		// PermissionResources (cache-miss LSP calls carry URIs in resources);
+		// fail closed on malformed/deep ToolInput or empty ev.Cwd (Audit 7132.2).
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
+		for _, r := range ev.PermissionResources {
+			if t := strings.TrimSpace(r); t != "" && t != "*" {
+				paths = append(paths, t)
+			}
+		}
 		if len(paths) == 0 {
-			return ev.Cwd == "" || isSafeFullAccessPath(ev.Cwd, "", home)
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
+		}
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
+				return false
+			}
+		}
+		return true
+	case "codesearch":
+		// PermissionResources for codesearch can be query strings or "*";
+		// validate all nested ToolInput/RawToolInput paths/URIs against the same
+		// safe-directory boundary as external_directory, failing closed on empty ev.Cwd.
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
+		if len(paths) == 0 {
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
 		}
 		for _, p := range paths {
 			if !isSafeFullAccessPath(p, ev.Cwd, home) {
@@ -983,14 +1008,17 @@ func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
 		}
 		return true
 	case "list":
-		paths := collectToolInputPathCandidates(ev)
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
 		for _, r := range ev.PermissionResources {
 			if t := strings.TrimSpace(r); t != "" && t != "*" {
 				paths = append(paths, t)
 			}
 		}
 		if len(paths) == 0 {
-			return ev.Cwd == "" || isSafeFullAccessPath(ev.Cwd, "", home)
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
 		}
 		for _, p := range paths {
 			if !isSafeFullAccessPath(p, ev.Cwd, home) {
@@ -1178,9 +1206,11 @@ func resolvePathForSafetyInDir(raw, baseDir string) (string, bool) {
 	slash := filepath.ToSlash(trimmed)
 	if !strings.HasPrefix(slash, "/") {
 		if b := strings.TrimSpace(baseDir); b != "" {
-			bSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(b)), "/")
-			if bSlash != "" {
-				slash = bSlash + "/" + slash
+			cleanBase := filepath.ToSlash(filepath.Clean(b))
+			if cleanBase == "/" {
+				slash = "/" + slash
+			} else if trimmedBase := strings.TrimRight(cleanBase, "/"); trimmedBase != "" {
+				slash = trimmedBase + "/" + slash
 			}
 		}
 	}
@@ -1313,7 +1343,10 @@ func hasSensitiveToolInputPaths(ev harness.Event, includeResources bool, home st
 			return true
 		}
 	}
-	candidates := collectToolInputPathCandidates(ev)
+	candidates, ok := collectToolInputPathCandidates(ev)
+	if !ok {
+		return true
+	}
 	if includeResources {
 		candidates = append(candidates, ev.PermissionResources...)
 	}
@@ -1328,18 +1361,23 @@ func hasSensitiveToolInputPaths(ev harness.Event, includeResources bool, home st
 // collectToolInputPathCandidates recursively extracts filesystem paths and
 // file:// URIs from nested ToolInput / RawToolInput payloads (e.g. LSP
 // {"textDocument":{"uri":"file:///etc/passwd"}}, fileUri, rootUri, paths).
-func collectToolInputPathCandidates(ev harness.Event) []string {
+// Returns ok=false on malformed JSON or excessively deep nesting so callers
+// fail closed (Audit 7132.2).
+func collectToolInputPathCandidates(ev harness.Event) ([]string, bool) {
 	var out []string
 	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
 		if len(rawJSON) == 0 {
 			continue
 		}
 		var v any
-		if json.Unmarshal(rawJSON, &v) == nil {
-			extractPathValues(v, "", 0, &out)
+		if json.Unmarshal(rawJSON, &v) != nil {
+			return nil, false
+		}
+		if !extractPathValues(v, "", 0, &out) {
+			return nil, false
 		}
 	}
-	return out
+	return out, true
 }
 
 func isPathLikeInputKey(k string) bool {
@@ -1353,28 +1391,36 @@ func isPathLikeInputKey(k string) bool {
 	return false
 }
 
-func extractPathValues(v any, key string, depth int, out *[]string) {
-	if depth > 8 || v == nil {
-		return
+func extractPathValues(v any, key string, depth int, out *[]string) bool {
+	if depth > 8 {
+		return false
+	}
+	if v == nil {
+		return true
 	}
 	switch x := v.(type) {
 	case string:
 		s := strings.TrimSpace(x)
 		if s == "" {
-			return
+			return true
 		}
 		if isPathLikeInputKey(key) || strings.HasPrefix(strings.ToLower(s), "file:") {
 			*out = append(*out, s)
 		}
 	case []any:
 		for _, elem := range x {
-			extractPathValues(elem, key, depth+1, out)
+			if !extractPathValues(elem, key, depth+1, out) {
+				return false
+			}
 		}
 	case map[string]any:
 		for k, val := range x {
-			extractPathValues(val, k, depth+1, out)
+			if !extractPathValues(val, k, depth+1, out) {
+				return false
+			}
 		}
 	}
+	return true
 }
 
 // normalizePermissionPathCandidate unwraps file:// URIs (e.g. LSP tool_input

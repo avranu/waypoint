@@ -172,9 +172,18 @@ func shellBodies(words []string) [][]*guardCmd {
 				}
 				return nil
 			}
-			if strings.HasPrefix(a, "-") && a != "-" {
-				if !strings.HasPrefix(a, "--") && strings.Contains(a, "c") {
-					sawC = true
+			if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && len(a) > 1 {
+				if a == "-o" || a == "+o" || a == "--rcfile" || a == "--init-file" {
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+					if strings.Contains(a[1:], "c") {
+						sawC = true
+					}
+					if strings.HasSuffix(a, "o") {
+						i++
+					}
 				}
 				continue
 			}
@@ -381,24 +390,39 @@ func collapseSlashes(s string) string {
 	return s
 }
 
-func isRiskyRmWorkingDir(target string) bool {
-	t := collapseSlashes(strings.TrimSpace(target))
+func normalizeRmCleanPath(s string) string {
+	t := collapseSlashes(strings.TrimSpace(s))
 	if t == "" {
-		return true // bare `cd` changes to $HOME
+		return ""
 	}
-	trimmed := strings.TrimRight(t, "/")
-	if trimmed == "" {
-		return true
+	return path.Clean(t)
+}
+
+func isRiskyRmWorkingDir(target string) bool {
+	cleaned := normalizeRmCleanPath(target)
+	if cleaned == "" || cleaned == "/" {
+		return true // bare `cd` changes to $HOME; `/` or `/tmp/..` resolves to root
 	}
-	switch trimmed {
+	switch cleaned {
 	case "~", "$HOME", "${HOME}", "/etc", "/usr", "/var", "/root", "/home", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev":
 		return true
 	}
-	return strings.HasPrefix(trimmed, "/etc/") || strings.HasPrefix(trimmed, "/usr/") || strings.HasPrefix(trimmed, "/root/")
+	return strings.HasPrefix(cleaned, "/etc/") || strings.HasPrefix(cleaned, "/usr/") || strings.HasPrefix(cleaned, "/root/")
 }
 
 func isRiskyRmVarPrefix(prefix string) bool {
-	switch prefix {
+	if prefix == "" {
+		return true
+	}
+	hadSlash := strings.HasSuffix(prefix, "/")
+	cleaned := normalizeRmCleanPath(prefix)
+	if hadSlash {
+		if cleaned == "/" {
+			return true
+		}
+		cleaned += "/"
+	}
+	switch cleaned {
 	case "", "/", ".", "./", "..", "../", "~", "~/", "/tmp/", "/var/tmp/",
 		"/etc/", "/usr/", "/var/", "/root/", "/home/":
 		return true
@@ -431,11 +455,11 @@ func catastrophicRmTargetReason(raw string) string {
 	if t == "" {
 		return "empty target"
 	}
-	trimmed := strings.TrimRight(t, "/")
-	if trimmed == "" {
+	cleaned := normalizeRmCleanPath(t)
+	if cleaned == "/" {
 		return "targets filesystem root"
 	}
-	switch trimmed {
+	switch cleaned {
 	case "/*", ".", "./*", "..", "../*", "~", "~/*", "*",
 		"$HOME", "${HOME}", "$HOME/*", "${HOME}/*":
 		return "targets root, current/parent dir, home, or bare glob"
