@@ -78,8 +78,8 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 	if cleanTitle == "" {
 		return nil, invalid("pull request #%d has no title to update", pr.Number)
 	}
-	switch {
-	case f.Kind == "github":
+	switch f.Kind {
+	case "github":
 		toggler, ok := s.Forges.(ForgePRDraftToggler)
 		if !ok {
 			return nil, invalid("this forge client can't change draft state on GitHub")
@@ -87,7 +87,7 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 		if err := toggler.SetPRDraft(ctx, f, pr.Repo, pr.Number, cleanTitle, draft); err != nil {
 			return nil, err
 		}
-	case f.Kind == "gitlab":
+	case "gitlab":
 		if toggler, ok := s.Forges.(ForgePRDraftToggler); ok {
 			if err := toggler.SetPRDraft(ctx, f, pr.Repo, pr.Number, cleanTitle, draft); err != nil {
 				return nil, err
