@@ -33,6 +33,8 @@ func TestChainStep(t *testing.T) {
 		{"Glob", "**/*.go", "", stepFind},
 		{"Glob", "*nudge*", "cmd/wp", stepFind},
 		{"Glob", "[ab].go", "", stepFind},
+		{"Glob", "{a,b}.go", "", stepFind},
+		{"Glob", "src/{x,y}.ts", "", stepFind},
 		{"Glob", "cmd/wp/nudge.go", "", stepLook},
 		{"Glob", "Makefile", "", stepLook},
 		{"Glob", "*.go", "internal/core/merge.go", stepLook},
@@ -283,6 +285,178 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 		if !isNudgeTool(tool) {
 			t.Errorf("nudgeToolMatcher includes %q which isNudgeTool rejects", tool)
 		}
+	}
+}
+
+func TestChainStepWhitespaceDirAndGlobSearchDir(t *testing.T) {
+	repo := t.TempDir()
+	// c12614: whitespace-padded directory name must stay a directory, not be trimmed into a dotted filename.
+	wsDir := filepath.Join(repo, " my.pkg ")
+	if err := os.Mkdir(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pat, path, ok := extractSearchArgs("Grep", json.RawMessage(`{"pattern":"MergeReady","path":" my.pkg "}`))
+	if !ok || pat != "MergeReady" || path != " my.pkg " {
+		t.Fatalf("extractSearchArgs = (%q, %q, %v), want exact path with whitespace", pat, path, ok)
+	}
+	if got := chainStepIn("Grep", pat, path, repo); got != stepFind {
+		t.Errorf("Grep on whitespace-padded dir %q: got %q, want %q", path, got, stepFind)
+	}
+
+	// c12615: literal Glob patterns resolve against the search directory, not cwd.
+	sub := filepath.Join(repo, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "LICENSE"), []byte("root"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := chainStepIn("Glob", "LICENSE", sub, repo); got != stepFind {
+		t.Errorf("Glob LICENSE in sub (only root LICENSE exists): got %q, want %q", got, stepFind)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "LICENSE"), []byte("sub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := chainStepIn("Glob", "LICENSE", sub, repo); got != stepLook {
+		t.Errorf("Glob LICENSE in sub (sub/LICENSE exists): got %q, want %q", got, stepLook)
+	}
+	if got := chainStepIn("Glob", "LICENSE", "sub", repo); got != stepLook {
+		t.Errorf("Glob LICENSE in relative sub (sub/LICENSE exists): got %q, want %q", got, stepLook)
+	}
+}
+
+func TestAddHookOptsPreservesSharedGroupMatcher(t *testing.T) {
+	settings := map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []any{
+				map[string]any{
+					"matcher": "Bash|Read|Monitor",
+					"hooks": []any{
+						map[string]any{"type": "command", "command": "/usr/local/bin/wp hook claude-nudge", "timeout": 2},
+						map[string]any{"type": "command", "command": "/usr/local/bin/my-user-hook", "timeout": 5},
+					},
+				},
+			},
+		},
+	}
+	changed, err := addHookOpts(settings, "PreToolUse", "/usr/local/bin/wp hook claude-nudge", hookNudge, hookOpts{matcher: nudgeToolMatcher, timeout: hookNudgeTimeout})
+	if err != nil {
+		t.Fatalf("addHookOpts: %v", err)
+	}
+	if !changed {
+		t.Fatalf("expected changed=true when matcher upgraded")
+	}
+	groups := settings["hooks"].(map[string]any)["PreToolUse"].([]any)
+	if len(groups) != 2 {
+		t.Fatalf("got %d PreToolUse groups, want 2: %#v", len(groups), groups)
+	}
+	orig := groups[0].(map[string]any)
+	if orig["matcher"] != "Bash|Read|Monitor" {
+		t.Errorf("user hook group matcher = %v, want Bash|Read|Monitor", orig["matcher"])
+	}
+	origHooks := orig["hooks"].([]any)
+	if len(origHooks) != 1 || origHooks[0].(map[string]any)["command"] != "/usr/local/bin/my-user-hook" {
+		t.Errorf("user hook group hooks = %#v, want only user hook", origHooks)
+	}
+	moved := groups[1].(map[string]any)
+	if moved["matcher"] != nudgeToolMatcher {
+		t.Errorf("waypoint group matcher = %v, want %s", moved["matcher"], nudgeToolMatcher)
+	}
+	movedHooks := moved["hooks"].([]any)
+	if len(movedHooks) != 1 || movedHooks[0].(map[string]any)["command"] != "/usr/local/bin/wp hook claude-nudge" {
+		t.Errorf("waypoint group hooks = %#v, want only claude-nudge", movedHooks)
+	}
+}
+
+func TestClassifierDenyDoesNotConsumeSearchChainNudge(t *testing.T) {
+	interactiveSession(t)
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	classifier := filepath.Join(t.TempDir(), "deny_grep.py")
+	script := "import json, os, sys\nsys.stdin.read()\n" +
+		"if os.environ.get('ALLOW_NEXT') == '1':\n" +
+		"    print(json.dumps({'decision': 'auto_approve'}))\n" +
+		"else:\n" +
+		"    print(json.dumps({'decision': 'deny', 'reason': 'blocked grep'}))\n"
+	if err := os.WriteFile(classifier, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WP_PERMISSION_CLASSIFIER", classifier)
+
+	c := &cli{dir: t.TempDir()}
+	run := func(tool string, input map[string]any) string {
+		payload := map[string]any{
+			"session_id":      "s-cls-deny",
+			"hook_event_name": "BeforeTool",
+			"tool_name":       tool,
+			"cwd":             repo,
+			"tool_input":      input,
+		}
+		return runHarnessHook(t, c, "gemini", "pre-tool", payload, false)
+	}
+
+	// Build chain to 1 find + 3 reads (4 calls), all allowed.
+	t.Setenv("ALLOW_NEXT", "1")
+	run("run_shell_command", map[string]any{"command": "grep -rn MergeReady internal/"})
+	for _, f := range []string{"a.go", "b.go", "c.go"} {
+		run("read_file", map[string]any{"file_path": filepath.Join(repo, f)})
+	}
+	// 5th call: Grep denied by classifier must NOT mark Done=true or queue a deferred note.
+	t.Setenv("ALLOW_NEXT", "0")
+	deniedOut := run("grep_search", map[string]any{"pattern": "claimFor", "dir_path": repo})
+	if !strings.Contains(deniedOut, "deny") {
+		t.Fatalf("expected classifier deny, got %q", deniedOut)
+	}
+	var st chainState
+	if err := readJSON(c.chainPath("s-cls-deny", ""), &st); err != nil {
+		t.Fatalf("read chain state after deny: %v", err)
+	}
+	if st.Done {
+		t.Fatalf("denied Grep marked chain Done=true: %+v", st)
+	}
+	// Next allowed search must trigger the search-chain nudge (delivered on AfterTool for Gemini).
+	t.Setenv("ALLOW_NEXT", "1")
+	_ = run("run_shell_command", map[string]any{"command": "grep -rn claimFor internal/"})
+	postOut := runHarnessHook(t, c, "gemini", "post-tool", map[string]any{
+		"session_id":      "s-cls-deny",
+		"hook_event_name": "AfterTool",
+		"tool_name":       "run_shell_command",
+		"cwd":             repo,
+	}, false)
+	if !strings.Contains(postOut, "wp code find") {
+		t.Errorf("expected deferred search-chain nudge after allowed search, got %q", postOut)
+	}
+}
+
+func TestOpenCodePermissionCacheMissCountsNativeGrep(t *testing.T) {
+	interactiveSession(t)
+	t.Setenv("WP_PERMISSION_CLASSIFIER", "")
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := &cli{dir: t.TempDir()}
+	payload := map[string]any{
+		"hook_event_name":      "PermissionEvaluate",
+		"session_id":           "s-oc-perm",
+		"cwd":                  repo,
+		"tool_use_id":          "call-oc-grep",
+		"permission_action":    "grep",
+		"permission_resources": []string{repo},
+		"permission_effect":    "allow",
+		"tool_name":            "grep",
+		"tool_input":           map[string]any{"pattern": "MergeReady", "path": repo},
+		"from_cache":           false,
+	}
+	_ = runHarnessHook(t, c, "opencode", "permission", payload, false)
+	var st chainState
+	if err := readJSON(c.chainPath("s-oc-perm", ""), &st); err != nil {
+		t.Fatalf("read chain state: %v", err)
+	}
+	if st.Finds != 1 {
+		t.Errorf("chain Finds = %d, want 1", st.Finds)
 	}
 }
 

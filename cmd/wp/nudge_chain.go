@@ -52,7 +52,7 @@ var (
 func firstMapString(m map[string]any, keys []string) string {
 	for _, k := range keys {
 		if s, ok := m[k].(string); ok {
-			if s = strings.TrimSpace(s); s != "" {
+			if strings.TrimSpace(s) != "" {
 				return s
 			}
 		}
@@ -78,15 +78,15 @@ func extractSearchArgs(tool string, raw json.RawMessage) (pattern, path string, 
 }
 
 // isSingleFileTarget reports whether p names a single file rather than a
-// directory or wildcard pattern. When cwd is set and p exists on disk, os.Stat
-// decides directly (so dotted directories like my.pkg or .github stay
-// directories); otherwise falls back to allFiles.
+// directory or wildcard pattern. When cwd is set (or p is absolute) and p
+// exists on disk, os.Stat decides directly (so dotted directories like my.pkg,
+// " my.pkg ", or .github stay directories); otherwise falls back to allFiles.
 func isSingleFileTarget(p, cwd string) bool {
-	p = strings.TrimSpace(p)
-	if p == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) || strings.ContainsAny(p, "*?[") {
+	if strings.TrimSpace(p) == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) ||
+		strings.ContainsAny(p, "*?[") || (strings.Contains(p, "{") && strings.Contains(p, "}")) {
 		return false
 	}
-	if cwd != "" {
+	if cwd != "" || filepath.IsAbs(p) {
 		if fi, err := os.Stat(bigReadPath(p, cwd)); err == nil {
 			return !fi.IsDir()
 		}
@@ -120,7 +120,14 @@ func chainStepIn(tool, cmd, path, cwd string) string {
 		if strings.TrimSpace(cmd) == "" {
 			return ""
 		}
-		if isSingleFileTarget(cmd, cwd) || isSingleFileTarget(path, cwd) {
+		if isSingleFileTarget(path, cwd) {
+			return stepLook
+		}
+		base := cwd
+		if strings.TrimSpace(path) != "" {
+			base = bigReadPath(path, cwd)
+		}
+		if isSingleFileTarget(cmd, base) {
 			return stepLook
 		}
 		return stepFind

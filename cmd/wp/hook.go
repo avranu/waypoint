@@ -748,31 +748,55 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 		return false, fmt.Errorf(`"hooks.%s" isn't a list`, event)
 	}
 	found, changed := false, false
-	for _, g := range groups {
+	var detached []any
+	for gi, g := range groups {
 		gm, _ := g.(map[string]any)
 		list, _ := gm["hooks"].([]any)
+		var kept []any
+		var moved []any
 		for _, h := range list {
-			if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
-				found = true
-				if hm["command"] != command {
-					hm["command"], changed = command, true
+			hm, ok := h.(map[string]any)
+			if !ok || !strings.Contains(fmt.Sprint(hm["command"]), marker) {
+				kept = append(kept, h)
+				continue
+			}
+			found = true
+			if hm["command"] != command {
+				hm["command"], changed = command, true
+			}
+			if o.async != (hm["async"] == true) {
+				if o.async {
+					hm["async"] = true
+				} else {
+					delete(hm, "async")
 				}
-				if o.async != (hm["async"] == true) {
-					if o.async {
-						hm["async"] = true
-					} else {
-						delete(hm, "async")
-					}
-					changed = true
-				}
-				if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
-					hm["timeout"], changed = o.timeout, true
-				}
-				if o.matcher != "" && gm["matcher"] != o.matcher {
-					gm["matcher"], changed = o.matcher, true
-				}
+				changed = true
+			}
+			if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
+				hm["timeout"], changed = o.timeout, true
+			}
+			if o.matcher != "" && gm["matcher"] != o.matcher {
+				moved = append(moved, hm)
+			} else {
+				kept = append(kept, hm)
 			}
 		}
+		if len(moved) > 0 {
+			if len(kept) > 0 {
+				// Preserve the shared group's original matcher for non-Waypoint hooks
+				// and move our hook into its own group with the updated matcher.
+				gm["hooks"] = kept
+				groups[gi] = gm
+				detached = append(detached, moved...)
+				changed = true
+			} else {
+				gm["matcher"], changed = o.matcher, true
+			}
+		}
+	}
+	if len(detached) > 0 {
+		group := map[string]any{"hooks": detached, "matcher": o.matcher}
+		hooks[event] = append(groups, group)
 	}
 	if found {
 		return changed, nil
