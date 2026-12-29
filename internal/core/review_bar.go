@@ -2,13 +2,91 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// reviewFloorBar is the minimum of every code-review request that has no
-// higher one (WP-1440). It is a model name the gateway rates, not a route
-// (see the trustedAuditBar comment about routes getting a 400).
-const reviewFloorBar = "deepseek-v4.1-flash"
+// legacyReviewFloorBar is the single-model floor bar stored on historical
+// audits and review_stakes rows before qwen4-35b-a3b joined reviewFloorBar
+// (WP-2977).
+const legacyReviewFloorBar = "deepseek-v4.1-flash"
+
+// qwen4FloorModel is the Qwen4 35B-A3B model included in reviewFloorBar so
+// OpenLLMs can use local ollama-eshu Qwen4 and peer free cloud models
+// (glm-5.3-flash, minimax-m3.1-flash, qwen3.8-flash-next, mimo-v2.6-flash,
+// inkling-2-mini, qwen4-35b-a3b) when higher-bar cloud pools are rate-limited
+// (WP-2977). Using the concrete 35b-a3b model name (rather than bare "qwen4")
+// prevents OpenLLMs's weakest-of-matches rule from dropping the bar to tiny
+// Qwen4 variants while still matching both hosted qwen4-35b-a3b and local
+// Qwen4-abliterated:35b-a3b-UD-IQ3_S.
+const qwen4FloorModel = "qwen4-35b-a3b"
+
+// reviewFloorBar is the minimum of every code-review, audit, and safety-screen
+// request that has no higher one (WP-1440, WP-2977). It is a comma-separated
+// list of concrete model names the gateway rates (serialized to OpenLLMs as a
+// JSON array in routing.weakest), not a route.
+//
+// Purposes intentionally left without a weakest bar (assessed in WP-2977):
+// prep/prep_trial (surplus exploration ranked by merged-diff hit feedback),
+// extract/judge (fast 0-3 similarity scoring ranked by label feedback),
+// alignment, periodic_triage, review_again_fallback, and lightweight free-route
+// tasks (title, pr_body, work_log, story, breakdown, estimate, automation) —
+// leaving them unbarred keeps both local Qwen4 and fast small free models
+// eligible without introducing unnecessary no_model_at_bar 503s.
+const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
+
+// canonicalWeakestKey returns an order-, case-, and whitespace-insensitive
+// canonical key for a weakest model bar (deduplicating repeated entries).
+// Falls back to lowercased trimmed text when bar is empty or invalid.
+func canonicalWeakestKey(bar string) string {
+	models, ok := opencode.ParseWeakest(bar)
+	if !ok || len(models) == 0 {
+		return strings.ToLower(strings.TrimSpace(bar))
+	}
+	norm := make([]string, len(models))
+	for i, m := range models {
+		norm[i] = strings.ToLower(m)
+	}
+	slices.Sort(norm)
+	norm = slices.Compact(norm)
+	return strings.Join(norm, ", ")
+}
+
+var (
+	canonicalReviewFloorBar       = canonicalWeakestKey(reviewFloorBar)
+	canonicalLegacyReviewFloorBar = canonicalWeakestKey(legacyReviewFloorBar)
+)
+
+// isReviewFloorBar reports whether weakest is the current reviewFloorBar or
+// its historical single-model predecessor (legacyReviewFloorBar), regardless
+// of entry order or whitespace, so existing DB rows and equivalent bar lists
+// keep their floor classification across deploys.
+func isReviewFloorBar(weakest string) bool {
+	w := canonicalWeakestKey(weakest)
+	return w == canonicalReviewFloorBar || w == canonicalLegacyReviewFloorBar
+}
+
+// currentAuditBar upgrades a stored floor bar (including legacyReviewFloorBar)
+// to the current reviewFloorBar so reruns and retries of older audits include
+// qwen4-35b-a3b.
+func currentAuditBar(weakest string) string {
+	if isReviewFloorBar(weakest) {
+		return reviewFloorBar
+	}
+	return weakest
+}
+
+// sameAuditBar reports whether two stored or computed audit bars represent the
+// same quality tier (order- and whitespace-insensitive), treating
+// legacyReviewFloorBar and reviewFloorBar as equal.
+func sameAuditBar(a, b string) bool {
+	if canonicalWeakestKey(a) == canonicalWeakestKey(b) {
+		return true
+	}
+	return isReviewFloorBar(a) && isReviewFloorBar(b)
+}
 
 // trustedAuditBar is the weakest model a high-stakes change's audit accepts:
 // Grok 4.7 (WP-1752), by the upstream id of Cursor's cursor/grok-4.7-medium,
