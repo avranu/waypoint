@@ -114,10 +114,11 @@ type AgentSession struct {
 	TmuxPane string `json:"tmux_pane,omitempty"`
 	URL      string `json:"url"`
 
-	userID    int64
-	projectID sql.NullInt64
-	issueID   sql.NullInt64
-	stored    string
+	userID     int64
+	projectID  sql.NullInt64
+	issueID    sql.NullInt64
+	stored     string
+	instrEpoch int64
 }
 
 // SessionProject names a session's project.
@@ -253,6 +254,15 @@ type HookEvent struct {
 	// Citations carries stateless local file:line verification checks extracted
 	// from the Stop message against the git workspace (WP-2277).
 	Citations []alignment.CitationCheck `json:"citations,omitempty"`
+	// ActiveModel carries the latest observed model on non-Claude transcript
+	// harnesses (distinct from WP-2228's weakest-model ev.Model) so per-model
+	// instruction delivery targets the currently active model after a
+	// mid-session upgrade (WP-2869).
+	ActiveModel string `json:"active_model,omitempty"`
+	// InstructionsDelivered is set from X-Waypoint-Runner-Instructions-Delivered
+	// when a headless runner already injected matching main-thread instructions
+	// directly, so hooks neither duplicate delivery telemetry nor shrink hookRoom.
+	InstructionsDelivered bool `json:"-"`
 
 	quiet   bool
 	typed   string
@@ -1143,7 +1153,7 @@ type sessionCacheEntry struct {
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
 	s.title, s.state, s.wait_reason, s.last_prompt, s.last_update, s.input_tokens, s.output_tokens, s.started_at, s.last_seen_at, s.ended_at,
-	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at, s.t3_thread_id, s.tmux_pane`
+	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at, s.t3_thread_id, s.tmux_pane, s.instr_epoch`
 
 func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession, error) {
 	var x AgentSession
@@ -1154,7 +1164,7 @@ func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession
 	var c SessionCache
 	if err := sc.Scan(&x.ID, &x.userID, &x.Machine, &x.CLIID, &x.CLI, &x.Agent, &x.Model, &x.Cwd, &x.Repo, &x.Branch, &wt, &x.projectID, &x.issueID,
 		&x.Title, &x.stored, &x.WaitReason, &x.LastPrompt, &x.LastUpdate, &x.InputTokens, &x.OutputTokens, &started, &seen, &ended,
-		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt, &x.T3ThreadID, &x.TmuxPane); err != nil {
+		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt, &x.T3ThreadID, &x.TmuxPane, &x.instrEpoch); err != nil {
 		return nil, err
 	}
 	if c.TTL != "" || c.Decision != "" {
@@ -1715,7 +1725,23 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				return err
 			}
 			last := n == len(evs)-1
-			if last && (ev.Event == "SessionStart" || ev.Event == "SubagentStart") {
+			deliverInstr := false
+			if last {
+				switch ev.Event {
+				case "SessionStart":
+					// Even when a runner injected instructions at process startup,
+					// compaction or /clear drops that initial context, so hooks
+					// must re-deliver startup + compact instructions on those events.
+					deliverInstr = (!ev.InstructionsDelivered || ev.Source == "compact" || ev.Source == "clear") && strings.TrimSpace(ev.AgentID) == ""
+				case "SubagentStart":
+					deliverInstr = true
+				case "UserPromptSubmit":
+					deliverInstr = !ev.InstructionsDelivered && ev.kept == "" && !ev.quiet && strings.TrimSpace(ev.AgentID) == ""
+				case "PostModelSwitch":
+					deliverInstr = !ev.InstructionsDelivered && ev.Source == "context" && strings.TrimSpace(ev.AgentID) == ""
+				}
+			}
+			if deliverInstr {
 				text, err := s.deliverInstructions(ctx, t, x, &ev)
 				if err != nil {
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -1751,6 +1777,12 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				}
 			case "UserPromptSubmit":
 				hookRoom = bundleRoom
+				if len(res.Instructions) > 0 {
+					hookRoom -= len(res.Instructions) + 2
+					if hookRoom <= 0 {
+						startFull = true
+					}
+				}
 			}
 			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
 				if !startFull {
@@ -2295,6 +2327,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 	switch ev.Event {
 	case "SessionStart":
 		ev.quiet, err = s.warmSessionStart(ctx, t, x, ev, at)
+		if err == nil && ev.Source != "resume" && strings.TrimSpace(ev.AgentID) == "" {
+			x.instrEpoch++
+			_, err = t.ExecContext(ctx, `UPDATE agent_sessions SET instr_epoch = ? WHERE id = ?`, x.instrEpoch, x.ID)
+		}
 	case "UserPromptSubmit":
 		if ev.typed, typedStepID, err = s.recogniseTypedWithStep(ctx, t, x.ID, ev); err == nil {
 			ev.quiet, err = s.warmQuietPrompt(ctx, t, x, ev)
@@ -2503,6 +2539,20 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		s.emitAlignmentEval(t, x, ev)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
+		// OpenCode late model/agent sync re-emits SubagentStart(source="context")
+		// for an already-started subagent so instructions can match its late-bound
+		// model without duplicating the "subagent start" timeline row.
+		if ev.Event == "SubagentStart" && ev.Source == "context" {
+			var had int
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM session_events
+				WHERE session_id = ? AND kind = 'subagent' AND json_extract(data, '$.agent_id') = ? AND detail LIKE 'start%'`,
+				x.ID, ev.AgentID).Scan(&had); err != nil {
+				return err
+			}
+			if had > 0 {
+				return nil
+			}
+		}
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
 			map[string]any{"agent_id": ev.AgentID, "agent_type": ev.AgentType}); err != nil {
 			return err

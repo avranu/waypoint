@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"path"
@@ -384,7 +386,7 @@ func (s *Service) addInstrRevision(ctx context.Context, t *tx, actor *Actor, id 
 	agent := actor.CreditAgent()
 	sessID, sessTask := t.creditSession(ctx, agent)
 	if _, err := t.ExecContext(ctx, `INSERT INTO agent_instruction_revisions(instruction_id, rev, title, body, scope, models, agent_types, moment, state, user_id, agent, session_id, session_issue_id, created_at, reviewed_by, reviewed_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, rev, c.title, c.body, c.scope, jsonList(c.models), jsonList(c.types), c.moment, state,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, rev, c.title, c.body, c.scope, instrJSONList(c.models), instrJSONList(c.types), c.moment, state,
 		actor.ID(), agent, sessID, sessTask, s.nowMS(), reviewedBy, reviewedAt); err != nil {
 		return "", err
 	}
@@ -690,48 +692,115 @@ func (s *Service) instructionsFor(ctx context.Context, q queryer, projectID sql.
 	return strings.Join(parts, "\n\n"), picked, outcomes, nil
 }
 
-// deliverInstructions answers a SessionStart or SubagentStart with the
-// session's instructions and records each one, sent or not (ADR145). A
-// resumed session keeps its context, so it is sent only what it wasn't
-// already: a new instruction, or a newer revision.
-func (s *Service) deliverInstructions(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent) (string, error) {
-	a := InstructionAudience{Scope: InstrScopeMain, Model: cmp(strings.TrimSpace(ev.Model), x.Model), Compact: ev.Source == "compact"}
-	if ev.Event == "SubagentStart" {
-		a = InstructionAudience{Scope: InstrScopeSubagent, Model: strings.TrimSpace(ev.AgentModel), AgentType: ev.AgentType}
+func instrJSONList(list []string) string {
+	if len(list) == 0 {
+		return "[]"
 	}
-	_, picked, outcomes, err := s.instructionsFor(ctx, t, x.projectID, a)
+	b, _ := json.Marshal(list)
+	return string(b)
+}
+
+type runnerInstrSnapshot struct {
+	CLI   string                    `json:"cli"`
+	Model string                    `json:"model,omitempty"`
+	Items []runnerInstrSnapshotItem `json:"items"`
+}
+
+type runnerInstrSnapshotItem struct {
+	ID        int64  `json:"id"`
+	Rev       int    `json:"rev"`
+	Chars     int    `json:"chars"`
+	Outcome   string `json:"outcome"`
+	CreatedAt int64  `json:"created_at,omitempty"`
+	BodySum   string `json:"body_sum,omitempty"`
+}
+
+func instrBodySum(body string) string {
+	sum := sha256.Sum256([]byte(body))
+	return hex.EncodeToString(sum[:8])
+}
+
+// resolveRunnerJobInstructions resolves matching main-thread agent instructions
+// for a headless runner job at claim time and returns both the rendered text
+// and a JSON telemetry snapshot of the exact instructions, revisions, and
+// outcomes handed to the runner (so finish-time telemetry never drifts if
+// instructions are edited, disabled, or deleted while the job runs).
+func (s *Service) resolveRunnerJobInstructions(ctx context.Context, t *tx, projectID sql.NullInt64, cliName, model string) (text, snapshotJSON string, err error) {
+	a := InstructionAudience{Scope: InstrScopeMain, Model: strings.TrimSpace(model)}
+	text, picked, outcomes, err := s.instructionsFor(ctx, t, projectID, a)
 	if err != nil || len(picked) == 0 {
-		return "", err
+		return text, "", err
 	}
-	var parts []string
+	snap := runnerInstrSnapshot{
+		CLI:   cliName,
+		Model: a.Model,
+		Items: make([]runnerInstrSnapshotItem, len(picked)),
+	}
 	for n, in := range picked {
-		if outcomes[n] == InstrSent && ev.Event == "SessionStart" && ev.Source == "resume" {
-			var had int
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_instruction_deliveries
-				WHERE session_id = ? AND instruction_id = ? AND rev = ? AND agent_id = '' AND outcome = ?`, x.ID, in.ID, in.Rev, InstrSent).Scan(&had); err != nil {
-				return "", err
-			}
-			if had > 0 {
-				continue
-			}
+		var createdAt int64
+		_ = t.QueryRowContext(ctx, `SELECT created_at FROM agent_instructions WHERE id = ?`, in.ID).Scan(&createdAt)
+		snap.Items[n] = runnerInstrSnapshotItem{
+			ID:        in.ID,
+			Rev:       in.Rev,
+			Chars:     len(in.Body),
+			Outcome:   outcomes[n],
+			CreatedAt: createdAt,
+			BodySum:   instrBodySum(in.Body),
 		}
-		agentID := ""
-		if a.Scope == InstrScopeSubagent {
-			agentID = ev.AgentID
+	}
+	b, merr := json.Marshal(snap)
+	if merr != nil {
+		return text, "", merr
+	}
+	return text, string(b), nil
+}
+
+// recordRunnerJobInstructionSnapshot writes agent_instruction_deliveries rows
+// from the claim-time snapshot recorded on runner_jobs.claimed_instructions.
+// Instructions deleted while the job was running (including when SQLite reuses
+// the deleted rowid for a brand-new instruction) are skipped cleanly so the
+// foreign key on agent_instructions(id) never fails job completion or mis-attributes
+// telemetry to a newly created instruction.
+func (s *Service) recordRunnerJobInstructionSnapshot(ctx context.Context, t *tx, projectID sql.NullInt64, snapshotJSON string) error {
+	snapshotJSON = strings.TrimSpace(snapshotJSON)
+	if snapshotJSON == "" {
+		return nil
+	}
+	var snap runnerInstrSnapshot
+	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil || len(snap.Items) == 0 {
+		return err
+	}
+	var m any
+	if snap.Model != "" {
+		m = snap.Model
+	}
+	now := s.nowMS()
+	for _, item := range snap.Items {
+		var curCreated int64
+		var curBody string
+		qerr := t.QueryRowContext(ctx, `SELECT i.created_at, r.body
+			FROM agent_instructions i
+			JOIN agent_instruction_revisions r ON r.instruction_id = i.id AND r.rev = ?
+			WHERE i.id = ?`, item.Rev, item.ID).Scan(&curCreated, &curBody)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			continue
 		}
-		var model any
-		if a.Model != "" {
-			model = a.Model
+		if qerr != nil {
+			return qerr
+		}
+		if item.CreatedAt != 0 && curCreated != item.CreatedAt {
+			continue
+		}
+		if item.BodySum != "" && instrBodySum(curBody) != item.BodySum {
+			continue
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO agent_instruction_deliveries(instruction_id, rev, session_id, project_id, agent_id, agent_type, model, event, source, chars, outcome, created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, in.ID, in.Rev, x.ID, x.projectID, agentID, a.AgentType, model, ev.Event, ev.Source, len(in.Body), outcomes[n], s.hookTime(ev)); err != nil {
-			return "", err
-		}
-		if outcomes[n] == InstrSent {
-			parts = append(parts, in.Body)
+			VALUES (?, ?, NULL, ?, '', '', ?, 'RunnerJob', ?, ?, ?, ?)`,
+			item.ID, item.Rev, projectID, m, snap.CLI, item.Chars, item.Outcome, now); err != nil {
+			return err
 		}
 	}
-	return strings.Join(parts, "\n\n"), nil
+	return nil
 }
 
 // PreviewInstructions is what a session of the project would be given now,

@@ -713,6 +713,11 @@ type RunnerClaim struct {
 	// start or restart a Claude Code session; the runner picks the set for
 	// the session's repo.
 	Launch *SessionPrefs `json:"launch,omitempty"`
+	// Instructions carries matching main-thread agent instructions (design #552)
+	// for headless agent/review/audit jobs so CLIs without active hooks (such as
+	// cursor, unreported jobs, or runners without hooks installed) still receive
+	// model-targeted guidance without duplicating hook-delivered instructions.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 // launchesSession says whether a job of kind starts Claude Code sessions.
@@ -1593,6 +1598,29 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						if c.Sandbox, err = signer.sign(ctx, t, s.now(), &c, project.Int64); err != nil {
 							s.log.WarnContext(ctx, "sandbox spec", "job", c.ID, "err", err)
 							c.Sandbox = nil
+						}
+					}
+				}
+				if c.Kind == JobAgent || c.Kind == JobReview || c.Kind == JobAudit {
+					var aj struct {
+						CLI   string `json:"cli"`
+						Model string `json:"model"`
+						Patch string `json:"patch"`
+					}
+					if json.Unmarshal(c.Input, &aj) == nil && aj.Patch == "" && aj.CLI != GatewayCLI {
+						// Always populate c.Instructions (even when ResumeSession
+						// is set, so a cold retry or resumed Claude invocation
+						// still has instructions) and snapshot the exact resolved
+						// deliveries onto runner_jobs.claimed_instructions so
+						// FinishRunnerJob records what the runner was actually
+						// given rather than re-reading live instructions later.
+						if instr, snap, ierr := s.resolveRunnerJobInstructions(ctx, t, project, aj.CLI, aj.Model); ierr != nil {
+							s.log.WarnContext(ctx, "runner job instructions", "job", c.ID, "err", ierr)
+						} else {
+							c.Instructions = instr
+							if _, uerr := t.ExecContext(ctx, `UPDATE runner_jobs SET claimed_instructions = ? WHERE id = ?`, snap, c.ID); uerr != nil {
+								s.log.WarnContext(ctx, "save runner job instructions snapshot", "job", c.ID, "err", uerr)
+							}
 						}
 					}
 				}

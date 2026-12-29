@@ -176,7 +176,7 @@ func (c *cli) trackSubagent(in hookEventInput) {
 		}
 		la := liveAgent{Type: in.AgentType, Since: now}
 		old, ok := s.Agents[in.SessionID][in.AgentID]
-		sameRun := ok && (old.Waiting || old.Provisional)
+		sameRun := ok && (old.Waiting || old.Provisional || in.Source == "context")
 		if sameRun {
 			la.Since, la.Mode, la.Model = old.Since, old.Mode, old.Model
 			if la.Type == "" {

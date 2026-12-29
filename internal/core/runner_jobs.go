@@ -1278,10 +1278,11 @@ func (s *Service) liveJobUpdate(owner, id int64, kind, state string, size int64)
 
 // RunnerFinish is how a runner reports a job's end.
 type RunnerFinish struct {
-	State    string          `json:"state"` // done, failed, cancelled
-	ExitCode *int            `json:"exit_code"`
-	Result   json.RawMessage `json:"result"`
-	Error    string          `json:"error"`
+	State                 string          `json:"state"` // done, failed, cancelled
+	ExitCode              *int            `json:"exit_code"`
+	Result                json.RawMessage `json:"result"`
+	Error                 string          `json:"error"`
+	InstructionsDelivered bool            `json:"instructions_delivered,omitempty"`
 }
 
 const (
@@ -1367,6 +1368,15 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 		}
 		if err := t.finishRunnerJob(ctx, id, state, in.ExitCode, in.Result, msg); err != nil {
 			return err
+		}
+		if in.InstructionsDelivered && (kind == JobAgent || kind == JobReview || kind == JobAudit) {
+			var project sql.NullInt64
+			var snap string
+			if qerr := t.QueryRowContext(ctx, `SELECT project_id, claimed_instructions FROM runner_jobs WHERE id = ?`, id).Scan(&project, &snap); qerr == nil && snap != "" {
+				if ierr := s.recordRunnerJobInstructionSnapshot(ctx, t, project, snap); ierr != nil {
+					s.log.WarnContext(ctx, "runner job instructions telemetry", "job", id, "err", ierr)
+				}
+			}
 		}
 		finishedAudit = kind == JobAudit
 		return nil

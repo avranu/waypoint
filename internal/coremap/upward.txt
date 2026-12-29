@@ -351,7 +351,6 @@ requests>autopilot
 requests>babysit
 requests>code
 requests>env
-requests>instructions
 requests>line
 requests>outside
 requests>permission
@@ -420,7 +419,6 @@ session>cache
 session>cross
 session>env
 session>followups
-session>instructions
 session>own
 session>prep
 session>quota

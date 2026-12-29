@@ -326,16 +326,17 @@ type activeJob struct {
 
 // jobRun is what an executor gets besides the input.
 type jobRun struct {
-	id        int64
-	kind      string
-	title     string
-	timeout   time.Duration
-	out       *logSink
-	token     string
-	launch    *sessionPrefs
-	cancelled *atomic.Bool
-	job       *activeJob
-	claimed   *claimedJob
+	id                    int64
+	kind                  string
+	title                 string
+	timeout               time.Duration
+	out                   *logSink
+	token                 string
+	launch                *sessionPrefs
+	cancelled             *atomic.Bool
+	job                   *activeJob
+	claimed               *claimedJob
+	instructionsDelivered atomic.Bool
 }
 
 type claimedJob struct {
@@ -356,6 +357,9 @@ type claimedJob struct {
 	// Launch is the owner's session settings, with a job that starts a
 	// session (WP-1265); nil from an older server.
 	Launch *sessionPrefs `json:"launch"`
+	// Instructions carries matching main-thread agent instructions (design #552)
+	// for headless agent/review/audit jobs.
+	Instructions string `json:"instructions"`
 }
 
 type pollAnswer struct {
@@ -1656,6 +1660,7 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 	}
 	o = settleOutcome(ctx, &aj.cancelled, o)
 	o = fitResult(o, resultLimit, sink)
+	o.InstructionsDelivered = o.InstructionsDelivered || run.instructionsDelivered.Load()
 	sink.close()
 	logs.Wait()
 	p.logf("Job %d: %s%s", job.ID, o.State, map[bool]string{true: " (" + o.Error + ")"}[o.Error != ""])
@@ -1766,6 +1771,9 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 	}
 	if o.Result != nil {
 		body["result"] = o.Result
+	}
+	if o.InstructionsDelivered {
+		body["instructions_delivered"] = true
 	}
 	delay := finishRetryDelay
 	reduced := false
