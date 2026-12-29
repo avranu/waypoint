@@ -131,8 +131,8 @@ func TestTrustBoundaryP3_UnregexedCodeRabbitCommentHeldFailClosed(t *testing.T) 
 		ID: "th-5796", Path: "app/a.go", Line: 10,
 		Comments: []ThreadComment{{ID: "c-5796", Author: "mirror", Body: relay, At: be.clockNow()}},
 	}}
-	if kept := be.s.screenThreads(be.ctx, be.f, pr, threads); len(kept) != 0 {
-		t.Fatalf("5796.1: screenThreads admitted unscreened CodeRabbit prose: %+v", kept)
+	if kept, err := be.s.screenThreads(be.ctx, be.f, pr, threads); err != nil || len(kept) != 0 {
+		t.Fatalf("5796.1: screenThreads admitted unscreened CodeRabbit prose (err=%v): %+v", err, kept)
 	}
 	now := be.s.nowMS()
 	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, path, line, sha, body, verdict, created_at, updated_at, seen_at, relay_author)

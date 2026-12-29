@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,8 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"encoding/json"
 
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
@@ -92,12 +91,18 @@ one holds (wp ask, run, todo and change take them as --closes-when):
   cmd-ok=COMMAND             exits 0 on a person's runner (people only)`,
 			examples: []string{"wp request watch R-12 pr-merged=#15", "wp request watch R-12 url-ok=https://app.example.com/healthz --check-every 1m"}, run: requestWatch},
 		{name: "withdraw", args: "CODE... [-m WHY]", summary: "take back open requests you no longer need",
-			about: `The agent that asked, or the person it is for, can withdraw an open request.
-Another unrestricted agent on the same account may also withdraw a moot
-agent-filed ask (question) once its asking session has ended, with a non-empty
--m WHY reason (recorded in the note and audit log for the person to review);
-change, permission, command, action, env-vouch and server requests stay asker-
-or person-only.`,
+			about: `The asking session, the person it is for, or a project owner / admin may withdraw
+an open request. Another unrestricted agent on the same account may withdraw any
+agent-filed request (regardless of kind) with a mandatory -m WHY reason when:
+  - the server verifies objective mootness (all commands already exited 0,
+    linked issue closed/superseded, PR merged/closed, deleted ephemeral runner
+    worktree, or exact duplicate), OR
+  - it is an ended-session agent question, OR
+  - the withdrawing session's model and reasoning effort are at least as strong
+    as the filer's (flagship+ for server-filed/unrecorded requests) AND an
+    independent cross-family safety/reason assessor approves the reason.
+Provenance (model strength, proof or assessor verdict) is recorded on the
+request and in the audit log. Person-filed requests stay person-only.`,
 			examples: []string{"wp request withdraw R-12 -m \"main is pushed, so the repo exists now\"", "wp request withdraw R-12,13,15"}, run: requestWithdraw},
 		{name: "answer", args: `CODE ["TEXT"] [--choice A]...`, summary: "(people) answer a question",
 			examples: []string{`wp request answer R-12 --choice sqlite`, `wp request answer R-12 "Use sqlite for now"`}, run: requestDecide("answer")},
@@ -172,12 +177,18 @@ type reqView struct {
 		} `json:"runs"`
 	} `json:"cells"`
 	Result struct {
-		Commit   string `json:"commit"`
-		Branch   string `json:"branch"`
-		PRURL    string `json:"pr_url"`
-		Reason   string `json:"reason"`
-		NoChange bool   `json:"no_change"`
-		Rule     string `json:"rule"`
+		Commit               string `json:"commit"`
+		Branch               string `json:"branch"`
+		PRURL                string `json:"pr_url"`
+		Reason               string `json:"reason"`
+		NoChange             bool   `json:"no_change"`
+		Rule                 string `json:"rule"`
+		MootPredicate        string `json:"moot_predicate"`
+		MootProof            string `json:"moot_proof"`
+		WithdrawnBy          string `json:"withdrawn_by"`
+		WithdrawerStrength   string `json:"withdrawer_strength"`
+		WithdrawalAssessor   string `json:"withdrawal_assessor"`
+		WithdrawalAssessment string `json:"withdrawal_assessment"`
 	} `json:"result"`
 	// A permission request's allow rules a person may add (WP-233).
 	Rules []struct {
@@ -340,6 +351,15 @@ func (r *reqView) text(diffs bool) string {
 	}
 	if r.Note != "" {
 		b.WriteString("Note: " + r.Note + "\n")
+	}
+	if r.Result.MootProof != "" {
+		fmt.Fprintf(&b, "Verified moot (%s): %s\n", r.Result.MootPredicate, r.Result.MootProof)
+	}
+	if r.Result.WithdrawerStrength != "" {
+		fmt.Fprintf(&b, "Withdrawer strength: %s\n", r.Result.WithdrawerStrength)
+	}
+	if r.Result.WithdrawalAssessor != "" {
+		fmt.Fprintf(&b, "Withdrawal assessed by %s: %s\n", r.Result.WithdrawalAssessor, r.Result.WithdrawalAssessment)
 	}
 	for _, f := range r.Files {
 		mark := "M"
@@ -678,6 +698,8 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE`")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if a duplicate or moot check matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "details", "d")
 	pos, err := c.parse(fs, args)
@@ -714,6 +736,9 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	if err := fu.apply(body); err != nil {
 		return err
 	}
+	if *forceNew || *force {
+		body["force"] = true
+	}
 	return c.fileRequest(body)
 }
 
@@ -742,6 +767,8 @@ func requestChange(c *cli, args []string) error {
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a `TITLE` other than the message")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
+	forceNew := fs.Bool("new", false, "file a new request even if a duplicate or moot check matches")
+	force := fs.Bool("force", false, "alias for --new")
 	fu := addFollowupFlags(fs)
 	alias(fs, "message", "m")
 	alias(fs, "details", "d")
@@ -841,6 +868,9 @@ func requestChange(c *cli, args []string) error {
 	}
 	if err := fu.apply(body); err != nil {
 		return err
+	}
+	if *forceNew || *force {
+		body["force"] = true
 	}
 	if err := c.fileRequest(body); err != nil {
 		return err
@@ -1249,6 +1279,42 @@ func requestLs(c *cli, args []string) error {
 	})
 }
 
+// requestRefPath builds /api/v1/requests/<ref><suffix> with ?project=<hint>
+// for bare codes (no PROJ: prefix) so the server prefers a matching request in
+// the current project before declaring ambiguity, while preserving explicit
+// PROJ:R-N and unambiguous cross-project lookup (WP-2690). When an explicit
+// -p flag is given (project != ""), ref is prefixed as PROJ:ref.
+func (c *cli) requestRefPath(ref, project, homeHint, suffix string, extra url.Values) string {
+	q := url.Values{}
+	for k, vs := range extra {
+		q[k] = vs
+	}
+	if !strings.Contains(ref, ":") {
+		if project != "" {
+			ref = project + ":" + ref
+		} else if homeHint != "" {
+			q.Set("project", homeHint)
+		}
+	}
+	path := "/api/v1/requests/" + esc(ref) + suffix
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	return path
+}
+
+func (c *cli) bareRequestHome(codes []string, explicitProject string) string {
+	if explicitProject != "" {
+		return ""
+	}
+	for _, code := range codes {
+		if !strings.Contains(code, ":") {
+			return c.homeProject()
+		}
+	}
+	return ""
+}
+
 func requestShow(c *cli, args []string) error {
 	fs := c.flags()
 	diff := fs.Bool("diff", false, "include the diff of a change")
@@ -1262,12 +1328,9 @@ func requestShow(c *cli, args []string) error {
 	if err != nil {
 		return c.usage("%v", err)
 	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, true, func(code string) error {
-		ref := code
-		if *project != "" && !strings.Contains(ref, ":") {
-			ref = *project + ":" + ref
-		}
-		raw, err := c.call("GET", "/api/v1/requests/"+esc(ref), nil)
+		raw, err := c.call("GET", c.requestRefPath(code, *project, home, "", nil), nil)
 		if err != nil {
 			return err
 		}
@@ -1304,6 +1367,8 @@ func requestCodes(pos []string) ([]string, error) {
 func requestWait(c *cli, args []string) error {
 	fs := c.flags()
 	timeout := fs.Duration("timeout", 10*time.Minute, "give up after this long")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1319,15 +1384,16 @@ func requestWait(c *cli, args []string) error {
 		return c.usage("expected one request code, like R-12")
 	}
 	code := codes[0]
+	home := c.bareRequestHome(codes, *project)
 	deadline := time.Now().Add(*timeout)
 	for {
 		secs := int(time.Until(deadline).Seconds())
 		secs = min(secs, 20)
-		path := "/api/v1/requests/" + esc(code)
+		extra := url.Values{}
 		if secs > 0 {
-			path += fmt.Sprintf("?wait=%d", secs)
+			extra.Set("wait", fmt.Sprintf("%d", secs))
 		}
-		raw, err := c.call("GET", path, nil)
+		raw, err := c.call("GET", c.requestRefPath(code, *project, home, "", extra), nil)
 		if err != nil {
 			return err
 		}
@@ -1348,6 +1414,8 @@ func requestWait(c *cli, args []string) error {
 func requestWatch(c *cli, args []string) error {
 	fs := c.flags()
 	every := fs.Duration("check-every", 0, "how often url-ok/cmd-ok are checked (default 5m)")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1376,8 +1444,9 @@ func requestWatch(c *cli, args []string) error {
 	}
 	var raw []byte
 	code := codes[0]
+	path := c.requestRefPath(code, *project, c.bareRequestHome(codes, *project), "/watch", nil)
 	for _, cond := range specs {
-		if raw, err = c.call("POST", "/api/v1/requests/"+esc(code)+"/watch", cond); err != nil {
+		if raw, err = c.call("POST", path, cond); err != nil {
 			return err
 		}
 	}
@@ -1410,6 +1479,8 @@ func requestWithdraw(c *cli, args []string) error {
 	fs := c.flags()
 	note := fs.String("m", "", "`WHY` it is no longer needed, for the person to read")
 	alias(fs, "note", "m")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1422,8 +1493,9 @@ func requestWithdraw(c *cli, args []string) error {
 	if *note != "" {
 		body = map[string]any{"note": *note}
 	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, false, func(code string) error {
-		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/withdraw", body)
+		raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/withdraw", nil), body)
 		if err != nil {
 			return err
 		}
@@ -1444,6 +1516,8 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 		}
 		note := fs.String("m", "", "a `NOTE` for the agent")
 		alias(fs, "note", "m")
+		project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+		short(fs, "p", "project")
 		var apply, rule *string
 		if verb == "approve" {
 			apply = fs.String("apply", "", "`HOW` to apply a change: runner or pr")
@@ -1480,8 +1554,9 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 		if rule != nil && *rule != "" {
 			body["rule"] = *rule
 		}
+		home := c.bareRequestHome(codes, *project)
 		return c.each(codes, false, func(code string) error {
-			raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/decide", body)
+			raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/decide", nil), body)
 			if err != nil {
 				return err
 			}
@@ -1500,6 +1575,8 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 func requestSnooze(c *cli, args []string) error {
 	fs := c.flags()
 	d := fs.Duration("for", time.Hour, "how long (0: bring it back)")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1512,8 +1589,9 @@ func requestSnooze(c *cli, args []string) error {
 	if *d > 0 {
 		body["minutes"] = int(math.Ceil(d.Minutes()))
 	}
+	home := c.bareRequestHome(codes, *project)
 	return c.each(codes, false, func(code string) error {
-		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/snooze", body)
+		raw, err := c.call("POST", c.requestRefPath(code, *project, home, "/snooze", nil), body)
 		if err != nil {
 			return err
 		}

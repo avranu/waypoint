@@ -573,12 +573,12 @@ export const MODEL_PRESETS: readonly ModelPreset[] = [
   },
   {
     id: 'claude/opus/high',
-    label: 'Claude Opus 5.5 (Claude CLI)',
+    label: 'Claude Opus (Claude CLI — latest)',
     choice: { cli: 'claude', model: 'opus', effort: 'high' },
   },
   {
     id: 'claude/sonnet/high',
-    label: 'Claude Sonnet 5.5 (Claude CLI)',
+    label: 'Claude Sonnet (Claude CLI — latest)',
     choice: { cli: 'claude', model: 'sonnet', effort: 'high' },
   },
   {

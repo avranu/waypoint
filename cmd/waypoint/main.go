@@ -104,13 +104,16 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 			KeyHeader: env("WAYPOINT_ASSISTANT_KEY_HEADER", ""),
 			AgentURL:  env("WAYPOINT_ASSISTANT_AGENT_URL", ""),
 		},
-		MeaningURL:         env("WAYPOINT_AI_MEANING_URL", ""),
-		MeaningToken:       os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
-		DecideURL:          env("WAYPOINT_DECIDE_URL", ""),
-		DecideToken:        os.Getenv("WAYPOINT_DECIDE_TOKEN"),
-		NeonEscalateUntil:  env("WAYPOINT_NEON_ESCALATE_UNTIL", ""),
-		FableEscalateUntil: env("WAYPOINT_FABLE_ESCALATE_UNTIL", ""),
+		MeaningURL:   env("WAYPOINT_AI_MEANING_URL", ""),
+		MeaningToken: os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
+		DecideURL:    env("WAYPOINT_DECIDE_URL", ""),
+		DecideToken:  os.Getenv("WAYPOINT_DECIDE_TOKEN"),
 	}, log)
+	for _, legacy := range []string{"WAYPOINT_FABLE_ESCALATE_UNTIL", "WAYPOINT_NEON_ESCALATE_UNTIL"} {
+		if strings.TrimSpace(os.Getenv(legacy)) != "" {
+			log.Warn(legacy + " is no longer used and is ignored; configure complex job escalation at runtime in Admin -> AI or with wp runner escalation")
+		}
+	}
 	return svc, d, nil
 }
 
@@ -439,6 +442,15 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		MaxHeaderBytes:    64 << 10,
 	}
 	httpSrv.RegisterOnShutdown(srv.Shutdown)
+	// Run the 0416 mirror reconciliation synchronously and fail-closed before
+	// anything serves: until it succeeds, pre-upgrade mirror issues, comments,
+	// and PR text are still live in the database as the old trusted-mirror
+	// code left them. Any forge re-reads it starts run in the background and
+	// are tracked durably via pull_requests.reread_comments. No-op without the
+	// migration's flag.
+	if err := svc.ReconcileMirrorImports(ctx); err != nil {
+		return fmt.Errorf("reconcile mirror imports: %w", err)
+	}
 	go svc.RunScheduler(ctx)
 	go svc.RunBots(ctx)
 	go svc.RunAutomationRuns(ctx)

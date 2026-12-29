@@ -5,14 +5,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core/auditreject"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 func configureRejectionGateway(t *testing.T, re *rejectionEnv, g http.Handler) {
@@ -172,6 +175,663 @@ func TestCrossFamilyVerificationApprovesValidRejectionWithHonestProvenance(t *te
 func sliceAny(v any) []any {
 	s, _ := v.([]any)
 	return s
+}
+
+// A rejecter stronger than the finder no longer succeeds unilaterally when
+// an eligible cross-family verifier disagrees (WP-2829): routing the same
+// claim through a stronger agent must not bypass verification.
+func TestCrossFamilyVerificationStrongRejecterDisagreementRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"error return at a.go:12 leaks lock"}`,
+		served: "gemini-4-neon",
+	})
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") || !strings.Contains(err.Error(), "error return at a.go:12 leaks lock") {
+		t.Fatalf("strong rejecter with disagreeing verifier: err = %v", err)
+	}
+	if strings.Contains(err.Error(), "stronger agent") {
+		t.Fatalf("refusal still nudges routing through a stronger agent: %v", err)
+	}
+	if strings.Contains(err.Error(), "stronger family") {
+		t.Fatalf("refusal cites the AtLeast strength reason as the can't-reject cause: %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// The same strong rejecter is accepted when the verifier agrees, recorded
+// with cross-family provenance naming the proposer as decided model.
+func TestCrossFamilyVerificationStrongRejecterAgreedAccepted(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"a.go:4 acquires mu.Lock() before state mutation"}`,
+		served: "gemini-4-neon",
+	})
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("strong rejecter with agreeing verifier: %v", err)
+	}
+	f := re.finding(1)
+	if !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gemini-4-neon") {
+		t.Fatalf("decided_strength = %q, want verified_cross_family prefix", f.DecidedStrength)
+	}
+	if f.DecidedModel != "claude-opus-5-5" {
+		t.Fatalf("decided_model = %q, want proposer claude-opus-5-5", f.DecidedModel)
+	}
+}
+
+// 6053.1: a runtime verifier failure (gateway unreachable) fails closed even
+// for a rejecter stronger than the finder — no strength fallback during an
+// outage window.
+func TestCrossFamilyVerificationStrongRejecterTransientErrorRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream overloaded", http.StatusServiceUnavailable)
+	}))
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
+		t.Fatalf("strong rejecter with transient verifier error: err = %v", err)
+	}
+	if strings.Contains(err.Error(), "stronger family") {
+		t.Fatalf("runtime refusal cites the AtLeast strength reason as the can't-reject cause: %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6053.1: a verifier answering from the rejecter's own family is a runtime
+// failure, refused fail-closed for a strong rejecter too.
+func TestCrossFamilyVerificationStrongRejecterSameFamilyRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "claude-opus-5-5",
+	})
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "own model family") {
+		t.Fatalf("strong rejecter with same-family verifier: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6053.1: no repository access is a runtime failure for a strong rejecter —
+// refused without burning a verifier call.
+func TestCrossFamilyVerificationStrongRejecterNoRepoRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"should never run without repo access"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+	re.s.Forges = nil
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "read access to the repository") {
+		t.Fatalf("strong rejecter with no repo access: err = %v", err)
+	}
+	g.mu.Lock()
+	calls := len(g.bodies)
+	g.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("verifier burned %d paid LLM call(s) with no repo access", calls)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6053.2: the audit author's family is excluded from verification alongside
+// the rejecter's, so a verified record never names the author's own family
+// as verifier (which isVerifiedIndependentStageRejection would reject).
+func TestCrossFamilyVerificationExcludesStageAuthorFamily(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audits SET author_model = 'gemini-4-neon-high' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "audit author's model family") {
+		t.Fatalf("author-family verifier not refused fail-closed: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	var excludes []string
+	for _, raw := range sliceAny(g.bodies[0]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			excludes = append(excludes, s)
+		}
+	}
+	if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gemini*") {
+		t.Fatalf("gateway exclude = %v, want *claude* and *gemini*", excludes)
+	}
+}
+
+func gatewayExcludeList(g *fakeGateway) []string {
+	var excludes []string
+	for _, raw := range sliceAny(g.bodies[0]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			excludes = append(excludes, s)
+		}
+	}
+	return excludes
+}
+
+// 6055.2: an author in the gpt family also excludes the OpenAI o-series
+// globs (as a gpt rejecter would), not just *gpt*/*codex*.
+func TestCrossFamilyVerificationAuthorGPTExcludesOSeries(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audits SET author_model = 'gpt-5.2-codex' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock"); err != nil {
+		t.Fatalf("verified rejection with gpt author: %v", err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	excludes := gatewayExcludeList(g)
+	if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gpt*") || !slices.Contains(excludes, "*openai/o3*") {
+		t.Fatalf("gateway exclude = %v, want *claude*, *gpt* and *openai/o3*", excludes)
+	}
+}
+
+// 6055.1: for a stage-review audit whose author_model snapshot is empty,
+// the author family is resolved live at rejection time from the stage's
+// session (and issue claimed-by), as settleStageFromAudit resolves it.
+func TestCrossFamilyVerificationLiveStageAuthorExcluded(t *testing.T) {
+	// 6066.1: the live author resolves for a settled run too (revising/failed
+	// after settle, audit_id retained), not only while reviewing — agents are
+	// told to reject findings in exactly those states.
+	for _, state := range []string{"reviewing", "revising", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			re := newRejectionEnv(t, "claude/sonnet")
+			re.exec(`UPDATE code_audits SET purpose = ? WHERE id = ?`, AuditStageReview, re.audit)
+
+			author := re.session("gemini-4-neon-high", "")
+			var projectKey string
+			var projectID int64
+			if err := re.s.db.R.QueryRow(`SELECT key, id FROM projects LIMIT 1`).Scan(&projectKey, &projectID); err != nil {
+				t.Fatal(err)
+			}
+			task := re.issue(re.admin, IssueInput{Project: projectKey, Title: "The stage task"})
+			if _, err := re.s.db.W.Exec(`INSERT INTO structured_stage_runs(project_id, issue_id, repo, stage_index, stage_id, stage_name, state, audit_id, session_id, updated_at)
+				VALUES (?, ?, 'me/app', 0, 'plan', '1. Plan', ?, ?, ?, 0)`,
+				projectID, task.ID, state, re.audit, author.Session); err != nil {
+				t.Fatal(err)
+			}
+
+			g := &fakeGateway{
+				answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+				served: "gemini-4-neon",
+			}
+			configureRejectionGateway(t, re, g)
+
+			err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+			if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "audit author's model family") {
+				t.Fatalf("live-resolved author-family verifier not refused fail-closed: err = %v", err)
+			}
+			if f := re.finding(1); f.State != "open" {
+				t.Fatalf("state = %q, want open", f.State)
+			}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if len(g.bodies) != 1 {
+				t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+			}
+			excludes := gatewayExcludeList(g)
+			if !slices.Contains(excludes, "*claude*") || !slices.Contains(excludes, "*gemini*") {
+				t.Fatalf("gateway exclude = %v, want *claude* and *gemini*", excludes)
+			}
+		})
+	}
+}
+
+// 6066.2: a composite author_model naming two families excludes both.
+func TestCrossFamilyVerificationCompositeAuthorFamiliesExcluded(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	re.exec(`UPDATE code_audits SET author_model = 'gemini-4-neon-high claude' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:1 holds lock")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "audit author's model family") {
+		t.Fatalf("composite-author gemini verifier not refused fail-closed: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.bodies) != 1 {
+		t.Fatalf("gateway calls = %d, want 1", len(g.bodies))
+	}
+	excludes := gatewayExcludeList(g)
+	if !slices.Contains(excludes, "*gemini*") || !slices.Contains(excludes, "*claude*") {
+		t.Fatalf("gateway exclude = %v, want *gemini* and *claude*", excludes)
+	}
+}
+
+// rejectionEchoMockLLM answers every call with itself as the served model.
+type rejectionEchoMockLLM struct {
+	mu         sync.Mutex
+	seenModels []string
+}
+
+func (m *rejectionEchoMockLLM) seen() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.seenModels)
+}
+
+func (m *rejectionEchoMockLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
+	return []AIModel{
+		{ID: "gemini-4-neon", Name: "Gemini 4 Neon"},
+		{ID: "gpt-5.2-codex", Name: "GPT 5.2 Codex"},
+	}, nil
+}
+
+const rejectionEchoAnswer = `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`
+
+func (m *rejectionEchoMockLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	m.seenModels = append(m.seenModels, model)
+	m.mu.Unlock()
+	return json.RawMessage(rejectionEchoAnswer), model, nil
+}
+
+func (m *rejectionEchoMockLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model string, fallbacks []string, system, prompt string, schema map[string]any, tools []ToolDef, exec ToolExec) (json.RawMessage, string, error) {
+	m.mu.Lock()
+	m.seenModels = append(m.seenModels, model)
+	m.mu.Unlock()
+	return json.RawMessage(rejectionEchoAnswer), model, nil
+}
+
+// 6060.1: a concrete gateway-provider chain entry in the audit author's
+// family is dropped from the item chain like any other entry, so
+// verification falls through to the next eligible fallback instead of
+// failing closed on the author's own family.
+func TestCrossFamilyVerificationGatewayAuthorFamilyFallsThrough(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	re.exec(`UPDATE code_audits SET author_model = 'gemini-4-neon-high' WHERE id = ?`, re.audit)
+
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: rejectionEchoAnswer,
+		served: "gemini-4-neon",
+	})
+
+	mock := &rejectionEchoMockLLM{}
+	re.s.LLM = mock
+	pid := re.s.gatewayID(re.ctx)
+	if pid == 0 {
+		t.Fatal("no gateway provider id")
+	}
+	if err := re.s.SetAITask(re.ctx, re.admin, "review", pid, "gemini-4-neon", []ChainModel{
+		{ProviderID: pid, Model: "gemini-4-neon"},
+		{ProviderID: pid, Model: "gpt-5.2-codex"},
+	}); err != nil {
+		t.Fatalf("SetAITask review: %v", err)
+	}
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
+	if err != nil {
+		t.Fatalf("author-family gateway entry should fall through to the next eligible verifier: err = %v seenModels = %v", err, mock.seen())
+	}
+	if !slices.Equal(mock.seen(), []string{"gpt-5.2-codex"}) {
+		t.Fatalf("seenModels = %v, want [gpt-5.2-codex] only", mock.seen())
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v", f)
+	}
+}
+
+// configureEchoRejectionChain puts models (concrete, on the gateway
+// provider) on the review chain and serves each call from an echo mock.
+func configureEchoRejectionChain(t *testing.T, re *rejectionEnv, models []string) *rejectionEchoMockLLM {
+	t.Helper()
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: rejectionEchoAnswer,
+		served: models[0],
+	})
+	mock := &rejectionEchoMockLLM{}
+	re.s.LLM = mock
+	pid := re.s.gatewayID(re.ctx)
+	if pid == 0 {
+		t.Fatal("no gateway provider id")
+	}
+	var fallbacks []ChainModel
+	for _, m := range models[1:] {
+		fallbacks = append(fallbacks, ChainModel{ProviderID: pid, Model: m})
+	}
+	if err := re.s.SetAITask(re.ctx, re.admin, "review", pid, models[0], fallbacks); err != nil {
+		t.Fatalf("SetAITask review: %v", err)
+	}
+	return mock
+}
+
+// 6066.3a: a concrete gateway entry below the verifier strength bar is
+// skipped in favour of the next eligible fallback.
+func TestCrossFamilyVerificationWeakGatewayEntryFallsThrough(t *testing.T) {
+	re := newRejectionEnv(t, "claude/opus")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	mock := configureEchoRejectionChain(t, re, []string{"grok-4.7-medium", "gpt-5.2-codex"})
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("weak gateway entry should fall through: err = %v seenModels = %v", err, mock.seen())
+	}
+	if !slices.Equal(mock.seen(), []string{"gpt-5.2-codex"}) {
+		t.Fatalf("seenModels = %v, want [gpt-5.2-codex] only", mock.seen())
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v", f)
+	}
+}
+
+// 6066.3b: a sole concrete gateway entry below the bar leaves no eligible
+// verifier — structural fallback to the strength gate, no verifier call.
+func TestCrossFamilyVerificationWeakGatewayEntryStructuralFallback(t *testing.T) {
+	re := newRejectionEnv(t, "claude/opus")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	mock := configureEchoRejectionChain(t, re, []string{"grok-4.7-medium"})
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("sole weak gateway entry should fall back structurally: err = %v seenModels = %v", err, mock.seen())
+	}
+	if seen := mock.seen(); len(seen) != 0 {
+		t.Fatalf("seenModels = %v, want no verifier calls", seen)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// noModelAtBarGateway answers 503 no_model_at_bar (optionally only when the
+// request excludes *claude*, optionally with Retry-After).
+func noModelAtBarGateway(onlyWhenClaudeExcluded bool, retryAfter string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onlyWhenClaudeExcluded {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Exclude []string `json:"exclude"`
+			}
+			_ = json.Unmarshal(body, &req)
+			if !slices.Contains(req.Exclude, "*claude*") {
+				http.Error(w, "unexpected unexcluded request", http.StatusTeapot)
+				return
+			}
+		}
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"type":"no_model_at_bar","code":"no_model_at_bar","message":"no model at the quality bar"}}`))
+	})
+}
+
+// 6118.1: ranked representative models map onto the gateway families the
+// satisfiability check excludes by.
+func TestRankedFamilyModelsGatewayFamilies(t *testing.T) {
+	want := map[string]bool{"claude": false, "gpt": false, "gemini": false, "grok": false, "deepseek": false}
+	for _, cand := range strength.RankedFamilyModels() {
+		if fam := modelFamilyOf(cand.Name); fam != "" {
+			if _, ok := want[fam]; ok {
+				want[fam] = true
+			}
+		} else {
+			t.Errorf("representative %q has no gateway family", cand.Name)
+		}
+	}
+	for fam, seen := range want {
+		if !seen {
+			t.Errorf("no ranked representative in gateway family %s", fam)
+		}
+	}
+}
+
+// 6124.1: an OpenAI finder newer than the versioned gpt/o-series
+// representatives must not make verification statically unsatisfiable —
+// with claude and gemini excluded, a gpt verifier exists and runs.
+func TestCrossFamilyVerificationGPTFinderVersionedCandidateSatisfiable(t *testing.T) {
+	setup := func(t *testing.T, answer string) *rejectionEnv {
+		t.Helper()
+		re := newRejectionEnv(t, "gpt-5.2-codex")
+		re.exec(`UPDATE code_audits SET author_model = 'claude-sonnet-5-5' WHERE id = ?`, re.audit)
+		configureRejectionGateway(t, re, &fakeGateway{
+			answer: answer,
+			served: "gpt-5.2-codex",
+		})
+		return re
+	}
+
+	t.Run("verifier_disagrees_refuses", func(t *testing.T) {
+		re := setup(t, `{"accept_rejection":false,"claims_verified":true,"finding_valid":true,"tests_checked":true,"reason":"real bug"}`)
+		err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock")
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "disagreed") {
+			t.Fatalf("gpt verifier should have run and disagreed: err = %v", err)
+		}
+		if f := re.finding(1); f.State != "open" {
+			t.Fatalf("state = %q, want open", f.State)
+		}
+	})
+
+	t.Run("verifier_agrees_accepts_verified", func(t *testing.T) {
+		re := setup(t, `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`)
+		if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock"); err != nil {
+			t.Fatalf("gpt verifier agreeing: %v", err)
+		}
+		if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+			t.Fatalf("finding = %+v, want verified_cross_family by gpt-5.2-codex", f)
+		}
+	})
+}
+
+// 6118.1a: a Tier-4 finder with the claude family excluded has no satisfiable
+// verifier — resolved statically in prepare, strength fallback accepts and
+// the gateway is never called.
+func TestCrossFamilyVerificationNoModelAtBarStructuralFallback(t *testing.T) {
+	re := newRejectionEnv(t, "claude-fable-5-2")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	var calls atomic.Int32
+	inner := noModelAtBarGateway(false, "")
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		inner.ServeHTTP(w, r)
+	}))
+
+	if err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("statically unsatisfiable verification should fall back structurally: %v (gateway calls=%d)", err, calls.Load())
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("gateway calls = %d, want 0 (static satisfiability should skip the attempt)", got)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6118.1b: same static skip when the gateway would have answered with a
+// wrong-tier model — never attempted, strength fallback accepts.
+func TestCrossFamilyVerificationUnsatisfiableSkipsWrongTierVerifier(t *testing.T) {
+	re := newRejectionEnv(t, "claude-fable-5-2")
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gemini-4-neon",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("claude-fable-5-2", "high"), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("statically unsatisfiable verification should fall back structurally: %v", err)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6118.1c: a satisfiable request whose verifier run fails transiently
+// (no_model_at_bar + Retry-After) fails closed — no strength bypass.
+func TestCrossFamilyVerificationSatisfiableNoModelAtBarRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	configureRejectionGateway(t, re, noModelAtBarGateway(false, "600"))
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
+		t.Fatalf("satisfiable verification with transient no_model_at_bar: err = %v", err)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6097.3 preserved (6118.1d): the runtime no_model_at_bar refusal above must
+// not park the shared gateway route for unrelated work.
+func TestCrossFamilyVerificationNoModelAtBarDoesNotParkGateway(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+	configureRejectionGateway(t, re, noModelAtBarGateway(true, "600"))
+
+	err := re.reject(re.session("claude-opus-5-5", "high"), 1, "a.go:4 acquires mu.Lock()")
+	pid := re.s.gatewayID(re.ctx)
+	parked := re.s.askParked(pid, "review", "")
+	parkedRoute := re.s.askParked(pid, "review,free", "")
+	waits := re.s.normalWaits(pid)
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "temporarily unavailable") {
+		t.Fatalf("satisfiable verification with transient no_model_at_bar: err = %v parked(review)=%v parked(review,free)=%v normalWaits=%v", err, parked, parkedRoute, waits)
+	}
+	if parked != nil || parkedRoute != nil || waits {
+		t.Fatalf("constrained no_model_at_bar parked the shared route: parked(review)=%v parked(review,free)=%v normalWaits=%v", parked, parkedRoute, waits)
+	}
+	if f := re.finding(1); f.State != "open" {
+		t.Fatalf("state = %q, want open", f.State)
+	}
+}
+
+// 6118.1e: Tier-3 finder with claude (rejecter), claude and gpt (author)
+// excluded leaves no Tier-3+ candidate — static fallback accepts.
+func TestCrossFamilyVerificationTier3AllExcludedStaticFallback(t *testing.T) {
+	re := newRejectionEnv(t, "claude/opus")
+	re.exec(`UPDATE code_audits SET author_model = 'claude gpt' WHERE id = ?`, re.audit)
+	g := &fakeGateway{
+		answer: `{"accept_rejection":true,"claims_verified":true,"finding_valid":false,"tests_checked":true,"reason":"ok"}`,
+		served: "gpt-5.2-codex",
+	}
+	configureRejectionGateway(t, re, g)
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1 holds lock"); err != nil {
+		t.Fatalf("all-Tier-3-excluded verification should fall back structurally: %v", err)
+	}
+	if f := re.finding(1); f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
+		t.Fatalf("finding = %+v, want rejected with at_least record", f)
+	}
+}
+
+// 6053.3 + 6097.4: at weigh time a non-own rejection with neither a bound
+// verified record nor a bound structural unavailable note fails closed;
+// with a bound unavailable note the strength fallback still accepts a
+// strong rejecter, but a binding mismatch (rejecter/finder changed since
+// prepare) fails closed even though a note is present.
+func TestWeighRejectionsIncompleteVerificationFailsClosed(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	actor := re.session("claude-opus-5-5", "high")
+	ref := findingRef{audit: re.audit, n: 1}
+
+	_, err := weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, nil)
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "didn't complete") {
+		t.Fatalf("incomplete verification at weigh: err = %v", err)
+	}
+
+	finder, bar, ferr := findingFinder(re.ctx, re.s.db.R, re.audit, 1)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
+	rejecter, rerr := rejecterModel(re.ctx, re.s.db.R, actor)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	bound := unavailableRejection{
+		note:           "x",
+		rejecterName:   rejecter.Name,
+		rejecterEffort: rejecter.Effort,
+		finderName:     finder.Name,
+		barName:        bar.Name,
+	}
+
+	out, err := weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, map[findingRef]unavailableRejection{ref: bound})
+	if err != nil {
+		t.Fatalf("bound structural unavailable fallback at weigh: %v", err)
+	}
+	if rec := out[ref]; !strings.HasPrefix(rec.strength, "at_least: ") {
+		t.Fatalf("fallback record = %+v, want at_least", rec)
+	}
+
+	// Binding mismatch: the note was captured for an unknown session model
+	// at prepare time; the session now reads as opus. Fail closed.
+	mismatched := bound
+	mismatched.rejecterName = ""
+	mismatched.rejecterEffort = ""
+	_, err = weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, nil, map[findingRef]unavailableRejection{ref: mismatched})
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "didn't complete") {
+		t.Fatalf("binding-mismatched unavailable at weigh: err = %v", err)
+	}
+}
+
+// 6097.4 (behavioral): prepare captures the unavailable binding for the
+// models observed then; a session whose model is populated afterwards does
+// not inherit the strength fallback at weigh time.
+func TestPrepareThenWeighUnavailableBindingMismatchRefuses(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	configureRejectionGateway(t, re, &fakeGateway{
+		answer: rejectionEchoAnswer,
+		served: "gemini-4-neon",
+	})
+	actor := re.session("", "")
+	ref := findingRef{audit: re.audit, n: 1}
+
+	verified, unavailable, _, err := re.s.prepareAgentRejections(re.ctx, actor, []findingRef{ref}, "wrong", "a.go:1 holds lock")
+	if err != nil {
+		t.Fatalf("prepare with unknown session model: %v", err)
+	}
+	entry, ok := unavailable[ref]
+	if !ok || entry.note == "" {
+		t.Fatalf("prepare should record structural unavailable for unknown rejecter, got %v", unavailable)
+	}
+	if entry.rejecterName != "" {
+		t.Fatalf("unavailable binding rejecterName = %q, want empty (unknown at prepare)", entry.rejecterName)
+	}
+
+	re.exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, actor.Session)
+
+	_, err = weighRejections(re.ctx, re.s.db.R, actor, "a.go:1 holds lock", []findingRef{ref}, verified, unavailable)
+	if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), "didn't complete") {
+		t.Fatalf("weigh after session model populated post-prepare: err = %v", err)
+	}
 }
 
 func TestCrossFamilyVerificationDisagreesAndFailsClosed(t *testing.T) {

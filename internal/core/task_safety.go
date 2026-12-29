@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/requestsafety"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -337,13 +338,13 @@ func stampTemplate(ctx context.Context, q execer, issueID int64, title, desc str
 		// task at once if the screen queued on its creation is dropped.
 		_, err = q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, template_screen, created_at, updated_at) VALUES (?,'',?,?,?,?,?,0)
 			ON CONFLICT(issue_id) DO UPDATE SET template_hash = excluded.template_hash, template_screen = excluded.template_screen, text_hash = '', verdict = excluded.verdict, flags = '[]', rules = '[]',
-				reason = excluded.reason, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
+				reason = excluded.reason, model = '', request_id = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
 			issueID, SafetyPending, "", templateHash(title, desc), string(raw), now)
 		return err
 	}
 	_, err := q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, template_screen, created_at, updated_at) VALUES (?,'',?,?,?,'',?,?)
 		ON CONFLICT(issue_id) DO UPDATE SET template_hash = excluded.template_hash, template_screen = '', text_hash = '', verdict = excluded.verdict, flags = '[]', rules = '[]',
-			reason = excluded.reason, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
+			reason = excluded.reason, model = '', request_id = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
 		issueID, SafetyClear, templateReason, templateHash(title, desc), now, now)
 	return err
 }
@@ -904,25 +905,40 @@ func (s *Service) decideClearPrompt(ctx context.Context, key string, in *screenI
 // overlapping chunk so payloads past 40KB are never silently truncated
 // (WP-2710). Payloads exceeding screenMaxChunks return errScreenOversize.
 func (s *Service) screenByModel(ctx context.Context, key string, in *screenInput) (screenAnswer, string, error) {
-	return s.screenWith(ctx, key, in, true)
+	ans, model, _, err := s.screenWithID(ctx, "issue", key, in, true)
+	return ans, model, err
 }
 
 // screenWith is screenByModel; useDecider false asks the chat model only,
 // without the decision model's cheaper first pass.
 func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, useDecider bool) (screenAnswer, string, error) {
+	ans, model, _, err := s.screenWithID(ctx, "relayed", key, in, useDecider)
+	return ans, model, err
+}
+
+// screenByModelWithID asks the models about in as a screen does (the decision
+// model first, and the chat model unless that cleared it) across every
+// overlapping chunk, and also returns the gateway X-Request-ID when the chat
+// safety model answered through a routing-enabled gateway ("" when Jev cleared
+// it or a non-gateway provider answered).
+func (s *Service) screenByModelWithID(ctx context.Context, kind, key string, in *screenInput) (screenAnswer, string, string, error) {
+	return s.screenWithID(ctx, kind, key, in, true)
+}
+
+func (s *Service) screenWithID(ctx context.Context, kind, key string, in *screenInput, useDecider bool) (screenAnswer, string, string, error) {
 	var ans screenAnswer
 	if w := s.screenAIWait(ctx); w != nil {
-		return ans, "", w
+		return ans, "", "", w
 	}
 	chunks, capped := screenPromptChunks(key, in)
 	if capped {
-		return ans, "", errScreenOversize
+		return ans, "", "", errScreenOversize
 	}
 	var allFlags []string
-	var reason, lastModel string
+	var reason, lastModel, lastRequestID string
 	for _, chunk := range chunks {
 		if len(chunk) > screenTextMax {
-			return screenAnswer{}, "", errScreenOversize
+			return screenAnswer{}, "", "", errScreenOversize
 		}
 		if useDecider {
 			if m := s.decideClearPrompt(ctx, key, in, chunk); m != "" {
@@ -931,11 +947,14 @@ func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, u
 			}
 		}
 		var chunkAns screenAnswer
-		m, err := s.runAI(ctx, "task_safety", screenSystem, chunk, screenSchema, &chunkAns)
+		m, reqID, err := s.runSafetyAI(ctx, kind, screenSystem, chunk, screenSchema, &chunkAns)
 		if err != nil {
-			return screenAnswer{}, "", err
+			return screenAnswer{}, m, reqID, err
 		}
 		lastModel = m
+		if reqID != "" {
+			lastRequestID = reqID
+		}
 		allFlags = append(allFlags, chunkAns.Flags...)
 		if r := strings.TrimSpace(chunkAns.Reason); r != "" && reason == "" {
 			reason = r
@@ -944,10 +963,10 @@ func (s *Service) screenWith(ctx context.Context, key string, in *screenInput, u
 			if r := strings.TrimSpace(chunkAns.Reason); r != "" {
 				reason = r
 			}
-			return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, nil
+			return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, lastRequestID, nil
 		}
 	}
-	return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, nil
+	return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, lastRequestID, nil
 }
 
 // screenVerdict turns rule hits and the model's flags into a verdict.
@@ -1141,7 +1160,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				return nil
 			}
 			_, err = t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, created_at, updated_at) VALUES (?,?,?,?,?)
-				ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = '[]', reason = '', model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at
+				ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = '[]', reason = '', model = '', request_id = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at
 				WHERE ? OR task_safety.template_hash != ? OR task_safety.template_screen != ''`,
 				issueID, in.hash, SafetyPending, now, now, in.textAgent == "", stampFor(in))
 			return err
@@ -1155,7 +1174,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	rules := in.rules()
 	var ans screenAnswer
-	model := ""
+	model, requestID := "", ""
 	holdReason := ""
 	if len(rules) == 0 {
 		if !configured {
@@ -1164,7 +1183,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				// never clears on regex rules alone when no screen model is set up.
 				holdReason = screenUnconfiguredReason
 			}
-		} else if ans, model, err = s.screenByModel(ctx, key, in); err != nil {
+		} else if ans, model, requestID, err = s.screenByModelWithID(ctx, "issue", key, in); err != nil {
 			if errors.Is(err, errScreenOversize) {
 				holdReason = screenOversizeReason
 			} else {
@@ -1172,8 +1191,34 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 				if errors.As(err, &wait) {
 					return err
 				}
-				_, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
-					truncateBytes(err.Error(), 500), s.nowMS(), issueID, in.hash)
+				errAt := s.nowMS()
+				res, werr := s.db.W.ExecContext(ctx, `UPDATE task_safety SET error = ?, attempts = attempts + 1, updated_at = ? WHERE issue_id = ? AND text_hash = ?`,
+					truncateBytes(err.Error(), 500), errAt, issueID, in.hash)
+				if werr == nil && requestID != "" {
+					if n, _ := res.RowsAffected(); n > 0 {
+						histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+							SubjectType: "issue",
+							SubjectID:   issueID,
+							SubjectRef:  key,
+							ContentHash: in.hash,
+							RequestID:   requestID,
+							Model:       model,
+							Verdict:     "error",
+							Reason:      clipRunes(err.Error(), 300),
+							CreatedAt:   errAt,
+						})
+						s.queueSafetyFeedback(ctx, safetyFeedbackInput{
+							RequestID:      requestID,
+							HistoryID:      histID,
+							SubjectType:    "issue",
+							AskedAt:        errAt,
+							Verified:       0,
+							FalsePositives: 1,
+							Source:         safetyFeedbackDeterministic,
+							Detail:         "bad_output",
+						})
+					}
+				}
 				return errors.Join(err, werr)
 			}
 		}
@@ -1182,6 +1227,10 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		// A model read it; a clear with no model name is how a rules-only
 		// clear is told apart (isLegacyRuleClear).
 		model = "screen model"
+	}
+	var qc requestsafety.QualityCheck
+	if requestID != "" {
+		qc = assessTaskScreenAnswer(ans)
 	}
 	flags := cleanFlags(ans.Flags)
 	reason := clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300)
@@ -1199,11 +1248,32 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	fj, _ := json.Marshal(flags)
 	rj, _ := json.Marshal(rules)
 	hadVP := in.hasVerifiedHumanPrompts()
-	_, err = s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, error = '', had_verified_human_prompt = ?, updated_at = ? WHERE issue_id = ? AND text_hash = ?
+	doneAt := s.nowMS()
+	res, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, request_id = ?, error = '', had_verified_human_prompt = ?, updated_at = ? WHERE issue_id = ? AND text_hash = ?
 		AND verdict != ? AND (? OR template_hash != ? OR template_screen != '')`,
-		verdict, string(fj), string(rj), reason, model, boolInt(hadVP), s.nowMS(), issueID, in.hash, SafetyReleased, in.textAgent == "", stampFor(in))
-	if err == nil && verdict == SafetyHold {
-		s.log.InfoContext(ctx, "safety screen held a task", "issue", issueID, "reason", reason, "verified_human_prompts", hadVP, "template_screen", in.templateScreen != nil)
+		verdict, string(fj), string(rj), reason, model, requestID, boolInt(hadVP), doneAt, issueID, in.hash, SafetyReleased, in.textAgent == "", stampFor(in))
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			histID := s.recordSafetyHistory(ctx, safetyHistoryInput{
+				SubjectType: "issue",
+				SubjectID:   issueID,
+				SubjectRef:  key,
+				ContentHash: in.hash,
+				RequestID:   requestID,
+				Model:       model,
+				Verdict:     verdict,
+				Flags:       flags,
+				Rules:       rules,
+				Reason:      reason,
+				CreatedAt:   doneAt,
+			})
+			if requestID != "" {
+				s.queueDeterministicSafetyFeedback(ctx, "issue", requestID, histID, doneAt, qc)
+			}
+		}
+		if verdict == SafetyHold {
+			s.log.InfoContext(ctx, "safety screen held a task", "issue", issueID, "reason", reason, "verified_human_prompts", hadVP, "template_screen", in.templateScreen != nil)
+		}
 	}
 	return err
 }
@@ -1252,6 +1322,8 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		return false, err
 	}
 	var released bool
+	var releasedIssueID int64
+	var releasedHash string
 	now, me := s.nowMS(), actor.ID()
 	err := s.write(ctx, actor, func(t *tx) error {
 		i, _, err := s.getIssueFor(ctx, t, actor, ref, RoleEditor, false)
@@ -1299,12 +1371,14 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			if _, err := t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, released_by, released_at, created_at, updated_at)
 				VALUES (?,?,?,'[]',?,?,'','',0,?,?,?,?)
 				ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = excluded.rules,
-					reason = excluded.reason, model = '', error = '', attempts = 0, released_by = excluded.released_by, released_at = excluded.released_at, updated_at = excluded.updated_at`,
+					reason = excluded.reason, model = '', request_id = '', error = '', attempts = 0, released_by = excluded.released_by, released_at = excluded.released_at, updated_at = excluded.updated_at`,
 				i.ID, in.hash, SafetyReleased, string(rj), curReason, me, now, now, now); err != nil {
 				return err
 			}
 		}
 		released = true
+		releasedIssueID = i.ID
+		releasedHash = in.hash
 		var about string
 		if err := t.QueryRowContext(ctx, `SELECT coalesce(group_concat(agent, ', '), '') FROM (
 			SELECT text_agent AS agent FROM issues WHERE id = ? AND text_agent != '' AND reviewed_at IS NULL
@@ -1320,6 +1394,9 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
 		return nil
 	})
+	if err == nil && released {
+		s.snapshotIssueSafetyRelease(ctx, releasedIssueID, releasedHash, now)
+	}
 	return released, err
 }
 

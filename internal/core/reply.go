@@ -162,8 +162,15 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	reply = excerpt(reply, 1500)
 	bf := botForge(f)
-	if _, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->"); err != nil {
+	replyID, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->")
+	if err != nil {
 		return res, fmt.Errorf("post the reply: %w", err)
+	}
+	// Record the posted reply ID immediately so a retry after a failed state
+	// update recognizes this reply as Waypoint's own even when TokenLogin is
+	// unverified and the poster differs from the finding root (c12195).
+	if replyID != "" {
+		s.noteOwnComment(ctx, pr.ID, &ForgeComment{ID: replyID}, 0, fp.HeadSHA, "waypoint-reply")
 	}
 	by := byReply(used.Model)
 	err = s.write(ctx, SystemActor(), func(t *tx) error {

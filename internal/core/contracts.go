@@ -225,6 +225,14 @@ type ApplyJob struct {
 	Push   bool         `json:"push,omitempty"`
 }
 
+// ReviewDiffFile is one changed file's annotated unified diff written into
+// `.waypoint-review/` inside a confined review checkout when a PR's full diff
+// exceeds the inline prompt budget (WP-2862).
+type ReviewDiffFile struct {
+	Path string `json:"path"`
+	Diff string `json:"diff"`
+}
+
 // AgentJob is the input of an agent (or review) job.
 type AgentJob struct {
 	CLI   string `json:"cli"`             // claude, codex, opencode, cursor; gateway for an audit the gateway runs
@@ -273,6 +281,11 @@ type AgentJob struct {
 	// Target is the branch the work is going into: a protected file the same
 	// as it there came from merging that branch, and isn't the job's change.
 	Target string `json:"target,omitempty"`
+	// MergeTarget tells the runner to cleanly merge Target into the checkout
+	// before starting the agent (or before pushing a held patch) when Target
+	// has moved ahead and merges with zero conflicts, so the round works and
+	// pushes on up-to-date code rather than triggering CI on a stale base.
+	MergeTarget bool `json:"merge_target,omitempty"`
 	// CommitMessage is for changes the CLI leaves uncommitted ("Agent changes" if empty).
 	CommitMessage string `json:"commit_message,omitempty"`
 	// Patch makes it a job that runs no agent (no CLI or prompt): the patch
@@ -292,6 +305,10 @@ type AgentJob struct {
 	// the runner confines the CLI to its checkout, or refuses a CLI it can't
 	// confine. Always set for review jobs.
 	Confine bool `json:"confine,omitempty"`
+	// ReviewDiff carries per-file annotated diffs for a JobReview when the
+	// pull request diff exceeds the inline prompt budget; the runner writes
+	// them into `.waypoint-review/` inside the confined checkout (WP-2862).
+	ReviewDiff []ReviewDiffFile `json:"review_diff,omitempty"`
 	// DiffFrom, for an audit, is the commit (or ref) the change under audit
 	// starts from: the runner puts the diff from it to Base in the prompt,
 	// so the model reads the change and has the whole checkout around it.
@@ -345,6 +362,12 @@ type AgentJob struct {
 	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
 	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayRunMax, for such a job (seconds): how long its task may stay in
+	// the gateway's running state before the runner cancels it and reports
+	// gateway_error gateway_stalled so the audit fails over to the next model
+	// slot (WP-2743). When 0 (older servers), the runner enforces its own
+	// default (core.GatewayRunMax).
+	GatewayRunMax int64 `json:"gateway_run_max,omitempty"`
 	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
 	// GatewayWarmSession are optional routing hints forwarded to OpenLLMs under
 	// routing.* so the gateway can own purpose-aware pacing, cross-family

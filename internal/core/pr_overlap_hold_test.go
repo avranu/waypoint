@@ -780,3 +780,95 @@ func TestPROverlapReassessesOnReplacedRelationAndBaseChange(t *testing.T) {
 		t.Fatalf("row after the base change = base %q status %q, want develop and an active assessment", ov.BaseRef, ov.Status)
 	}
 }
+
+// 5981.1: Once Stage 2 has pushed parent commits onto a child still targeting
+// the shared base (StageRetarget), closing the parent without merging into the
+// shared base must NOT drop the child's merge hold or resolve the row — across
+// overlapHoldReasonAt (both applying and needs_person), reconcileStaleOverlapRow,
+// and retryOverlapRetargetLocked. Merging the parent into the shared base DOES
+// clear the hold cleanly.
+func TestPROverlapPushedStackRetargetHoldWhenParentEnds(t *testing.T) {
+	t.Run("parent_closed_without_merging_keeps_hold_and_escalates", func(t *testing.T) {
+		be, job, dec := pushedStackEnv(t)
+		be.sg.baseErr = errors.New("forge down")
+		be.endRound(job, "done", "", pushedResult(dec))
+		slipBase(t, be)
+		wantPushedStackHeld(t, be, PROverlapStatusApplying, "after stage-2 push parked in retarget")
+
+		// Mark parent #11 closed without merging directly in DB first to test
+		// overlapHoldReasonAt on StatusApplying/StageRetarget before any sweep runs.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'closed' WHERE id = ?`, be.pr(11).ID); err != nil {
+			t.Fatal(err)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+			t.Fatalf("5981.1: applying/retarget child #10 lost merge hold when parent closed without merging: why=%q err=%v", why, err)
+		}
+
+		// Running the stale sweep must escalate applying/retarget to needs_person/retarget
+		// (never resolve it) and keep the child merge-held.
+		be.s.resolveStaleOverlapsSweep(be.ctx)
+		wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after stale sweep with closed parent")
+		var reqID int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT coalesce(request_id, 0) FROM pr_overlaps LIMIT 1`).Scan(&reqID); err != nil {
+			t.Fatal(err)
+		}
+		if reqID == 0 {
+			t.Fatal("5981.1: expected escalation request filed when parent closed under StageRetarget")
+		}
+		// A second stale sweep on the needs_person/retarget row must keep holding too.
+		be.s.resolveStaleOverlapsSweep(be.ctx)
+		wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after second stale sweep on needs_person/retarget")
+	})
+
+	t.Run("retry_retarget_with_closed_parent_escalates_instead_of_resolving", func(t *testing.T) {
+		be, job, dec := pushedStackEnv(t)
+		be.sg.baseErr = errors.New("forge down")
+		be.endRound(job, "done", "", pushedResult(dec))
+		slipBase(t, be)
+		wantPushedStackHeld(t, be, PROverlapStatusApplying, "parked applying/retarget")
+
+		var ovID int64
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pr_overlaps LIMIT 1`).Scan(&ovID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'closed' WHERE id = ?`, be.pr(11).ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.retryOverlapRetarget(be.ctx, ovID, false); err != nil {
+			t.Fatalf("retryOverlapRetarget err = %v", err)
+		}
+		wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after retryOverlapRetarget with closed parent")
+	})
+
+	t.Run("parent_merged_into_other_base_keeps_hold", func(t *testing.T) {
+		be, job, dec := pushedStackEnv(t)
+		be.sg.baseErr = errors.New("forge down")
+		be.endRound(job, "done", "", pushedResult(dec))
+		slipBase(t, be)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged', base_ref = 'release-1' WHERE id = ?`, be.pr(11).ID); err != nil {
+			t.Fatal(err)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why == "" {
+			t.Fatalf("5981.1: child #10 on main must stay held when parent merged into release-1, got why=%q err=%v", why, err)
+		}
+		be.s.resolveStaleOverlapsSweep(be.ctx)
+		wantPushedStackHeld(t, be, PROverlapStatusNeedsPerson, "after stale sweep with parent merged into other base")
+	})
+
+	t.Run("parent_merged_into_shared_base_releases_hold_and_resolves", func(t *testing.T) {
+		be, job, dec := pushedStackEnv(t)
+		be.sg.baseErr = errors.New("forge down")
+		be.endRound(job, "done", "", pushedResult(dec))
+		slipBase(t, be)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged' WHERE id = ?`, be.pr(11).ID); err != nil {
+			t.Fatal(err)
+		}
+		if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(10)); err != nil || why != "" {
+			t.Fatalf("expected child #10 unheld once parent merged into shared base main, got why=%q err=%v", why, err)
+		}
+		be.s.resolveStaleOverlapsSweep(be.ctx)
+		if status, _ := overlapState(t, be); status != PROverlapStatusResolved {
+			t.Fatalf("expected resolved after parent merged into shared base, got %q", status)
+		}
+	})
+}

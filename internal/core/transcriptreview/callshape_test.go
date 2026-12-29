@@ -153,7 +153,8 @@ func TestRunExcerptKeepsBothEnds(t *testing.T) {
 	if !strings.HasPrefix(got, "auth_test.go:9:2: undefined: CheckAuth") || !strings.HasSuffix(got, "FAIL\tinternal/core [build failed]") {
 		t.Fatalf("got %q", got)
 	}
-	if n := utf8.RuneCountInString(got); n > maxRunHeadRunes+maxRunTailRunes+40 {
+	markerSlack := utf8.RuneCountInString(fmt.Sprintf("\n… %d line(s) …\n", 500))
+	if n := utf8.RuneCountInString(got); n > maxRunHeadRunes+maxRunTailRunes+markerSlack {
 		t.Fatalf("excerpt is %d runes", n)
 	}
 	if short := "--- FAIL: TestX\nFAIL"; runExcerpt(short) != short {

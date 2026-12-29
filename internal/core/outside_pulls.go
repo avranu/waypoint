@@ -153,25 +153,29 @@ type heldPR struct {
 // passOrHold reports whether a person approved this very text and returns the
 // stored text they saw (capped at 20,000 chars so unseen trailing bytes never
 // pass approval); otherwise it is held for one (a text they discarded stays out).
-func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) (string, bool) {
+func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) (string, bool, error) {
 	hash := textHash(h.body)
 	var state, was, shown string
 	err := q.QueryRowContext(ctx, `SELECT state, body_hash, body FROM outside_pr_text WHERE pr_id = ? AND external_id = ?`, prID, h.externalID).Scan(&state, &was, &shown)
 	if err == nil && was == hash && state == outsideApproved {
-		return shown, true
+		return shown, true, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", false
+		return "", false, err
 	}
 	now := s.nowMS()
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, path, line, body, body_hash, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url, path = excluded.path,
-			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash, state = 'held', decided_by = NULL, updated_at = excluded.updated_at
+			line = excluded.line, body = excluded.body, body_hash = excluded.body_hash,
+			state = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN 'held' ELSE outside_pr_text.state END,
+			decided_by = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN NULL ELSE outside_pr_text.decided_by END,
+			updated_at = CASE WHEN outside_pr_text.body_hash != excluded.body_hash THEN excluded.updated_at ELSE outside_pr_text.updated_at END
 		WHERE outside_pr_text.body_hash != excluded.body_hash OR outside_pr_text.relayed_from != excluded.relayed_from`,
 		prID, h.externalID, h.kind, h.author, h.relayedFrom, h.url, h.path, h.line, clipText(strings.TrimSpace(h.body), 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
+		return "", false, err
 	}
-	return "", false
+	return "", false, nil
 }
 
 // isOutsidePRApprovedErr reports whether a person explicitly approved this
@@ -389,7 +393,7 @@ func (s *Service) isBotCommentFlagged(ctx context.Context, prID int64, rc *PRRev
 // or bot review comments flagged for prompt injection or dangerous commands
 // (WP-2710) are likewise held in outside_pr_text until a person approves them.
 // Every reader of the forge's threads goes through it.
-func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) []ReviewThread {
+func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) ([]ReviewThread, error) {
 	v := s.prVoice(ctx, f)
 	out := make([]ReviewThread, 0, len(threads)) // the caller's read may be kept for another
 	for _, t := range threads {
@@ -399,8 +403,11 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true)
 			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, c.Body)) > 0
 			if res.Outside || botFlagged {
-				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
+				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
 					relayedFrom: res.SourceKind, url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					if botFlagged {
 						s.log.WarnContext(ctx, "relayed/bot review comment held by safety screen", "pr", pr.ID, "author", res.Author, "comment", c.ID)
@@ -453,20 +460,23 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			out = append(out, t)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // screenNotes does the same for reviews and conversation comments.
-func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, notes []PRNote) []PRNote {
+func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, notes []PRNote) ([]PRNote, error) {
 	v := s.prVoice(ctx, f)
-	out := notes[:0]
+	out := make([]PRNote, 0, len(notes))
 	for _, n := range notes {
 		if strings.TrimSpace(n.Body) != "" {
 			res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true)
 			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, n.Body)) > 0
 			if res.Outside || botFlagged {
-				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
+				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
 					author: res.Author, relayedFrom: res.SourceKind, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
+				if err != nil {
+					return nil, err
+				}
 				if !ok {
 					if botFlagged {
 						s.log.WarnContext(ctx, "relayed/bot review note held by safety screen", "pr", pr.ID, "author", res.Author, "note", n.ID)
@@ -478,7 +488,7 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 		}
 		out = append(out, n)
 	}
-	return out
+	return out, nil
 }
 
 // screenPull decides, as recordPR stores a pull request, whether it waits
@@ -545,17 +555,33 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 		// nothing of the new text is read as approved.
 		shown = title
 	}
+	relayedFrom := ""
+	if isMirrorAccount(v.f, forgeAuthor) {
+		if !strings.EqualFold(strings.TrimSpace(pr.Author), strings.TrimSpace(forgeAuthor)) {
+			relayedFrom = "github"
+		} else {
+			relayedFrom = "mirror"
+		}
+	} else if forgeAuthor != "" && !strings.EqualFold(strings.TrimSpace(pr.Author), strings.TrimSpace(forgeAuthor)) {
+		relayedFrom = "github"
+	}
 	body, hash := fp.Body, textHash(fp.Body)
 	now := s.nowMS()
-	if _, err := t.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, url, title, body, body_hash, head_sha, created_at, updated_at)
-		VALUES (?, '', 'pull', ?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, url = excluded.url,
-			title = excluded.title, head_sha = excluded.head_sha, updated_at = excluded.updated_at,
+	if _, err := t.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, relayed_from, url, title, body, body_hash, head_sha, created_at, updated_at)
+		VALUES (?, '', 'pull', ?,?,?,?,?,?,?,?,?) ON CONFLICT(pr_id, external_id) DO UPDATE SET author = excluded.author, relayed_from = excluded.relayed_from, url = excluded.url,
+			title = excluded.title, head_sha = excluded.head_sha,
+			updated_at = CASE
+				WHEN outside_pr_text.title != excluded.title OR outside_pr_text.head_sha != excluded.head_sha OR outside_pr_text.state = 'approved'
+					OR (? AND outside_pr_text.body_hash != excluded.body_hash)
+				THEN excluded.updated_at ELSE outside_pr_text.updated_at END,
 			body = CASE WHEN ? THEN excluded.body ELSE outside_pr_text.body END,
 			body_hash = CASE WHEN ? THEN excluded.body_hash ELSE outside_pr_text.body_hash END,
-			state = CASE WHEN outside_pr_text.state = 'approved' THEN 'held' ELSE outside_pr_text.state END, decided_by = NULL
+			state = CASE WHEN outside_pr_text.state = 'approved' THEN 'held' ELSE outside_pr_text.state END,
+			decided_by = CASE WHEN outside_pr_text.state = 'approved' THEN NULL ELSE outside_pr_text.decided_by END
 		WHERE outside_pr_text.title != excluded.title OR outside_pr_text.head_sha != excluded.head_sha OR outside_pr_text.state = 'approved'
+			OR outside_pr_text.relayed_from != excluded.relayed_from
 			OR (? AND outside_pr_text.body_hash != excluded.body_hash)`,
-		pr.ID, pr.Author, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != ""); err != nil {
+		pr.ID, pr.Author, relayedFrom, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != "", body != ""); err != nil {
 		return err
 	}
 	wasArmed := pr.ArmedAt != nil
@@ -650,6 +676,16 @@ func (s *Service) ListOutsidePR(ctx context.Context, actor *Actor, prID int64) (
 	if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
 		return nil, err
 	}
+	if pr.rereadComments {
+		// Mirror screening blanked or admitted review comments on this PR and
+		// owes an authoritative forge re-read before the outside queue is
+		// complete (even when the PR already has a held title/description row).
+		// syncReviewComments clears reread_comments once the read succeeds, so
+		// ordinary polls make no extra forge calls.
+		if _, err := s.syncReviewComments(ctx, pr); err != nil {
+			s.log.WarnContext(ctx, "read review comments for outside queue", "pr", pr.ID, "err", err)
+		}
+	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, author, url, path, line, title, body, head_sha, created_at, updated_at
 		FROM outside_pr_text WHERE pr_id = ? AND state = 'held' ORDER BY external_id != '', created_at, id`, pr.ID)
 	if err != nil {
@@ -673,6 +709,7 @@ type outsidePRRow struct {
 	id, prID         int64
 	externalID, kind string
 	author, title    string
+	body             string
 	headSHA, state   string
 	updated          int64
 }
@@ -687,8 +724,8 @@ func (s *Service) outsidePRFor(ctx context.Context, actor *Actor, id int64) (*ou
 		return nil, nil, 0, err
 	}
 	var o outsidePRRow
-	err := s.db.R.QueryRowContext(ctx, `SELECT id, pr_id, external_id, kind, author, title, head_sha, state, updated_at FROM outside_pr_text WHERE id = ?`, id).
-		Scan(&o.id, &o.prID, &o.externalID, &o.kind, &o.author, &o.title, &o.headSHA, &o.state, &o.updated)
+	err := s.db.R.QueryRowContext(ctx, `SELECT id, pr_id, external_id, kind, author, title, body, head_sha, state, updated_at FROM outside_pr_text WHERE id = ?`, id).
+		Scan(&o.id, &o.prID, &o.externalID, &o.kind, &o.author, &o.title, &o.body, &o.headSHA, &o.state, &o.updated)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && o.state != outsideHeld) {
 		return nil, nil, 0, notFound("text from outside")
 	} else if err != nil {
@@ -736,6 +773,9 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 			}
 			n, _ := res.RowsAffected()
 			opened = n > 0
+			if opened {
+				s.recordPRMentions(ctx, t, pr.ForgeID, pr.Repo, pr.ID, stripWIP(o.title)+"\n"+o.body)
+			}
 		}
 		t.audit(AuditEntry{Action: "outside.approve", Category: AuditApproval, ProjectID: pid, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: "approved " + what + " from outside"})
@@ -771,22 +811,35 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 }
 
 // isOutsidePullTx reports whether the pull request identified by linkURL or
-// (repo, number) is currently held as an unapproved outside pull request.
-// Database read errors are returned so callers fail closed (WP-2708).
-func (s *Service) isOutsidePullTx(ctx context.Context, q queryer, linkURL, repo string, number int) (bool, error) {
+// (forge/provider, repo, number) is currently held as an unapproved outside
+// pull request. Exact URL matches decide directly without falling through to
+// another forge; fallback (repo, number) matching is scoped to the same forge
+// or provider+host (c12192). Database read errors fail closed (WP-2708).
+func (s *Service) isOutsidePullTx(ctx context.Context, q queryer, forgeID int64, provider, linkURL, repo string, number int) (bool, error) {
 	if linkURL != "" {
 		var outside bool
-		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE url = ? AND outside = 1)`, linkURL).Scan(&outside); err != nil {
-			return true, err
+		err := q.QueryRowContext(ctx, `SELECT outside FROM pull_requests WHERE url = ? LIMIT 1`, linkURL).Scan(&outside)
+		if err == nil {
+			return outside, nil
 		}
-		if outside {
-			return true, nil
+		if !errors.Is(err, sql.ErrNoRows) {
+			return true, err
 		}
 	}
 	if repo != "" && number > 0 {
 		var outside bool
-		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND number = ? AND outside = 1)`, repo, number).Scan(&outside); err != nil {
-			return true, err
+		switch {
+		case forgeID != 0:
+			if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND number = ? AND outside = 1)`, forgeID, repo, number).Scan(&outside); err != nil {
+				return true, err
+			}
+		case provider != "":
+			if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests pr JOIN forges f ON f.id = pr.forge_id
+				WHERE lower(f.kind) = lower(?) AND pr.repo = ? COLLATE NOCASE AND pr.number = ? AND pr.outside = 1
+					AND (? = '' OR f.base_url = '' OR instr(lower(?), lower(rtrim(f.base_url, '/')) || '/') = 1))`,
+				provider, repo, number, linkURL, linkURL).Scan(&outside); err != nil {
+				return true, err
+			}
 		}
 		if outside {
 			return true, nil
@@ -913,101 +966,6 @@ func (s *Service) activateReleasedPRLinks(ctx context.Context, f *Forge, cur *Pu
 	}
 }
 
-// activatePublishedIssueLinks links pull requests whose own-work mentions were
-// ignored while issueID was still an unpublished draft (WP-2708, R-565).
-// Approved PRs fire their link and lifecycle events; unapproved outside PRs
-// show their redacted link with side effects held until approval (R-568).
-func (s *Service) activatePublishedIssueLinks(ctx context.Context, t *tx, issueID int64) error {
-	rows, err := t.QueryContext(ctx, `SELECT fm.item_url, fm.repo, coalesce(fm.number, 0), fm.place, coalesce(f.kind, ''),
-			coalesce(p.id, 0), coalesce(p.forge_id, fm.forge_id), coalesce(p.title, ''), coalesce(p.state, fm.state), coalesce(p.outside, 0)
-		FROM forge_mentions fm
-		LEFT JOIN forges f ON f.id = fm.forge_id
-		LEFT JOIN pull_requests p ON p.url = fm.item_url
-		WHERE fm.issue_id = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL
-		ORDER BY fm.id`, issueID)
-	if err != nil {
-		return err
-	}
-	type cand struct {
-		url, repo, place, provider, title, state string
-		number                                   int
-		prID, forgeID                            int64
-		outside                                  bool
-	}
-	var cands []cand
-	seen := map[string]bool{}
-	for rows.Next() {
-		var c cand
-		if err := rows.Scan(&c.url, &c.repo, &c.number, &c.place, &c.provider, &c.prID, &c.forgeID, &c.title, &c.state, &c.outside); err != nil {
-			rows.Close()
-			return err
-		}
-		if c.url == "" || seen[c.url] {
-			continue
-		}
-		seen[c.url] = true
-		cands = append(cands, c)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if len(cands) == 0 {
-		return nil
-	}
-	i, err := s.issueByID(ctx, t, issueID, false)
-	if err != nil {
-		return err
-	}
-	now := s.nowMS()
-	for _, c := range cands {
-		var unlinked bool
-		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, issueID, c.url).Scan(&unlinked); err != nil {
-			return err
-		}
-		if unlinked {
-			continue
-		}
-		title := c.title
-		if c.outside {
-			title = ""
-		}
-		var num any
-		if c.number != 0 {
-			num = c.number
-		}
-		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, issueID, c.provider, "pull", c.url, c.repo, num, title, c.state, now, now, c.place)
-		if err != nil {
-			return err
-		}
-		added, _ := res.RowsAffected()
-		if added == 0 || c.outside {
-			continue
-		}
-		linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: c.url}
-		if c.number != 0 {
-			kernel.Attach(linkEv, &pullRef{forgeID: c.forgeID, repo: c.repo, number: c.number})
-		}
-		t.emit(linkEv)
-		kind := ""
-		switch c.state {
-		case "open":
-			kind = EvExternalPROpened
-		case "merged":
-			kind = EvExternalPRMerged
-		case "closed":
-			kind = EvExternalPRClosed
-		}
-		if kind != "" {
-			t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: c.url, Old: "",
-				Data: map[string]any{"title": c.title, "number": c.number}})
-		}
-	}
-	return nil
-}
-
 // openReleasedPR announces a newly approved or released outside pull request
 // as opened (so review automations queue their run before checkPR/evalGate and
 // autoArm run in afterPRRecorded), and activates any held Closes/Fixes links.
@@ -1061,15 +1019,52 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 // Copied GitHub PRs — whether author already holds the GitHub login or still
 // holds the copier's login because the copier was previously unlisted — stay
 // held until the GitHub author is mapped as a Waypoint person on a GitHub
-// forge (authorOutsideErr).
+// forge (authorOutsideErr). Conversely, mapping a person on a source forge
+// (e.g. github) releases held mirrored PRs and relayed PR comments from that
+// source forge kind across all forges (WP-2705).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
 	f, ferr := s.forgeByID(ctx, forgeID)
 	if ferr == nil && isMirrorAccount(f, login) {
 		return nil
 	}
-	var releasedIDs []int64
+	isSourcePerson := ferr == nil && f != nil && s.isForgePerson(ctx, s.db.R, f, login)
+	sourceKind := ""
+	if isSourcePerson {
+		sourceKind = strings.ToLower(strings.TrimSpace(f.Kind))
+	}
+	forgeCache := map[int64]*Forge{}
+	if ferr == nil && f != nil {
+		forgeCache[forgeID] = f
+	}
+	voices := map[int64]*prVoice{}
+	if isSourcePerson && sourceKind == "github" {
+		fids, err := queryIDs(ctx, s.db.R, `SELECT DISTINCT forge_id FROM pull_requests
+			WHERE outside = 1 AND author = ? COLLATE NOCASE AND forge_author != '' AND lower(forge_author) != lower(author)`, login)
+		if err != nil {
+			return err
+		}
+		for _, fid := range fids {
+			pf, ok := forgeCache[fid]
+			if !ok {
+				var err error
+				pf, err = s.forgeByID(ctx, fid)
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				forgeCache[fid] = pf
+			}
+			voices[fid] = s.prVoice(ctx, pf)
+		}
+	}
+	type releasedPR struct {
+		id, forgeID int64
+	}
+	var released []releasedPR
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		rows, err := t.QueryContext(ctx, `SELECT p.id, coalesce(o.body, '')
+		rows, err := t.QueryContext(ctx, `SELECT p.id, p.repo, coalesce(o.title, p.title), coalesce(o.body, '')
 			FROM pull_requests p
 			LEFT JOIN outside_pr_text o ON o.pr_id = p.id AND o.external_id = ''
 			WHERE p.forge_id = ? AND p.outside = 1 AND p.author = ? COLLATE NOCASE
@@ -1078,13 +1073,13 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 			return err
 		}
 		type cand struct {
-			id   int64
-			body string
+			id                int64
+			repo, title, body string
 		}
 		var cands []cand
 		for rows.Next() {
 			var c cand
-			if err := rows.Scan(&c.id, &c.body); err != nil {
+			if err := rows.Scan(&c.id, &c.repo, &c.title, &c.body); err != nil {
 				rows.Close()
 				return err
 			}
@@ -1106,14 +1101,15 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 				// Waypoint person on a GitHub forge.
 				var ghPerson bool
 				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forge_people fp JOIN forges g ON g.id = fp.forge_id
-					WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL)`, strings.TrimSpace(eff)).Scan(&ghPerson); err != nil {
+					WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL
+						AND (g.mirror_account = '' OR lower(g.mirror_account) != lower(fp.login)))`, strings.TrimSpace(eff)).Scan(&ghPerson); err != nil {
 					return err
 				}
 				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET author = ? WHERE id = ?`, eff, c.id); err != nil {
 					return err
 				}
 				if !ghPerson {
-					if _, err := t.ExecContext(ctx, `UPDATE outside_pr_text SET author = ? WHERE pr_id = ? AND external_id = ''`, eff, c.id); err != nil {
+					if _, err := t.ExecContext(ctx, `UPDATE outside_pr_text SET author = ?, relayed_from = 'github' WHERE pr_id = ? AND external_id = ''`, eff, c.id); err != nil {
 						return err
 					}
 					continue
@@ -1132,18 +1128,84 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, c.id); err != nil {
 				return err
 			}
-			releasedIDs = append(releasedIDs, c.id)
+			s.recordPRMentions(ctx, t, forgeID, c.repo, c.id, stripWIP(c.title)+"\n"+c.body)
+			released = append(released, releasedPR{id: c.id, forgeID: forgeID})
 		}
-		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ''
-			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID)
-		return err
+		if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ''
+			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID); err != nil {
+			return err
+		}
+		if isSourcePerson && sourceKind == "github" {
+			mrows, err := t.QueryContext(ctx, `SELECT p.id, p.forge_id, p.repo, p.forge_author, p.author, coalesce(o.title, p.title), coalesce(o.body, '')
+				FROM pull_requests p
+				LEFT JOIN outside_pr_text o ON o.pr_id = p.id AND o.external_id = ''
+				WHERE p.outside = 1 AND p.author = ? COLLATE NOCASE AND p.forge_author != '' AND lower(p.forge_author) != lower(p.author)`, login)
+			if err != nil {
+				return err
+			}
+			type mirrorCand struct {
+				id, forgeID               int64
+				repo, forgeAuthor, author string
+				title, body               string
+			}
+			var mcands []mirrorCand
+			for mrows.Next() {
+				var c mirrorCand
+				if err := mrows.Scan(&c.id, &c.forgeID, &c.repo, &c.forgeAuthor, &c.author, &c.title, &c.body); err != nil {
+					mrows.Close()
+					return err
+				}
+				mcands = append(mcands, c)
+			}
+			if err := mrows.Close(); err != nil {
+				return err
+			}
+			if err := mrows.Err(); err != nil {
+				return err
+			}
+			for _, c := range mcands {
+				v := voices[c.forgeID]
+				if v == nil {
+					continue
+				}
+				out, err := v.authorOutsideErr(ctx, t, c.forgeAuthor, c.author)
+				if err != nil {
+					return err
+				}
+				if out {
+					continue
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
+						WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title),
+					head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+					WHERE id = ? AND outside = 1`, now, now, c.id); err != nil {
+					return err
+				}
+				if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, c.id); err != nil {
+					return err
+				}
+				s.recordPRMentions(ctx, t, c.forgeID, c.repo, c.id, stripWIP(c.title)+"\n"+c.body)
+				released = append(released, releasedPR{id: c.id, forgeID: c.forgeID})
+			}
+		}
+		if isSourcePerson && sourceKind != "" {
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held' AND relayed_from = ?
+				AND pr_id IN (SELECT id FROM pull_requests WHERE outside_pr_text.external_id != '' OR outside = 0)`, login, sourceKind); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if len(releasedIDs) > 0 && ferr == nil && f != nil {
-		for _, id := range releasedIDs {
-			if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
-				s.openReleasedPR(ctx, f, pr)
+	if len(released) > 0 {
+		for _, r := range released {
+			pf := forgeCache[r.forgeID]
+			if pf == nil {
+				continue
+			}
+			if pr, perr := s.prByID(ctx, s.db.R, r.id); perr == nil && !pr.Outside {
+				s.openReleasedPR(ctx, pf, pr)
 			}
 		}
 	}

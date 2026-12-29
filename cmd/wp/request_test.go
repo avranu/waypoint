@@ -1047,8 +1047,9 @@ func TestSessionStartReportsTheJobThatStartedIt(t *testing.T) {
 
 // A bare number names R-N for wait, watch and answer too, not the request's
 // row id: another project's first request holds id 1 here, and acting on it
-// was what "1" used to do. Both projects have an R-1 the admin can see, so
-// "1" is now ambiguous, the same as wp request show 1.
+// was what "1" used to do. Outside a project directory both projects' R-1s
+// are ambiguous; inside Acme's repo (WP-2690) bare "1" resolves to Acme's R-1
+// and still never touches the decoy at row id 1.
 func TestRequestBareNumberIsCode(t *testing.T) {
 	s := newSessionEnv(t)
 	ctx := context.Background()
@@ -1073,13 +1074,23 @@ func TestRequestBareNumberIsCode(t *testing.T) {
 			t.Errorf("wp %s: %d %s", strings.Join(args, " "), code, out)
 		}
 	}
+	// Outside any project directory, bare "1" is ambiguous and never acts on row id 1.
+	t.Chdir(t.TempDir())
 	ambiguous("request", "watch", "1", "pr-merged=#15")
 	s.asHuman()
 	ambiguous("request", "answer", "1", "--choice", "yes")
 	ambiguous("request", "wait", "1", "--timeout", "1s")
 	ambiguous("request", "show", "1")
 	if d, err := s.svc.GetRequest(ctx, s.me, decoy.Ref, 0); err != nil || d.State != "open" || len(d.Watches) != 0 {
-		t.Errorf("the decoy was touched: %+v %v", d, err)
+		t.Errorf("the decoy was touched outside repo: %+v %v", d, err)
+	}
+	// Inside Acme's repo, bare "1" disambiguates to Acme:R-1, still never touching decoy.
+	t.Chdir(s.repo)
+	if out := s.wp("request", "show", "1"); !strings.Contains(out, mine.Ref) || !strings.Contains(out, "Squash the migrations?") {
+		t.Errorf("in-repo wp request show 1 = %s", out)
+	}
+	if d, err := s.svc.GetRequest(ctx, s.me, decoy.Ref, 0); err != nil || d.State != "open" || len(d.Watches) != 0 {
+		t.Errorf("the decoy was touched in repo: %+v %v", d, err)
 	}
 }
 

@@ -362,7 +362,7 @@ func (s *Service) linkOwnWork(ctx context.Context, t *tx, src forgeText, owned m
 		if !src.trusted {
 			outsidePull = true
 		} else {
-			out, err := s.isOutsidePullTx(ctx, t, src.item.URL, src.repo, src.item.Number)
+			out, err := s.isOutsidePullTx(ctx, t, src.f.ID, src.f.Kind, src.item.URL, src.repo, src.item.Number)
 			if err != nil {
 				return n, err
 			}

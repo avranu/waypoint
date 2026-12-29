@@ -671,6 +671,152 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 	return l, unverified, checked, disputed, nil
 }
 
+// readRoundBeforePR reads a round's before_pr payload, returning SQL read
+// errors rather than failing open as nil (WP-2834).
+func readRoundBeforePR(ctx context.Context, q queryer, id int64) (*beforePR, error) {
+	var raw string
+	if err := q.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE id = ?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	var b beforePR
+	if err := json.Unmarshal([]byte(raw), &b); err != nil || b.Branch == "" {
+		return nil, nil
+	}
+	return &b, nil
+}
+
+// roundAuditReviewedSHA returns the commit SHA that auditID reviewed, falling
+// back to the round's stored before_pr.HeadSHA (never ShippedHeadSHA) when
+// code_audits.to_sha is empty (e.g. session own-reports or legacy rows). SQL
+// read errors are returned so callers fail closed (WP-2834).
+func (s *Service) roundAuditReviewedSHA(ctx context.Context, round, auditID int64) (string, error) {
+	if auditID != 0 {
+		var toSHA string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, auditID).Scan(&toSHA); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if sha := strings.TrimSpace(toSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	storedBP, err := readRoundBeforePR(ctx, s.db.R, round)
+	if err != nil {
+		return "", err
+	}
+	if storedBP != nil {
+		if sha := strings.TrimSpace(storedBP.HeadSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	return "", nil
+}
+
+// doneAuditSHA returns auditID's trimmed ToSHA when it finished with readable
+// output, or "" otherwise.
+func (s *Service) doneAuditSHA(ctx context.Context, auditID int64) (string, error) {
+	if auditID == 0 {
+		return "", nil
+	}
+	ca, err := s.auditRow(ctx, auditID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if ca != nil && ca.Status == AuditDone && !ca.readNothing() {
+		return strings.TrimSpace(ca.ToSHA), nil
+	}
+	return "", nil
+}
+
+// roundCoveredSHA returns the commit SHA covered by a settled review round:
+// its latest clean check audit's ToSHA (unless superseded by a newer CheckErr),
+// else DecidedHeadSHA, else the review audit's SHA (WP-2834).
+func (s *Service) roundCoveredSHA(ctx context.Context, round int64) (string, error) {
+	storedBP, err := readRoundBeforePR(ctx, s.db.R, round)
+	if err != nil {
+		return "", err
+	}
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	if err != nil {
+		return "", err
+	}
+	if cid != 0 {
+		superseded := false
+		if storedBP != nil && storedBP.CheckErr != "" {
+			if storedBP.CheckErrAt == 0 {
+				superseded = true
+			} else {
+				var checkCreated int64
+				if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&checkCreated); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return "", err
+				}
+				superseded = storedBP.CheckErrAt >= checkCreated
+			}
+		}
+		if !superseded {
+			if sha, err := s.doneAuditSHA(ctx, cid); err != nil {
+				return "", err
+			} else if sha != "" {
+				return sha, nil
+			}
+		}
+	}
+	if storedBP != nil {
+		if sha := strings.TrimSpace(storedBP.DecidedHeadSHA); sha != "" {
+			return sha, nil
+		}
+	}
+	auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, round)
+	if err != nil {
+		return "", err
+	}
+	return s.roundAuditReviewedSHA(ctx, round, auditID)
+}
+
+// zeroFindingMovedHeadHold checks whether the branch moved (or cannot be
+// verified as unchanged on a mandatory review) since a zero-finding review
+// audit finished. Runs for both external audits and session own-reports,
+// propagating lookup errors instead of failing open (WP-2834).
+func (s *Service) zeroFindingMovedHeadHold(ctx context.Context, actor *Actor, bp beforePR, round, audit, latestCheck int64) (string, error) {
+	strict := bp.facts != nil && bp.facts.noUndecidedRelease
+	reviewedSHA, err := s.doneAuditSHA(ctx, latestCheck)
+	if err != nil {
+		return "", err
+	}
+	if reviewedSHA == "" {
+		reviewedSHA, err = s.roundAuditReviewedSHA(ctx, round, audit)
+		if err != nil {
+			return "", err
+		}
+	}
+	headSHA := strings.TrimSpace(bp.HeadSHA)
+	if headSHA == "" {
+		tip, terr := s.branchTip(ctx, actor, &bp)
+		if terr != nil {
+			return "", terr
+		}
+		headSHA = strings.TrimSpace(tip)
+	}
+	if headSHA != "" && reviewedSHA != "" {
+		if !sameSHA(headSHA, reviewedSHA) {
+			return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), audit, short(reviewedSHA)), nil
+		}
+		return "", nil
+	}
+	if strict {
+		return fmt.Sprintf("Waypoint cannot verify that branch %s is still at the commit audit #%d reviewed; run `wp ship --review --force` to review the current commits.", bp.Branch, audit), nil
+	}
+	return "", nil
+}
+
 // reviewAgain decides, at a wp ship that would open the pull request after
 // round, the newest review round of the change before it, whether another
 // round comes first. Every such ship comes here, however the round ended:
@@ -731,8 +877,26 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			}
 			headSHA := strings.TrimSpace(bp.HeadSHA)
 			if shortCheckSHA(headSHA) == "" {
-				if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
+				if tip, terr := s.branchTip(ctx, actor, &bp); terr != nil {
+					if !g.byWaypoint && bp.facts != nil && bp.facts.noUndecidedRelease {
+						return "", "", terr
+					}
+				} else if shortCheckSHA(tip) != "" {
 					headSHA = tip
+				}
+			}
+			// On a mandatory or requested review whose round is already decided
+			// open and settled (no check queued, running, disagreed, or fixed
+			// post-check), new commits pushed past the decided commit need a full
+			// review rather than a mark-check of the earlier round (WP-2834).
+			if !g.byWaypoint && bp.facts != nil && bp.facts.noUndecidedRelease && shortCheckSHA(headSHA) != "" &&
+				in.Check != checkQueued && in.Check != checkRunning && in.Check != checkDisagreed && in.Check != checkResolvedFixed {
+				coveredSHA, cerr := s.roundCoveredSHA(ctx, round)
+				if cerr != nil {
+					return "", "", cerr
+				}
+				if coveredSHA != "" && !sameSHA(headSHA, coveredSHA) {
+					return fmt.Sprintf("Branch %s moved to %s after round #%d settled at %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), round, short(coveredSHA)), "", nil
 				}
 			}
 			cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)
@@ -788,9 +952,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 							return fmt.Sprintf("Branch %s moved to %s after round #%d's decision at %s (whose mark check didn't run); run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), round, short(decidedSHA)), "", nil
 						}
 					} else if in.AuditID != 0 {
-						var toSHA string
-						if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-							return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+						reviewedSHA, rerr := s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+						if rerr != nil {
+							return "", "", rerr
+						}
+						if reviewedSHA != "" && !sameSHA(headSHA, reviewedSHA) {
+							return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(reviewedSHA)), "", nil
 						}
 					}
 				}
@@ -814,9 +981,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				storedBP := roundBeforePR(ctx, s.db.R, round)
 				sameDecidedUnchecked := storedBP != nil && storedBP.CheckErr != "" && storedBP.DecidedHeadSHA != "" && sameSHA(headSHA, storedBP.DecidedHeadSHA)
 				if !sameDecidedUnchecked {
-					var toSHA string
-					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+					reviewedSHA, rerr := s.roundAuditReviewedSHA(ctx, round, in.AuditID)
+					if rerr != nil {
+						return "", "", rerr
+					}
+					if reviewedSHA != "" && !sameSHA(headSHA, reviewedSHA) {
+						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(reviewedSHA)), "", nil
 					}
 				}
 			}
@@ -848,6 +1018,17 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	case doEnd:
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doRelease:
+		if bp.facts != nil && bp.facts.noUndecidedRelease {
+			todo, lines, err := s.againTodoLines(ctx, audit)
+			if err != nil {
+				return "", "", err
+			}
+			if len(todo) > 0 {
+				s.recordShipHold(ctx, actor, g.issueID, g.taskPID, audit, round, holdRound, len(todo))
+				return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
+					g.label(), audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
+			}
+		}
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, round, in.AuditID, in.Check)
 		if uerr != nil {
@@ -883,6 +1064,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", err
 	}
 	if len(findings) == 0 && !unread {
+		if !g.byWaypoint {
+			if held, err := s.zeroFindingMovedHeadHold(ctx, actor, bp, round, audit, latestCheck); err != nil || held != "" {
+				return held, "", err
+			}
+		}
 		if own == 0 {
 			return "", "", nil
 		}
@@ -1033,7 +1219,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return "", "", ctx.Err()
 		}
 		if err != nil {
-			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier); fbErr == nil {
+			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier, err); fbErr == nil {
 				ans, model, err = fbAns, fbModel, nil
 			}
 		}
@@ -1397,12 +1583,13 @@ func (s *Service) decideAgain(ctx context.Context, d *againDecision, state strin
 	for asked, want := 0, againSamplesMin; len(got) < want && asked < againSamplesMax; {
 		n := min(want-len(got), againSamplesMax-asked)
 		res, models, errs := make([]map[string]jevAnswer, n), make([]string, n), make([]error, n)
+		waveCtx := withJevBurst(ctx)
 		var wg sync.WaitGroup
 		for i := range n {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				res[i], models[i], errs[i] = s.decide(ctx, "review_again", state, qs)
+				res[i], models[i], errs[i] = s.decide(waveCtx, "review_again", state, qs)
 			}()
 		}
 		wg.Wait()
@@ -1487,33 +1674,64 @@ var againChatFallbackSchema = map[string]any{
 // than trusting a single unsampled chat reply (Audit #2864.7).
 const chatFallbackSamples = 2
 
-// decideAgainChatFallback runs synchronous multi-sample scoring against a
-// non-OpenLLMs chat provider when OpenLLMs is parked/unavailable (WP-2122).
+// decideAgainChatFallback runs synchronous multi-sample scoring against chat
+// providers when /v1/systemone (jev-latest) fails or is cooled down (WP-2122,
+// WP-2889). Non-gateway providers are preferred first; when the gateway's key
+// itself is NOT quota-parked (only jev-latest failed or cooled down), fast
+// decision-capable gateway routes (extract/judge, extract/safety) are appended
+// so OpenLLMs-only installs still score review_again instead of failing 100%.
 // It never downgrades critical/high findings below their reviewer label,
 // never suppresses current-round mark-check disputes (f.audit != roundAuditID,
 // Audit #2864.3), and only accepts repeat suppression against verified
 // rejections or already-filed issues when samples agree (Audit #2864.7).
-func (s *Service) decideAgainChatFallback(ctx context.Context, state string, roundAuditID int64, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
+func (s *Service) decideAgainChatFallback(ctx context.Context, state string, roundAuditID int64, findings, earlier []againFinding, decideErr error) (map[string]jevAnswer, string, error) {
 	if s.LLM == nil || len(findings) == 0 {
 		return nil, "", errNoDecider
 	}
 	gwID := s.gatewayWith(ctx, GatewayDecide)
 	var chain []ChainModel
 	seen := map[ChainModel]bool{}
+	add := func(cm ChainModel) {
+		if cm.ProviderID == 0 || cm.CLI != "" || cm.Model == "" || cm.Model == jevModel || cm.Paid || seen[cm] {
+			return
+		}
+		if s.aiWait(ctx, cm.ProviderID, cm.Model) != nil {
+			return
+		}
+		seen[cm] = true
+		chain = append(chain, cm)
+	}
 	for _, task := range []string{"review", "triage"} {
 		list, err := s.taskChain(ctx, task)
 		if err != nil {
 			continue
 		}
 		for _, cm := range list {
-			if cm.ProviderID == 0 || cm.ProviderID == gwID || cm.Model == "" || seen[cm] {
+			if cm.ProviderID == gwID {
 				continue
 			}
-			if s.aiWait(ctx, cm.ProviderID, cm.Model) != nil {
-				continue
+			add(cm)
+		}
+	}
+	var waitErr *aiWaitError
+	quotaParked := errors.As(decideErr, &waitErr) && waitErr.why != "busy"
+	if !quotaParked && gwID != 0 && s.gatewayParked(ctx, gwID) == nil {
+		if routeGW := s.gatewayWith(ctx, GatewayRoutes); routeGW != 0 {
+			add(ChainModel{ProviderID: routeGW, Model: gatewayJudgePurpose})
+			add(ChainModel{ProviderID: routeGW, Model: gatewaySafetyPurpose})
+		} else {
+			for _, task := range []string{"task_safety", "triage", "review"} {
+				list, err := s.taskChain(ctx, task)
+				if err != nil {
+					continue
+				}
+				for _, cm := range list {
+					if cm.ProviderID != gwID {
+						continue
+					}
+					add(cm)
+				}
 			}
-			seen[cm] = true
-			chain = append(chain, cm)
 		}
 	}
 	if len(chain) == 0 {
@@ -1537,9 +1755,8 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, rou
 	var used ChainModel
 	for sample := 0; sample < chatFallbackSamples; sample++ {
 		var out fbReply
-		cctx, cancel := context.WithTimeout(aiContext(ctx, "review_again_fallback"), jevTimeout)
-		u, _, err := s.runChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, jevTimeout)
-		cancel()
+		cctx := withGatewayRouting(aiContext(ctx, "review_again_fallback"), &gatewayRouting{prefix: "wp-review-again", paid: "never"})
+		u, _, err := s.runDecisionChatChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, decisionChatTimeout)
 		if err != nil {
 			return nil, "", err
 		}
@@ -2303,51 +2520,69 @@ func (s *Service) prVerifiedPostCheck(ctx context.Context, prID, roundID int64) 
 	roundKeyPrefix := fmt.Sprintf("review-round:%d", roundID)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.ref, a.to_sha, a.model, a.attempts, coalesce(a.request_key, '') FROM code_audits a
 		WHERE a.pr_id = ? AND a.id > ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
-			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.model != ? AND `+verifierInstructionsSQL+`
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
-			AND NOT EXISTS (
-				SELECT 1 FROM code_audit_findings f
-				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
-					AND (f.state IN ('open', 'confirmed')
-						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
-			)`,
+			AND NOT `+verifierStandingFindingSQL,
 		pr.ID, st.minAuditID, AuditDone, ownReportModel, DefaultAuditInstructions, VerdictRefuted)
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	type postCheckCand struct {
+		id           int64
+		createdAt    int64
+		vRef         string
+		vToSHA       string
+		model        string
+		attemptsJSON string
+		reqKey       string
+	}
+	var cands []postCheckCand
 	for rows.Next() {
-		var id, createdAt int64
-		var vRef, vToSHA, model, attemptsJSON, reqKey string
-		if err := rows.Scan(&id, &createdAt, &vRef, &vToSHA, &model, &attemptsJSON, &reqKey); err != nil {
+		var c postCheckCand
+		if err := rows.Scan(&c.id, &c.createdAt, &c.vRef, &c.vToSHA, &c.model, &c.attemptsJSON, &c.reqKey); err != nil {
+			_ = rows.Close()
 			return false, err
 		}
-		if !prVerifierModelQualifies(model) {
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, c := range cands {
+		if !prVerifierModelQualifies(c.model) {
 			continue
 		}
-		if reqKey == roundKeyPrefix || strings.HasPrefix(reqKey, roundKeyPrefix+":") {
+		if c.reqKey == roundKeyPrefix || strings.HasPrefix(c.reqKey, roundKeyPrefix+":") {
 			continue
 		}
-		if createdAt < st.roundCutoff || createdAt <= st.maxAuditCreated {
+		if c.createdAt < st.roundCutoff || c.createdAt <= st.maxAuditCreated {
 			continue
 		}
-		if attemptsJSON != "" {
+		if c.attemptsJSON != "" {
 			var va CodeAudit
-			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+			if json.Unmarshal([]byte(c.attemptsJSON), &va.Attempts) == nil && va.readNothing() {
 				continue
 			}
 		}
-		vSHA := auditTargetSHA(vToSHA, vRef)
+		vSHA := auditTargetSHA(c.vToSHA, c.vRef)
 		if vSHA == "" || !slices.ContainsFunc(st.heads, func(h string) bool { return kernel.SameSHA(vSHA, h) }) {
 			continue
 		}
 		if slices.ContainsFunc(st.preFixSHAs, func(pre string) bool { return kernel.SameSHA(vSHA, pre) }) {
 			continue
 		}
+		ok, err := s.verifierRejectedFindingsQualify(ctx, c.id)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
 		return true, nil
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
 	}
 	branchVerifiers, err := s.branchVerifierAudits(ctx, pr, st.minAuditID, st.preFixSHAs)
 	if err != nil {
@@ -2789,6 +3024,8 @@ var againTrustSeeds = []string{
 	"claude-haiku-5-5",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
+	"claude-fable-5-1",
+	"claude-mythos-5-1",
 	"grok-4.7",
 	"muse-spark-1.3",
 	"deepseek-4.1-flash",
@@ -2807,7 +3044,8 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		return false, s.againTrustFault
 	}
 	var model, key string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key FROM code_audits WHERE id = ?`, audit).Scan(&model, &key); err != nil || strings.TrimSpace(model) == "" {
+	var auditAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model, request_key, created_at FROM code_audits WHERE id = ?`, audit).Scan(&model, &key, &auditAt); err != nil || strings.TrimSpace(model) == "" {
 		return false, err
 	}
 	if model == ownReportModel && strings.HasSuffix(key, ":own") {
@@ -2821,7 +3059,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	name := againRecordOf(rt, model)
+	var auditTime time.Time
+	if auditAt > 0 {
+		auditTime = msTime(auditAt)
+	}
+	name := againRecordOfAt(rt, model, auditTime)
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
@@ -2840,7 +3082,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		if err := rows.Scan(&m, &state, &at); err != nil {
 			return false, err
 		}
-		if againRecordOf(rt, m) != name {
+		var atTime time.Time
+		if at > 0 {
+			atTime = msTime(at)
+		}
+		if againRecordOfAt(rt, m, atTime) != name {
 			continue
 		}
 		judged++
@@ -2859,12 +3105,18 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	return rt.trusts(name), nil
 }
 
-// againRecordOf is the name a reviewer's record is kept under; a runner's
-// short name ("claude/sonnet") is the model it stands for.
-func againRecordOf(rt reviewerTrust, model string) string {
-	name, _ := rt.recordOf(model)
+// againRecordOfAt is the name a reviewer's record is kept under; a runner's
+// short name ("claude/sonnet") is the model it stood for at the time.
+func againRecordOfAt(rt reviewerTrust, model string, at time.Time) string {
+	name, _ := rt.recordOfAt(model, at)
+	if rt.resolveAlias != nil {
+		if full := rt.resolveAlias(name, at); full != "" {
+			name, _ = rt.recordOfAt(full, at)
+			return name
+		}
+	}
 	if full, ok := runnerAliases[name]; ok {
-		name, _ = rt.recordOf(full)
+		name, _ = rt.recordOfAt(full, at)
 	}
 	return name
 }
@@ -2948,6 +3200,14 @@ var checkChain = []AgentModel{{CLI: claudeCLI, Model: "haiku"}}
 // checkPatience (30m) expires (WP-2538).
 const checkGatewayQueueMax = 5 * time.Minute
 
+// checkGatewayLastSlotQueueMax caps how long a last-slot AuditCheck (with no
+// fallback behind gateway/audit) waits in OpenLLMs's queue so queue +
+// checkGatewayRunMax (15m) stays below checkPatience (30m) (Audit #5892.3).
+// These are per-phase failover limits, not a promise the check finishes:
+// checkPatience counts from the audit's creation, claim wait, clone and upload
+// included, and passes over a check that outlives it.
+const checkGatewayLastSlotQueueMax = 10 * time.Minute
+
 // checkAuditChain builds the model chain for an AuditCheck (WP-2514, WP-2538):
 //  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
 //     LLM gateway supports tasks and owner has an online gateway-audit runner.
@@ -3020,7 +3280,7 @@ func (s *Service) checkAuditChainErr(ctx context.Context, owner, projectID int64
 	}
 	if hasCLI(assessorCLI) {
 		var fresh, all []AgentModel
-		for _, fb := range []AgentModel{antigravitySonnetAuditModel, antigravityAuditModel} {
+		for _, fb := range []AgentModel{s.antigravitySonnetAuditModelFor(ctx, owner), antigravityAuditModel} {
 			all = append(all, fb)
 			if !s.auditModelSpent(ctx, owner, fb, now) {
 				fresh = append(fresh, fb)

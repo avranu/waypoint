@@ -207,31 +207,33 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 			return err
 		}
 		// Cancel queued/running bot runs atomically with setting superseded_at
-		// so RunBots' skipStaleRuns cannot race and mark them 'skipped' before
-		// SupersedePullRequest cancels them.
+		// so concurrent skipStaleRuns sweeps (from recordPR or claimRun) cannot
+		// race and mark them 'skipped' before SupersedePullRequest cancels them
+		// (WP-2491, WP-2612).
 		cancelledRuns = cancelledRuns[:0]
-		if rrows, rerr := t.QueryContext(ctx, `UPDATE bot_runs
+		rrows, rerr := t.QueryContext(ctx, `UPDATE bot_runs
 			SET status = 'cancelled', summary = ?, error = '', finished_at = ?, dropped_files = 0, diff_cut = 0
 			WHERE pr_id = ? AND status IN ('queued', 'running')
-			RETURNING id, project_id, kind`, supersededBotRunPrefix+byText+".", s.nowMS(), pr.ID); rerr != nil {
+			RETURNING id, project_id, kind`, supersededBotRunPrefix+byText+".", s.nowMS(), pr.ID)
+		if rerr != nil {
 			return rerr
-		} else {
-			for rrows.Next() {
-				var rid, rpid int64
-				var rkind string
-				if err := rrows.Scan(&rid, &rpid, &rkind); err != nil {
-					_ = rrows.Close()
-					return err
-				}
-				cancelledRuns = append(cancelledRuns, cancelledBotRun{id: rid, kind: rkind})
-				t.emit(&Event{Kind: EvBotRun, ProjectID: rpid, New: "cancelled", Data: map[string]any{"run_id": rid, "bot_run": rid}})
-			}
-			if err := rrows.Close(); err != nil {
+		}
+		for rrows.Next() {
+			var rid, rpid int64
+			var rkind string
+			if err := rrows.Scan(&rid, &rpid, &rkind); err != nil {
+				_ = rrows.Close()
 				return err
 			}
-			if err := rrows.Err(); err != nil {
-				return err
-			}
+			cancelledRuns = append(cancelledRuns, cancelledBotRun{id: rid, kind: rkind})
+			t.emit(&Event{Kind: EvBotRun, ProjectID: rpid, New: "cancelled", Data: map[string]any{"run_id": rid, "bot_run": rid}})
+		}
+		if err := rrows.Err(); err != nil {
+			_ = rrows.Close()
+			return err
+		}
+		if err := rrows.Close(); err != nil {
+			return err
 		}
 		if err := closeLineSpan(ctx, t, pr.ID, s.now(), "superseded"); err != nil {
 			return err

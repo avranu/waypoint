@@ -33,7 +33,9 @@ import (
 // gateway's cached task limits, so the env asks the gateway when a build
 // would. It does not carry what a restart loses and the Service makes
 // again when it is needed: the similarity and glossary indexes and the
-// relation graph (read from the database), that the goals were counted
+// relation graph (read from the database), the audit-landing duration cache
+// and its invalidation generation (rebuilt from runner_jobs on demand; the
+// generation is compared only with itself), that the goals were counted
 // (they are counted again), the goal judge timer's generation (compared
 // only with itself), the audit and branch locks (made on first use), and
 // the job ledger's counts of log records (read by job health, not by a
@@ -634,8 +636,8 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 				e.doneRound(r)
 			}
 			res, err := e.ship(e.task.Key, ShipAuto)
-			if err != nil || !strings.Contains(res.Held, h.text) {
-				t.Fatalf("held = %q, %v: want it to say %q", res.Held, err, h.text)
+			if err != nil || res.Held == "" || res.HeldNeedsAgent != (h.answers == doTell) || !strings.Contains(res.Held, h.text) {
+				t.Fatalf("held = %q (needsAgent=%v), %v: want needsAgent=%v and %q", res.Held, res.HeldNeedsAgent, err, h.answers == doTell, h.text)
 			}
 			in, err := e.s.roundInOf(e.ctx, r)
 			if err != nil {
@@ -935,7 +937,7 @@ func TestLoopSnapshotEnvMatchesABuild(t *testing.T) {
 	// a started env differ only in what loopSnapshot says a started env
 	// makes again. The three caches are named whole: each checks itself
 	// against the database before it is used.
-	remade := []string{".similar.", ".terms.", ".graph.", ".goals.checked", ".goals.judgeGen", ".auditLocks.m", ".branchLocks.m",
+	remade := []string{".similar.", ".terms.", ".graph.", ".auditLandingCache", ".auditLandingGen", ".goals.checked", ".goals.judgeGen", ".auditLocks.m", ".branchLocks.m",
 		".jobs.jobs", ".jobs.problems", ".jobs.perSrc", ".jobs.hours"}
 	for _, d := range fieldDiffs(freshService, setFields(cloned.s), remade) {
 		t.Errorf("the Service's %s: carry it in start, or name it in loopSnapshot and here", d)

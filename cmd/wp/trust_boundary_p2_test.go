@@ -215,4 +215,80 @@ func TestTrustBoundaryP2_PrePushDoesNotRunPRHeadScript(t *testing.T) {
 			t.Fatalf("expected renamed default branch (master) pre-push to run: %v\n%s", err, run2.out.text())
 		}
 	})
+
+	t.Run("preserves $0 as .waypoint/pre-push so dirname $0 stays in worktree (c12186)", func(t *testing.T) {
+		rec := fakeCLI(t, "claude", fakePrePushClaude)
+		// Mirror this repository's own .waypoint/pre-push line 8: cd "$(dirname "$0")/.."
+		script := "set -eu\n" +
+			"printf '%s' \"$0\" > \"$FAKE_OUT/arg0\"\n" +
+			"cd \"$(dirname \"$0\")/..\"\n" +
+			"git rev-parse --show-toplevel > \"$FAKE_OUT/toplevel\"\n" +
+			"pwd > \"$FAKE_OUT/pwd\"\n"
+		remote := prePushRepo(t, script)
+
+		res, o, log := runPrePushJob(t, remote, func(j *agentJob) {
+			j.Base = "main"
+			j.Branch = "pr/arg0-check"
+		})
+		if o.State != "done" || res["pushed"] != true || res["pre_push"] != "passed" {
+			t.Fatalf("outcome=%+v res=%v\n%s", o, res, log)
+		}
+		arg0, err := os.ReadFile(filepath.Join(rec, "arg0"))
+		if err != nil {
+			t.Fatalf("read arg0: %v\n%s", err, log)
+		}
+		if string(arg0) != ".waypoint/pre-push" {
+			t.Errorf("$0 = %q, want %q", string(arg0), ".waypoint/pre-push")
+		}
+		top, err := os.ReadFile(filepath.Join(rec, "toplevel"))
+		if err != nil {
+			t.Fatalf("read toplevel: %v", err)
+		}
+		pwd, err := os.ReadFile(filepath.Join(rec, "pwd"))
+		if err != nil {
+			t.Fatalf("read pwd: %v", err)
+		}
+		if strings.TrimSpace(string(pwd)) == "" || strings.TrimSpace(string(pwd)) != strings.TrimSpace(string(top)) {
+			t.Errorf("pwd = %q, git toplevel = %q; cd \"$(dirname \"$0\")/..\" escaped worktree", strings.TrimSpace(string(pwd)), strings.TrimSpace(string(top)))
+		}
+	})
+
+	t.Run("prePush returns pushable context when deadline expires during inspection (c12187)", func(t *testing.T) {
+		remote := prePushRepo(t, "exit 0\n")
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		bare, err := p.ensureClone(context.Background(), run, remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := t.TempDir()
+		gitOut(t, bare, "worktree", "add", "--detach", work, "refs/remotes/origin/main")
+		t.Cleanup(func() { gitOut(t, bare, "worktree", "remove", "--force", work) })
+		baseSHA := strings.TrimSpace(gitOut(t, work, "rev-parse", "HEAD"))
+		if err := os.WriteFile(filepath.Join(work, "change.txt"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, work, "add", "change.txt")
+		gitOut(t, work, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "Change")
+
+		// Expired deadline -> prePush skips inspection AND returns a fresh pushable context.
+		expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancelExpired()
+		res := map[string]any{}
+		pctx, pcancel := p.prePush(expired, run, agentJob{Push: true, Branch: "pr/expired"}, bare, work, nil, baseSHA, &prePushCheck{}, res)
+		defer pcancel()
+		if pctx.Err() != nil {
+			t.Errorf("prePush returned expired context %v after DeadlineExceeded; want fresh pushable context", pctx.Err())
+		}
+
+		// Manual cancellation -> prePush preserves context.Canceled.
+		canceled, cancelManual := context.WithCancel(context.Background())
+		cancelManual()
+		res2 := map[string]any{}
+		cctx, ccancel := p.prePush(canceled, run, agentJob{Push: true, Branch: "pr/canceled"}, bare, work, nil, baseSHA, &prePushCheck{}, res2)
+		defer ccancel()
+		if cctx.Err() != context.Canceled {
+			t.Errorf("prePush context err = %v after manual cancel, want context.Canceled", cctx.Err())
+		}
+	})
 }

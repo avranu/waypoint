@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -210,8 +212,9 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	// usageBatchRows or usageBatchChunks, so only a single large transcript
 	// chunk overshoots). Work whose size the upload does not set, the
 	// expired-marker prune, runs after the commit in its own short writes.
+	var observed []UsageMessageRow
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, landed = &UsageIngestResult{}, nil
+		res, landed, observed = &UsageIngestResult{}, nil, nil
 		var notable []UsageRisky
 		droppedOTLP := map[string]bool{}
 		for _, c := range in.Chunks {
@@ -224,6 +227,7 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				continue
 			}
 			res.Accepted++
+			observed = append(observed, c.Messages...)
 			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, droppedOTLP); err != nil {
 				return err
 			}
@@ -252,11 +256,31 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if err != nil {
 		return nil, err
 	}
+	if actor.IsAdmin() {
+		s.observeUsageModels(ctx, observed, maxHour)
+	}
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}
 	s.pruneUsageChunks(ctx, uid, now-usageChunkKeep.Milliseconds())
 	return res, nil
+}
+
+// observeUsageModels records the models of the rows an upload was accepted
+// with, once each at its earliest hour.
+func (s *Service) observeUsageModels(ctx context.Context, rows []UsageMessageRow, maxHour int64) {
+	earliest := map[string]int64{}
+	for _, m := range rows {
+		if m.Model == "" || rowSkip(m.Hour, maxHour, m.Session, m.Model, "model") != "" {
+			continue
+		}
+		if at, ok := earliest[m.Model]; !ok || m.Hour < at {
+			earliest[m.Model] = m.Hour
+		}
+	}
+	for _, model := range slices.Sorted(maps.Keys(earliest)) {
+		s.observeModel(ctx, model, "usage", msTime(earliest[model]))
+	}
 }
 
 // usagePruneBatch is how many expired dedup markers (usage_chunks,
@@ -502,7 +526,8 @@ type QuotaWindow struct {
 // UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
-	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Pool       string       `json:"pool,omitempty"`    // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Account    string       `json:"account,omitempty"` // provider OAuth account key (e.g. Claude accountUuid)
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
@@ -534,10 +559,18 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if !knownQuotaPool(pool) {
 		return invalid("unknown quota pool %q", clip(in.Pool, 40))
 	}
+	account := clip(strings.TrimSpace(in.Account), 80)
 	now := s.nowMS()
 	at := now
-	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
-		at = in.At
+	if in.At > 0 {
+		switch {
+		case in.At <= now+60_000 && in.At > now-quota.Fresh.Milliseconds():
+			at = in.At
+		case in.At <= now-quota.Fresh.Milliseconds():
+			// Drop explicitly stale readings rather than silently re-stamping
+			// them as fresh at server now (WP-2683).
+			return nil
+		}
 	}
 	inserted := false
 	type exhaustedHit struct {
@@ -566,8 +599,8 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			session := clip(in.Session, 80)
 			var lastReset int64
 			var lastPct float64
-			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND session = ?
-				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
+			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND at <= ? AND session = ? AND account = ?
+				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), at, session, account).Scan(&lastReset, &lastPct)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
@@ -593,13 +626,13 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				continue
 			}
 			changed = true
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
-				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model, account) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100), account); err != nil {
 				return err
 			}
 			inserted = true
 			if name == "seven_day" && pool == QuotaPoolClaude {
-				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
+				if err := s.checkQuotaJump(ctx, t, uid, account, at, w.ResetsAt); err != nil {
 					return err
 				}
 			}

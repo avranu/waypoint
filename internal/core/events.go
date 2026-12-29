@@ -88,6 +88,9 @@ type (
 	stackParentHint int64
 	// retitleHint marks an issue whose long title text a model should shorten.
 	retitleHint struct{}
+	// auditLandingIgnoreHint marks a failed audit job with gateway_error
+	// no_model_at_bar so auditLandingCache skips invalidation during outages.
+	auditLandingIgnoreHint bool
 )
 
 // withHint attaches v to e and returns e, for building an Event in a call.

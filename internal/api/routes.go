@@ -81,6 +81,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.shippingRoutes(mux)
 	s.babysitRoutes(mux)
 	s.codeAuditRoutes(mux)
+	s.modelSelectRoutes(mux)
 	s.ciBoardRoutes(mux)
 	s.serverDiagRoutes(mux)
 	s.runnersRoutes(mux)
@@ -251,6 +252,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/forges/{id}/people", a(s.setForgePeople))
 	mux.HandleFunc("GET /api/v1/forges/{id}/discover", a(s.previewDiscover))
 	mux.HandleFunc("POST /api/v1/forges/{id}/discover", a(s.discoverRepos))
+	mux.HandleFunc("POST /api/v1/forges/{id}/discover/unignore", a(s.unignoreRepo))
 	mux.HandleFunc("GET /api/v1/forges/{id}/orgs", a(s.forgeOrgs))
 	mux.HandleFunc("GET /api/v1/forges/{id}/org-hooks", a(s.listOrgHooks))
 	mux.HandleFunc("POST /api/v1/forges/{id}/org-hooks", a(s.addOrgHook))
@@ -1028,7 +1030,7 @@ func (s *Server) previewDiscover(w http.ResponseWriter, r *http.Request) (any, e
 
 // discoverRepos attaches every repo the forge's token can see, or those
 // the body picks ({"repos": [...], "skip": [...]}), making projects as
-// needed.
+// needed. It answers how many were added and which failed.
 func (s *Server) discoverRepos(w http.ResponseWriter, r *http.Request) (any, error) {
 	id, err := pathID(r, "id")
 	if err != nil {
@@ -1038,11 +1040,26 @@ func (s *Server) discoverRepos(w http.ResponseWriter, r *http.Request) (any, err
 	if err := decodeOptional(r, &pick); err != nil {
 		return nil, err
 	}
-	n, err := s.svc.DiscoverRepos(r.Context(), actorFrom(r), id, pick)
+	n, failed, err := s.svc.DiscoverRepos(r.Context(), actorFrom(r), id, pick)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]int{"added": n}, nil
+	return map[string]any{"added": n, "failed": failed}, nil
+}
+
+// unignoreRepo offers an ignored repo to discovery again.
+func (s *Server) unignoreRepo(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Repo string `json:"repo"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return nil, s.svc.UnignoreRepo(r.Context(), actorFrom(r), id, in.Repo)
 }
 
 func (s *Server) forgeOrgs(w http.ResponseWriter, r *http.Request) (any, error) {

@@ -48,6 +48,27 @@ var (
 	coderabbitRateLimitWaitRE    = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
 
+// defaultTrustedRelayedReviewBots is the default explicit allowlist of bot
+// accounts whose mirror-relayed PR review notes and threads are admitted
+// without human outside-text approval (WP-2705). Exact GitHub/Forgejo "[bot]"
+// logins only: never bare names without "[bot]" and never wildcard suffixes
+// like "*-bot".
+var defaultTrustedRelayedReviewBots = []string{
+	"coderabbitai[bot]",
+}
+
+// defaultTrustedRelayedBot reports whether login is on the default allowlist
+// (exact case-insensitive match). Used by pure helpers without DB access.
+func defaultTrustedRelayedBot(login string) bool {
+	l := strings.TrimSpace(login)
+	for _, a := range defaultTrustedRelayedReviewBots {
+		if strings.EqualFold(l, a) {
+			return true
+		}
+	}
+	return false
+}
+
 // isCodeRabbitBotLogin reports whether login is CodeRabbit's exact GitHub App
 // bot account ("coderabbitai[bot]"). Bare "coderabbitai" without "[bot]" is
 // rejected so a regular user account cannot impersonate CodeRabbit (WP-2705).
@@ -265,6 +286,8 @@ type notePart struct {
 	line                    int
 	bot                     bool
 	relayID, relayAuthor    string
+	// relayedFrom is the source forge kind of a relayed note.
+	relayedFrom string
 }
 
 // noteParts are the review comments in a review body or conversation
@@ -278,7 +301,7 @@ type notePart struct {
 // posted is read as a relay: anyone can type one (WP-459); and a bot's
 // marker counts only from an account Waypoint posts as (ours, WP-934).
 func noteParts(n PRNote, whole bool, mirror string, ours posters) []notePart {
-	return notePartsFor(n, whole, mirror, ours, validTrustedRelayedReviewBot)
+	return notePartsFor(n, whole, mirror, ours, defaultTrustedRelayedBot)
 }
 
 // notePartsFor splits a PR note like noteParts, classifying relayed bot
@@ -288,33 +311,37 @@ func notePartsFor(n PRNote, whole bool, mirror string, ours posters, trustedBot 
 	fromMirror := mirror != "" && strings.EqualFold(strings.TrimSpace(n.Author), strings.TrimSpace(mirror))
 	oneBot := !fromMirror && (isBotLogin(n.Author) || ours.botText(n.Author, n.Body))
 	one := []notePart{{kind: n.Kind, extID: n.ID, body: n.Body, bot: oneBot}}
+	r, ok := parseRelay(n.Body)
+	relay := ok && fromMirror
+	// Who wrote it (and its validated relay ID for line/reply notes) is read
+	// before a note is kept whole: the upsert replaces bot/relay_id/relay_author
+	// on every sync, so a settled valid relay must retain its identity while an
+	// edited/spoofed relay clears it (audit 5780.2, c12197).
+	bot := relay && trustedBot != nil && trustedBot(r.author)
+	if relay {
+		one[0].bot, one[0].relayAuthor, one[0].relayedFrom = bot, r.author, r.forge
+		if r.path != "" || r.verb == "replied" {
+			one[0].path, one[0].line = r.path, r.line
+			if bot || r.verb == "replied" {
+				one[0].relayID = r.finding
+			}
+		}
+	}
 	if whole && !cutInPacket(n.Body) {
 		return one
 	}
-	r, ok := parseRelay(n.Body)
-	if !ok || !fromMirror {
+	if !relay {
 		if statusOnly(n.Body, -1) {
 			return nil
 		}
 		return one
 	}
-	bot := trustedBot != nil && trustedBot(r.author)
-	one[0].bot = bot
-	one[0].relayAuthor = r.author
 	switch {
 	case r.verb == "approved" || r.verb == "dismissed":
 		return nil
 	case r.verb == "replied" && bot:
 		return nil
 	case r.path != "" || r.verb == "replied":
-		one[0].path, one[0].line = r.path, r.line
-		// A bot's lone line comment or a verified person thread reply whose
-		// leading finding marker matches the mirror's own trailing line ID
-		// keeps relayID; non-bot inline comments never extract relayID
-		// (WP-2707, audit 5754.2).
-		if bot || r.verb == "replied" {
-			one[0].relayID = r.finding
-		}
 		return one
 	case !bot || r.markKind != "review" || (r.verb != "reviewed" && r.verb != "requested changes"):
 		// Only verified review bots (e.g. coderabbitai[bot]) posting mirrored
@@ -338,7 +365,7 @@ func splitRelayedReviewParts(noteID, noteKind string, r relayed, bot bool) []not
 	head, lines := splitRelayLines(r.text)
 	var out []notePart
 	if !statusOnly(head, len(lines)) {
-		out = append(out, notePart{kind: noteKind, extID: noteID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author})
+		out = append(out, notePart{kind: noteKind, extID: noteID, body: r.header + "\n\n" + head, bot: bot, relayAuthor: r.author, relayedFrom: r.forge})
 	}
 	places, seen, seenFinding := map[string]int{}, map[string]int{}, map[string]bool{}
 	for _, l := range lines {
@@ -361,7 +388,7 @@ func splitRelayedReviewParts(noteID, noteKind string, r relayed, bot bool) []not
 				id += "-" + strconv.Itoa(seen[id])
 			}
 		}
-		out = append(out, notePart{kind: "relayed", extID: id, path: l.path, line: l.line, bot: bot, relayID: l.finding, relayAuthor: r.author,
+		out = append(out, notePart{kind: "relayed", extID: id, path: l.path, line: l.line, bot: bot, relayID: l.finding, relayAuthor: r.author, relayedFrom: r.forge,
 			body: "**" + r.author + "** " + r.verb + " on " + l.place + ":\n\n" + l.text})
 	}
 	return out

@@ -345,7 +345,8 @@ func (c *StepCtx) runnerOwnerName(id int64) string {
 // the work, was the problem: a limit, an outage, a missing model or sign-in.
 var modelFailureWords = []string{"rate limit", "rate-limit", "429", "529", "quota", "usage limit", "overloaded", "model not found", "unknown model",
 	"model_not_found", "capacity", "insufficient", "credit balance", "billing", "isn't signed in", "not signed in", "ended without an answer",
-	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "resource_exhausted",
+	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "opencode's model refused",
+	"no_model_at_bar", "nothing at the quality bar", "resource_exhausted",
 	"spend limit", "invalid model", "cannot use this model", "can't run a read-only job here"}
 
 // limitWords say a plan's or provider's usage limit stopped the job: what

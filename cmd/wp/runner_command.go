@@ -34,6 +34,11 @@ type applyJob struct {
 	Push   bool         `json:"push"`
 }
 
+type reviewDiffFile struct {
+	Path string `json:"path"`
+	Diff string `json:"diff"`
+}
+
 type agentJob struct {
 	CLI             string `json:"cli"`
 	Model           string `json:"model"`
@@ -56,6 +61,10 @@ type agentJob struct {
 	// Target is the branch the work is going into, when it isn't the
 	// default one: a protected file the same as it there was merged in.
 	Target string `json:"target"`
+	// MergeTarget tells the runner to cleanly merge Target into the checkout
+	// before starting the agent (or after applying a held patch) when Target
+	// is ahead and merges without conflicts.
+	MergeTarget bool `json:"merge_target,omitempty"`
 	// Patch, for a job that runs no agent: changes to protected files held
 	// back from a round, applied to Branch and pushed once checked.
 	Patch string `json:"patch"`
@@ -66,6 +75,9 @@ type agentJob struct {
 	// CLI must not be able to read beyond its checkout; a CLI that can't be
 	// confined is refused (WP-6).
 	Confine bool `json:"confine"`
+	// ReviewDiff: per-file annotated PR diffs written into `.waypoint-review/`
+	// inside a review checkout when the full PR diff exceeds the prompt cap (WP-2862).
+	ReviewDiff []reviewDiffFile `json:"review_diff,omitempty"`
 	// DiffFrom, for an audit: the commit the change starts from. The diff
 	// from it to Base goes into the prompt (WP-348).
 	DiffFrom string `json:"diff_from"`
@@ -88,8 +100,13 @@ type agentJob struct {
 	GatewayFileMax    int64 `json:"gateway_file_max,omitempty"`
 	// GatewayQueueMax (seconds), for such an audit: how long its task may
 	// wait queued at the gateway before the runner stops it, so Waypoint
-	// can go on to a local model (WP-2101); 0: as long as the job has.
+	// can go on to a local model (WP-2101); 0: runner default.
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayRunMax (seconds), for such an audit: how long its task may stay
+	// in the running state before the runner cancels it and reports
+	// gateway_stalled so Waypoint can fail over to the next model (WP-2743);
+	// 0: runner default (core.GatewayRunMax).
+	GatewayRunMax int64 `json:"gateway_run_max,omitempty"`
 	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
 	// GatewayWarmSession carry optional OpenLLMs routing hints (WP-2573, WP-ADR178).
 	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`
