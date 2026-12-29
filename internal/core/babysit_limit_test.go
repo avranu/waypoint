@@ -476,11 +476,14 @@ func TestBabysitFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 		// and a runtime Claude usage limit is recorded in auditSpent,
 		// resolveRoundFallback still holds instead of dispatching Claude
 		// (whereas QuotaOffUntil alone overrides quota_samples per WP-2538).
+		// Record the runtime limit before SetAutopilot lifts the policy quota
+		// hold, because SetAutopilot asynchronously wakes quota-held babysits
+		// via wakeQuotaHeldBabysits.
+		be.s.auditSpent.noteUntil(be.clockNow(), now.Add(24*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
 		offUntil := be.clockNow().Add(2 * time.Hour)
 		if _, err := be.s.SetAutopilot(be.ctx, be.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
 			t.Fatal(err)
 		}
-		be.s.auditSpent.noteUntil(be.clockNow(), now.Add(24*time.Hour), be.admin.User.ID, claudeCLI, "sonnet")
 		be.s.Wait()
 		claudeOnly()
 		be.step()
