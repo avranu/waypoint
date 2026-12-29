@@ -287,8 +287,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -345,8 +348,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -409,8 +415,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")

@@ -316,7 +316,7 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 // no_model_at_bar answer parks its bar, for the one family it was aimed at or,
 // with family "", for any (parkGatewayBar).
 func gatewayBarKey(bar, family string) string {
-	return gatewayRefusalKey("bar:"+strings.ToLower(strings.TrimSpace(bar)), family)
+	return gatewayRefusalKey("bar:"+canonicalWeakestKey(bar), family)
 }
 
 // parkGatewayBar keeps low-quota routing from counting the gateway as
@@ -347,7 +347,7 @@ func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64)
 		}
 	}
 	ttl := gatewayRefusedFor
-	if a.Weakest == reviewFloorBar {
+	if isReviewFloorBar(a.Weakest) {
 		ttl = floorBarParkDuration
 	}
 	s.gatewayRefused.Store(gatewayBarKey(a.Weakest, a.targetFamily), gatewayRefusedModel{until: s.now().Add(ttl), why: gatewayNoModelAtBar})
