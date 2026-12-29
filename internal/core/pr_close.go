@@ -494,11 +494,19 @@ func (s *Service) recordPRCloseRequestFailure(ctx context.Context, actor *Actor,
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE requests SET error = ?, updated_at = ? WHERE id = ?`, msg, now, reqID); err != nil {
 		s.log.WarnContext(ctx, "record PR close failure on request", "request", reqID, "err", err)
 	}
-	pr, _ := s.prByID(ctx, s.db.R, prID)
 	var pid int64
 	var target, url string
-	if pr != nil {
-		pid, _ = s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+	pr, perr := s.prByID(ctx, s.db.R, prID)
+	if perr != nil {
+		if readFault(perr) {
+			s.log.WarnContext(ctx, "read PR for close failure audit", "request", reqID, "pr", prID, "err", perr)
+		}
+	} else if pr != nil {
+		var aerr error
+		pid, aerr = s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+		if aerr != nil && readFault(aerr) {
+			s.log.WarnContext(ctx, "read project for close failure audit", "request", reqID, "pr", prID, "err", aerr)
+		}
 		target, url = fmt.Sprintf("%s#%d", pr.Repo, pr.Number), pr.URL
 	}
 	auditActor := actor
