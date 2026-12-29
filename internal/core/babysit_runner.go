@@ -181,7 +181,7 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 				consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
 			}
 		}
-		if until := s.auditSpent.untilCLI(now, b.ownerID, claudeCLI); until.After(now) {
+		if until := s.auditSpentPoolUntil(ctx, b.ownerID, QuotaPoolClaude, now); until.After(now) {
 			consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
 		}
 		if pr != nil {
@@ -294,7 +294,7 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 					consider(msTime(b.limits[pool].Until), pWait)
 					continue
 				}
-				if until := s.auditSpent.untilModel(now, b.ownerID, assessorCLI, m); until.After(now) {
+				if until := s.auditSpentPoolUntil(ctx, b.ownerID, auditSpentPoolKey(assessorCLI, m), now); until.After(now) {
 					consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
 					continue
 				}

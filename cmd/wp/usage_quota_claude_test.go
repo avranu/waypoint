@@ -622,18 +622,7 @@ func TestAutopilotTextSurfacesStaleQuotaReading(t *testing.T) {
 	o.Meter.WeekCap = &cap90
 	o.Meter.QuotaSampled = &staleSampled
 	o.Meter.QuotaStale = true
-	o.Meter.Pools = []struct {
-		Pool         string     `json:"pool"`
-		Label        string     `json:"label"`
-		Active       bool       `json:"active"`
-		WeekPercent  *float64   `json:"week_percent"`
-		WeekEven     *float64   `json:"week_even"`
-		WeekCap      *float64   `json:"week_cap"`
-		FiveHour     *float64   `json:"five_hour_percent"`
-		QuotaSampled *time.Time `json:"quota_sampled_at"`
-		FiveSampled  *time.Time `json:"five_hour_sampled_at"`
-		QuotaStale   bool       `json:"quota_stale"`
-	}{
+	o.Meter.Pools = []apQuotaPool{
 		{
 			Pool: core.QuotaPoolClaude, Label: "Claude Code", Active: true,
 			WeekPercent: &p10, WeekEven: &e87, WeekCap: &cap90,

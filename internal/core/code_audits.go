@@ -2369,16 +2369,23 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
-func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
-	until, at, ok := s.auditSpent.activeEntryCLI(now, owner, claudeCLI)
+// auditSpentPoolUntil returns when owner's active auditSpent cooldown on pool
+// ends, clearing and returning zero if a mid-window quota reset happened after
+// the cooldown was recorded (WP-2998).
+func (s *Service) auditSpentPoolUntil(ctx context.Context, owner int64, pool string, now time.Time) time.Time {
+	until, at, ok := s.auditSpent.activeEntryPool(now, owner, pool)
 	if !ok {
-		return false
+		return time.Time{}
 	}
-	if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
-		s.auditSpent.clearCLI(owner, claudeCLI)
-		return false
+	if owner != 0 && knownQuotaPool(pool) && s.limitWasResetForPool(ctx, s.db.R, owner, pool, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}, now) {
+		s.auditSpent.clearPool(owner, pool)
+		return time.Time{}
 	}
-	return true
+	return until
+}
+
+func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
+	return !s.auditSpentPoolUntil(ctx, owner, QuotaPoolClaude, now).IsZero()
 }
 
 // auditModelSpent reports whether m is known to be usage-limited right now for
@@ -2395,7 +2402,7 @@ func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel
 		if owner != 0 && s.claudeQuotaLimitsOffQ(ctx, s.db.R, owner, now) {
 			return false
 		}
-	} else if s.auditSpent.active(now, owner, m.CLI, m.Model) {
+	} else if s.auditSpentPoolUntil(ctx, owner, auditSpentPoolKey(m.CLI, m.Model), now).After(now) {
 		return true
 	}
 	if pool := quotaPoolForCLI(m.CLI, m.Model); pool != "" && owner != 0 && s.quotaFullUntilPool(ctx, owner, pool, now).After(now) {
@@ -5660,13 +5667,29 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 // poolUntil is when the owner's cooldown on a quota pool (by its key, as
 // auditSpentPoolKey names it) ends, or the zero time when none is running.
 func (t *auditSpentTracker) poolUntil(now time.Time, ownerID int64, pool string) time.Time {
+	u, _, _ := t.activeEntryPool(now, ownerID, pool)
+	return u
+}
+
+func (t *auditSpentTracker) activeEntryPool(now time.Time, ownerID int64, pool string) (until, at time.Time, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.until[auditSpentPoolMapKey{ownerID: ownerID, pool: pool}]
-	if !ok || !now.Before(e.until) {
-		return time.Time{}
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return time.Time{}, time.Time{}, false
 	}
-	return e.until
+	if !now.Before(e.until) {
+		delete(t.until, k)
+		return time.Time{}, time.Time{}, false
+	}
+	return e.until, e.at, true
+}
+
+func (t *auditSpentTracker) clearPool(ownerID int64, pool string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.until, auditSpentPoolMapKey{ownerID: ownerID, pool: pool})
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
