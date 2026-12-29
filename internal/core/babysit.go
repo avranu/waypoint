@@ -776,19 +776,24 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 		return nil, invalid("this pull request isn't babysat")
 	}
 	// Clearing an agent-stop comment hold on an already-stopped babysit only
-	// resets stopped_by_agent without re-running endBabysit, emitting a
-	// duplicate Stopped->Stopped event, or resending a "stopped" tell (#7134.23).
+	// resets stopped_by_agent without re-running endBabysit or resending a
+	// "stopped" tell (#7134.23), while emitting EvBabysit so live UI/prWait
+	// refresh and waking maybeAutoMerge for armed PRs (#7260.10).
 	if personClearingAgentHold {
 		if err := s.write(ctx, actor, func(t *tx) error {
 			if _, err := t.ExecContext(ctx, `UPDATE babysits SET stopped_by_agent = 0, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
 				return err
 			}
 			t.audit(AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "cleared agent-stop comment hold"})
+			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: BabysitStopped, New: BabysitStopped, Data: prEventData(pr, map[string]any{"babysit": b.ID, "reason": "cleared agent-stop comment hold"})})
 			return nil
 		}); err != nil {
 			return nil, err
 		}
-		return s.latestBabysit(ctx, s.db.R, prID)
+		latest, err := s.latestBabysit(ctx, s.db.R, prID)
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() { s.maybeAutoMerge(bg, pr.ID) })
+		return latest, err
 	}
 	who := actorName(actor)
 	if b.JobID != 0 {

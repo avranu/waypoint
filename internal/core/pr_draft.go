@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -45,10 +47,47 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
 	}
 
-	if draft && pr.State == "draft" {
+	if draft && pr.State == "draft" && !pr.WipAuto && pr.ArmedAt == nil && pr.QueuedAt == nil {
 		return s.GetPullRequest(ctx, actor, pr.ID)
 	}
 	if !draft && pr.State == "open" {
+		return s.GetPullRequest(ctx, actor, pr.ID)
+	}
+
+	// Already a draft on the forge, but still marked wip_auto or armed/queued
+	// (e.g. a Forgejo wp ship draft): clear auto-promotion and disarm locally
+	// without re-editing the forge title (#7228.7, #7260.4).
+	if draft && pr.State == "draft" {
+		unlockMerge := forgeLocks.lock(fmt.Sprintf("merge:%d", pr.ID))
+		err = s.write(ctx, actor, func(t *tx) error {
+			cur, err := s.prByID(ctx, t, pr.ID)
+			if err != nil {
+				return err
+			}
+			hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
+				ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
+				armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
+				armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
+				arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
+				WHERE id = ? AND state = 'draft' AND outside = 0`, hasAutoLabel, pr.ID); err != nil {
+				return err
+			}
+			if err := closeLineSpan(ctx, t, pr.ID, s.now(), "marked draft"); err != nil {
+				return err
+			}
+			t.audit(AuditEntry{Action: "pr.draft", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+				Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: "marked “" + excerpt(stripWIP(pr.Title), 120) + "” as draft", About: actor.AgentName()})
+			t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "draft", Data: map[string]any{"pr_id": pr.ID, "state": "draft"}})
+			return nil
+		})
+		unlockMerge()
+		if err != nil {
+			return nil, err
+		}
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.nudgeMergeWaiters(bg, pr)
+		s.nudgeLine(bg, pr)
 		return s.GetPullRequest(ctx, actor, pr.ID)
 	}
 
@@ -109,13 +148,20 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 	err = s.write(ctx, actor, func(t *tx) error {
 		if draft {
 			// Explicitly drafting a PR clears wip_auto and disarms/unqueues
-			// auto-merge so the merge line won't promote and merge it (#7228.7).
+			// auto-merge (and suppresses armByLabel when automerge label is
+			// present) so neither the merge line nor the forge webhook re-arms
+			// or promotes it (#7228.7, #7260.4).
+			cur, err := s.prByID(ctx, t, pr.ID)
+			if err != nil {
+				return err
+			}
+			hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
 				state = 'draft', ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
 				armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
-				armed_label = CASE WHEN armed_label = 1 THEN 2 ELSE armed_label END,
+				armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
 				arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
-				WHERE id = ? AND state = 'open' AND outside = 0`, pr.ID); err != nil {
+				WHERE id = ? AND state = 'open' AND outside = 0`, hasAutoLabel, pr.ID); err != nil {
 				return err
 			}
 			if err := closeLineSpan(ctx, t, pr.ID, s.now(), "marked draft"); err != nil {

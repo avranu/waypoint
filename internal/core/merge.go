@@ -755,7 +755,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	if pr.SupersededAt != nil {
 		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
 	}
-	if actor.IsAgent() {
+	if isPRGateAgent(actor) {
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
 			return nil, err
 		}
@@ -787,7 +787,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if pr.Outside {
 			return nil, errPROutside(pr)
 		}
-		if actor.IsAgent() {
+		if isPRGateAgent(actor) {
 			if roundID, blk, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 				return nil, cerr
 			} else if why != "" {
@@ -830,7 +830,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		}
 		return s.armMerge(ctx, actor, pr, in.Style, in.AllowDuplicate)
 	}
-	if actor.IsAgent() {
+	if isPRGateAgent(actor) {
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			return nil, cerr
 		} else if why != "" {
@@ -1238,12 +1238,12 @@ func (s *Service) mergeNow(ctx context.Context, actor *Actor, pr *PullRequest, i
 	if err != nil {
 		return "", s.heldRead(ctx, pr, "work out whether a pull request may merge", "whether it may merge couldn't be read", err)
 	}
-	if !in.armed && !actor.IsAgent() {
+	if !in.armed && !isPRGateAgent(actor) {
 		if rd.Reasons = withoutMergeWaits(rd.Reasons); len(rd.Reasons) == 0 {
 			rd.Ready = true
 		}
 	}
-	if !in.armed && actor.IsAgent() {
+	if !in.armed && isPRGateAgent(actor) {
 		if why, _ := s.driftHold(ctx, cur, true); why != "" && !slices.Contains(rd.Reasons, why) {
 			rd.Reasons = append(rd.Reasons, why)
 			rd.Ready = false

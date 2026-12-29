@@ -96,14 +96,16 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 		return nil, fmt.Errorf("label %s#%d: %w", pr.Repo, pr.Number, err)
 	}
 
+	// Apply add before remove locally to match httpForgeClient.ChangePRLabels
+	// order on GitHub and Forgejo (#7260.7).
 	labels := slices.Clone(pr.Labels)
-	for _, rem := range remove {
-		labels = slices.DeleteFunc(labels, func(l string) bool { return strings.EqualFold(l, rem) })
-	}
 	for _, a := range add {
 		if !slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, a) }) {
 			labels = append(labels, a)
 		}
+	}
+	for _, rem := range remove {
+		labels = slices.DeleteFunc(labels, func(l string) bool { return strings.EqualFold(l, rem) })
 	}
 	lb, _ := json.Marshal(labels)
 
