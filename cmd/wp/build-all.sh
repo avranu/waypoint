@@ -2,7 +2,24 @@
 set -eu
 out=${1:?usage: build-all.sh OUTDIR [VERSION]}
 version=${2:-dev}
-jobs=${BUILD_JOBS:-3}
+# Default to 1 concurrent target: cmd/wp imports internal/core (307k non-test
+# lines); a single compile was measured at 4.33 GiB RSS (4,537,428 KB on
+# 2026-12-27) and already saturates CI's 3-core containers via Go's internal
+# parallelism. Running 3 GOOS/GOARCH compiles at once OOM-killed Forgejo
+# release runs #8648, #8675 (even on a fast runner), and #8696 (WP-2937).
+# Warm-cache cost on the e2e host-only cli build (WP_TARGETS=linux/amd64) is
+# +3.4s (9.2s vs 5.9s) on a 45m job; set BUILD_JOBS=N to override.
+jobs=${BUILD_JOBS:-1}
+case "$jobs" in
+  ''|*[!0-9]*)
+    echo "build-all.sh: BUILD_JOBS must be a positive integer, got '$jobs'" >&2
+    exit 2
+    ;;
+esac
+if [ "$jobs" -lt 1 ]; then
+  echo "build-all.sh: BUILD_JOBS must be a positive integer, got '$jobs'" >&2
+  exit 2
+fi
 rm -rf "$out"
 mkdir -p "$out"
 
