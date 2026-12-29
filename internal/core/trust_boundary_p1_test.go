@@ -2555,7 +2555,7 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=1 -->\nFinding"},
 			mappedBotMirror,
 		}}
-		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, th, 1); err != nil || !ok || got.ID != mappedBotMirror.ID {
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, th, 1, be.s.waypointPosters(be.ctx, fj)); err != nil || !ok || got.ID != mappedBotMirror.ID {
 			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot via mirror) = (%+v, %v, %v), want %s", got, ok, err, mappedBotMirror.ID)
 		}
 		// Same for a native forge mapped person with a bot-like login.
@@ -2569,7 +2569,7 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=2 -->\nFinding"},
 			mappedBotNative,
 		}}
-		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, thNative, 1); err != nil || !ok || got.ID != mappedBotNative.ID {
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, thNative, 1, be.s.waypointPosters(be.ctx, fj)); err != nil || !ok || got.ID != mappedBotNative.ID {
 			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot native) = (%+v, %v, %v), want %s", got, ok, err, mappedBotNative.ID)
 		}
 	})

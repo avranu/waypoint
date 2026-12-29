@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -26,29 +25,6 @@ var (
 	crNitpickRE     = lazyre.New(`(?i)\bnitpick`)
 	crSeverities    = map[string]string{"Critical": "critical", "Major": "high", "Minor": "medium", "Trivial": "low"}
 )
-
-// botComment: a bot wrote it, directly or relayed. A forge's mirror account is
-// relay-only transport, so mirrored comments rely solely on the stored rc.Bot
-// classification (computed from the configured trusted review-bot allowlist at
-// sync time), never guessing from a bot-like mirror login or an arbitrary
-// "[bot]" suffix in the body (WP-2705).
-func (rc *PRReviewComment) botComment() bool {
-	if rc.Bot || rc.FindingID != 0 {
-		return true
-	}
-	if rc.mirrored() {
-		return false
-	}
-	return isBotLogin(rc.Author)
-}
-
-// mirrored says whether the forge's mirror posted the comment, as a copy
-// from another forge: its author is the forge's mirror account. Neither a
-// relay's marker nor its header says so, since anyone can type them
-// (WP-459).
-func (rc *PRReviewComment) mirrored() bool {
-	return rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror)
-}
 
 // severity is a bot's comment's severity: its finding's, else the highest
 // its text marks; "" for a person's comment or when none is known.

@@ -266,6 +266,13 @@ func isForgeSyncBranch(ref string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ref)), "forge-sync/pr/")
 }
 
+// isDependencyUpdateBranch reports whether ref is an automated dependency-update
+// branch (Renovate or Dependabot; WP-2219).
+func isDependencyUpdateBranch(ref string) bool {
+	r := strings.ToLower(strings.TrimSpace(ref))
+	return strings.HasPrefix(r, "renovate/") || strings.HasPrefix(r, "dependabot/")
+}
+
 // isMirrored reports whether pr is a mirrored copy (a forge-sync/pr/* branch
 // or a PR whose unwrapped Author differs from its forge-reported forgeAuthor,
 // which only occurs for MirrorAccount copies).

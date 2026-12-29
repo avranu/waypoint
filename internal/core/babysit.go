@@ -45,7 +45,6 @@ const (
 	babysitModel           = "sonnet"
 	babysitEffort          = "high"
 	babysitJobTimeout      = 60 * 60
-	babysitSource          = "babysit"
 	babysitResyncEvery     = 5 * time.Minute
 	babysitRestResyncEvery = time.Hour
 )

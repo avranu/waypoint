@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+const (
+	// babysitSource is the source of a babysit round runner job.
+	babysitSource = "babysit"
+	// babysitHeldSource is the source of the runner job that applies a held
+	// change, apart from the babysit's rounds.
+	babysitHeldSource = "babysit_held"
+)
+
 // jobTokenPermissions is what a job's token may do: the work an agent does
 // on a task, and nothing that runs code, spends credit or changes who can
 // do what.

@@ -221,8 +221,9 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if _, hasModel := argAfter(dNoGW.args, "--model"); hasModel {
 		t.Errorf("no-gateway empty-model unexpectedly passed --model: %v", dNoGW.args)
 	}
-	if !dNoGW.keepKeys {
-		t.Errorf("no-gateway empty-model keepKeys = false, want true")
+	// WP-2711: read-only OpenCode jobs always strip ambient provider API keys.
+	if dNoGW.keepKeys {
+		t.Errorf("no-gateway empty-model read-only keepKeys = true, want false")
 	}
 
 	// With OpenLLMs configured, empty-model must explicitly route through
@@ -279,8 +280,16 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if err != nil {
 		t.Fatalf("opencodeDriver openrouter: %v", err)
 	}
-	if !dOther.keepKeys {
-		t.Errorf("openrouter keepKeys = false, want true")
+	// WP-2711: read-only OpenCode jobs strip ambient provider API keys; edit_run keeps them for non-OpenLLMs models.
+	if dOther.keepKeys {
+		t.Errorf("openrouter read-only keepKeys = true, want false")
+	}
+	dOtherEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "openrouter/some/model", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver openrouter edit_run: %v", err)
+	}
+	if !dOtherEdit.keepKeys {
+		t.Errorf("openrouter edit_run keepKeys = false, want true")
 	}
 	cfgOther := parseCfg(t, dOther.env["OPENCODE_CONFIG_CONTENT"])
 	if dp := disabledSet(cfgOther); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
@@ -298,8 +307,15 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if gotModel, ok := argAfter(dGo.args, "--model"); !ok || gotModel != "opencode-go/muse-ember-1.1" {
 		t.Errorf("opencode-go args = %v, want --model opencode-go/muse-ember-1.1", dGo.args)
 	}
-	if !dGo.keepKeys {
-		t.Errorf("opencode-go keepKeys = false, want true")
+	if dGo.keepKeys {
+		t.Errorf("opencode-go read-only keepKeys = true, want false")
+	}
+	dGoEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "opencode-go/muse-ember-1.1", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver opencode-go edit_run: %v", err)
+	}
+	if !dGoEdit.keepKeys {
+		t.Errorf("opencode-go edit_run keepKeys = false, want true")
 	}
 	cfgGo := parseCfg(t, dGo.env["OPENCODE_CONFIG_CONTENT"])
 	if dp := disabledSet(cfgGo); !slices.Contains(dp, "opencode") || slices.Contains(dp, "opencode-go") {
