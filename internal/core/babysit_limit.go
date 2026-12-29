@@ -443,6 +443,7 @@ func (s *Service) limitWasResetForPool(ctx context.Context, q queryer, uid int64
 		line, err := currentQuotaForPoolQ(ctx, q, uid, pool, sp.span, now)
 		if err != nil {
 			s.log.WarnContext(ctx, "read the quota", "user", uid, "pool", pool, "span", sp.span, "err", err)
+			anyStillFull = true
 			continue
 		}
 		if line == nil || line.Reset <= nowMS {

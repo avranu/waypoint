@@ -573,7 +573,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		}
 	}
 	inserted := false
-	resetDetected := false
+	var insertedSpans []insertedQuotaSpan
 	type exhaustedHit struct {
 		span     string
 		pct      float64
@@ -584,7 +584,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	err = s.write(ctx, actor, func(t *tx) error {
 		hit = nil
 		inserted = false
-		resetDetected = false
+		insertedSpans = nil
 		changed := false
 		for _, item := range []struct {
 			name string
@@ -628,30 +628,13 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				continue
 			}
 			changed = true
-			var beforeResets []QuotaGuardReset
-			checkReset := false
-			if w.ResetsAt > now {
-				if might, merr := quotaWindowMightReset(ctx, t, uid, pool, name, w.ResetsAt, at, w.Percent); merr == nil && might {
-					if br, _, berr := windowResetsForAccount(ctx, t, uid, pool, account, name, w.ResetsAt, at); berr == nil {
-						beforeResets = br
-						checkReset = true
-					}
-				}
-			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model, account) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100), account); err != nil {
 				return err
 			}
 			inserted = true
-			if checkReset {
-				if ar, curPct, aerr := windowResetsForAccount(ctx, t, uid, pool, account, name, w.ResetsAt, at); aerr == nil {
-					if nr, ok := newQuotaResetSince(beforeResets, ar); ok {
-						resetDetected = true
-						if nerr := s.notifyUnexpectedQuotaReset(ctx, t, uid, pool, account, name, w.ResetsAt, nr, curPct, now); nerr != nil {
-							s.log.WarnContext(ctx, "quota reset alert", "user", uid, "pool", pool, "span", name, "err", nerr)
-						}
-					}
-				}
+			if w.ResetsAt > now {
+				insertedSpans = append(insertedSpans, insertedQuotaSpan{span: name, resetsAt: w.ResetsAt})
 			}
 			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, account, at, w.ResetsAt); err != nil {
@@ -670,9 +653,6 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if err != nil {
 		return err
 	}
-	if resetDetected {
-		s.clearPoolSpentOnReset(ctx, uid, pool)
-	}
 	if hit != nil {
 		h := *hit
 		machine := in.Machine
@@ -682,10 +662,14 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		})
 	}
 	if inserted {
+		resetWake := s.reconcileQuotaResets(ctx, uid, pool, account, insertedSpans, at, now)
+		if s.reconcileAuditSpentPool(ctx, uid, pool, msTime(now)) {
+			resetWake = true
+		}
 		s.wakeQuotaPausedSteps(ctx, uid, pool)
-		if pool == QuotaPoolClaude || resetDetected {
+		if pool == QuotaPoolClaude || resetWake {
 			s.wakeQuotaHeldBabysits(ctx, uid)
-			if resetDetected {
+			if resetWake {
 				s.wakeLimitWaitingBabysits(ctx, uid)
 			}
 			s.kickRunners()

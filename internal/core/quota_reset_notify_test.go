@@ -542,3 +542,151 @@ func TestBabysitLimitedPoolsClosesRowsBeforeResetQuery(t *testing.T) {
 		t.Fatalf("expected %s to remain held without reset, got %+v", QuotaPoolAntigravityGemini, held)
 	}
 }
+
+func TestQuotaResetFailedNoticeDoesNotMarkAlertAndRetries(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	uid := e.me.User.ID
+	t0 := e.clockNow()
+	weekEnd := t0.Add(4 * 24 * time.Hour).UnixMilli()
+
+	// Seed 80% weekly usage.
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 80, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a transient storeNotice failure on notifications insert.
+	if _, err := e.s.db.W.Exec(`CREATE TRIGGER fail_quota_reset_notice
+		BEFORE INSERT ON notifications
+		WHEN NEW.kind = 'quota_reset'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated notice failure');
+		END`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mid-period reset arrives while storeNotice is failing: quota ingestion must
+	// still succeed, and no quota_reset_alerts marker may be left behind.
+	e.setClock(t0.Add(10 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 0, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatalf("RecordQuota should still commit sample on notice error: %v", err)
+	}
+	e.s.Wait()
+
+	var alertCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM quota_reset_alerts WHERE user_id = ?`, uid).Scan(&alertCount); err != nil {
+		t.Fatal(err)
+	}
+	if alertCount != 0 {
+		t.Fatalf("quota_reset_alerts count after failed storeNotice = %d, want 0", alertCount)
+	}
+
+	// Clear the simulated fault and post a subsequent rising reading: the
+	// unalerted reset must be retried and delivered once.
+	if _, err := e.s.db.W.Exec(`DROP TRIGGER fail_quota_reset_notice`); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(t0.Add(20 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 5, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM quota_reset_alerts WHERE user_id = ?`, uid).Scan(&alertCount); err != nil {
+		t.Fatal(err)
+	}
+	if alertCount != 1 {
+		t.Fatalf("quota_reset_alerts count after retry = %d, want 1", alertCount)
+	}
+	list, _, err := e.s.ListNotifications(e.ctx, e.me, false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got int
+	for _, n := range list {
+		if n.Kind == NotifyQuotaReset {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("quota_reset notifications after retry = %d, want 1", got)
+	}
+
+	// A later rising reading must not duplicate the notification.
+	e.setClock(t0.Add(30 * time.Minute))
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 9, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	list, _, err = e.s.ListNotifications(e.ctx, e.me, false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = 0
+	for _, n := range list {
+		if n.Kind == NotifyQuotaReset {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("quota_reset notifications after subsequent rise = %d, want 1", got)
+	}
+}
+
+func TestQuotaResetStaleHistoricalResetDoesNotAlert(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	uid := e.me.User.ID
+	now := e.clockNow()
+	weekEnd := now.Add(3 * 24 * time.Hour).UnixMilli()
+
+	// Seed a historical reset from 2 days ago (before migration 0422 / empty
+	// quota_reset_alerts) directly in quota_samples.
+	twoDaysAgo := now.Add(-48 * time.Hour).UnixMilli()
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session)
+		VALUES (?, ?, ?, 'seven_day', 70, ?, 'devhost', 'agy-usage'),
+		       (?, ?, ?, 'seven_day', 2,  ?, 'devhost', 'agy-usage')`,
+		uid, twoDaysAgo-60_000, QuotaPoolAntigravityGemini, weekEnd,
+		uid, twoDaysAgo, QuotaPoolAntigravityGemini, weekEnd); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal rising sample today must NOT alert for the 2-day-old reset.
+	if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{
+		Machine:  "devhost",
+		Pool:     QuotaPoolAntigravityGemini,
+		Session:  "agy-usage",
+		SevenDay: &QuotaWindow{Percent: 25, ResetsAt: weekEnd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+
+	list, _, err := e.s.ListNotifications(e.ctx, e.me, false, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range list {
+		if n.Kind == NotifyQuotaReset {
+			t.Fatalf("stale historical reset should not alert, got %+v", n)
+		}
+	}
+}

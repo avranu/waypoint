@@ -17,14 +17,17 @@ import (
 const NotifyQuotaReset = "quota_reset"
 
 const (
-	// quotaResetAlertDrop matches quota.resetDrop: a sample cannot confirm a
-	// mid-window reset unless it is at least this many points below the
-	// window's prior peak.
-	quotaResetAlertDrop = 10.0
 	// quotaResetCooldown suppresses duplicate notifications if a stale
 	// pre-reset reading briefly wobbles the reset timestamp right after a reset.
 	quotaResetCooldown = time.Hour
 )
+
+// insertedQuotaSpan identifies an active quota window written by RecordQuota
+// that should be reconciled for mid-period resets after commit.
+type insertedQuotaSpan struct {
+	span     string
+	resetsAt int64
+}
 
 // QuotaGuardReset is the allowance restarting mid-week: the percent it stood
 // at, and when the first reading after it came.
@@ -74,28 +77,6 @@ func (s *Service) guardResetsOnRead(ctx context.Context, uid int64, c *QuotaGuar
 	return nil
 }
 
-// quotaWindowMightReset reports whether a new sample at (at, pct) for (uid,
-// pool, span, resetsAt) could possibly confirm a mid-window reset: either
-// there is already a sample in the same window at least quotaResetAlertDrop
-// points higher, or the sample arrives out of order (predating a stored sample
-// in the same window whose chronological evaluation it can alter).
-func quotaWindowMightReset(ctx context.Context, q queryer, uid int64, pool, span string, resetsAt, at int64, pct float64) (bool, error) {
-	hourMS := time.Hour.Milliseconds()
-	since := min(at, resetsAt) - quotaLength(span).Milliseconds() - hourMS
-	var peak sql.NullFloat64
-	var maxAt sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT max(percent), max(at) FROM quota_samples
-		WHERE user_id = ? AND pool = ? AND span = ? AND resets_at >= ? AND resets_at <= ? AND at >= ?`,
-		uid, pool, span, resetsAt-hourMS, resetsAt+hourMS, since).Scan(&peak, &maxAt)
-	if err != nil {
-		return false, err
-	}
-	if maxAt.Valid && maxAt.Int64 > at {
-		return true, nil
-	}
-	return peak.Valid && peak.Float64-pct >= quotaResetAlertDrop, nil
-}
-
 // windowResetsForAccount returns the confirmed mid-window resets and current
 // percent on the window matching resetsAt (within 1h) for (uid, pool, account, span).
 func windowResetsForAccount(ctx context.Context, q queryer, uid int64, pool, account, span string, resetsAt, at int64) ([]QuotaGuardReset, float64, error) {
@@ -119,53 +100,117 @@ func windowResetsForAccount(ctx context.Context, q queryer, uid int64, pool, acc
 	return quotaResetsOf(best), best.Last().Pct, nil
 }
 
-// newQuotaResetSince returns the newly confirmed reset in after that was not
-// already present in before, or (zero, false) if none was newly confirmed.
-func newQuotaResetSince(before, after []QuotaGuardReset) (QuotaGuardReset, bool) {
-	if len(after) <= len(before) {
-		return QuotaGuardReset{}, false
-	}
-	seen := make(map[int64]bool, len(before))
-	for _, r := range before {
-		seen[r.At.UnixMilli()] = true
-	}
-	for i := len(after) - 1; i >= 0; i-- {
-		if !seen[after[i].At.UnixMilli()] {
-			return after[i], true
-		}
-	}
-	return after[len(after)-1], true
-}
-
-// notifyUnexpectedQuotaReset deduplicates and stores an unexpected mid-period
-// quota reset notification (delivered to Waypoint Inbox, Web Push, and Gotify
-// once the transaction commits; WP-2998).
-func (s *Service) notifyUnexpectedQuotaReset(ctx context.Context, t *tx, uid int64, pool, account, span string, resetsAt int64, reset QuotaGuardReset, nowPct float64, nowMS int64) error {
-	if span != QuotaSpanSevenDay && span != QuotaSpanMonthly {
-		return nil
-	}
-	resetAtMS := reset.At.UnixMilli()
+// quotaResetAlertExists reports whether a notification marker already exists
+// for this reset timestamp or within quotaResetCooldown on the same window.
+func quotaResetAlertExists(ctx context.Context, q queryer, uid int64, pool, account, span string, resetsAt, resetAtMS, nowMS int64) (bool, error) {
 	hourMS := time.Hour.Milliseconds()
 	var existing int
-	err := t.QueryRowContext(ctx, `SELECT 1 FROM quota_reset_alerts
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM quota_reset_alerts
 		WHERE user_id = ? AND pool = ? AND account = ? AND span = ?
 		  AND (reset_at = ? OR (abs(resets_at - ?) <= ? AND notified_at > ?))
 		LIMIT 1`,
 		uid, pool, account, span, resetAtMS, resetsAt, hourMS, nowMS-quotaResetCooldown.Milliseconds()).Scan(&existing)
 	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
+}
+
+// recordQuotaResetAlert atomically stores the Waypoint notification (dispatched
+// to Inbox, Web Push, and Gotify on commit) together with its quota_reset_alerts
+// deduplication marker in a dedicated write transaction. Any storeNotice or
+// insert failure rolls back the whole transaction so no marker is left behind
+// without a notification, and subsequent quota readings retry automatically
+// (WP-2998).
+func (s *Service) recordQuotaResetAlert(ctx context.Context, uid int64, pool, account, span string, resetsAt int64, reset QuotaGuardReset, nowPct float64, nowMS int64) (bool, error) {
+	if span != QuotaSpanSevenDay && span != QuotaSpanMonthly {
+		return false, nil
+	}
+	resetAtMS := reset.At.UnixMilli()
+	var alerted bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		alerted = false
+		exists, err := quotaResetAlertExists(ctx, t, uid, pool, account, span, resetsAt, resetAtMS, nowMS)
+		if err != nil || exists {
+			return err
+		}
+		title, body := formatQuotaResetNotice(pool, span, reset.WasPercent, nowPct, msTime(resetsAt), msTime(nowMS))
+		stored, err := t.storeNotice(ctx, uid, NotifyQuotaReset, title, body, "/agents?tab=autopilot")
+		if err != nil || !stored {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO quota_reset_alerts(user_id, pool, account, span, resets_at, reset_at, was_pct, now_pct, notified_at)
+			VALUES (?,?,?,?,?,?,?,?,?)`,
+			uid, pool, account, span, resetsAt, resetAtMS, reset.WasPercent, round1(nowPct), nowMS); err != nil {
+			return err
+		}
+		alerted = true
 		return nil
+	})
+	return alerted, err
+}
+
+// reconcileQuotaResets runs after RecordQuota commits its samples, checking
+// each newly written active window from the committed quota series (WP-ADR160)
+// on the reader pool. Because detection compares committed window resets
+// against durable quota_reset_alerts rather than an in-transaction before/after
+// diff, transient read or notification errors never permanently drop an alert
+// and later samples in the same window retry automatically. It reports whether
+// a fresh reset was observed and limit-waiting babysits should be nudged.
+func (s *Service) reconcileQuotaResets(ctx context.Context, uid int64, pool, account string, spans []insertedQuotaSpan, at, nowMS int64) bool {
+	wake := false
+	freshMS := quota.Fresh.Milliseconds()
+	for _, sp := range spans {
+		resets, curPct, err := windowResetsForAccount(ctx, s.db.R, uid, pool, account, sp.span, sp.resetsAt, at)
+		if err != nil {
+			s.log.WarnContext(ctx, "quota reset check", "user", uid, "pool", pool, "span", sp.span, "err", err)
+			continue
+		}
+		if len(resets) == 0 {
+			continue
+		}
+		latest := resets[len(resets)-1]
+		resetAtMS := latest.At.UnixMilli()
+		if nowMS-resetAtMS > freshMS {
+			continue
+		}
+		if sp.span != QuotaSpanSevenDay && sp.span != QuotaSpanMonthly {
+			if curPct < 99 {
+				wake = true
+			}
+			continue
+		}
+		exists, err := quotaResetAlertExists(ctx, s.db.R, uid, pool, account, sp.span, sp.resetsAt, resetAtMS, nowMS)
+		if err != nil {
+			s.log.WarnContext(ctx, "quota reset dedup check", "user", uid, "pool", pool, "span", sp.span, "err", err)
+			continue
+		}
+		if exists {
+			continue
+		}
+		// Unalerted recent reset: wake limit-waiting babysits even if storing
+		// the notification fails transiently (a later reading retries the alert).
+		wake = true
+		if _, err := s.recordQuotaResetAlert(ctx, uid, pool, account, sp.span, sp.resetsAt, latest, curPct, nowMS); err != nil {
+			s.log.WarnContext(ctx, "quota reset alert", "user", uid, "pool", pool, "span", sp.span, "err", err)
+		}
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+	return wake
+}
+
+// reconcileAuditSpentPool re-evaluates any active auditSpent cooldown for
+// (uid, pool) against committed quota history, atomically clearing it only
+// when a confirmed mid-window reset postdates the cooldown and no active
+// window in pool remains exhausted. It is a cheap no-op when no cooldown is
+// active and reports whether an active cooldown was cleared.
+func (s *Service) reconcileAuditSpentPool(ctx context.Context, uid int64, pool string, now time.Time) bool {
+	if _, _, ok := s.auditSpent.activeEntryPool(now, uid, pool); !ok {
+		return false
 	}
-	if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO quota_reset_alerts(user_id, pool, account, span, resets_at, reset_at, was_pct, now_pct, notified_at)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		uid, pool, account, span, resetsAt, resetAtMS, reset.WasPercent, round1(nowPct), nowMS); err != nil {
-		return err
-	}
-	title, body := formatQuotaResetNotice(pool, span, reset.WasPercent, nowPct, msTime(resetsAt), msTime(nowMS))
-	_, err = t.storeNotice(ctx, uid, NotifyQuotaReset, title, body, "/agents?tab=autopilot")
-	return err
+	return s.auditSpentPoolUntil(ctx, uid, pool, now).IsZero()
 }
 
 func formatQuotaResetNotice(pool, span string, wasPct, nowPct float64, resetsAt, now time.Time) (title, body string) {
@@ -179,14 +224,6 @@ func formatQuotaResetNotice(pool, span string, wasPct, nowPct float64, resetsAt,
 	body = fmt.Sprintf("Dropped from %.0f%% to %.0f%% while the %s window still ends %s (%s left). Pacing and routing now measure from this reset.",
 		wasPct, nowPct, period, resetsAt.UTC().Format("Jan 2 15:04 UTC"), rem)
 	return title, body
-}
-
-// clearPoolSpentOnReset re-evaluates any active auditSpent cooldown for
-// (uid, pool) against committed quota history, atomically clearing it only
-// when the detected reset postdates the cooldown and no active window remains
-// exhausted.
-func (s *Service) clearPoolSpentOnReset(ctx context.Context, uid int64, pool string) {
-	s.auditSpentPoolUntil(ctx, uid, pool, s.now())
 }
 
 func formatQuotaRemaining(d time.Duration) string {

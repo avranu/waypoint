@@ -284,7 +284,9 @@ func (s *Service) wakeLimitWaitingBabysits(ctx context.Context, ownerID int64) {
 			prs = append(prs, prID)
 		}
 	}
-	_ = rows.Close()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "read limit-waiting babysits to wake", "owner", ownerID, "err", err)
+	}
 	for _, prID := range prs {
 		s.nudgeBabysit(prID, false)
 	}
