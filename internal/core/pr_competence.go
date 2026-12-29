@@ -64,7 +64,7 @@ func checkPRAgentCompetence(m strength.Model) (bool, string) {
 	if v, reason := strength.Compare(m, floor); v == strength.Weaker {
 		return false, fmt.Sprintf("%s is below the capability floor (%s: %s)", m, floor, reason)
 	}
-	if m.Tier() == strength.TierMid && (m.Effort == "minimal" || m.Effort == "low") {
+	if m.Tier() == strength.TierMid && prcloseassess.EffortBelowMedium(m.Effort) {
 		return false, fmt.Sprintf("%s reasoning effort is below medium (required for %s)", m, floor)
 	}
 	return true, ""

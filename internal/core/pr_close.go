@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -25,6 +26,10 @@ const (
 	closedBotRunPrefix    = "Closed: "
 	prCloseChoiceApprove  = "Close pull request"
 	prCloseChoiceKeepOpen = "Keep pull request open"
+	// prCloseFlagshipBar is the Tier-3 flagship gateway bar used when
+	// escalating a weaker/unranked agent's PR close to a flagship cross-family
+	// assessor (#7228.29).
+	prCloseFlagshipBar = strongVerifierBar
 )
 
 // ClosePRInput is what wp pr close takes (WP-2987).
@@ -32,6 +37,9 @@ type ClosePRInput struct {
 	// Reason explains why the pull request is being closed. Required for
 	// agents (at least 15 characters) and posted as a comment on the forge.
 	Reason string `json:"reason"`
+	// ExpectedHeadSHA, when non-empty, requires the pull request's current head
+	// (locally and on the forge) to still match before closing (#7228.3).
+	ExpectedHeadSHA string `json:"expected_head_sha,omitempty"`
 }
 
 // ClosePRResult reports what ClosePullRequest did (WP-2987).
@@ -62,15 +70,16 @@ type ClosePRResult struct {
 //   - Competent agents (>= sonnet 5.5 medium) are reviewed by an independent
 //     cross-family assessor at or above sonnet 5.5; weaker/unranked agents
 //     require an independent flagship+ cross-family assessor.
-//   - If the assessor agrees, Waypoint closes the pull request on the forge
-//     FIRST (returning an error with zero local side effects if the forge
-//     rejects or fails), then commits DB closure, disarms auto-merge, stops
-//     babysitting (preserving stopped_by_agent for agents), cancels automatic
-//     PR audits and bot runs, and posts the close reason comment.
+//   - If the assessor agrees, Waypoint re-checks state and head SHA under a
+//     per-PR close lock, closes the pull request on the forge FIRST (returning
+//     an error with zero local side effects if the forge rejects or fails),
+//     then commits DB closure, disarms auto-merge, stops babysitting
+//     (preserving stopped_by_agent for agents), cancels automatic PR audits
+//     and bot runs, and posts the close reason comment.
 //   - If the assessor disagrees or is unavailable, the pull request stays open,
-//     a structured pr.close.held audit entry is recorded, and Waypoint files a
-//     Request linked via pr_close_requests so answering "Close pull request"
-//     executes the close automatically.
+//     a pr.close.held audit entry is recorded, and Waypoint files a durable
+//     Request linked via pr_close_requests so selecting "Close pull request"
+//     executes the close automatically (if the assessed head hasn't moved).
 func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64, in ClosePRInput) (*ClosePRResult, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
@@ -103,6 +112,11 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 	}
 
 	reason := strings.TrimSpace(excerpt(in.Reason, 1000))
+	expectedHead := strings.TrimSpace(in.ExpectedHeadSHA)
+	if expectedHead != "" && pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, expectedHead) {
+		return nil, invalid("pull request head moved from %s to %s; re-evaluate before closing", short(expectedHead), short(pr.HeadSHA))
+	}
+	assessedHead := pr.HeadSHA
 	asAgent := isPRGateAgent(actor)
 	var assessorModel, assessment string
 	var closerModel strength.Model
@@ -114,13 +128,16 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 		if err := s.agentMayClosePR(ctx, s.db.R, f, pr); err != nil {
 			return nil, err
 		}
-		// Enforce prior human decision on this PR head (#7134.5): a person's
-		// "Keep pull request open" / dismissal blocks reworded agent retries,
-		// and an already-open close Request avoids duplicate filings.
+		// Enforce prior close-review state on this PR head (#7134.5, #7228.6):
+		// a person's "Keep pull request open" / dismissal, or an agent's
+		// withdrawn/expired close Request, blocks reworded agent retries on the
+		// same head; an already-open close Request avoids duplicate filings.
 		if priorCode, priorDec, derr := s.priorPRCloseRequest(ctx, pr.ID, pr.HeadSHA); derr != nil {
 			return nil, derr
 		} else if priorDec == "keep_open" {
 			return nil, invalid("a person already decided to keep %s#%d open at head %s (%s); push new commits or have a person close it", pr.Repo, pr.Number, short(pr.HeadSHA), priorCode)
+		} else if priorDec == "withdrawn" {
+			return nil, invalid("a prior close review for %s#%d at head %s (%s) was withdrawn or expired without approval; push new commits or have a person close it", pr.Repo, pr.Number, short(pr.HeadSHA), priorCode)
 		} else if priorDec == "open" {
 			detail, derr := s.GetPullRequest(ctx, actor, pr.ID)
 			if derr != nil {
@@ -193,10 +210,46 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 		}
 	}
 
+	// Serialize concurrent ClosePullRequest calls per PR (#7228.24) and
+	// re-verify state and head SHA right before closing on the forge so commits
+	// pushed during the assessment window or after a close Request are never
+	// closed under an outdated review (#7228.3, #7228.5).
+	unlockClose := forgeLocks.lock(fmt.Sprintf("close:%d", pr.ID))
+	curCheck, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil {
+		unlockClose()
+		return nil, err
+	}
+	if curCheck.State == "merged" {
+		unlockClose()
+		return nil, invalid("this pull request is already merged")
+	}
+	if curCheck.State == "closed" {
+		unlockClose()
+		return nil, invalid("this pull request is already closed")
+	}
+	wantHead := cmp(expectedHead, assessedHead)
+	if (asAgent || expectedHead != "") && wantHead != "" {
+		if curCheck.HeadSHA != "" && !sameSHA(curCheck.HeadSHA, wantHead) {
+			unlockClose()
+			return nil, invalid("pull request head moved from %s to %s; re-evaluate before closing", short(wantHead), short(curCheck.HeadSHA))
+		}
+		if prc, ok := s.Forges.(ForgePRs); ok {
+			fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			fp, gerr := prc.GetPR(fctx, f, pr.Repo, pr.Number)
+			cancel()
+			if gerr == nil && fp != nil && fp.HeadSHA != "" && !sameSHA(fp.HeadSHA, wantHead) {
+				unlockClose()
+				return nil, invalid("pull request head moved from %s to %s on the forge; re-evaluate before closing", short(wantHead), short(fp.HeadSHA))
+			}
+		}
+	}
+
 	// Close on the forge FIRST so a forge failure (5xx, permissions, network)
 	// leaves local state, arming, babysitting, review-comment holds, comments,
 	// and audit_log completely untouched (#7134.2, #7134.13).
 	if err := cl.ClosePR(ctx, f, pr.Repo, pr.Number); err != nil {
+		unlockClose()
 		return nil, fmt.Errorf("close %s#%d on the forge: %w", pr.Repo, pr.Number, err)
 	}
 
@@ -275,8 +328,11 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 	unlockMerge()
 	if err != nil {
 		unlockBabysit()
+		unlockClose()
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "close", err)
 		return nil, err
 	}
+	unlockClose()
 
 	bg := context.WithoutCancel(ctx)
 	who := actorName(actor)
@@ -382,7 +438,8 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 }
 
 // priorPRCloseRequest checks whether prID already has a human "keep_open"
-// decision or an open close-review Request for headSHA (#7134.5).
+// decision, a withdrawn/expired prior close Request, or an open close-review
+// Request for headSHA (#7134.5, #7228.6).
 func (s *Service) priorPRCloseRequest(ctx context.Context, prID int64, headSHA string) (ref, decision string, err error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.number, coalesce(p.key, ''), r.state, pcr.decision
 		FROM pr_close_requests pcr
@@ -394,7 +451,7 @@ func (s *Service) priorPRCloseRequest(ctx context.Context, prID int64, headSHA s
 		return "", "", err
 	}
 	defer rows.Close()
-	var openRef string
+	var openRef, withdrawnRef string
 	for rows.Next() {
 		var num int
 		var pkey, rstate, dec string
@@ -408,6 +465,9 @@ func (s *Service) priorPRCloseRequest(ctx context.Context, prID int64, headSHA s
 		if rstate == RequestOpen && openRef == "" {
 			openRef = code
 		}
+		if (rstate == RequestWithdrawn || rstate == RequestExpired) && withdrawnRef == "" {
+			withdrawnRef = code
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return "", "", err
@@ -415,13 +475,54 @@ func (s *Service) priorPRCloseRequest(ctx context.Context, prID int64, headSHA s
 	if openRef != "" {
 		return openRef, "open", nil
 	}
+	if withdrawnRef != "" {
+		return withdrawnRef, "withdrawn", nil
+	}
 	return "", "", nil
 }
 
+// recordPRCloseRequestFailure records why an approved PR close Request could
+// not execute (stale head, forge error, missing/disabled decider, etc.) on the
+// Request's error column, pr_close_requests.decision, and audit_log (#7228.3,
+// #7228.4, #7228.11, #7228.30).
+func (s *Service) recordPRCloseRequestFailure(ctx context.Context, actor *Actor, reqID, prID int64, decision, msg string) {
+	msg = excerpt(strings.TrimSpace(msg), 500)
+	now := s.nowMS()
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE pr_close_requests SET decision = ?, decided_at = ? WHERE request_id = ?`, decision, now, reqID); err != nil {
+		s.log.WarnContext(ctx, "record pr_close_requests failure decision", "request", reqID, "decision", decision, "err", err)
+	}
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE requests SET error = ?, updated_at = ? WHERE id = ?`, msg, now, reqID); err != nil {
+		s.log.WarnContext(ctx, "record PR close failure on request", "request", reqID, "err", err)
+	}
+	pr, _ := s.prByID(ctx, s.db.R, prID)
+	var pid int64
+	var target, url string
+	if pr != nil {
+		pid, _ = s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+		target, url = fmt.Sprintf("%s#%d", pr.Repo, pr.Number), pr.URL
+	}
+	auditActor := actor
+	if auditActor == nil {
+		auditActor = SystemActor()
+	}
+	s.audit(ctx, auditActor, AuditEntry{
+		Action:     "pr.close.failed",
+		Category:   AuditControl,
+		ProjectID:  pid,
+		TargetType: "pr",
+		TargetID:   prID,
+		Target:     target,
+		URL:        url,
+		Detail:     fmt.Sprintf("approved close request #%d failed (%s): %s", reqID, decision, msg),
+	})
+}
+
 // onPRCloseRequestAnswered handles EvRequestUpdated for Requests filed by
-// filePRCloseRequest (#7134.5): answering "Close pull request" executes the
-// close as the deciding person; answering "Keep pull request open" or
-// dismissing/denying records keep_open to prevent agent retry loops on that head.
+// filePRCloseRequest (#7134.5): explicitly selecting the "Close pull request"
+// choice executes the close as the deciding person if the assessed head hasn't
+// moved (#7228.2, #7228.3); free-text answers without selecting the approve
+// choice, selecting "Keep pull request open", or dismissing/denying record
+// keep_open to prevent agent retry loops on that head.
 func (s *Service) onPRCloseRequestAnswered(ctx context.Context, actor *Actor, e *Event) {
 	if e == nil || e.Kind != EvRequestUpdated {
 		return
@@ -435,8 +536,12 @@ func (s *Service) onPRCloseRequestAnswered(ctx context.Context, actor *Actor, e 
 		return
 	}
 	var prID int64
-	var reason, prevDec string
-	err := s.db.R.QueryRowContext(ctx, `SELECT pr_id, reason, decision FROM pr_close_requests WHERE request_id = ?`, reqID).Scan(&prID, &reason, &prevDec)
+	var headSHA, reason, prevDec, rawPayload string
+	var decidedBy sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT pcr.pr_id, pcr.head_sha, pcr.reason, pcr.decision, coalesce(r.payload, ''), r.decided_by
+		FROM pr_close_requests pcr
+		JOIN requests r ON r.id = pcr.request_id
+		WHERE pcr.request_id = ?`, reqID).Scan(&prID, &headSHA, &reason, &prevDec, &rawPayload, &decidedBy)
 	if errors.Is(err, sql.ErrNoRows) || prevDec != "" {
 		return
 	}
@@ -446,45 +551,64 @@ func (s *Service) onPRCloseRequestAnswered(ctx context.Context, actor *Actor, e 
 		}
 		return
 	}
-	var answer string
-	var decidedBy sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(answer, ''), decided_by FROM requests WHERE id = ?`, reqID).Scan(&answer, &decidedBy); err != nil {
-		return
+
+	// Only explicit selection of the "Close pull request" choice approves;
+	// free-text answers such as "Do not Close pull request" fail closed (#7228.2).
+	var pay requestPayload
+	_ = json.Unmarshal([]byte(rawPayload), &pay)
+	approve := state == RequestAnswered &&
+		len(pay.Answers) == 1 &&
+		len(pay.Answers[0].Choices) == 1 &&
+		pay.Answers[0].Choices[0] == prCloseChoiceApprove
+
+	var personActor *Actor
+	if approve {
+		if actor != nil && actor.User != nil && !isPRGateAgent(actor) {
+			personActor = &Actor{User: actor.User}
+		} else if decidedBy.Valid && decidedBy.Int64 != 0 {
+			if u, uerr := s.userByID(ctx, s.db.R, decidedBy.Int64); uerr == nil && u != nil && !u.Disabled {
+				personActor = &Actor{User: u}
+			}
+		}
+		if personActor == nil {
+			msg := "cannot execute approved close: deciding person could not be resolved or is disabled"
+			s.log.WarnContext(ctx, msg, "request", reqID, "pr", prID)
+			s.recordPRCloseRequestFailure(ctx, SystemActor(), reqID, prID, "close_failed", msg)
+			return
+		}
 	}
 
-	approve := state == RequestAnswered && strings.Contains(answer, prCloseChoiceApprove) && !strings.Contains(answer, prCloseChoiceKeepOpen)
 	decision := "keep_open"
 	if approve {
 		decision = "close"
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE pr_close_requests SET decision = ?, decided_at = ? WHERE request_id = ? AND decision = ''`, decision, s.nowMS(), reqID); err != nil {
 		s.log.WarnContext(ctx, "record pr_close_requests decision", "request", reqID, "decision", decision, "err", err)
+		if approve {
+			s.recordPRCloseRequestFailure(ctx, personActor, reqID, prID, "close_failed", "failed to record close decision: "+err.Error())
+		}
 		return
 	}
 	if !approve {
 		return
 	}
 
-	// Execute the close as the person who approved it (outside any lock).
-	var personActor *Actor
-	if actor != nil && actor.User != nil && !isPRGateAgent(actor) {
-		personActor = &Actor{User: actor.User}
-	} else if decidedBy.Valid && decidedBy.Int64 != 0 {
-		if u, uerr := s.userByID(ctx, s.db.R, decidedBy.Int64); uerr == nil && u != nil && !u.Disabled {
-			personActor = &Actor{User: u}
-		}
-	}
-	if personActor == nil {
-		return
-	}
 	bg := withoutLineLocks(context.WithoutCancel(ctx))
 	s.goBG(func() {
 		closeReason := reason
 		if closeReason == "" {
 			closeReason = "Approved via Waypoint close review request."
 		}
-		if _, cerr := s.ClosePullRequest(bg, personActor, prID, ClosePRInput{Reason: closeReason}); cerr != nil {
-			s.log.WarnContext(bg, "close pull request after person approved close request", "request", reqID, "pr", prID, "err", cerr)
+		if _, cerr := s.ClosePullRequest(bg, personActor, prID, ClosePRInput{
+			Reason:          closeReason,
+			ExpectedHeadSHA: headSHA,
+		}); cerr != nil {
+			failDec := "close_failed"
+			if strings.Contains(cerr.Error(), "head moved") {
+				failDec = "stale"
+			}
+			s.log.WarnContext(bg, "close pull request after person approved close request", "request", reqID, "pr", prID, "decision", failDec, "err", cerr)
+			s.recordPRCloseRequestFailure(bg, personActor, reqID, prID, failDec, cerr.Error())
 		}
 	})
 }
@@ -586,8 +710,12 @@ func (s *Service) assessAgentPRClose(ctx context.Context, actor *Actor, f *Forge
 	}
 
 	openComments := 0
+	var commentsUnavailable bool
 	var commentLines []string
-	if list, cerr := s.reviewComments(ctx, s.db.R, pr.ID); cerr == nil {
+	if list, cerr := s.reviewComments(ctx, s.db.R, pr.ID); cerr != nil {
+		commentsUnavailable = true
+		s.log.WarnContext(ctx, "read review comments for PR close assessment", "repo", pr.Repo, "number", pr.Number, "err", cerr)
+	} else {
 		for _, rc := range list {
 			if rc.Dealt {
 				continue
@@ -608,14 +736,22 @@ func (s *Service) assessAgentPRClose(ctx context.Context, actor *Actor, f *Forge
 	}
 
 	// Best-effort fetch of PR body and diff excerpt so the assessor can verify
-	// claims against the PR's actual contents (#7134.7).
+	// claims against the PR's actual contents (#7134.7). Explicitly flag read
+	// failures so the assessor never treats missing evidence as empty (#7228.16).
 	var prBody, diffExcerpt string
+	var bodyUnavailable, diffUnavailable bool
 	if prc, ok := s.Forges.(ForgePRs); ok && f != nil {
 		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		fp, gerr := prc.GetPR(fctx, f, pr.Repo, pr.Number)
-		if gerr == nil && fp != nil {
+		if gerr != nil || fp == nil {
+			bodyUnavailable, diffUnavailable = true, true
+			s.log.WarnContext(ctx, "read PR details for close assessment", "repo", pr.Repo, "number", pr.Number, "err", gerr)
+		} else {
 			prBody = strings.TrimSpace(fp.Body)
-			if diff, derr := prc.PRDiff(fctx, f, pr.Repo, fp); derr == nil {
+			if diff, derr := prc.PRDiff(fctx, f, pr.Repo, fp); derr != nil {
+				diffUnavailable = true
+				s.log.WarnContext(ctx, "read PR diff for close assessment", "repo", pr.Repo, "number", pr.Number, "err", derr)
+			} else {
 				diffExcerpt = kernel.ClipRunes(strings.TrimSpace(diff), 4000)
 			}
 		}
@@ -623,29 +759,32 @@ func (s *Service) assessAgentPRClose(ctx context.Context, actor *Actor, f *Forge
 	}
 
 	ac := prcloseassess.Context{
-		Repo:               pr.Repo,
-		Number:             pr.Number,
-		Title:              pr.Title,
-		Body:               prBody,
-		DiffExcerpt:        diffExcerpt,
-		State:              pr.State,
-		HeadRef:            pr.HeadRef,
-		BaseRef:            pr.BaseRef,
-		Author:             cmp(pr.forgeAuthor, pr.Author),
-		CIState:            pr.CIState,
-		LinkedIssues:       linkedIssues,
-		OpenCommentCount:   openComments,
-		OpenComments:       commentLines,
-		CloserAgent:        actor.AgentName(),
-		CloserModel:        closer.Name,
-		CloserEffort:       closer.Effort,
-		MeetsCompetenceBar: competent,
-		CloseReason:        reason,
+		Repo:                pr.Repo,
+		Number:              pr.Number,
+		Title:               pr.Title,
+		Body:                prBody,
+		BodyUnavailable:     bodyUnavailable,
+		DiffExcerpt:         diffExcerpt,
+		DiffUnavailable:     diffUnavailable,
+		State:               pr.State,
+		HeadRef:             pr.HeadRef,
+		BaseRef:             pr.BaseRef,
+		Author:              cmp(pr.forgeAuthor, pr.Author),
+		CIState:             pr.CIState,
+		LinkedIssues:        linkedIssues,
+		OpenCommentCount:    openComments,
+		CommentsUnavailable: commentsUnavailable,
+		OpenComments:        commentLines,
+		CloserAgent:         actor.AgentName(),
+		CloserModel:         closer.Name,
+		CloserEffort:        closer.Effort,
+		MeetsCompetenceBar:  competent,
+		CloseReason:         reason,
 	}
 	prompt := prcloseassess.BuildPrompt(ac)
 	weakestBar := trustedAuditBar
 	if requireFlagship {
-		weakestBar = strongVerifierBar
+		weakestBar = prCloseFlagshipBar
 	}
 	callCtx := withGatewayExclude(
 		withGatewayRouting(aiContext(ctx, "pr_close_assess"), &gatewayRouting{
@@ -698,14 +837,18 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 		closerDesc += " (below sonnet 5.5 medium floor)"
 	}
 	var body strings.Builder
-	fmt.Fprintf(&body, "Agent **%s** proposed closing %s#%d (%s) without merging.\n\n", closerDesc, pr.Repo, pr.Number, pr.URL)
+	headDesc := ""
+	if pr.HeadSHA != "" {
+		headDesc = fmt.Sprintf(" at head `%s`", short(pr.HeadSHA))
+	}
+	fmt.Fprintf(&body, "Agent **%s** proposed closing %s#%d%s (%s) without merging.\n\n", closerDesc, pr.Repo, pr.Number, headDesc, pr.URL)
 	fmt.Fprintf(&body, "**Proposed reason:**\n%s\n\n", reason)
 	if assessorModel != "" {
 		fmt.Fprintf(&body, "**Independent assessor (%s) did not approve automatic closure:**\n%s\n\n", assessorModel, objection)
 	} else {
 		fmt.Fprintf(&body, "**Automatic closure was held for a person:**\n%s\n\n", objection)
 	}
-	body.WriteString("Choosing **Close pull request** closes it automatically; choosing **Keep pull request open** (or dismissing) keeps it open and blocks agent close retries on this head.")
+	body.WriteString("Choosing **Close pull request** closes it automatically (unless new commits were pushed); choosing **Keep pull request open** (or dismissing) keeps it open and blocks agent close retries on this head.")
 
 	reqActor := SystemActor()
 	if actor != nil && actor.User != nil {
@@ -717,6 +860,9 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 			Permissions: PermissionSet{PermRequestsCreate: true, PermRequestsRead: true},
 		}
 	}
+	// Do NOT set Source: requestAuto — auto questions expire on the next prompt,
+	// SessionEnd, or daily quiet sweep (requests_expire.go), which would drop a
+	// pending close-review Request before a person answers it (#7228.1).
 	r, _, err := s.CreateRequest(ctx, reqActor, RequestInput{
 		Kind:    "question",
 		Project: projKey,
@@ -731,11 +877,11 @@ func (s *Service) filePRCloseRequest(ctx context.Context, actor *Actor, projectI
 			},
 		}},
 		Followup: "never",
+		Force:    true,
 		ClosesWhen: []WatchInput{{
 			Kind:   WatchPRMerged,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
 		}},
-		Source: requestAuto,
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "file PR close review request", "repo", pr.Repo, "number", pr.Number, "err", err)

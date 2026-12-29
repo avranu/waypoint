@@ -147,7 +147,10 @@ func TestAgentStopBabysitWithOpenReviewComments(t *testing.T) {
 	be.start(pr)
 	be.s.Wait()
 
-	// Agent must be able to stop babysitting even with 2 undealt review comments.
+	// Competent agent must be able to stop babysitting even with 2 undealt review comments.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
 	b, err := be.s.StopBabysit(be.ctx, be.agent, pr.ID)
 	if err != nil {
 		t.Fatalf("agent StopBabysit with open comments failed: %v", err)

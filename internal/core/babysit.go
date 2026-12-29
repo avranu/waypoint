@@ -397,25 +397,32 @@ func (s *Service) latestBabysit(ctx context.Context, q queryer, prID int64) (*Ba
 	return b, err
 }
 
+// isAgentStoppedHold reports whether b is a stopped babysit whose review-comment
+// merge hold remains active because an agent stopped it without a person waiving
+// remaining comments (#7228.23).
+func (b *Babysit) isAgentStoppedHold() bool {
+	return b != nil && b.State == BabysitStopped && b.StoppedByAgent
+}
+
+// holdsReviewComments reports whether b keeps open review comments blocking
+// merge: active babysit, gave-up babysit, or agent-stopped babysit (#7228.23).
+func (b *Babysit) holdsReviewComments() bool {
+	return b != nil && (b.Active || b.State == BabysitGaveUp || b.isAgentStoppedHold())
+}
+
 // babysitBlocks says whether review comments hold the pull request's merge:
 // it is babysat, its babysit gave up and no person has stopped it, or an
 // agent stopped the babysit without a person waiving remaining comments
 // (WP-2987).
 func (s *Service) babysitBlocks(ctx context.Context, prID int64) bool {
-	var state string
-	var ended sql.NullInt64
-	var stoppedByAgent int
-	err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, stopped_by_agent FROM babysits WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, prID).Scan(&state, &ended, &stoppedByAgent)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false
-	}
+	b, err := s.latestBabysit(ctx, s.db.R, prID)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read babysit blocks", "prID", prID, "err", err)
 		}
 		return true
 	}
-	return !ended.Valid || state == BabysitGaveUp || (state == BabysitStopped && stoppedByAgent != 0)
+	return b.holdsReviewComments()
 }
 
 // StartBabysit starts babysitting a pull request (`wp pr babysit`, `wp
@@ -750,7 +757,11 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+	projectID, err := s.prAuthority(ctx, actor, pr, RoleEditor)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.requireCompetentPRAgent(ctx, actor, projectID, pr, "stopping pull request babysitting", true); err != nil {
 		return nil, err
 	}
 	unlock := s.babysitLocks.lock(prID)
@@ -760,7 +771,7 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 		return nil, err
 	}
 	asAgent := isPRGateAgent(actor)
-	personClearingAgentHold := !asAgent && b != nil && b.State == BabysitStopped && b.StoppedByAgent
+	personClearingAgentHold := !asAgent && b.isAgentStoppedHold()
 	if b == nil || (!b.Active && b.State != BabysitGaveUp && !personClearingAgentHold) {
 		return nil, invalid("this pull request isn't babysat")
 	}

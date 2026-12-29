@@ -41,8 +41,12 @@ func TestBabysitAgentCantLiftTheHold(t *testing.T) {
 	be.sg.setNotes(PRNote{ID: "603", Kind: "comment", Author: "carol", Body: "Add a test.", At: time.Now()})
 	pr := be.open()
 	be.start(pr)
-	// An agent can always stop babysitting (WP-2987), even with undealt comments,
-	// without silently lifting the open review comment merge hold.
+	// A competent agent (>= sonnet 5.5 medium) can stop babysitting (WP-2987),
+	// even with undealt comments, without silently lifting the open review
+	// comment merge hold.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := be.s.StopBabysit(be.ctx, be.agent, pr.ID); err != nil {
 		t.Fatalf("an agent couldn't stop babysitting with a comment left: %v", err)
 	}

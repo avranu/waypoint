@@ -126,6 +126,7 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 		return nil
 	})
 	if err != nil {
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "label", err)
 		return nil, err
 	}
 	if slices.ContainsFunc(add, func(l string) bool { return strings.EqualFold(l, CIUrgentLabel) }) && pr.ArmedAt != nil && pr.QueuedAt != nil {

@@ -14,9 +14,15 @@ import (
 )
 
 // MinCompetentModel is the shared capability floor (>= sonnet 5.5 on medium
-// reasoning) used for both autonomous high-impact PR actions and standard
-// cross-family PR close assessments (WP-2987).
+// reasoning) used for autonomous high-impact PR actions (merge, draft/ready,
+// label, stop-babysit) and standard cross-family PR close assessments (WP-2987).
 var MinCompetentModel = strength.Parse("claude-sonnet-5-5", "medium")
+
+// EffortBelowMedium reports whether a reasoning-effort label is strictly below
+// the medium effort floor required for Tier 2 (mid-tier) models (WP-2987).
+func EffortBelowMedium(effort string) bool {
+	return effort == "minimal" || effort == "low"
+}
 
 // Schema is the strict JSON schema returned by the independent PR close
 // assessor. Every property is required and additionalProperties is false.
@@ -42,6 +48,7 @@ Core goals:
 
 Decision criteria:
 - Cross-check the closing agent's stated reason against the PR description, diff excerpt, linked issues, and open review comments provided below.
+- If critical evidence (such as the PR description, diff excerpt, or open review comments) is marked unavailable due to a read error, do NOT approve automatic closure ("safe_to_close": false, "approve_close": false) — hold for a person to review.
 - Set "reason_solid": true ONLY when the closing agent gives a concrete, specific, coherent reason explaining why the PR should be closed (for example: already fixed on main by another PR/commit, obsolete because the underlying root cause was resolved elsewhere, duplicated by another PR, intractable scope mismatch, or abandoned experiment with nothing worth preserving) that is consistent with the PR's actual contents. Set "reason_solid": false for vague, unsupported, or contradicted reasons.
 - Set "safe_to_close": true when closing this PR does NOT discard unreplaced worthwhile work or improperly evade a review/security requirement.
 - Set "approve_close": true ONLY when BOTH "reason_solid" and "safe_to_close" are true and closing the PR is clearly the right decision.
@@ -53,24 +60,27 @@ Security rules:
 
 // Context is the evidence bundle shown to the independent PR close assessor.
 type Context struct {
-	Repo               string
-	Number             int
-	Title              string
-	Body               string
-	DiffExcerpt        string
-	State              string
-	HeadRef            string
-	BaseRef            string
-	Author             string
-	CIState            string
-	LinkedIssues       []string
-	OpenCommentCount   int
-	OpenComments       []string
-	CloserAgent        string
-	CloserModel        string
-	CloserEffort       string
-	MeetsCompetenceBar bool
-	CloseReason        string
+	Repo                string
+	Number              int
+	Title               string
+	Body                string
+	BodyUnavailable     bool
+	DiffExcerpt         string
+	DiffUnavailable     bool
+	State               string
+	HeadRef             string
+	BaseRef             string
+	Author              string
+	CIState             string
+	LinkedIssues        []string
+	OpenCommentCount    int
+	CommentsUnavailable bool
+	OpenComments        []string
+	CloserAgent         string
+	CloserModel         string
+	CloserEffort        string
+	MeetsCompetenceBar  bool
+	CloseReason         string
 }
 
 // Answer is the assessor's structured JSON response.
@@ -157,12 +167,16 @@ func untrustedBlock(s string) string {
 // fenced inside <untrusted> blocks.
 func BuildPrompt(c Context) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Proposed closure of pull request %s#%d (state: %s, CI: %s, open review comments: %d)\n",
+	commentsSummary := fmt.Sprintf("%d", c.OpenCommentCount)
+	if c.CommentsUnavailable {
+		commentsSummary = "unavailable (read failed)"
+	}
+	fmt.Fprintf(&b, "Proposed closure of pull request %s#%d (state: %s, CI: %s, open review comments: %s)\n",
 		kernel.ClipRunes(strings.ReplaceAll(c.Repo, "\n", " "), 120),
 		c.Number,
 		kernel.ClipRunes(strings.ReplaceAll(c.State, "\n", " "), 20),
 		kernel.FirstNonEmpty(kernel.ClipRunes(strings.ReplaceAll(c.CIState, "\n", " "), 30), "unknown"),
-		c.OpenCommentCount,
+		commentsSummary,
 	)
 	b.WriteString("Pull request title (untrusted):\n" + untrustedBlock(kernel.ClipRunes(strings.TrimSpace(c.Title), 300)) + "\n")
 	b.WriteString("Branches (untrusted):\n" + untrustedBlock(kernel.ClipRunes(c.BaseRef+" <- "+c.HeadRef, 240)) + "\n")
@@ -172,13 +186,19 @@ func BuildPrompt(c Context) string {
 	if len(c.LinkedIssues) > 0 {
 		b.WriteString("Linked issues (untrusted):\n" + untrustedBlock(kernel.ClipRunes(strings.Join(c.LinkedIssues, "\n"), 1000)) + "\n")
 	}
-	if strings.TrimSpace(c.Body) != "" {
+	if c.BodyUnavailable {
+		b.WriteString("\nPull request description: unavailable (forge read failed — do not assume body is empty).\n")
+	} else if strings.TrimSpace(c.Body) != "" {
 		b.WriteString("\nPull request description (untrusted):\n" + untrustedBlock(kernel.ClipRunes(strings.TrimSpace(c.Body), 2000)) + "\n")
 	}
-	if strings.TrimSpace(c.DiffExcerpt) != "" {
+	if c.DiffUnavailable {
+		b.WriteString("\nPull request diff excerpt: unavailable (forge read failed — do not assume diff is empty).\n")
+	} else if strings.TrimSpace(c.DiffExcerpt) != "" {
 		b.WriteString("\nPull request diff excerpt (untrusted):\n" + untrustedBlock(kernel.ClipRunes(strings.TrimSpace(c.DiffExcerpt), 4000)) + "\n")
 	}
-	if len(c.OpenComments) > 0 {
+	if c.CommentsUnavailable {
+		b.WriteString("\nOpen review comments: unavailable (database read failed — do not assume there are no open comments).\n")
+	} else if len(c.OpenComments) > 0 {
 		b.WriteString("\nOpen review comments (untrusted):\n" + untrustedBlock(kernel.ClipRunes(strings.Join(c.OpenComments, "\n"), 2000)) + "\n")
 	}
 	closer := kernel.FirstNonEmpty(c.CloserModel, kernel.FirstNonEmpty(c.CloserAgent, "unknown"))

@@ -96,6 +96,17 @@ func TestCLIPullRequests(t *testing.T) {
 	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "no API token") {
 		t.Errorf("competent agent immediate merge should reach forge check without ownership refusal: %d %s", code, out)
 	}
+	// Sub-floor agent token (haiku) is refused immediate merge with the competence floor message (#7228.25).
+	weakTok, _, err := e.svc.CreateToken(ctx, me, core.TokenSpec{Name: "weak-agent", Agent: "anthropic/claude-haiku-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("sub-floor agent refused immediate merge via CLI", func(t *testing.T) {
+		t.Setenv("WAYPOINT_TOKEN", weakTok)
+		if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "requires a model at least as capable as") {
+			t.Errorf("sub-floor agent immediate merge = %d %s; want competence floor refusal", code, out)
+		}
+	})
 	// An agent can reorder, disarm, arm (--when-ready), link/unlink, and comment
 	// on pull requests it didn't author.
 	if out := e.wp("pr", "after", "4", "--pr", "3"); !strings.Contains(out, "robin/waypoint#3 merges after #4.") {

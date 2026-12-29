@@ -77,3 +77,40 @@ func TestBuildPromptEscapesUntrustedTags(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPromptDisclosesUnavailableEvidence(t *testing.T) {
+	p := BuildPrompt(Context{
+		Repo:                "Jess/waypoint",
+		Number:              944,
+		Title:               "Missing evidence test",
+		BodyUnavailable:     true,
+		DiffUnavailable:     true,
+		CommentsUnavailable: true,
+		State:               "open",
+		HeadRef:             "feat",
+		BaseRef:             "main",
+		CloseReason:         "Closing obsolete PR.",
+	})
+	if strings.Contains(p, "open review comments: 0") {
+		t.Fatalf("prompt falsely claimed 0 open review comments when CommentsUnavailable=true:\n%s", p)
+	}
+	for _, want := range []string{
+		"open review comments: unavailable (read failed)",
+		"Pull request description: unavailable",
+		"Pull request diff excerpt: unavailable",
+		"Open review comments: unavailable",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("expected prompt to contain %q:\n%s", want, p)
+		}
+	}
+}
+
+func TestEffortBelowMedium(t *testing.T) {
+	if !EffortBelowMedium("minimal") || !EffortBelowMedium("low") {
+		t.Fatalf("minimal and low must be below medium")
+	}
+	if EffortBelowMedium("medium") || EffortBelowMedium("high") || EffortBelowMedium("") {
+		t.Fatalf("medium/high/empty must not be below medium")
+	}
+}
