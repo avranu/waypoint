@@ -209,7 +209,7 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		// Cancel queued/running bot runs atomically with setting superseded_at
 		// so concurrent skipStaleRuns sweeps (from recordPR or claimRun) cannot
 		// race and mark them 'skipped' before SupersedePullRequest cancels them
-		// (WP-2491, WP-2612).
+		// (WP-2491, WP-2612, WP-2706).
 		cancelledRuns = cancelledRuns[:0]
 		rrows, rerr := t.QueryContext(ctx, `UPDATE bot_runs
 			SET status = 'cancelled', summary = ?, error = '', finished_at = ?, dropped_files = 0, diff_cut = 0

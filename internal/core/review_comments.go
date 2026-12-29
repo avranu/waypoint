@@ -401,13 +401,15 @@ type rcIn struct {
 }
 
 // isReviewComment says whether a comment on pr is one someone has to deal
-// with (see the file comment).
-func isReviewComment(pr *PullRequest, author, body, kind, state string) bool {
+// with (see the file comment). Waypoint's own non-finding comments are skipped
+// only when authored by a verified Waypoint poster account or matching a
+// DB-recorded Waypoint comment ID (WP-2707, audit 5780.6).
+func isReviewComment(pr *PullRequest, extID, author, body, kind, state string, ours posters) bool {
 	b := strings.TrimSpace(body)
 	switch {
 	case b == "", strings.EqualFold(author, pr.Author) && author != "":
 		return false
-	case isWaypointText(b) && !strings.Contains(b, "<!-- waypoint-finding"):
+	case ours.waypointComment(extID, author, b) && !strings.Contains(b, "<!-- waypoint-finding"):
 		return false
 	case strings.HasPrefix(strings.ToLower(b), "@waypoint"):
 		return false
@@ -415,6 +417,26 @@ func isReviewComment(pr *PullRequest, author, body, kind, state string) bool {
 		return false
 	}
 	return true
+}
+
+// ownReplyIDs returns the forge comment/reply IDs that Waypoint itself
+// recorded posting on prID (own_comments plus review_comments.reply_id),
+// allowing duplicate-reply suppression and own-comment detection to succeed
+// even when forge TokenLogin is unavailable (audit 5780.6).
+func (s *Service) ownReplyIDs(ctx context.Context, prID int64) map[string]bool {
+	out := s.ownCommentIDs(ctx, prID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT reply_id FROM review_comments WHERE pr_id = ? AND reply_id NOT IN ('', 'existing', 'posted')`, prID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // commentURL links to a comment where the forge gave no link.
@@ -447,7 +469,40 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	if err != nil {
 		return 0, err
 	}
-	ours := s.waypointPosters(ctx, f)
+	ownComments := s.ownCommentIDs(ctx, pr.ID)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
+	type fnd struct {
+		id, run     int64
+		ordinal     int
+		commentID   string
+		placement   string
+		path, claim string
+		severity    string
+		line        int
+		sha, state  string
+		private     bool
+		createdAt   int64
+		reviewURL   string
+	}
+	frows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.run_id, f.ordinal, f.comment_id, f.placement, f.path, coalesce(f.line, 0), f.claim, f.severity, f.head_sha, f.state,
+		f.private, f.created_at, coalesce(r.review_url, '') FROM bot_findings f LEFT JOIN bot_runs r ON r.id = f.run_id WHERE f.pr_id = ? AND f.state != 'dropped'`, pr.ID)
+	if err != nil {
+		return 0, err
+	}
+	var findings []fnd
+	findingRoots := map[string]bool{}
+	for frows.Next() {
+		var x fnd
+		if err := frows.Scan(&x.id, &x.run, &x.ordinal, &x.commentID, &x.placement, &x.path, &x.line, &x.claim, &x.severity, &x.sha, &x.state, &x.private, &x.createdAt, &x.reviewURL); err != nil {
+			frows.Close()
+			return 0, err
+		}
+		findings = append(findings, x)
+		if x.commentID != "" {
+			findingRoots[x.commentID] = true
+		}
+	}
+	frows.Close()
 	var in []rcIn
 	admittedExt := map[string]bool{}
 	seenExt := map[string]bool{}
@@ -472,22 +527,29 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		}
 		readForge = true
 		for _, t := range screened {
+			thOurs := ours
+			if len(t.Comments) > 0 && t.Comments[0].ID != "" && findingRoots[t.Comments[0].ID] {
+				thOurs = ours.withLogin(t.Comments[0].Author)
+			}
 			for _, c := range t.Comments {
 				if c.ID != "" {
 					admittedExt[c.ID] = true
 				}
-				if !isReviewComment(pr, c.Author, c.Body, "inline", "") {
+				if !isReviewComment(pr, c.ID, c.Author, c.Body, "inline", "", thOurs) {
 					continue
 				}
 				var bot bool
 				var relayID, relayAuthor, relayedFrom string
 				if isMirrorAccount(f, c.Author) {
 					if r, ok := parseRelay(c.Body); ok {
-						relayID, relayAuthor, relayedFrom = r.finding, r.author, r.forge
-						bot = s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author)
+						relayAuthor, relayedFrom = r.author, r.forge
+						if s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author) {
+							bot = true
+							relayID = r.finding
+						}
 					}
 				} else {
-					bot = isBotLogin(c.Author) || ours.botText(c.Author, c.Body)
+					bot = isBotLogin(c.Author) || thOurs.botText(c.Author, c.Body)
 				}
 				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
 					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
@@ -529,18 +591,17 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				}
 			}
 		}
-		own := s.ownCommentIDs(ctx, pr.ID)
 		for _, n := range screened {
 			if n.ID != "" {
 				admittedExt[n.ID] = true
 			}
-			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State) {
+			if !isReviewComment(pr, n.ID, n.Author, n.Body, n.Kind, n.State, ours) {
 				continue
 			}
 			// What Waypoint posted itself, by id; the exact text of its
 			// CodeRabbit request from an account it posts as, for those
 			// posted before the ids were kept (WP-1732).
-			if n.Kind == "comment" && (own[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
+			if n.Kind == "comment" && (ownComments[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
 				continue
 			}
 			noteTime := n.At
@@ -551,7 +612,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			for _, p := range notePartsFor(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours, func(login string) bool {
 				return s.isTrustedRelayedReviewBot(ctx, s.db.R, login)
 			}) {
-				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State) {
+				if !isReviewComment(pr, p.extID, n.Author, p.body, p.kind, n.State, ours) {
 					continue
 				}
 				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
@@ -560,34 +621,6 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 		}
 	}
-	type fnd struct {
-		id, run     int64
-		ordinal     int
-		commentID   string
-		placement   string
-		path, claim string
-		severity    string
-		line        int
-		sha, state  string
-		private     bool
-		createdAt   int64
-		reviewURL   string
-	}
-	frows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.run_id, f.ordinal, f.comment_id, f.placement, f.path, coalesce(f.line, 0), f.claim, f.severity, f.head_sha, f.state,
-		f.private, f.created_at, coalesce(r.review_url, '') FROM bot_findings f LEFT JOIN bot_runs r ON r.id = f.run_id WHERE f.pr_id = ? AND f.state != 'dropped'`, pr.ID)
-	if err != nil {
-		return 0, err
-	}
-	var findings []fnd
-	for frows.Next() {
-		var x fnd
-		if err := frows.Scan(&x.id, &x.run, &x.ordinal, &x.commentID, &x.placement, &x.path, &x.line, &x.claim, &x.severity, &x.sha, &x.state, &x.private, &x.createdAt, &x.reviewURL); err != nil {
-			frows.Close()
-			return 0, err
-		}
-		findings = append(findings, x)
-	}
-	frows.Close()
 	for i := range in {
 		if m := findingMarkerRE.FindStringSubmatch(in[i].body); m != nil && ours.ours(in[i].author) {
 			run, _ := strconv.ParseInt(m[1], 10, 64)
@@ -667,16 +700,14 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			if c.line > 0 {
 				line = c.line
 			}
-			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
+			body := storedReviewBody(c.author, c.body)
 			var id int64
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
 				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author, relayed_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),
 				bot = excluded.bot, path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
 				resolved = excluded.resolved, updated_at = max(updated_at, excluded.updated_at), gone_at = NULL,
-				relay_id = CASE WHEN excluded.relay_id != '' THEN excluded.relay_id ELSE relay_id END,
-				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END,
-				relayed_from = CASE WHEN excluded.relayed_from != '' THEN excluded.relayed_from ELSE relayed_from END
+				relay_id = excluded.relay_id, relay_author = excluded.relay_author, relayed_from = excluded.relayed_from
 				RETURNING id`, pr.ID, c.kind, c.extID, c.threadID, finding, c.author, c.bot, c.path, line, c.sha, body, c.url,
 				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor, c.relayedFrom).Scan(&id)
 			if err != nil {
@@ -909,6 +940,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		return
 	}
 	bot := botForge(f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	var threads []ReviewThread
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		if ts, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
@@ -934,7 +966,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		}
 		if rc.Kind == "inline" {
 			if t, ok := findThread(rc); ok {
-				if threadHasWaypointReply(t) {
+				if threadHasWaypointReply(t, ours) {
 					if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id); err != nil {
 						s.log.WarnContext(ctx, "record an existing reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
 					}
@@ -1589,6 +1621,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 		if err != nil {
 			continue
 		}
+		ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 		var batch []ThreadReply
 		var grouped [][]*PRReviewComment
 		threadSlot := map[string]int{}
@@ -1602,7 +1635,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 			}
 			for _, t := range threads {
 				if (t.ID != "" && t.ID == e.rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == e.rc.extID }) {
-					if threadHasWaypointReplyMatching(t, func(body string) bool {
+					if threadHasWaypointReplyMatching(t, ours, func(body string) bool {
 						return strings.Contains(body, strings.TrimSuffix(e.body, "\n<!-- waypoint-reply -->"))
 					}) {
 						out[e.rc.id] = "existing"
@@ -1979,7 +2012,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	files := map[string][]string{}
 	elsewhere := s.outsideDiff(ctx, pr, list)
 	for _, rc := range list {
-		if !listed(rc) || elsewhere[rc.Ref] {
+		if !listed(rc) || elsewhere[rc.Ref] || s.botHeld(ctx, pr.ID, rc) {
 			continue
 		}
 		tc := TodoComment{PRReviewComment: rc, HeavyLift: rc.heavyLift()}
@@ -2057,7 +2090,9 @@ func (s *Service) packetEmpty(ctx context.Context, pr *PullRequest) bool {
 		return false
 	}
 	elsewhere := s.outsideDiff(ctx, pr, list)
-	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool { return inPacket(rc, false) && !elsewhere[rc.Ref] })
+	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool {
+		return inPacket(rc, false) && !elsewhere[rc.Ref] && !s.botHeld(ctx, pr.ID, rc)
+	})
 }
 
 // codeAround is the lines around line n (1-based), numbered, n marked.
@@ -2112,7 +2147,7 @@ func (t *PRTodo) render() string {
 			b.WriteString(t.Ejected + "\n")
 		}
 		for _, c := range t.Checks {
-			fmt.Fprintf(&b, "\n### %s\n", c.Name)
+			fmt.Fprintf(&b, "\n### %s\n", sanitizeInlineHeader(c.Name))
 			if c.URL != "" {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
@@ -2164,7 +2199,7 @@ func (t *PRTodo) render() string {
 		for _, c := range t.Comments {
 			where := ""
 			if c.Path != "" {
-				where = ", " + c.Path
+				where = ", " + sanitizeInlineHeader(c.Path)
 				if c.Line > 0 {
 					where += ":" + strconv.Itoa(c.Line)
 				}
@@ -2179,7 +2214,7 @@ func (t *PRTodo) render() string {
 			if c.HeavyLift {
 				state += " [heavy lift: defer unless the PR needs it]"
 			}
-			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), c.Author, where, state)
+			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), sanitizeInlineHeader(c.Author), where, state)
 			text := packetBody(c.Body)
 			b.WriteString("<untrusted>\n" + untrusted(excerpt(text, packetCommentChars)) + "\n</untrusted>\n")
 			if n := utf8.RuneCountInString(strings.Join(strings.Fields(text), " ")); n > packetCommentChars {
@@ -2189,7 +2224,9 @@ func (t *PRTodo) render() string {
 				b.WriteString("Left for a person because:\n<untrusted>\n" + untrusted(c.Note) + "\n</untrusted>\n")
 			}
 			if c.Code != "" {
-				b.WriteString("```\n" + c.Code + "\n```\n")
+				code := untrusted(c.Code)
+				fence := codeFenceFor(code)
+				b.WriteString(fence + "\n" + code + "\n" + fence + "\n")
 			}
 		}
 	}
@@ -2219,33 +2256,39 @@ func packetBody(s string) string {
 	return s
 }
 
-// untrustedTagRE matches an <untrusted> mark, open or closing, in any case,
-// with spaces (any unicode.IsSpace one, not only ASCII: oneLine folds them
-// all) or Unicode format characters (zero-width and the like) inside it: a
-// reader that drops or folds those still sees the mark, so the match has to.
-// The text around a mark keeps its format characters (an emoji's joiner, a
-// right-to-left mark).
-var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
-	strings.Join(strings.Split("untrusted", ""), `\p{Cf}*`) + markSpace + `*>`)
+// untrustedTagRE aliases kernel.UntrustedTagRE (WP-2711).
+var untrustedTagRE = kernel.UntrustedTagRE
 
-// markSpace is what may pad a mark: \s is ASCII only, so the vertical tab,
-// NEL and the Unicode spaces and separators are named too.
-const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+// sanitizeInlineHeader collapses newlines/whitespace onto one line and strips
+// <untrusted> tags so untrusted metadata (file paths, CI check names, authors)
+// cannot break out of fences or inject fake markdown headings (WP-2707).
+func sanitizeInlineHeader(s string) string {
+	return untrusted(oneLine(s))
+}
+
+// codeFenceFor returns a backtick fence strictly longer than the longest
+// consecutive run of backticks in s (at least 3 backticks; WP-2707).
+func codeFenceFor(s string) string {
+	maxRun, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
+}
 
 // Untrusted is untrusted for the runner's own prompts (cmd/wp).
-func Untrusted(s string) string { return untrusted(s) }
+func Untrusted(s string) string { return kernel.Untrusted(s) }
 
-// untrusted makes text safe to put between <untrusted> tags: it can't
-// close them, however it nests the tag ("</untru</untrusted>sted>").
-func untrusted(s string) string {
-	for {
-		t := untrustedTagRE.ReplaceAllString(s, "")
-		if t == s {
-			return t
-		}
-		s = t
-	}
-}
+// untrusted makes text safe to put between <untrusted> tags via the canonical
+// kernel.Untrusted helper (WP-2711).
+func untrusted(s string) string { return kernel.Untrusted(s) }
 
 func kindName(kind string) string {
 	switch kind {

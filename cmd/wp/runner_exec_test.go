@@ -1061,8 +1061,22 @@ func TestAgentJobToken(t *testing.T) {
 	if got := token(agentJob{Permission: "edit"}); got != "" {
 		t.Errorf("edit: %q", got)
 	}
-	if got := token(agentJob{Permission: "edit_run", Confine: true}); got != "" {
-		t.Errorf("confined: %q", got)
+	if got := token(agentJob{Permission: "read", ReadOnly: true, Confine: true}); got != "" {
+		t.Errorf("confined read: %q", got)
+	}
+	// Non-read Confine fails closed at driver construction and never runs or
+	// receives a token (Audit #5903.2).
+	_ = os.Remove(filepath.Join(rec, "token"))
+	run := newRun(time.Minute)
+	run.token = "wpt_job"
+	o := p.execAgent(context.Background(), run, "agent", agentJob{
+		CLI: "claude", Prompt: "x", Repo: remote, Permission: "edit_run", Confine: true,
+	})
+	if o.State != "failed" || !strings.Contains(o.Error, "can't be confined") {
+		t.Fatalf("confined edit_run: got %+v, want fail-closed confinement error", o)
+	}
+	if b, err := os.ReadFile(filepath.Join(rec, "token")); err == nil && strings.TrimSpace(string(b)) != "" {
+		t.Errorf("confined edit_run leaked token: %q", string(b))
 	}
 }
 

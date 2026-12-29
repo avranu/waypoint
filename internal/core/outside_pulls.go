@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Kinds of outside text on a pull request.
@@ -191,9 +193,206 @@ func (s *Service) isOutsidePRApprovedErr(ctx context.Context, q queryer, prID in
 	return approved, err
 }
 
+// isDependencyBotLogin reports whether login is a dependency-update bot
+// (Dependabot or Renovate) whose PR bodies copy upstream release notes and
+// changelogs verbatim (WP-2710).
+func isDependencyBotLogin(login string) bool {
+	switch strings.ToLower(strings.TrimSpace(login)) {
+	case "dependabot", "dependabot[bot]", "renovate", "renovate[bot]":
+		return true
+	}
+	return false
+}
+
+// isDependencyBotPR reports whether pr/fp is a dependency-update PR whose
+// title/body may carry upstream third-party changelog text (WP-2710).
+func isDependencyBotPR(pr *PullRequest, fp *ForgePR) bool {
+	if pr != nil && (isDependencyBotLogin(pr.Author) || isDependencyBotLogin(pr.forgeAuthor) || isDependencyUpdateBranch(pr.HeadRef)) {
+		return true
+	}
+	if fp != nil && (isDependencyBotLogin(fp.Author) || isDependencyUpdateBranch(fp.HeadRef)) {
+		return true
+	}
+	return false
+}
+
+// storedReviewBody returns the exact comment text syncReviewComments persists
+// in review_comments.body for a forge comment authored by author with raw text
+// body. Shared with approval matching so approved CodeRabbit/bot comments match
+// their stored tidied form (audit 5919.1).
+func storedReviewBody(author, body string) string {
+	return excerpt(tidyReviewBody(author, body), storedCommentChars)
+}
+
+// approvedCommentBodyMatches reports whether rc.Body equals candidate or the
+// exact tidied/excerpted form syncReviewComments persists in
+// review_comments.body for candidate (audit 5919.1).
+func approvedCommentBodyMatches(rc *PRReviewComment, approvedAuthor, candidate string) bool {
+	if rc.Body == candidate || textHash(rc.Body) == textHash(candidate) {
+		return true
+	}
+	if storedReviewBody(rc.Author, candidate) == rc.Body {
+		return true
+	}
+	if approvedAuthor != "" && !strings.EqualFold(approvedAuthor, rc.Author) && storedReviewBody(approvedAuthor, candidate) == rc.Body {
+		return true
+	}
+	return false
+}
+
+// isOutsidePRApprovedForComment reports whether a person explicitly approved
+// rc's text (or, for split relayed review comments and split head notes, the
+// exact part produced by splitting its approved parent review note) in
+// outside_pr_text (WP-2710, audit 5796.5, 5919.1).
+func (s *Service) isOutsidePRApprovedForComment(ctx context.Context, q queryer, prID int64, rc *PRReviewComment) bool {
+	if rc == nil || rc.extID == "" {
+		return false
+	}
+	parentExt := rc.extID
+	isSplitChild := false
+	if rc.Kind == "relayed" {
+		i := strings.LastIndex(rc.extID, ".")
+		if i <= 0 {
+			return false
+		}
+		parentExt = rc.extID[:i]
+		isSplitChild = true
+	}
+	var approvedKind, approvedAuthor, approvedBody, approvedHash string
+	if err := q.QueryRowContext(ctx, `SELECT kind, author, body, body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved'`,
+		prID, parentExt).Scan(&approvedKind, &approvedAuthor, &approvedBody, &approvedHash); err != nil {
+		return false
+	}
+	if !isSplitChild {
+		if approvedHash == textHash(rc.Body) || approvedCommentBodyMatches(rc, approvedAuthor, approvedBody) {
+			return true
+		}
+	}
+	for _, part := range splitApprovedRelayParts(parentExt, approvedKind, approvedBody) {
+		if part.extID == rc.extID && approvedCommentBodyMatches(rc, approvedAuthor, part.body) {
+			return true
+		}
+	}
+	return false
+}
+
+// botCommentFlagged reports whether rc (a bot/relayed review comment) contains
+// prompt-injection or dangerous-command text that has NOT been explicitly
+// approved by a person in outside_pr_text (WP-2710).
+func (s *Service) botCommentFlagged(ctx context.Context, q queryer, prID int64, rc *PRReviewComment) (bool, string) {
+	if rc == nil || rc.FindingID != 0 {
+		return false, ""
+	}
+	if s.isOutsidePRApprovedForComment(ctx, q, prID, rc) {
+		return false, ""
+	}
+	rules := s.botTextHold(ctx, rc.Body)
+	if len(rules) == 0 {
+		return false, ""
+	}
+	return true, strings.Join(rules, "; ")
+}
+
+// botHeld says rc is relayed or bot text that waits for a person, so no work
+// packet, round prompt or nitpick may carry it (WP-2710).
+func (s *Service) botHeld(ctx context.Context, prID int64, rc *PRReviewComment) bool {
+	return rc != nil && rc.FindingID == 0 && (rc.botComment() || rc.Kind == "relayed") && s.isBotCommentFlagged(ctx, prID, rc)
+}
+
+const (
+	botScreenCacheMax = 4096
+	botScreenErrTTL   = 30 * time.Second
+)
+
+type botScreenCacheEntry struct {
+	why       string
+	transient bool
+	expiresAt time.Time
+}
+
+// botTextScreen says why relayed bot text (a CodeRabbit review, a Dependabot
+// changelog) must wait for a person, or nil when it may be read, and whether
+// a hold came from a transient screen-model or config-lookup failure rather
+// than a definitive rule hit, model flag, oversize payload, or unconfigured
+// screen. It fails closed (WP-2710): the injection rules hold what they match;
+// any other text is held unless a safety screen model is configured and read
+// all of it (every overlapping chunk, see screenByModel). Model verdicts are
+// remembered by text hash after confirming a screen model is still configured;
+// transient failures are cached for botScreenErrTTL so repeated packet and
+// poll passes do not hammer a failing model (audit 5832.3).
+// It makes a model call on a miss: call it outside a transaction.
+func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, bool) {
+	if strings.TrimSpace(text) == "" {
+		return nil, false
+	}
+	if rules := screenBotTextRules(text); len(rules) > 0 {
+		return rules, false
+	}
+	configured, err := s.screenConfigured(ctx)
+	switch {
+	case err != nil:
+		return []string{"the safety screen could not be checked"}, true
+	case !configured:
+		if s.AllowUnconfiguredSafetyClear {
+			return nil, false
+		}
+		return []string{screenUnconfiguredReason}, false
+	}
+	key := textHash(text)
+	now := s.now()
+	if v, ok := s.botScreens.Load(key); ok {
+		e := v.(botScreenCacheEntry)
+		if e.expiresAt.IsZero() || now.Before(e.expiresAt) {
+			if e.why != "" {
+				return []string{e.why}, e.transient
+			}
+			return nil, false
+		}
+		s.botScreens.Delete(key)
+	}
+	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: key}, false)
+	entry := botScreenCacheEntry{}
+	switch {
+	case errors.Is(err, errScreenOversize):
+		entry.why = screenOversizeReason
+	case err != nil:
+		entry.why = "the safety screen has not read it yet"
+		entry.transient = true
+		entry.expiresAt = now.Add(botScreenErrTTL)
+	default:
+		if flags := cleanFlags(ans.Flags); screenVerdict(nil, flags) == SafetyHold {
+			entry.why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
+		}
+	}
+	n := 0
+	s.botScreens.Range(func(any, any) bool { n++; return n < botScreenCacheMax })
+	if n >= botScreenCacheMax {
+		s.botScreens.Clear()
+	}
+	s.botScreens.Store(key, entry)
+	if entry.why != "" {
+		return []string{entry.why}, entry.transient
+	}
+	return nil, false
+}
+
+// botTextHold is botTextScreen without the transient-failure flag.
+func (s *Service) botTextHold(ctx context.Context, text string) []string {
+	reasons, _ := s.botTextScreen(ctx, text)
+	return reasons
+}
+
+// isBotCommentFlagged is a boolean convenience wrapper for babysit gating.
+func (s *Service) isBotCommentFlagged(ctx context.Context, prID int64, rc *PRReviewComment) bool {
+	flagged, _ := s.botCommentFlagged(ctx, s.db.R, prID, rc)
+	return flagged
+}
+
 // screenThreads leaves out of a pull request's review threads what someone
-// from outside wrote and no person approved, holding it for a person. Every
-// reader of the forge's threads goes through it.
+// from outside wrote and no person approved, holding it for a person. Relayed
+// or bot review comments flagged for prompt injection or dangerous commands
+// (WP-2710) are likewise held in outside_pr_text until a person approves them.
+// Every reader of the forge's threads goes through it.
 func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) ([]ReviewThread, error) {
 	v := s.prVoice(ctx, f)
 	out := make([]ReviewThread, 0, len(threads)) // the caller's read may be kept for another
@@ -201,13 +400,18 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 		origRoot := t.root()
 		var kept []ThreadComment
 		for _, c := range t.Comments {
-			if res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true); res.Outside {
+			res := v.screenComment(ctx, s.db.R, c.Author, c.Body, true)
+			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, c.Body)) > 0
+			if res.Outside || botFlagged {
 				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: res.Author,
 					relayedFrom: res.SourceKind, url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
 				if err != nil {
 					return nil, err
 				}
 				if !ok {
+					if botFlagged {
+						s.log.WarnContext(ctx, "relayed/bot review comment held by safety screen", "pr", pr.ID, "author", res.Author, "comment", c.ID)
+					}
 					continue
 				}
 				c.Body = shown
@@ -265,13 +469,18 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 	out := make([]PRNote, 0, len(notes))
 	for _, n := range notes {
 		if strings.TrimSpace(n.Body) != "" {
-			if res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true); res.Outside {
+			res := v.screenComment(ctx, s.db.R, n.Author, n.Body, true)
+			botFlagged := !res.Outside && (res.TrustedBot || (res.Agent != "" && isBotLogin(res.Author))) && len(s.botTextHold(ctx, n.Body)) > 0
+			if res.Outside || botFlagged {
 				shown, ok, err := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
 					author: res.Author, relayedFrom: res.SourceKind, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
 				if err != nil {
 					return nil, err
 				}
 				if !ok {
+					if botFlagged {
+						s.log.WarnContext(ctx, "relayed/bot review note held by safety screen", "pr", pr.ID, "author", res.Author, "note", n.ID)
+					}
 					continue
 				}
 				n.Body = shown
@@ -284,7 +493,10 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 
 // screenPull decides, as recordPR stores a pull request, whether it waits
 // for a person: from outside and not approved at this title, head and description. A
-// waiting one keeps an approved title, or none.
+// waiting one keeps an approved title, or none. Dependency-bot PRs (Dependabot/
+// Renovate) whose title or changelog body is held by botTextHold (or was not
+// pre-screened before entering screenPull) are also held for human review
+// (WP-2710).
 func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullRequest, fp *ForgePR) error {
 	title := excerpt(stripWIP(fp.Title), 300)
 	forgeAuthor := fp.Author
@@ -294,6 +506,9 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	outsider, err := v.authorOutsideErr(ctx, t, forgeAuthor, pr.Author)
 	if err != nil {
 		return err
+	}
+	if !outsider && (fp.botHold || (!fp.botChecked && isDependencyBotPR(pr, fp))) {
+		outsider = true
 	}
 	if !outsider {
 		if !pr.Outside {
@@ -415,7 +630,8 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 // 20,000 chars) so bytes hidden past display truncation never leak.
 func (s *Service) approvedBody(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) string {
 	v := s.prVoice(ctx, f)
-	if !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
+	flaggedBot := isDependencyBotPR(pr, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
+	if !flaggedBot && !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
 		return fp.Body
 	}
 	var body, hash string
@@ -432,7 +648,8 @@ func (s *Service) approvedBody(ctx context.Context, f *Forge, pr *PullRequest, f
 // one (WP-1788). An author who isn't from outside keeps the forge's title.
 func (s *Service) approvedTitle(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) string {
 	v := s.prVoice(ctx, f)
-	if !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
+	flaggedBot := isDependencyBotPR(pr, fp) && len(s.botTextHold(ctx, fp.Title+"\n\n"+fp.Body)) > 0
+	if !flaggedBot && !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
 		return fp.Title
 	}
 	var title string
@@ -589,11 +806,253 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 	return nil
 }
 
+// isOutsidePullTx reports whether the pull request identified by linkURL or
+// (repo, number) is currently held as an unapproved outside pull request.
+// Database read errors are returned so callers fail closed (WP-2708).
+func (s *Service) isOutsidePullTx(ctx context.Context, q queryer, linkURL, repo string, number int) (bool, error) {
+	if linkURL != "" {
+		var outside bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE url = ? AND outside = 1)`, linkURL).Scan(&outside); err != nil {
+			return true, err
+		}
+		if outside {
+			return true, nil
+		}
+	}
+	if repo != "" && number > 0 {
+		var outside bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND number = ? AND outside = 1)`, repo, number).Scan(&outside); err != nil {
+			return true, err
+		}
+		if outside {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// activateReleasedPRLinks activates links and held lifecycle events (such as
+// EvIssueLinked and EvExternalPROpened) for a newly approved/released outside
+// pull request (WP-2708, R-568, R-565). Links to unpublished draft issues
+// remain ignored until the issue is published.
+func (s *Service) activateReleasedPRLinks(ctx context.Context, f *Forge, cur *PullRequest) {
+	if cur == nil || cur.Outside || cur.URL == "" {
+		return
+	}
+	provider := ""
+	if f != nil {
+		provider = f.Kind
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		now := s.nowMS()
+		if _, err := t.ExecContext(ctx, `UPDATE forge_mentions SET title = ?, state = ?, updated_at = ? WHERE item_url = ?`,
+			cur.Title, cur.State, now, cur.URL); err != nil {
+			return err
+		}
+		// Ensure published issues with an active own=1 mention have an
+		// external_links row (e.g. if the issue was published after the PR
+		// first opened).
+		mrows, err := t.QueryContext(ctx, `SELECT fm.issue_id, fm.place FROM forge_mentions fm
+			JOIN issues i ON i.id = fm.issue_id
+			WHERE fm.item_url = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL AND i.draft = 0
+			ORDER BY fm.id`, cur.URL)
+		if err != nil {
+			return err
+		}
+		type mlink struct {
+			issueID int64
+			place   string
+		}
+		var mentions []mlink
+		seenMention := map[int64]bool{}
+		for mrows.Next() {
+			var ml mlink
+			if err := mrows.Scan(&ml.issueID, &ml.place); err != nil {
+				mrows.Close()
+				return err
+			}
+			if !seenMention[ml.issueID] {
+				seenMention[ml.issueID] = true
+				mentions = append(mentions, ml)
+			}
+		}
+		if err := mrows.Err(); err != nil {
+			mrows.Close()
+			return err
+		}
+		mrows.Close()
+		for _, ml := range mentions {
+			var unlinked bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, ml.issueID, cur.URL).Scan(&unlinked); err != nil {
+				return err
+			}
+			if unlinked {
+				continue
+			}
+			if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?)`, ml.issueID, provider, "pull", cur.URL, cur.Repo, cur.Number, cur.Title, cur.State, now, now, ml.place); err != nil {
+				return err
+			}
+		}
+		rows, err := t.QueryContext(ctx, `SELECT el.id, el.issue_id FROM external_links el
+			JOIN issues i ON i.id = el.issue_id
+			WHERE el.url = ? AND el.kind = 'pull' AND i.draft = 0`, cur.URL)
+		if err != nil {
+			return err
+		}
+		type row struct{ id, issueID int64 }
+		var links []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.issueID); err != nil {
+				rows.Close()
+				return err
+			}
+			links = append(links, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, l := range links {
+			if _, err := t.ExecContext(ctx, `UPDATE external_links SET title = ?, state = ?, synced_at = ? WHERE id = ?`,
+				cur.Title, cur.State, now, l.id); err != nil {
+				return err
+			}
+			i, err := s.issueByID(ctx, t, l.issueID, false)
+			if err != nil {
+				return err
+			}
+			linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: cur.URL}
+			if cur.Number != 0 {
+				kernel.Attach(linkEv, &pullRef{forgeID: cur.ForgeID, repo: cur.Repo, number: cur.Number})
+			}
+			t.emit(linkEv)
+			kind := ""
+			switch cur.State {
+			case "open":
+				kind = EvExternalPROpened
+			case "merged":
+				kind = EvExternalPRMerged
+			case "closed":
+				kind = EvExternalPRClosed
+			}
+			if kind != "" {
+				t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: cur.URL, Old: "",
+					Data: map[string]any{"title": cur.Title, "number": cur.Number}})
+			}
+		}
+		return nil
+	}); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "activate released outside pull request links", "pr", cur.ID, "err", err)
+	}
+}
+
+// activatePublishedIssueLinks links pull requests whose own-work mentions were
+// ignored while issueID was still an unpublished draft (WP-2708, R-565).
+// Approved PRs fire their link and lifecycle events; unapproved outside PRs
+// show their redacted link with side effects held until approval (R-568).
+func (s *Service) activatePublishedIssueLinks(ctx context.Context, t *tx, issueID int64) error {
+	rows, err := t.QueryContext(ctx, `SELECT fm.item_url, fm.repo, coalesce(fm.number, 0), fm.place, coalesce(f.kind, ''),
+			coalesce(p.id, 0), coalesce(p.forge_id, fm.forge_id), coalesce(p.title, ''), coalesce(p.state, fm.state), coalesce(p.outside, 0)
+		FROM forge_mentions fm
+		LEFT JOIN forges f ON f.id = fm.forge_id
+		LEFT JOIN pull_requests p ON p.url = fm.item_url
+		WHERE fm.issue_id = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL
+		ORDER BY fm.id`, issueID)
+	if err != nil {
+		return err
+	}
+	type cand struct {
+		url, repo, place, provider, title, state string
+		number                                   int
+		prID, forgeID                            int64
+		outside                                  bool
+	}
+	var cands []cand
+	seen := map[string]bool{}
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.url, &c.repo, &c.number, &c.place, &c.provider, &c.prID, &c.forgeID, &c.title, &c.state, &c.outside); err != nil {
+			rows.Close()
+			return err
+		}
+		if c.url == "" || seen[c.url] {
+			continue
+		}
+		seen[c.url] = true
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(cands) == 0 {
+		return nil
+	}
+	i, err := s.issueByID(ctx, t, issueID, false)
+	if err != nil {
+		return err
+	}
+	now := s.nowMS()
+	for _, c := range cands {
+		var unlinked bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, issueID, c.url).Scan(&unlinked); err != nil {
+			return err
+		}
+		if unlinked {
+			continue
+		}
+		title := c.title
+		if c.outside {
+			title = ""
+		}
+		var num any
+		if c.number != 0 {
+			num = c.number
+		}
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, issueID, c.provider, "pull", c.url, c.repo, num, title, c.state, now, now, c.place)
+		if err != nil {
+			return err
+		}
+		added, _ := res.RowsAffected()
+		if added == 0 || c.outside {
+			continue
+		}
+		linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: c.url}
+		if c.number != 0 {
+			kernel.Attach(linkEv, &pullRef{forgeID: c.forgeID, repo: c.repo, number: c.number})
+		}
+		t.emit(linkEv)
+		kind := ""
+		switch c.state {
+		case "open":
+			kind = EvExternalPROpened
+		case "merged":
+			kind = EvExternalPRMerged
+		case "closed":
+			kind = EvExternalPRClosed
+		}
+		if kind != "" {
+			t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: c.url, Old: "",
+				Data: map[string]any{"title": c.title, "number": c.number}})
+		}
+	}
+	return nil
+}
+
 // openReleasedPR announces a newly approved or released outside pull request
 // as opened (so review automations queue their run before checkPR/evalGate and
-// autoArm run in afterPRRecorded).
+// autoArm run in afterPRRecorded), and activates any held Closes/Fixes links.
 func (s *Service) openReleasedPR(ctx context.Context, f *Forge, cur *PullRequest) {
-	if cur == nil || cur.Outside || (cur.State != "open" && cur.State != "draft") {
+	if cur == nil || cur.Outside {
+		return
+	}
+	s.activateReleasedPRLinks(ctx, f, cur)
+	if cur.State != "open" && cur.State != "draft" {
 		return
 	}
 	if cur.HeadSHA != "" {
@@ -713,7 +1172,7 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 		now := s.nowMS()
 		isMirror := ferr == nil && f != nil && f.MirrorAccount != "" && strings.EqualFold(login, f.MirrorAccount)
 		for _, c := range cands {
-			eff := effectiveAuthor(login, c.body)
+			eff := effectiveAuthor(f, login, c.body)
 			if !strings.EqualFold(eff, login) {
 				// Copied GitHub PR whose copier was previously unlisted: record
 				// the real GitHub author now and only release if they are a
@@ -872,5 +1331,13 @@ func (s *Service) prTitleShown(ctx context.Context, f *Forge, item *ForgeItem) b
 		return false
 	}
 	v := s.prVoice(ctx, f)
-	return !v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(item.Author, item.Body))
+	if v.authorOutside(ctx, s.db.R, item.Author, effectiveAuthor(f, item.Author, item.Body)) {
+		return false
+	}
+	if isDependencyBotLogin(item.Author) {
+		if reasons, _ := s.botTextScreen(ctx, item.Title+"\n\n"+item.Body); len(reasons) > 0 {
+			return false
+		}
+	}
+	return true
 }

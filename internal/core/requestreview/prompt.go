@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/redact"
 )
 
@@ -18,15 +17,6 @@ const (
 	maxPromptCmdBytes     = 4 << 10
 	maxPromptToolBytes    = 6 << 10
 )
-
-// untrustedTagRE matches any <untrusted> or </untrusted> tag in any case, with
-// Unicode spaces or invisible format characters inside it (matching
-// review_comments.go's untrustedTagRE so agent-controlled text cannot close
-// the untrusted data block).
-const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
-
-var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
-	strings.Join(strings.Split("untrusted", ""), `\p{Cf}*`) + markSpace + `*>`)
 
 const systemBase = `You are an independent adversarial reviewer assessing a pending human request filed by a coding agent.
 Your audience is the human who will decide whether to approve, run, answer, or decline this request.
@@ -317,11 +307,9 @@ func safeLine(s string, maxLen int) string {
 }
 
 func escapeUntrusted(s string) string {
-	// Neutralize any <untrusted> / </untrusted> tag regardless of case,
-	// whitespace, or invisible Unicode format characters.
-	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.TrimSuffix(tag, ">") + `\>`
-	})
+	// Neutralize any <untrusted> / </untrusted> tag via the canonical kernel
+	// helper (WP-2711).
+	return kernel.EscapeUntrustedTags(s)
 }
 
 func writeUntrusted(b *strings.Builder, s string) {

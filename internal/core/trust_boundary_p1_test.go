@@ -488,6 +488,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 	// honored, while resolving Waypoint's finding thread or a human's thread is cleared.
 	t.Run("mirror thread resolution honored only for trusted review bot's own relayed thread", func(t *testing.T) {
 		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}

@@ -221,6 +221,7 @@ func TestDelegatedTaskWakeupMigrationReadsAsGo(t *testing.T) {
 
 func TestHumanPromptCarryoverEndToEndAndPrivacy(t *testing.T) {
 	e := newEnv(t)
+	e.s.AllowUnconfiguredSafetyClear = true // tests human prompt provenance risk without configuring an AI screen model
 	p := e.project(e.admin, "Prov", "")
 	member := e.user("alice", false)
 	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "alice", "editor"); err != nil {
