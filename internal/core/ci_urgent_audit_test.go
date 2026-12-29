@@ -54,6 +54,7 @@ func TestClaimPrioritizesUrgentPRAudits(t *testing.T) {
 	f := e.forge("forgejo", "https://git.example.com", false)
 
 	plainPR := e.armedPR(f.ID, "acme/app", 1, 1, "[]")
+	frontPR := e.armedPR(f.ID, "acme/front", 1, 1, "[]")
 	urgentOpenPR := e.armedPR(f.ID, "acme/app", 2, 2, `["bug","CI-Urgent"]`)
 	urgentDraftPR := e.armedPR(f.ID, "acme/app", 3, 3, `["`+CIUrgentLabel+`"]`)
 	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE pull_requests SET state = 'draft' WHERE id = ?`, urgentDraftPR.pr); err != nil {
@@ -76,7 +77,7 @@ func TestClaimPrioritizesUrgentPRAudits(t *testing.T) {
 	cmd := e.enqueue(e.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("make check", "/work")})
 	sessIn, _ := json.Marshal(SessionJob{Dir: "/work", Prompt: "hello"})
 	sess := e.enqueue(e.admin, RunnerJobInput{Kind: JobSession, Input: sessIn})
-	frontRound := e.roundJob(plainPR)
+	frontRound := e.roundJob(frontPR)
 
 	// Queue tier-0 urgent work interleaved: footprint on draft PR, urgent babysit round, regular audit on open PR.
 	_, urgentFootprint := e.auditJob(p.ID, f.ID, sql.NullInt64{Int64: urgentDraftPR.pr, Valid: true}, "footprint", "", "claude")
