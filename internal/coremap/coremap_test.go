@@ -49,6 +49,37 @@ func TestParseGroups(t *testing.T) {
 		if got := g.Of(file); got != want {
 			t.Errorf("Of(%s) = %s, want %s", file, got, want)
 		}
+		m := g.Matches(file)
+		if got, wantListed := g.Listed(file), len(m) > 0; got != wantListed {
+			t.Errorf("Listed(%s) = %v, want %v (Matches=%v)", file, got, wantListed, m)
+		}
+		if len(m) > 0 && !g.Named(file) && g.Domain(file) != m[0] {
+			t.Errorf("Domain(%s) = %s, want Matches[0] %s", file, g.Domain(file), m[0])
+		}
+	}
+	// Multi-glob overlap: Domain picks the first matching domain in Order
+	// (matching Matches[0]), while an exact filename beats an earlier glob.
+	overlap, err := ParseGroups(strings.NewReader("first: foo_*.go\nsecond: *_bar.go foo_bar.go\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"foo_baz.go", "baz_bar.go", "foo_x_bar.go", "foo_bar.go", "unlisted_x.go"} {
+		m := overlap.Matches(f)
+		if got, want := overlap.Listed(f), len(m) > 0; got != want {
+			t.Errorf("overlap Listed(%s) = %v, want %v", f, got, want)
+		}
+		if !overlap.Named(f) && len(m) > 0 && overlap.Domain(f) != m[0] {
+			t.Errorf("overlap Domain(%s) = %s, want Matches[0] %s", f, overlap.Domain(f), m[0])
+		}
+	}
+	if got := overlap.Matches("foo_x_bar.go"); !slices.Equal(got, []string{"first", "second"}) {
+		t.Errorf("overlap Matches(foo_x_bar.go) = %v, want [first second]", got)
+	}
+	if got := overlap.Domain("foo_x_bar.go"); got != "first" {
+		t.Errorf("multi-glob precedence Domain(foo_x_bar.go) = %s, want first", got)
+	}
+	if got := overlap.Domain("foo_bar.go"); got != "second" {
+		t.Errorf("exact match Domain(foo_bar.go) = %s, want second", got)
 	}
 	for _, bad := range []string{"no colon", "a: x\na: y", "a b: x", "a: [", ": x", "a:"} {
 		if _, err := ParseGroups(strings.NewReader(bad)); err == nil {
@@ -118,9 +149,13 @@ func TestEdgeAndGroup(t *testing.T) {
 	}
 	var got []string
 	for _, r := range refs {
-		got = append(got, r.File+":"+strconv.Itoa(r.Line)+" "+r.Symbol+" "+r.Class)
+		got = append(got, r.File+":"+strconv.Itoa(r.Line)+" "+r.Symbol+" "+r.Class+" -> "+r.DeclFile+":"+strconv.Itoa(r.DeclLine)+" call="+strconv.FormatBool(r.Call))
 	}
-	want := []string{"pr_open.go:15 Service.CloseIssue service-method", "pr_open.go:16 notify func", "pr_open.go:17 notify func"}
+	want := []string{
+		"pr_open.go:15 Service.CloseIssue service-method -> issues_close.go:9 call=true",
+		"pr_open.go:16 notify func -> issues_close.go:6 call=true",
+		"pr_open.go:17 notify func -> issues_close.go:6 call=false",
+	}
 	if !slices.Equal(got, want) {
 		t.Errorf("edge refs %v, want %v", got, want)
 	}
