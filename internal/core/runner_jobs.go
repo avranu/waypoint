@@ -1371,9 +1371,10 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 		}
 		finishedAudit = kind == JobAudit
 		var cli string
-		if t.QueryRowContext(ctx, `SELECT cli FROM runner_jobs WHERE id = ?`, id).Scan(&cli) == nil {
-			finishedClaude = strings.EqualFold(cli, claudeCLI)
+		if err := t.QueryRowContext(ctx, `SELECT cli FROM runner_jobs WHERE id = ?`, id).Scan(&cli); err != nil {
+			return err
 		}
+		finishedClaude = strings.EqualFold(cli, claudeCLI)
 		return nil
 	})
 	if err == nil && (savedHelpers || finishedAudit || finishedClaude) {

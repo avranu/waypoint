@@ -191,11 +191,18 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 // helpers because Claude is unavailable/exhausted, recently hit a plan limit,
 // or currently held by Claude quota pacing / ceilings / live guard.
 func (s *Service) claudeHelpersQuotaHeldQ(ctx context.Context, q queryer, ownerID, projectID int64) (bool, error) {
+	return s.claudeHelpersQuotaHeldCachedQ(ctx, q, nil, ownerID, projectID)
+}
+
+func (s *Service) claudeHelpersQuotaHeldCachedQ(ctx context.Context, q queryer, cache *claudeQuotaCache, ownerID, projectID int64) (bool, error) {
 	if ownerID == 0 {
 		return false, nil
 	}
 	if s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now()) {
 		return true, nil
+	}
+	if cache != nil && cache.ownerID == ownerID {
+		return cache.projectHeld(ctx, projectID)
 	}
 	hold, err := s.claudeQuotaHoldFor(ctx, q, ownerID, projectID)
 	if err != nil {
@@ -208,8 +215,8 @@ func (s *Service) claudeHelpersQuotaHeldQ(ctx context.Context, q queryer, ownerI
 // held under ownerID's defaults OR any project-scoped autopilot override for
 // ownerID, so a non-OpenLLMs runner knows to inspect per-job deferral when a
 // project has a stricter pace cap than the owner's default.
-func (s *Service) claudeHelpersQuotaHeldAnyProjectQ(ctx context.Context, q queryer, ownerID int64) (bool, error) {
-	held, err := s.claudeHelpersQuotaHeldQ(ctx, q, ownerID, 0)
+func (s *Service) claudeHelpersQuotaHeldAnyProjectQ(ctx context.Context, q queryer, cache *claudeQuotaCache, ownerID int64) (bool, error) {
+	held, err := s.claudeHelpersQuotaHeldCachedQ(ctx, q, cache, ownerID, 0)
 	if err != nil || held {
 		return held, err
 	}
@@ -221,11 +228,18 @@ func (s *Service) claudeHelpersQuotaHeldAnyProjectQ(ctx context.Context, q query
 		if pid == 0 {
 			continue
 		}
-		hold, qerr := s.claudeQuotaHoldFor(ctx, q, ownerID, pid)
+		var projHeld bool
+		var qerr error
+		if cache != nil && cache.ownerID == ownerID {
+			projHeld, qerr = cache.projectHeld(ctx, pid)
+		} else {
+			hold, herr := s.claudeQuotaHoldFor(ctx, q, ownerID, pid)
+			projHeld, qerr = hold != nil, herr
+		}
 		if qerr != nil {
 			return false, qerr
 		}
-		if hold != nil {
+		if projHeld {
 			return true, nil
 		}
 	}
@@ -319,6 +333,10 @@ func (s *Service) applyAuditHelpersForRunnerQ(ctx context.Context, q queryer, ow
 // quota unavailable/pace-held or Claude CLI not ready). Returning nil signals
 // that r does not need to defer audit jobs for helpers.
 func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *Runner) []*Runner {
+	return s.openLLMsHelperRunnersForCachedQ(ctx, q, nil, r)
+}
+
+func (s *Service) openLLMsHelperRunnersForCachedQ(ctx context.Context, q queryer, cache *claudeQuotaCache, r *Runner) []*Runner {
 	if r == nil || r.Owner.ID == 0 {
 		return nil
 	}
@@ -327,7 +345,7 @@ func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *R
 		return nil
 	}
 	if cliReady(claudeCLI)(r) {
-		held, err := s.claudeHelpersQuotaHeldAnyProjectQ(ctx, q, r.Owner.ID)
+		held, err := s.claudeHelpersQuotaHeldAnyProjectQ(ctx, q, cache, r.Owner.ID)
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read Claude quota hold for helper deferral", "owner", r.Owner.ID, "err", err)
 		}
@@ -348,8 +366,8 @@ func (s *Service) openLLMsHelperRunnersForQ(ctx context.Context, q queryer, r *R
 	return out
 }
 
-func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, r *Runner) []*Runner {
-	return s.openLLMsHelperRunnersForQ(ctx, s.db.R, r)
+func (s *Service) openLLMsHelperRunnersFor(ctx context.Context, cache *claudeQuotaCache, r *Runner) []*Runner {
+	return s.openLLMsHelperRunnersForCachedQ(ctx, s.db.R, cache, r)
 }
 
 func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCLIVal string, needs jobNeeds, openLLMsRunners []*Runner) bool {
@@ -380,12 +398,12 @@ func auditHelperDefers(r *Runner, target sql.NullInt64, helperCLIVal, fallbackCL
 // WP-2742). Never defers if the job explicitly targets r, has no
 // Claude->OpenLLMs fallback helpers, its project's Claude quota is healthy on
 // r, or if no runner in openLLMsRunners can take the job's own requirements.
-func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, r *Runner, jobID, projectID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
+func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q queryer, cache *claudeQuotaCache, r *Runner, jobID, projectID int64, needs jobNeeds, openLLMsRunners []*Runner) bool {
 	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
 	}
 	if cliReady(claudeCLI)(r) {
-		held, err := s.claudeHelpersQuotaHeldQ(ctx, q, r.Owner.ID, projectID)
+		held, err := s.claudeHelpersQuotaHeldCachedQ(ctx, q, cache, r.Owner.ID, projectID)
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read Claude quota hold for job helper deferral", "owner", r.Owner.ID, "project", projectID, "job", jobID, "err", err)
 		}
@@ -408,7 +426,7 @@ func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q query
 // auditHelperDefersToOpenLLMsRunnerByID rechecks OpenLLMs helper deferral inside
 // claimRunnerJob's write transaction so a runner that came online after
 // claimable() scanned the queue still receives the audit job (WP-2538, WP-2742).
-func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
+func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, cache *claudeQuotaCache, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
 	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
 	}
@@ -426,7 +444,7 @@ func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q q
 		return false
 	}
 	if cliReady(claudeCLI)(r) {
-		held, qerr := s.claudeHelpersQuotaHeldQ(ctx, q, r.Owner.ID, projectID)
+		held, qerr := s.claudeHelpersQuotaHeldCachedQ(ctx, q, cache, r.Owner.ID, projectID)
 		if readFault(qerr) {
 			s.log.WarnContext(ctx, "read Claude quota hold for tx helper deferral", "owner", r.Owner.ID, "project", projectID, "job", jobID, "err", qerr)
 		}

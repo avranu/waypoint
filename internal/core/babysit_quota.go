@@ -223,6 +223,9 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 	if m.QuotaSampled != nil && m.QuotaSampled.UnixMilli() > weekCutoff {
 		weekCutoff = m.QuotaSampled.UnixMilli()
 	}
+	if m.WeekReset != nil && m.WeekReset.UnixMilli() > weekCutoff {
+		weekCutoff = m.WeekReset.UnixMilli()
+	}
 	fiveCutoff := lagFloor
 	if m.FiveSampled != nil && m.FiveSampled.UnixMilli() > fiveCutoff {
 		fiveCutoff = m.FiveSampled.UnixMilli()
@@ -386,12 +389,10 @@ func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCach
 	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]claudeQuotaRead{}}
 }
 
-// held is whether Claude quota holds such a job now. An error (logged here)
-// means it can't be told. Claiming then fails open: a fault that lasts mustn't
-// freeze the runners, and one that doesn't is read again at the next poll.
-// Expiry, which can't be undone, waits (sweepQueued).
-func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
-	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
+// projectHeld reports whether Claude quota holds automated jobs for projectID
+// (0 for owner defaults), caching the lookup for the life of the cache.
+func (c *claudeQuotaCache) projectHeld(ctx context.Context, projectID int64) (bool, error) {
+	if c.ownerID == 0 {
 		return false, nil
 	}
 	r, ok := c.byProj[projectID]
@@ -403,6 +404,17 @@ func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, p
 		c.byProj[projectID] = r
 	}
 	return r.hold != nil, r.err
+}
+
+// held is whether Claude quota holds such a job now. An error (logged here)
+// means it can't be told. Claiming then fails open: a fault that lasts mustn't
+// freeze the runners, and one that doesn't is read again at the next poll.
+// Expiry, which can't be undone, waits (sweepQueued).
+func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
+	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
+		return false, nil
+	}
+	return c.projectHeld(ctx, projectID)
 }
 
 // The errors of a queued job that expired while Claude quota held it, or when

@@ -1283,7 +1283,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
 			}
-			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, r, c.id, c.projectID, c.needs, openLLMsRunners) {
+			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, qHold, r, c.id, c.projectID, c.needs, openLLMsRunners) {
 				continue
 			}
 			if c.isBabysit {
@@ -1450,7 +1450,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var err error
 		deferrals := s.panelDeferralsQ(s.db.R)
 		qHold := s.newClaudeQuotaCache(s.db.R, r.Owner.ID)
-		openLLMsRunners := s.openLLMsHelperRunnersFor(ctx, r)
+		openLLMsRunners := s.openLLMsHelperRunnersFor(ctx, qHold, r)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
 				var defPRs []int64
@@ -1494,7 +1494,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			claimProjectID = 0
 			claimStrippedPanel = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
-			inTxOpenLLMs := s.openLLMsHelperRunnersForQ(ctx, t, r)
+			inTxOpenLLMs := s.openLLMsHelperRunnersForCachedQ(ctx, t, inTxHold, r)
 			for _, id := range ids {
 				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
 					deferred = true
@@ -1506,7 +1506,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue
 				}
-				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, r, id, inTxOpenLLMs) {
+				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, inTxHold, r, id, inTxOpenLLMs) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring audit claim to online OpenLLMs helper runner", "job", id, "runner", r.ID)
 					continue

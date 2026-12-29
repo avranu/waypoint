@@ -324,4 +324,18 @@ func TestQuotaGuardBoundaryHourNotFalseBreach(t *testing.T) {
 	if !c2.Breach || c2.ByPhase[GuardPhaseOver] != 4 {
 		t.Fatalf("strictly over pace: breach=%v by_phase=%v; want breach=true, over=4", c2.Breach, c2.ByPhase)
 	}
+
+	// 3. Final hour before weekly reset (h+1h > w.Reset): even pace clamps at
+	// w.Reset (100%). With week_ahead=0.2, pct=100% starts >0.2% ahead of
+	// even(h)≈99.7% but reaches 0% ahead at w.Reset, so the hour classifies as
+	// GuardPhaseAhead without overflowing past reset.
+	g3 := newGuardEnv(t)
+	g3.reset = g3.from.Add(30 * time.Minute).UnixMilli()
+	g3.exec(`INSERT INTO autopilot_settings(user_id, project_id, enabled, limits, updated_at) VALUES (?,NULL,1,'{"week_max":0,"week_ahead":0.2,"week_end_hours":0}',0)`, g3.me.User.ID)
+	g3.reading(-time.Hour, 100.0)
+	g3.reading(0, 100.0)
+	c3 := g3.check()
+	if len(c3.Hours) == 0 || c3.Hours[0].Phase != GuardPhaseAhead {
+		t.Fatalf("final hour clamped to w.Reset: hours[0]=%+v, want phase %q", c3.Hours[0], GuardPhaseAhead)
+	}
 }

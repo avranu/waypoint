@@ -1647,3 +1647,151 @@ func TestRunnerClaimPreventsClaudePaceBoundaryStampede(t *testing.T) {
 		t.Fatalf("poll with ample headroom = %+v, %v; want j3 (#%d)", w6, err, j3.ID)
 	}
 }
+
+// TestClaudeInFlightPaceHoldFiveHourLagAndExclusions covers the five-hour
+// ceiling reservation branch, the 3-minute unmeasured-job lag expiry without a
+// fresh quota sample, and exclusion of running non-Claude jobs from Claude's
+// in-flight reservation count.
+func TestClaudeInFlightPaceHoldFiveHourLagAndExclusions(t *testing.T) {
+	e := newEnv(t)
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	e.setClock(now)
+	proj := e.project(e.admin, "App", "")
+
+	yes := true
+	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:     "box",
+		Hostname: "box",
+		OS:       "linux",
+		Arch:     "amd64",
+		MaxJobs:  6,
+		Features: []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit},
+		CLIs:     []RunnerCLI{{Name: claudeCLI, Version: "2.1", SignedIn: &yes}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawClaude := func() json.RawMessage {
+		b, _ := json.Marshal(AgentJob{
+			CLI: claudeCLI, Model: "sonnet", Prompt: "audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead,
+		})
+		return b
+	}
+	rawGateway := func() json.RawMessage {
+		b, _ := json.Marshal(AgentJob{
+			CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://git.example/me/app.git",
+			Base: "main", ReadOnly: true, Permission: AgentRead,
+		})
+		return b
+	}
+
+	// Default FiveHourMax is 90%. Seed five_hour=89.5% (0.5 pts of headroom)
+	// and a healthy seven_day so only the five-hour branch can hold.
+	fiveReset := now.Add(3 * time.Hour)
+	weekReset := now.Add(4 * 24 * time.Hour)
+	sampleAt := now.Add(-time.Minute)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, sampleAt.UnixMilli(), QuotaPoolClaude, "five_hour", 89.5, fiveReset.UnixMilli(), "eshu",
+		e.admin.User.ID, sampleAt.UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, weekReset.UnixMilli(), "eshu"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue and claim a non-Claude (GatewayCLI) audit job first; leaving it
+	// running MUST NOT reserve Claude headroom.
+	jGW, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: e.admin.User.ID, Input: rawGateway(), Source: auditSource, SourceID: 10, ProjectID: proj.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wGW, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil || wGW.Job == nil || wGW.Job.ID != jGW.ID {
+		t.Fatalf("gateway poll = %+v, %v; want jGW (#%d)", wGW, err, jGW.ID)
+	}
+
+	j1, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: e.admin.User.ID, Input: rawClaude(), Source: auditSource, SourceID: 11, ProjectID: proj.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: e.admin.User.ID, Input: rawClaude(), Source: auditSource, SourceID: 12, ProjectID: proj.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Poll admits j1 despite running GatewayCLI job (non-Claude excluded).
+	w1, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil || w1.Job == nil || w1.Job.ID != j1.ID {
+		t.Fatalf("poll 1 with running gateway job = %+v, %v; want j1 (#%d)", w1, err, j1.ID)
+	}
+	// Poll 2 holds j2 because 89.5 + 1.0 (in-flight j1) >= 90% FiveHourMax.
+	w2, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w2.Job != nil {
+		t.Fatalf("poll 2 stampeded j2 (#%d) against 5h ceiling while j1 is running", w2.Job.ID)
+	}
+
+	// Finish j1 at now+1m; at now+2m (1m after finish, < 3m lag) with no new
+	// quota sample, j2 still waits.
+	finishAt := now.Add(time.Minute)
+	e.setClock(finishAt)
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, j1.ID, RunnerFinish{State: "done", Result: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	e.setClock(finishAt.Add(time.Minute))
+	wStillLag, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wStillLag.Job != nil {
+		t.Fatalf("poll within 3m lag stampeded j2 (#%d) before lag expiry", wStillLag.Job.ID)
+	}
+
+	// Mid-period weekly quota reset (WP-2998): while j1 is still inside the
+	// 3-minute lag window and newer than QuotaSampled, a WeekReset after j1
+	// finished MUST exclude j1 from unmeasured weekly spend so the reset isn't
+	// immediately re-held.
+	resetNow := finishAt.Add(time.Minute)
+	preResetSample := finishAt.Add(-30 * time.Second)
+	midPeriodReset := finishAt.Add(15 * time.Second)
+	weekEven := 24.05
+	weekPct := 39.0
+	lim := AutopilotLimits{WeekAhead: ptrOf(15.0)}
+	mNoReset := &AutopilotMeter{
+		MeasuredAt:   resetNow,
+		ActivePool:   QuotaPoolClaude,
+		WeekPercent:  &weekPct,
+		WeekEven:     &weekEven,
+		QuotaSampled: &preResetSample,
+	}
+	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, mNoReset, lim, resetNow); err != nil || hold == nil {
+		t.Fatalf("without WeekReset, recent finished job j1 should hold: hold=%+v, err=%v", hold, err)
+	}
+	mWithReset := *mNoReset
+	mWithReset.WeekReset = &midPeriodReset
+	if hold, err := e.s.claudeInFlightPaceHoldQ(e.ctx, e.s.db.R, e.admin.User.ID, &mWithReset, lim, resetNow); err != nil || hold != nil {
+		t.Fatalf("with WeekReset after j1 finished, pre-reset job should not hold: hold=%+v, err=%v", hold, err)
+	}
+
+	// Once now passes finishAt + claudeInFlightLag (3m) with no new sample, the
+	// unmeasured reservation expires and j2 is admitted cleanly.
+	e.setClock(finishAt.Add(claudeInFlightLag + time.Second))
+	if _, err := e.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE id = ?`, e.clockNow().UnixMilli(), r.ID); err != nil {
+		t.Fatal(err)
+	}
+	wExpired, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil || wExpired.Job == nil || wExpired.Job.ID != j2.ID {
+		t.Fatalf("poll after 3m lag expiry = %+v, %v; want j2 (#%d)", wExpired, err, j2.ID)
+	}
+}

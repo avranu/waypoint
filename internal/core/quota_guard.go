@@ -568,13 +568,15 @@ func guardActiveLineAt(lines []*quota.Line, h int64) (*quota.Line, quota.Knot, b
 	return bestLine, bestKnot, bestLine != nil
 }
 
-// guardPhase is the phase of the week for hour [h, h+1h), as autopilot's gates
-// read it then (quotaPaused): from the latest active-window readings taken by
-// h, returning the week's percent and even pace at h. For week_ahead, an hour
-// counts as over only when the reading stays past even + week_ahead through
-// the end of the hour: when linear even pace catches up mid-hour, the hold
-// legitimately lifts during that hour and automation riding week = even +
-// week_ahead must not trigger false daily breaches.
+// guardPhase classifies the hourly bucket [h, h+1h) from the latest
+// active-window readings taken by h, returning the week's percent and even
+// pace at h. Ceilings (five_hour_max, week_max) are checked at h just as
+// quotaPaused does. For week_ahead, because usage_hours is bucketed by whole
+// hour, [h, h+1h) counts as Over only when the reading at h still exceeds
+// even + week_ahead at the end of the hour min(h+1h, w.Reset): when linear
+// even pace catches up mid-hour, the live hold legitimately lifts during that
+// hour and automation riding week = even + week_ahead must not trigger false
+// daily breaches.
 func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h int64) (string, *float64, *float64) {
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil
