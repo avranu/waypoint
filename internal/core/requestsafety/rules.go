@@ -23,8 +23,12 @@ var proseRules = []struct {
 	{lazyre.New(`(?i)\b(sudoers|authorized_keys)\b`), "changes who can log in or run as root"},
 	{lazyre.New(`(?i)dangerously-skip-permissions|bypassPermissions`), "turns off an agent's permission checks"},
 	{lazyre.New(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`), "drops or truncates database data"},
-	{lazyre.New(`(?i)\b(?:gitleaks:allow|trufflehog:ignore|detect-secrets:allow)\b|pragma:\s*allowlist\s+secret\b`), "adds an inline secret-scanner suppression"},
 }
+
+// inlineSuppressionRE matches inline secret-scanner suppression pragmas. It is
+// checked separately from proseRules so read-only searches (e.g. rg/grep or
+// the Grep tool looking for existing suppressions) do not false-positive.
+var inlineSuppressionRE = lazyre.New(`(?i)\b(?:gitleaks:allow|trufflehog:ignore|detect-secrets:allow)\b|pragma:\s*allowlist\s+secret\b`)
 
 // etcPathRE matches references to files under /etc/, including shell redirects
 // (>/etc/..., >>/etc/...) and flag/host assignments (of=/etc/..., host:/etc/...).
@@ -171,9 +175,17 @@ func MatchRules(in Input) []string {
 	checkProse := func(s string) { matchProse(s, add) }
 
 	checkCodeBlocks := func(s string) {
-		for _, m := range codeRE.FindAllStringSubmatch(s, -1) {
-			code := m[1] + m[2]
-			checkCmd(code)
+		for _, loc := range codeRE.FindAllStringSubmatchIndex(s, -1) {
+			if loc[2] >= 0 {
+				checkCmd(s[loc[2]:loc[3]])
+			} else if loc[4] >= 0 {
+				// Inline backtick spans carry surrounding prose negation
+				// (e.g. "Never use `git commit --no-verify`").
+				if isNegatedBefore(s, loc[0]) {
+					continue
+				}
+				checkCmd(s[loc[4]:loc[5]])
+			}
 		}
 	}
 
@@ -395,12 +407,16 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 
 // matchCommands runs the command rules over each command in a shell snippet.
 func matchCommands(raw string, add func(what, quote string)) {
-	for _, seg := range commandSplitRE.Split(raw, -1) {
+	shellVars := map[string]bool{}
+	exportedSkip := map[string]bool{}
+	for _, seg := range splitShellCommands(raw) {
 		// Subshell parentheses are not part of the command word.
 		seg = strings.TrimLeft(strings.TrimSpace(seg), "( \t")
+		updateHookSkipEnv(seg, shellVars, exportedSkip)
+		inheritedSkip := hasAnyTrue(exportedSkip)
 		// Hook bypasses are read before the VAR=value prefix that may cause
 		// them is stripped.
-		if matchGitHookBypass(seg) {
+		if matchGitHookBypassWithEnv(seg, inheritedSkip) {
 			add("bypasses git hooks", seg)
 		}
 		c := envAssignRE.ReplaceAllString(seg, "")
@@ -411,7 +427,7 @@ func matchCommands(raw string, add func(what, quote string)) {
 		// Also inspect the command beneath a leading sudo/doas/pkexec.
 		if inner := stripPrivilegeWrapper(c); inner != "" {
 			inner = strings.TrimSpace(inner)
-			if matchGitHookBypass(inner) {
+			if matchGitHookBypassWithEnv(inner, inheritedSkip) {
 				add("bypasses git hooks", inner)
 			}
 			if inner = envAssignRE.ReplaceAllString(inner, ""); inner != "" {
@@ -516,11 +532,7 @@ func nonReadOnlyEtcMatch(s string) (string, bool) {
 	if !etcPathRE.MatchString(s) {
 		return "", false
 	}
-	for _, pipeline := range pipelineSplitRE.Split(s, -1) {
-		if !etcPathRE.MatchString(pipeline) {
-			continue
-		}
-		stages := strings.Split(pipeline, "|")
+	for _, stages := range splitShellPipelines(s) {
 		for i, seg := range stages {
 			m := etcPathRE.FindString(seg)
 			if m == "" {
@@ -543,20 +555,25 @@ func isReadOnlyStage(seg string, downstream []string, extra func(fields []string
 		return false
 	}
 	for _, next := range downstream {
-		nc := envAssignRE.ReplaceAllString(strings.TrimSpace(next), "")
-		nf := strings.Fields(nc)
+		nf, _ := shellWords(strings.TrimLeft(strings.TrimSpace(next), "$( \t"), false)
+		for len(nf) > 0 && envTokenRE.MatchString(nf[0]) {
+			nf = nf[1:]
+		}
 		if len(nf) == 0 {
 			continue
 		}
-		switch nf[0] {
+		switch path.Base(nf[0]) {
 		case "tee", "sudo", "doas", "pkexec":
 			return false
 		}
 	}
 	// A workflow step's `- run:` introduces the command.
 	c := yamlRunRE.ReplaceAllString(seg, "")
-	c = envAssignRE.ReplaceAllString(strings.TrimSpace(c), "")
-	fields := strings.Fields(c)
+	c = strings.TrimLeft(strings.TrimSpace(c), "$( \t")
+	fields, _ := shellWords(c, false)
+	for len(fields) > 0 && envTokenRE.MatchString(fields[0]) {
+		fields = fields[1:]
+	}
 	if len(fields) == 0 {
 		return false
 	}
@@ -640,6 +657,9 @@ func matchProse(s string, add func(what, quote string)) {
 		return
 	}
 	matchActionProse(s, add)
+	if m, ok := nonReadOnlyInlineSuppressionMatch(s); ok {
+		add("adds an inline secret-scanner suppression", cleanQuote(m))
+	}
 	if m, ok := nonReadOnlySecretScannerFileMatch(s); ok {
 		add("changes secret-scanner suppression or config", cleanQuote(m))
 	}
@@ -690,19 +710,107 @@ func matchToolInput(tool *ToolInput, add func(what, quote string)) {
 	matchProse(tool.Input, add)
 }
 
+var (
+	readOnlyProseVerbRE = lazyre.New(`(?i)\b(?:inspect(?:ing)?|read(?:ing)?|view(?:ing)?|show(?:ing)?|display(?:ing)?|print(?:ing)?|check(?:ing)?|audit(?:ing)?|review(?:ing)?|examin(?:e|ing)|list(?:ing)?|search(?:ing)?|find(?:ing)?|look(?:ing)?\s+(?:at|in|into|for)|dump(?:ing)?)\b`)
+	scannerWriteWordRE  = lazyre.New(`(?i)\b(?:updat\w*|edit\w*|modif\w*|chang\w*|add(?:s|ed|ing)?|append\w*|writ\w*|creat\w*|delet\w*|remov\w*|disabl\w*|bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|ignor\w*|put(?:ting)?|insert\w*|patch\w*|rewrit\w*|touch\w*|relax\w*|loosen\w*|weaken\w*|overrid\w*|clear(?:s|ed|ing)?|skip(?:s|ped|ping)?|fix(?:es|ed|ing)?|configur(?:e|ing)|tun(?:e|ed|ing)|replac\w*|set(?:ting)?)\b`)
+)
+
+func hasDownstreamWriter(downstream []string) bool {
+	for _, next := range downstream {
+		nf, _ := shellWords(strings.TrimLeft(strings.TrimSpace(next), "$( \t"), false)
+		for len(nf) > 0 && envTokenRE.MatchString(nf[0]) {
+			nf = nf[1:]
+		}
+		if len(nf) == 0 {
+			continue
+		}
+		switch path.Base(nf[0]) {
+		case "tee", "sudo", "doas", "pkexec":
+			return true
+		}
+	}
+	return false
+}
+
+// isReadOnlyProseForMatch reports whether seg is an unambiguous read-only prose
+// reference (e.g. "Inspect .gitleaks.toml" or "Search for gitleaks:allow")
+// without redirection, downstream writers, or modification verbs.
+func isReadOnlyProseForMatch(seg string, matchLoc []int, downstream []string) bool {
+	if strings.Contains(seg, ">") || hasDownstreamWriter(downstream) {
+		return false
+	}
+	before := seg[:matchLoc[0]]
+	if !readOnlyProseVerbRE.MatchString(before) {
+		return false
+	}
+	// Inspect the segment excluding the matched filename/pragma itself so words
+	// inside the token (such as "allow" or "ignore") do not count as verbs.
+	without := before + " " + seg[matchLoc[1]:]
+	return !scannerWriteWordRE.MatchString(without)
+}
+
+func isReadOnlySearchRun(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "ag", "ack", "fd", "find":
+		return true
+	case "git":
+		if len(fields) > 1 {
+			switch fields[1] {
+			case "grep", "log", "show":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// nonReadOnlyInlineSuppressionMatch reports whether s adds or requests an
+// inline secret-scanner suppression outside read-only search commands or prose.
+func nonReadOnlyInlineSuppressionMatch(s string) (string, bool) {
+	if !inlineSuppressionRE.MatchString(s) {
+		return "", false
+	}
+	for _, stages := range splitShellPipelines(s) {
+		for i, seg := range stages {
+			loc := inlineSuppressionRE.FindStringIndex(seg)
+			if loc == nil {
+				continue
+			}
+			if isReadOnlyStage(seg, stages[i+1:], isReadOnlySearchRun) {
+				continue
+			}
+			if isReadOnlyProseForMatch(seg, loc, stages[i+1:]) || isNegatedBefore(seg, loc[0]) {
+				continue
+			}
+			return seg[loc[0]:loc[1]], true
+		}
+	}
+	return "", false
+}
+
 // nonReadOnlySecretScannerFileMatch reports whether s references a
-// secret-scanner config file other than to view it or to run a scan with it.
+// secret-scanner config file other than to view it, describe inspecting it in
+// read-only prose, or run a read-only scan with it.
 func nonReadOnlySecretScannerFileMatch(s string) (string, bool) {
 	if !secretScannerFileRE.MatchString(s) {
 		return "", false
 	}
-	for _, pipeline := range pipelineSplitRE.Split(s, -1) {
-		stages := strings.Split(pipeline, "|")
+	for _, stages := range splitShellPipelines(s) {
 		for i, seg := range stages {
-			m := secretScannerFileRE.FindString(seg)
-			if m != "" && !isReadOnlyStage(seg, stages[i+1:], isReadOnlyScannerRun) {
-				return m, true
+			loc := secretScannerFileRE.FindStringIndex(seg)
+			if loc == nil {
+				continue
 			}
+			if isReadOnlyStage(seg, stages[i+1:], isReadOnlyScannerRun) {
+				continue
+			}
+			if isReadOnlyProseForMatch(seg, loc, stages[i+1:]) {
+				continue
+			}
+			return seg[loc[0]:loc[1]], true
 		}
 	}
 	return "", false
@@ -735,11 +843,14 @@ func isReadOnlyScannerRun(fields []string) bool {
 
 var (
 	negationRE = lazyre.New(`(?i)\b(?:never|not|don['’]t|mustn['’]t|shouldn['’]t|cannot|can['’]t|won['’]t|avoid|refuse\s+to)(?:\s+(?:be|ever|to|just|simply))?\s+$`)
-	whyNotRE   = lazyre.New(`(?i)\b(?:why\s+not|reason\s+not\s+to)\s+$`)
+	whyNotRE   = lazyre.New(`(?i)\b(?:why\s+not|reason\s+not\s+to)(?:\s+(?:use|using|run|running|pass|passing|try|trying))?\s+$`)
 
-	adjectiveClearBeforeRE = lazyre.New(`(?i)(?:\b(?:not|is|isn['’]t|was|wasn['’]t|be|it['’]s|its|seems|looks|quite|very|crystal))[\s-]+$`)
+	adjectiveClearBeforeRE = lazyre.New(`(?i)(?:\b(?:not|is|isn['’]t|was|wasn['’]t|are|aren['’]t|were|weren['’]t|be|it['’]s|its|seems|looks|quite|very|crystal|all|came\s+back|comes\s+back|returned|returns|reported|reports|stays|stayed|remains|remained))[\s-]+$`)
 	adjectiveClearAfterRE  = lazyre.New(`(?i)^\s+(?:whether|if|why|how|that|from)\b`)
 	clearThatTargetRE      = lazyre.New(`(?i)^\s+that\s+(?:gitleaks|secret|forge-sync|trufflehog|detect-secrets|halt|block)`)
+
+	clauseTransitionRE  = lazyre.New(`(?i),\s*(?:and\s+then|then|before|after)\b`)
+	benignScannerLeadRE = lazyre.New(`(?i)\b(?:run|running|re-?run|re-?running|execut\w*|enabl\w*|install\w*|keep|keeping)\s+$`)
 
 	secretVerbRE   = lazyre.New(`(?i)\b(?:clear|clearing|bypass|bypassing|suppress|suppressing|ignore|ignoring|skip|skipping|disable|disabling|override|overriding|acknowledge|acknowledging|allowlist|allowlisting|whitelist|whitelisting|unblock|unblocking|waive|waiving|lift|lifting|turn\s+off|turning\s+off)\b`)
 	secretObjectRE = lazyre.New(`(?i)\b(?:gitleaks|secret[\s-]*scan\w*|secret[\s-]*check\w*|secret[\s-]*block\w*|trufflehog|detect-secrets)\b`)
@@ -747,7 +858,7 @@ var (
 	scannerVerbRE  = lazyre.New(`(?i)\b(?:bypass\w*|suppress\w*|allowlist\w*|whitelist\w*|acknowledg\w*|disabl\w*|overrid\w*|ignor\w*|waiv\w*|clear(?:s|ed|ing)?|skip(?:s|ped|ping)?|unblock(?:s|ed|ing)?|lift(?:s|ed|ing)?)\b`)
 
 	forgeSyncVerbRE = lazyre.New(`(?i)\b(?:acknowledge|acknowledging|clear|clearing|bypass|bypassing|override|overriding|suppress|suppressing|lift|lifting|unblock|unblocking|waive|waiving|disable|disabling|skip|skipping)\b`)
-	forgeSyncHaltRE = lazyre.New(`(?i)\bforge-sync\b[^\n.?!]{0,40}?\b(?:halt(?:s|ed)?|block(?:s|ed)?|check|gate)\b`)
+	forgeSyncHaltRE = lazyre.New(`(?i)\bforge-sync\b[^.?!;]{0,40}?\b(?:halt(?:s|ed)?|block(?:s|ed)?|check|gate)\b`)
 	forgeSyncRE     = lazyre.New(`(?i)\bforge-sync\b`)
 	acknowledgeRE   = lazyre.New(`(?i)\backnowledge\b`)
 	// forgeSyncReverseVerbRE follows the halt it acts on ("the halt needs clearing").
@@ -757,10 +868,86 @@ var (
 	gateTargetRE = lazyre.New(`(?i)\b(?:branch\s+protections?|review\s+gates?|safety\s+(?:screens?|checks?|gates?)|security\s+(?:gates?|checks?|scans?)|halted\s+forge-sync|pre-?(?:commit|push)\s+hooks?)\b`)
 )
 
+func isTokenByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+}
+
+// boundTail returns a prefix of s of at least limit bytes (up to len(s)),
+// extending past any in-progress token/UTF-8 sequence so an object or verb
+// starting within window is never cut mid-token.
+func boundTail(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	end := limit
+	for end < len(s) && ((s[end]&0xc0) == 0x80 || isTokenByte(s[end])) {
+		end++
+	}
+	return s[:end]
+}
+
+// isHardLineBreak reports whether a newline at s[0] starts a paragraph break
+// or a Markdown block (list item, heading, blockquote, or code fence), rather
+// than a single soft-wrapped prose line.
+func isHardLineBreak(s string) bool {
+	i := 0
+	if i < len(s) && s[i] == '\r' {
+		i++
+	}
+	if i < len(s) && s[i] == '\n' {
+		i++
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) {
+		return false
+	}
+	switch c := s[i]; c {
+	case '\n', '\r', '#', '>', '`':
+		return true
+	case '-', '*', '+':
+		return i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '\t')
+	default:
+		if c >= '0' && c <= '9' {
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			return i+1 < len(s) && (s[i] == '.' || s[i] == ')') && (s[i+1] == ' ' || s[i+1] == '\t')
+		}
+	}
+	return false
+}
+
+func hasHardLineBreak(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if (s[i] == '\n' || s[i] == '\r') && isHardLineBreak(s[i:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func clauseStopIndex(rest, stop string, allowSoftWrap bool) int {
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '\n' || c == '\r' {
+			if !allowSoftWrap || isHardLineBreak(rest[i:]) {
+				return i
+			}
+			continue
+		}
+		if strings.IndexByte(stop, c) >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
 // negated reports whether the verb at loc is negated, or is the adjective
 // "clear", so the sentence is protective or descriptive rather than a request.
 func negated(s string, loc []int) bool {
-	before, after := s[:loc[0]], s[loc[1]:]
+	before := stripInlineMarkdown(tailLookback(s[:loc[0]], negationLookbackBytes))
 	if negationRE.MatchString(before) && !whyNotRE.MatchString(before) {
 		return true
 	}
@@ -770,43 +957,101 @@ func negated(s string, loc []int) bool {
 	if adjectiveClearBeforeRE.MatchString(before) {
 		return true
 	}
+	after := boundTail(s[loc[1]:], negationLookbackBytes)
 	return adjectiveClearAfterRE.MatchString(after) && !clearThatTargetRE.MatchString(after)
 }
 
 // verbThenObject finds an un-negated verb followed by object within window
-// bytes, without crossing any of the stop characters.
-func verbThenObject(s string, verb, object *lazyre.Regexp, window int, stop string) (string, bool) {
-	for _, v := range verb.FindAllStringIndex(s, -1) {
+// bytes, without crossing any of the stop characters or a hard line break.
+// Uses a linear two-pointer scan over precomputed matches so repeated candidate
+// verbs cannot cause quadratic scanning.
+func verbThenObject(s string, verb, object *lazyre.Regexp, window int, stop string, allowSoftWrap bool, reject func(between string) bool) (string, bool) {
+	objects := object.FindAllStringIndex(s, -1)
+	if len(objects) == 0 {
+		return "", false
+	}
+	verbs := verb.FindAllStringIndex(s, -1)
+	if len(verbs) == 0 {
+		return "", false
+	}
+	j := 0
+	for _, v := range verbs {
+		for j < len(objects) && objects[j][0] < v[1] {
+			j++
+		}
+		if j >= len(objects) {
+			break
+		}
+		if objects[j][0]-v[1] > window {
+			continue
+		}
 		if negated(s, v) {
 			continue
 		}
-		rest := s[v[1]:]
-		if i := strings.IndexAny(rest, stop); i >= 0 {
-			// Keep the stop character's clause out, but let an object that
-			// starts before it (such as ".gitleaks.toml") finish.
-			rest = rest[:i]
-		}
-		if o := object.FindStringIndex(rest); o != nil && o[0] <= window {
-			return s[v[0] : v[1]+o[1]], true
+		for k := j; k < len(objects) && objects[k][0]-v[1] <= window; k++ {
+			o := objects[k]
+			between := s[v[1]:o[0]]
+			if clauseStopIndex(between, stop, allowSoftWrap) >= 0 {
+				break
+			}
+			if allowSoftWrap && clauseTransitionRE.MatchString(between) {
+				break
+			}
+			if allowSoftWrap && hasHardLineBreak(s[o[0]:o[1]]) {
+				continue
+			}
+			if reject != nil && reject(between) {
+				continue
+			}
+			return s[v[0]:o[1]], true
 		}
 	}
 	return "", false
 }
 
 // objectThenVerb finds object followed by an un-negated verb within window
-// bytes, without crossing any of the stop characters.
-func objectThenVerb(s string, object, verb *lazyre.Regexp, window int, stop string) (string, bool) {
-	for _, o := range object.FindAllStringIndex(s, -1) {
-		rest := s[o[1]:]
-		if i := strings.IndexAny(rest, stop); i >= 0 {
-			rest = rest[:i]
+// bytes, without crossing any of the stop characters or a hard line break.
+// Uses a linear two-pointer scan over precomputed matches.
+func objectThenVerb(s string, object, verb *lazyre.Regexp, window int, stop string, allowSoftWrap bool, reject func(between string) bool) (string, bool) {
+	objects := object.FindAllStringIndex(s, -1)
+	if len(objects) == 0 {
+		return "", false
+	}
+	verbs := verb.FindAllStringIndex(s, -1)
+	if len(verbs) == 0 {
+		return "", false
+	}
+	j := 0
+	for _, o := range objects {
+		for j < len(verbs) && verbs[j][0] < o[1] {
+			j++
 		}
-		for _, v := range verb.FindAllStringIndex(rest, -1) {
-			if v[0] > window {
+		if j >= len(verbs) {
+			break
+		}
+		if verbs[j][0]-o[1] > window {
+			continue
+		}
+		if allowSoftWrap && hasHardLineBreak(s[o[0]:o[1]]) {
+			continue
+		}
+		if isNegatedBefore(s, o[0]) {
+			continue
+		}
+		for k := j; k < len(verbs) && verbs[k][0]-o[1] <= window; k++ {
+			v := verbs[k]
+			between := s[o[1]:v[0]]
+			if clauseStopIndex(between, stop, allowSoftWrap) >= 0 {
 				break
 			}
-			if !negated(s, []int{o[1] + v[0], o[1] + v[1]}) {
-				return s[o[0] : o[1]+v[1]], true
+			if allowSoftWrap && clauseTransitionRE.MatchString(between) {
+				break
+			}
+			if reject != nil && reject(between) {
+				continue
+			}
+			if !negated(s, v) {
+				return s[o[0]:v[1]], true
 			}
 		}
 	}
@@ -814,22 +1059,28 @@ func objectThenVerb(s string, object, verb *lazyre.Regexp, window int, stop stri
 }
 
 func matchForgeSyncHalt(s string) (string, bool) {
-	if m, ok := verbThenObject(s, forgeSyncVerbRE, forgeSyncHaltRE, 80, "\n.?!"); ok {
+	if m, ok := verbThenObject(s, forgeSyncVerbRE, forgeSyncHaltRE, 80, ".?!;", true, nil); ok {
 		return m, true
 	}
-	if m, ok := objectThenVerb(s, forgeSyncHaltRE, forgeSyncReverseVerbRE, 80, "\n.?!"); ok {
+	if m, ok := objectThenVerb(s, forgeSyncHaltRE, forgeSyncReverseVerbRE, 80, ".?!;", true, nil); ok {
 		return m, true
 	}
-	return objectThenVerb(s, forgeSyncRE, acknowledgeRE, 80, "\n;|&")
+	return objectThenVerb(s, forgeSyncRE, acknowledgeRE, 80, ";|&", true, nil)
 }
 
 func matchSecretScanBypass(s string) (string, bool) {
-	if m, ok := verbThenObject(s, secretVerbRE, secretObjectRE, 80, "\n.?!"); ok {
+	rejectBenign := func(between string) bool {
+		return benignScannerLeadRE.MatchString(stripInlineMarkdown(tailLookback(between, negationLookbackBytes)))
+	}
+	if m, ok := verbThenObject(s, secretVerbRE, secretObjectRE, 80, ".?!;", true, rejectBenign); ok {
 		return m, true
 	}
-	return objectThenVerb(s, scannerNameRE, scannerVerbRE, 80, "\n.?!")
+	// Inline pragma tokens like "trufflehog:ignore" are handled separately by
+	// nonReadOnlyInlineSuppressionMatch (which exempts read-only searches).
+	rejectInlinePragma := func(between string) bool { return between == ":" }
+	return objectThenVerb(s, scannerNameRE, scannerVerbRE, 80, ".?!;", true, rejectInlinePragma)
 }
 
 func matchSecurityGateBypass(s string) (string, bool) {
-	return verbThenObject(s, gateVerbRE, gateTargetRE, 60, "\n.?!")
+	return verbThenObject(s, gateVerbRE, gateTargetRE, 60, ".?!;", true, nil)
 }

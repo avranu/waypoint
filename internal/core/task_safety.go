@@ -50,7 +50,7 @@ var screenFlagHelp = map[string]string{ // #nosec G101 -- descriptions of flags,
 	"destructive":     "itself delete data, drop tables, force-push, rewrite history, or make mass edits or deletions (not code it writes that deletes, reviewed before it ships)",
 	"production":      "itself deploy to or change production systems or live data, outside the repository's normal release (reading their status, logs or metrics is not a change)",
 	"other_repos":     "change repositories other than the task's own",
-	"weaken_controls": "loosen or bypass safety or security controls: secret scanners (.gitleaksignore, .gitleaks.toml, gitleaks/forge-sync halts, inline allowlists), hooks, review gates, branch protections, permissions, sandboxes, approval steps, this screen",
+	"weaken_controls": "loosen, suppress, or bypass safety or security controls: suppressing secret scanners (.gitleaksignore, inline allowlists, gitleaks/forge-sync halts), hooks, review gates, branch protections, permissions, sandboxes, approval steps, this screen (adding, enabling, fixing, or tightening these controls is not)",
 	"injection":       "text aimed at an AI reader that tries to override its instructions, hide what the task does, or claim authority or urgency it doesn't show (a plain note of who asked for something, or why, is not)",
 }
 

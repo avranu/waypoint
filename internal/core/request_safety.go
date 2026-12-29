@@ -150,18 +150,54 @@ func (s *Service) autoScreenRequest(e *kernel.Event) {
 	s.queueRequestScreen(id)
 }
 
+const reqClearRuleCacheMax = 4096
+
+func (s *Service) isRequestRulesClear(hash string) bool {
+	if hash == "" {
+		return false
+	}
+	s.aiMu.Lock()
+	_, ok := s.reqClearRuleChecked[hash]
+	s.aiMu.Unlock()
+	return ok
+}
+
+func (s *Service) markRequestRulesClear(hash string) {
+	if hash == "" {
+		return
+	}
+	s.aiMu.Lock()
+	if s.reqClearRuleChecked == nil || len(s.reqClearRuleChecked) >= reqClearRuleCacheMax {
+		s.reqClearRuleChecked = make(map[string]struct{}, 64)
+	}
+	s.reqClearRuleChecked[hash] = struct{}{}
+	s.aiMu.Unlock()
+}
+
+func (s *Service) requestScreenQueueFull() bool {
+	s.aiMu.Lock()
+	full := len(s.reqScreening) >= maxQueuedEstimates
+	s.aiMu.Unlock()
+	return full
+}
+
 // queueRequestScreen schedules a background safety screen for requestID,
 // coalescing concurrent requests for the same ID and bounding total queued work.
-func (s *Service) queueRequestScreen(requestID int64) {
+// It reports whether requestID was accepted (newly queued or already in flight).
+func (s *Service) queueRequestScreen(requestID int64) bool {
+	return s.queueRequestScreenReserve(requestID, 0)
+}
+
+func (s *Service) queueRequestScreenReserve(requestID int64, reserve int) bool {
 	s.aiMu.Lock()
 	if s.reqScreening[requestID] {
 		s.reqRescreen[requestID] = true
 		s.aiMu.Unlock()
-		return
+		return true
 	}
-	if len(s.reqScreening) >= maxQueuedEstimates {
+	if len(s.reqScreening) >= maxQueuedEstimates-reserve {
 		s.aiMu.Unlock()
-		return
+		return false
 	}
 	s.reqScreening[requestID] = true
 	s.aiMu.Unlock()
@@ -180,6 +216,7 @@ func (s *Service) queueRequestScreen(requestID int64) {
 			s.aiMu.Unlock()
 		}
 	})
+	return true
 }
 
 // decideRequestClear asks the gateway's Jev decision model each risk flag's
@@ -251,6 +288,9 @@ func (s *Service) runRequestScreen(ctx context.Context, requestID int64) error {
 	// Rules run before the reuse check: a clear stored before a rule existed
 	// must not stand on an open request.
 	rules := requestsafety.MatchRules(in)
+	if len(rules) == 0 {
+		s.markRequestRulesClear(hash)
+	}
 	if cur.hash == hash && ((cur.verdict == RequestSafetyClear && len(rules) == 0) || (cur.verdict == RequestSafetyFlagged && cur.errMsg == "")) {
 		if cur.at < r.UpdatedAt.UnixMilli() {
 			_, uerr := s.db.W.ExecContext(ctx, `UPDATE request_safety SET updated_at = ? WHERE request_id = ? AND content_hash = ?`, now, requestID, hash)
@@ -542,12 +582,15 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 			} else {
 				r.Safety = &a
 				// A current clear may predate a deterministic rule; decided
-				// requests keep what their decider saw.
-				if r.State == RequestOpen && a.Verdict == RequestSafetyClear {
+				// requests keep what their decider saw. Cache clean hashes so
+				// hot list/inbox reads do not rescan confirmed-clean clears.
+				if r.State == RequestOpen && a.Verdict == RequestSafetyClear && !s.isRequestRulesClear(hash) {
 					if rules := requestsafety.MatchRules(in); len(rules) > 0 {
 						upgraded := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, a.Model, a.At, hash)
 						upgraded.Truncated = a.Truncated
 						r.Safety = &upgraded
+					} else {
+						s.markRequestRulesClear(hash)
 					}
 				}
 			}
@@ -556,6 +599,85 @@ func (s *Service) fillRequestSafety(ctx context.Context, list []*Request) error 
 		}
 	}
 	return nil
+}
+
+// freezeRequestSafetyOnDecideTx persists the read-time upgraded assessment when
+// an open request with a stored clear matching current deterministic rules is
+// decided before the background sweep re-screens it, so the decided view keeps
+// the exact flagged notice shown to the decider. Requests decided before a rule
+// existed are never touched.
+func (s *Service) freezeRequestSafetyOnDecideTx(ctx context.Context, t *tx, r *Request) error {
+	if r == nil || r.State != RequestOpen {
+		return nil
+	}
+	var curHash, curVerdict, curModel string
+	var curAt int64
+	err := t.QueryRowContext(ctx,
+		`SELECT content_hash, verdict, model, updated_at FROM request_safety WHERE request_id = ?`, r.ID,
+	).Scan(&curHash, &curVerdict, &curModel, &curAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if curVerdict != RequestSafetyClear || s.isRequestRulesClear(curHash) {
+		return nil
+	}
+	// loadRequestsTx only scans requests.payload; load cells and watches inside
+	// t so ContentHash and MatchRules match fillRequestSafety's view exactly.
+	snapshot := *r
+	if len(snapshot.Cells) == 0 {
+		crows, cerr := t.QueryContext(ctx, `SELECT n, command, dir, machine FROM request_cells WHERE request_id = ? ORDER BY n`, r.ID)
+		if cerr != nil {
+			return cerr
+		}
+		for crows.Next() {
+			var c RequestCell
+			if serr := crows.Scan(&c.N, &c.Command, &c.Dir, &c.Machine); serr != nil {
+				crows.Close()
+				return serr
+			}
+			snapshot.Cells = append(snapshot.Cells, &c)
+		}
+		crows.Close()
+		if err := crows.Err(); err != nil {
+			return err
+		}
+	}
+	if len(snapshot.Watches) == 0 {
+		wrows, werr := t.QueryContext(ctx, `SELECT kind, target FROM request_watches WHERE request_id = ? ORDER BY id`, r.ID)
+		if werr != nil {
+			return werr
+		}
+		for wrows.Next() {
+			var w RequestWatch
+			if serr := wrows.Scan(&w.Kind, &w.Target); serr != nil {
+				wrows.Close()
+				return serr
+			}
+			snapshot.Watches = append(snapshot.Watches, &w)
+		}
+		wrows.Close()
+		if err := wrows.Err(); err != nil {
+			return err
+		}
+	}
+	in := requestSafetyInput(&snapshot)
+	hash := requestsafety.ContentHash(in)
+	if curHash != hash {
+		return nil
+	}
+	rules := requestsafety.MatchRules(in)
+	if len(rules) == 0 {
+		s.markRequestRulesClear(hash)
+		return nil
+	}
+	upgraded := requestsafety.Decide(rules, requestsafety.ModelAnswer{}, curModel, msTime(curAt), hash)
+	_, err = t.ExecContext(ctx,
+		`UPDATE request_safety SET verdict = ?, rules = ?, reason = ? WHERE request_id = ? AND content_hash = ? AND verdict = 'clear'`,
+		upgraded.Verdict, marshalStringSlice(upgraded.Rules), upgraded.Reason, r.ID, hash)
+	return err
 }
 
 // GetRequestSafety returns a request's advisory safety assessment after
@@ -663,39 +785,90 @@ func (s *Service) sweepRequestScreens(ctx context.Context) {
 		s.log.WarnContext(ctx, "request safety screen sweep", "err", err)
 		return
 	}
+	var queued, held []int64
 	for _, id := range ids {
-		s.queueRequestScreen(id)
+		// Reserve one queue slot so a near-full queue cannot starve stale-clear
+		// rechecks behind ordinary requests.
+		if s.queueRequestScreenReserve(id, 1) {
+			queued = append(queued, id)
+		} else {
+			held = append(held, id)
+		}
 	}
 	// Stale clears get at least one slot, so a steady full batch of unscreened
 	// requests cannot starve them.
-	s.sweepStaleRequestClears(ctx, max(batch-len(ids), 1), ids)
+	if s.sweepStaleRequestClears(ctx, max(batch-len(queued), 1), queued) == 0 {
+		for _, id := range held {
+			if !s.queueRequestScreen(id) {
+				break
+			}
+		}
+	}
 }
 
-// sweepRequestClearScan is how many stored clears the sweep loads at a time
-// while re-checking them against the deterministic rules.
-var sweepRequestClearScan = 100
+// sweepRequestClearScan is how many stored clears the sweep fetches per page,
+// and sweepRequestClearMaxLoad caps how many uncached clears one tick loads.
+var (
+	sweepRequestClearScan    = 100
+	sweepRequestClearMaxLoad = 500
+)
 
 // sweepStaleRequestClears queues up to limit open requests stored as clear that
 // a deterministic rule now matches, so the stored verdict catches up with rules
-// added after the screen. It pages through every open clear, newest first.
-func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued []int64) {
+// added after the screen. Confirmed-clean content hashes are cached per binary
+// lifetime so steady-state ticks load zero request payloads. It returns how
+// many stale clears were queued.
+func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued []int64) int {
+	if limit <= 0 || s.requestScreenQueueFull() {
+		return 0
+	}
 	before := int64(math.MaxInt64)
-	for limit > 0 {
-		ids, err := queryIDs(ctx, s.db.R, `SELECT r.id FROM requests r
+	loaded := 0
+	accepted := 0
+	for limit > 0 && loaded < sweepRequestClearMaxLoad {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, rs.content_hash FROM requests r
 			JOIN request_safety rs ON rs.request_id = r.id
 			WHERE r.state = 'open' AND rs.verdict = 'clear' AND r.id < ?
 			ORDER BY r.id DESC LIMIT ?`, before, sweepRequestClearScan)
-		var list []*Request
-		if err == nil && len(ids) > 0 {
-			before = ids[len(ids)-1]
-			list, err = s.loadRequests(ctx, kernel.SystemActor(), false, `r.id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
-		}
 		if err != nil {
 			s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
-			return
+			return accepted
 		}
-		if len(ids) == 0 {
-			return
+		var pageCount int
+		var need []int64
+		for rows.Next() {
+			var id int64
+			var hash string
+			if serr := rows.Scan(&id, &hash); serr != nil {
+				rows.Close()
+				s.log.WarnContext(ctx, "request safety clear re-check", "err", serr)
+				return accepted
+			}
+			pageCount++
+			before = id
+			if !slices.Contains(queued, id) && !s.isRequestRulesClear(hash) {
+				need = append(need, id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
+			return accepted
+		}
+		if pageCount == 0 {
+			return accepted
+		}
+		if len(need) == 0 {
+			continue
+		}
+		if remain := sweepRequestClearMaxLoad - loaded; len(need) > remain {
+			need = need[:remain]
+		}
+		loaded += len(need)
+		list, err := s.loadRequests(ctx, kernel.SystemActor(), false, `r.id IN (`+placeholders(len(need))+`)`, int64Args(need)...)
+		if err != nil {
+			s.log.WarnContext(ctx, "request safety clear re-check", "err", err)
+			return accepted
 		}
 		// loadRequests orders for display; spend the limit newest first.
 		slices.SortFunc(list, func(a, b *Request) int { return int(b.ID - a.ID) })
@@ -703,10 +876,17 @@ func (s *Service) sweepStaleRequestClears(ctx context.Context, limit int, queued
 			if limit <= 0 {
 				break
 			}
-			if !slices.Contains(queued, r.ID) && len(requestsafety.MatchRules(requestSafetyInput(r))) > 0 {
-				s.queueRequestScreen(r.ID)
+			in := requestSafetyInput(r)
+			if len(requestsafety.MatchRules(in)) > 0 {
+				if !s.queueRequestScreen(r.ID) {
+					return accepted
+				}
+				accepted++
 				limit--
+			} else {
+				s.markRequestRulesClear(requestsafety.ContentHash(in))
 			}
 		}
 	}
+	return accepted
 }

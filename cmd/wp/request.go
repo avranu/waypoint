@@ -514,10 +514,17 @@ func (r *reqView) safetyText() string {
 		switch {
 		case s.Truncated:
 			reviewNote := ""
-			if reviewUnavailable {
+			switch {
+			case reviewUnavailable:
 				reviewNote = "; adversarial review unavailable"
-			} else if reviewFlagged {
+			case reviewFlagged:
 				reviewNote = fmt.Sprintf("; adversarial review flagged %s", rv.Verdict)
+			case reviewNotRun:
+				reviewNote = "; adversarial review did not run"
+			case reviewInProgress:
+				reviewNote = fmt.Sprintf("; adversarial review %s", rv.Status)
+			case reviewUnfinished:
+				reviewNote = "; adversarial review did not finish"
 			}
 			if s.Model != "" {
 				fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s (%s)%s\n", reviewNote, s.Model, stale)

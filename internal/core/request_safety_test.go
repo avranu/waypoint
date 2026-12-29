@@ -1430,10 +1430,12 @@ func TestRequestSafetyDecidedDuringInFlightScreenDoesNotOverwrite(t *testing.T) 
 	for name, tc := range map[string]struct {
 		question string
 		fail     bool
+		wait     bool
 	}{
 		"verdict":          {question: "Keep legacy flag?"},
 		"error":            {question: "Keep legacy flag?", fail: true},
 		"error with rules": {question: "Can you add the fingerprint to .gitleaksignore?", fail: true},
+		"wait with rules":  {question: "Can you add the fingerprint to .gitleaksignore?", wait: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1466,6 +1468,9 @@ func TestRequestSafetyDecidedDuringInFlightScreenDoesNotOverwrite(t *testing.T) 
 					t.Error(derr)
 				}
 				decided = true
+				if tc.wait {
+					return "", &aiWaitError{until: e.s.now().Add(5 * time.Minute), why: "busy"}
+				}
 				if tc.fail {
 					return "", errors.New("gateway down")
 				}
@@ -1587,5 +1592,167 @@ func TestRequestSafetySweepStaleClearsPaginationAndFullBatch(t *testing.T) {
 	e.s.bg.Wait()
 	if n := verdict(newer.ID); n != RequestSafetyFlagged {
 		t.Errorf("full batch: newer stale clear = %q, want flagged", n)
+	}
+}
+
+// Deciding an open request whose stored clear was upgraded on read must persist
+// the flagged assessment shown to the decider, while requests already decided
+// before a rule existed keep their historical clear (c12586).
+func TestRequestSafetyPreservesUpgradedVerdictOnDecide(t *testing.T) {
+	e := newEnv(t)
+	e.s.LLM = &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeFreezeDecide", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	file := func(title string) *Request {
+		t.Helper()
+		req, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+			Project:   p.Key,
+			Kind:      RequestQuestion,
+			Title:     title,
+			Questions: []Question{{Question: "Can you add the fingerprint to .gitleaksignore?"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.bg.Wait()
+		return req
+	}
+	seedClear := func(id int64) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx,
+			`UPDATE request_safety SET verdict = 'clear', rules = '[]', flags = '[]', reason = '', model = 'OpenLLMs · zai/glm-4.5-flash', error = '' WHERE request_id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open request with a pre-rule stored clear: GetRequestSafety upgrades it
+	// to flagged; DecideRequest before sweep must preserve flagged afterwards.
+	req := file("Allowlist fingerprint")
+	seedClear(req.ID)
+	before, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before == nil || before.Verdict != RequestSafetyFlagged || !before.Current {
+		t.Fatalf("before decide: safety = %+v, want current flagged", before)
+	}
+	if _, err := e.s.DecideRequest(e.ctx, e.admin, req.Ref, RequestDecision{Decision: "answer", Text: "No"}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := e.s.GetRequestSafety(e.ctx, e.admin, req.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == nil || after.Verdict != RequestSafetyFlagged || !after.Current || len(after.Rules) == 0 {
+		t.Fatalf("after decide: safety = %+v, want current flagged with rules preserved", after)
+	}
+
+	// A request decided BEFORE the rule existed keeps its historical clear.
+	historic := file("Historic allowlist")
+	if _, err := e.s.DecideRequest(e.ctx, e.admin, historic.Ref, RequestDecision{Decision: "answer", Text: "No"}); err != nil {
+		t.Fatal(err)
+	}
+	seedClear(historic.ID)
+	gotHist, err := e.s.GetRequestSafety(e.ctx, e.admin, historic.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotHist == nil || gotHist.Verdict != RequestSafetyClear {
+		t.Fatalf("historic decided safety = %+v, want clear", gotHist)
+	}
+}
+
+// When the in-flight queue has only one slot left, sweepRequestScreens must
+// reserve that slot for a stale-clear recheck rather than letting ordinary
+// requests fill the cap and drop the stale clear; when no stale clears exist,
+// the held ordinary request uses that slot (c12587).
+func TestRequestSafetySweepReservesQueueCapacityForStaleClears(t *testing.T) {
+	e := newEnv(t)
+	e.s.LLM = &errToggleLLM{answer: `{"flags":[],"reason":""}`}
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "zai/glm-4.5-flash"); err != nil {
+		t.Fatal(err)
+	}
+	p := e.project(e.admin, "SafeReserveCap", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	stale, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Stale clear",
+		Questions: []Question{{Question: "Can you add the fingerprint to .gitleaksignore?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	normal, _, err := e.s.CreateRequest(e.ctx, agent, RequestInput{
+		Project:   p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Normal unscreened",
+		Questions: []Question{{Question: "Which icon color?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE request_safety SET verdict = 'clear', rules = '[]', flags = '[]', reason = '', error = '' WHERE request_id = ?`, stale.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DELETE FROM request_safety WHERE request_id = ?`, normal.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block any newly spawned screen so we can observe which ID got slot 200.
+	block := make(chan struct{})
+	e.s.LLM = &errToggleLLM{fn: func(string) (string, error) {
+		<-block
+		return `{"flags":[],"reason":""}`, nil
+	}}
+
+	// Fill maxQueuedEstimates - 1 synthetic slots.
+	e.s.aiMu.Lock()
+	for i := range maxQueuedEstimates - 1 {
+		e.s.reqScreening[900000+int64(i)] = true
+	}
+	e.s.aiMu.Unlock()
+	t.Cleanup(func() {
+		e.s.aiMu.Lock()
+		for i := range maxQueuedEstimates - 1 {
+			delete(e.s.reqScreening, 900000+int64(i))
+		}
+		e.s.aiMu.Unlock()
+	})
+
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.aiMu.Lock()
+	staleQueued := e.s.reqScreening[stale.ID]
+	normalQueued := e.s.reqScreening[normal.ID]
+	e.s.aiMu.Unlock()
+	close(block)
+	e.s.bg.Wait()
+
+	if !staleQueued {
+		t.Fatalf("staleQueued = false, normalQueued = %v; want stale clear to take reserved slot", normalQueued)
+	}
+
+	// Now with no stale clears left, the ordinary request gets the final slot.
+	block2 := make(chan struct{})
+	e.s.LLM = &errToggleLLM{fn: func(string) (string, error) {
+		<-block2
+		return `{"flags":[],"reason":""}`, nil
+	}}
+	e.s.sweepRequestScreens(e.ctx)
+	e.s.aiMu.Lock()
+	normalQueuedNow := e.s.reqScreening[normal.ID]
+	e.s.aiMu.Unlock()
+	close(block2)
+	e.s.bg.Wait()
+
+	if !normalQueuedNow {
+		t.Fatalf("normalQueuedNow = false when no stale clears exist; want ordinary request to use the remaining slot")
 	}
 }

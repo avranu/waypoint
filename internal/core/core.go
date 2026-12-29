@@ -279,37 +279,38 @@ type Service struct {
 	// language models for AI tasks, swappable in tests
 	LLM LLM
 	// Meaning is the meaning service (package meaning); nil without one.
-	Meaning       meaning.Models
-	aiSlots       chan struct{}
-	surplusSlot   chan struct{}
-	aiMu          sync.Mutex
-	cool          coolings
-	aib           aiBudget
-	auditSpent    auditSpentTracker
-	aiQueued      map[int64]bool
-	relating      int
-	titling       int
-	storying      map[int64]bool
-	prepping      int
-	prepAhead     map[int64]prepAheadMark
-	trialing      bool
-	prepPolMu     sync.Mutex
-	prepPol       *prepPolicy
-	prepPolStale  bool
-	delegPolMu    sync.Mutex
-	delegPolComp  sync.Mutex
-	delegPol      *delegPolicy
-	delegPolBusy  bool
-	delegPolRetry time.Time
-	delegPolErr   error
-	goalPol       goalCtxCache
-	screening     map[int64]bool
-	rescreen      map[int64]bool
-	rescreenAll   map[int64]bool
-	reqScreening  map[int64]bool
-	reqRescreen   map[int64]bool
-	drilling      bool
-	driftChecks   map[int64]bool
+	Meaning             meaning.Models
+	aiSlots             chan struct{}
+	surplusSlot         chan struct{}
+	aiMu                sync.Mutex
+	cool                coolings
+	aib                 aiBudget
+	auditSpent          auditSpentTracker
+	aiQueued            map[int64]bool
+	relating            int
+	titling             int
+	storying            map[int64]bool
+	prepping            int
+	prepAhead           map[int64]prepAheadMark
+	trialing            bool
+	prepPolMu           sync.Mutex
+	prepPol             *prepPolicy
+	prepPolStale        bool
+	delegPolMu          sync.Mutex
+	delegPolComp        sync.Mutex
+	delegPol            *delegPolicy
+	delegPolBusy        bool
+	delegPolRetry       time.Time
+	delegPolErr         error
+	goalPol             goalCtxCache
+	screening           map[int64]bool
+	rescreen            map[int64]bool
+	rescreenAll         map[int64]bool
+	reqScreening        map[int64]bool
+	reqRescreen         map[int64]bool
+	reqClearRuleChecked map[string]struct{}
+	drilling            bool
+	driftChecks         map[int64]bool
 
 	botKick              chan struct{}
 	botMu                sync.Mutex
@@ -600,6 +601,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.rescreenAll = map[int64]bool{}
 	s.reqScreening = map[int64]bool{}
 	s.reqRescreen = map[int64]bool{}
+	s.reqClearRuleChecked = map[string]struct{}{}
 	s.driftChecks = map[int64]bool{}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	s.Hub.observe = s.onGoalEvent

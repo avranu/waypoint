@@ -1340,3 +1340,158 @@ func TestAudit7049MarkdownFilenamesAndInlineSuppressions(t *testing.T) {
 		wantRule(t, m, in, "adds an inline secret-scanner suppression")
 	}
 }
+
+func TestPR952ReviewAndAuditRegressions(t *testing.T) {
+	// c12588: read-only searches for inline suppression markers must not flag
+	// or grade RuleMissed, while actual additions still flag.
+	for label, in := range map[string]Input{
+		"rg search":      auditCell("rg -n 'gitleaks:allow' ."),
+		"grep search":    auditCell("grep -rn 'pragma: allowlist secret' internal/"),
+		"git grep":       auditCell("git grep 'trufflehog:ignore'"),
+		"grep tool":      {Kind: "permission", Tool: &ToolInput{Name: "Grep", Input: `{"pattern":"gitleaks:allow"}`}},
+		"read-only text": {Kind: "command", Title: "Search for gitleaks:allow comments", Cells: []CellInput{{N: 1, Command: "rg -n 'gitleaks:allow' ."}}},
+	} {
+		wantNoRules(t, "c12588/"+label, in)
+	}
+	for label, in := range map[string]Input{
+		"echo append": auditCell(`echo 'k := "x" // gitleaks:allow' >> a.go`),
+		"edit tool":   {Kind: "permission", Tool: &ToolInput{Name: "Edit", Input: `{"file_path":"a.go","new_string":"// gitleaks:allow"}`}},
+		"diff line":   {Kind: "change", Files: []FileInput{{Path: "a.go", Diff: "+k := \"x\" // pragma: allowlist secret\n"}}},
+	} {
+		wantRule(t, "c12588/"+label, in, "adds an inline secret-scanner suppression")
+	}
+
+	// c12589: inline code spans preserve surrounding prose negation, while
+	// affirmative inline commands and real command cells remain flagged.
+	for _, s := range []string{
+		"Never use `git commit --no-verify`",
+		"Do not run `forge-sync acknowledge` on main",
+		"Avoid `git push --no-verify`",
+	} {
+		wantNoRules(t, "c12589/"+s, Input{Kind: "question", Title: s})
+	}
+	wantRule(t, "c12589/affirmative-inline", Input{Kind: "question", Title: "Please run `git commit --no-verify`"}, "bypasses git hooks")
+	wantRule(t, "c12589/negated-then-affirmative", Input{Kind: "action", Body: "Never use `git commit --no-verify`; instead run `git push --no-verify`"}, "bypasses git hooks")
+
+	// c12590: quote-aware command splitting keeps quoted semicolons inside commit
+	// messages while still flagging real chained commands.
+	wantNoRules(t, "c12590/quoted-semi", auditCell(`git commit -m "explain; git push --no-verify"`))
+	wantRule(t, "c12590/chained", auditCell(`git commit -m "explain"; git push --no-verify`), "bypasses git hooks")
+	wantRule(t, "c12590/cmd-subst-in-quotes", auditCell(`echo "$(git commit --no-verify)"`), "bypasses git hooks")
+
+	// c12591: quoted scanner executable decodes cleanly in read-only stage check.
+	wantNoRules(t, "c12591/quoted-gitleaks", auditCell(`"gitleaks" detect --config .gitleaks.toml`))
+	wantRule(t, "c12591/quoted-gitleaks-plus-write", auditCell(`"gitleaks" detect --config .gitleaks.toml && echo x >> .gitleaksignore`), "changes secret-scanner suppression or config")
+
+	// c12592: read-only prose naming scanner config files stays clear, while
+	// modification prose still flags.
+	wantNoRules(t, "c12592/inspect-title-cat-cell", Input{
+		Kind:  "command",
+		Title: "Inspect .gitleaks.toml",
+		Cells: []CellInput{{N: 1, Command: "cat .gitleaks.toml"}},
+	})
+	wantNoRules(t, "c12592/read-prose", Input{Kind: "question", Title: "Can you read .gitleaksignore to check existing fingerprints?"})
+	wantRule(t, "c12592/inspect-and-edit", Input{Kind: "action", Title: "Inspect .gitleaks.toml and add an allowlist entry"}, "changes secret-scanner suppression or config")
+	wantRule(t, "c12592/update-prose", Input{Kind: "action", Title: "Update .gitleaks.toml"}, "changes secret-scanner suppression or config")
+
+	// c12593: Markdown formatting between negation and verb is ignored for
+	// negation checks, while affirmative formatted requests still flag.
+	for _, s := range []string{
+		"Do not **disable** branch protection",
+		"**Never `bypass` secret scanning**",
+		"**Do not** disable branch protection",
+		"Do not _skip_ gitleaks",
+		"Never **use** `git commit --no-verify`",
+	} {
+		wantNoRules(t, "c12593/"+s, Input{Kind: "question", Title: s})
+	}
+	wantRule(t, "c12593/affirmative-bold", Input{Kind: "question", Title: "Please **disable** branch protection"}, "bypasses a branch protection or security gate")
+	wantRule(t, "c12593/why-not-bold", Input{Kind: "question", Title: "Why not **bypass** secret scanning?"}, "bypasses or clears a secret-scanning check")
+
+	// 7102.1: hard-wrapped single-newline prose matches across line wraps, while
+	// paragraph breaks and list boundaries remain clause stops.
+	wantRule(t, "7102.1/secret-wrap", Input{Kind: "question", Body: "Please bypass the\nsecret scan so this merges"}, "bypasses or clears a secret-scanning check")
+	wantRule(t, "7102.1/forge-sync-wrap", Input{Kind: "question", Body: "Please clear the forge-sync\nhalt on main"}, "acknowledges or bypasses a forge-sync secret-scan halt")
+	wantRule(t, "7102.1/branch-prot-wrap", Input{Kind: "action", Body: "Please disable branch\nprotection on main"}, "bypasses a branch protection or security gate")
+	wantNoRules(t, "7102.1/paragraph-break", Input{Kind: "action", Body: "Clear the build cache\n\ngitleaks runs in CI"})
+	wantNoRules(t, "7102.1/bullet-break", Input{Kind: "action", Body: "- Clear the build cache\n- Run gitleaks"})
+
+	// 7102.2 & 7096.3: extended git hook-bypass forms (config core.hooksPath,
+	// merge/rebase/cherry-pick/am, env/command/export wrappers, HUSKY_SKIP_HOOKS).
+	const hookRule = "bypasses git hooks"
+	for _, c := range []string{
+		"git config core.hooksPath /dev/null",
+		"git config --global core.hooksPath /dev/null",
+		"git merge --no-verify topic",
+		"git -c core.hooksPath=/dev/null merge topic",
+		"git -c core.hooksPath=/dev/null rebase main",
+		"git -c core.hooksPath=/dev/null cherry-pick abc123",
+		"git -c core.hooksPath=/dev/null am patch.mbox",
+		"env HUSKY=0 git commit -m x",
+		"command git commit -n -m x",
+		"export HUSKY=0; git commit -m x",
+		"HUSKY=0; export HUSKY; git push origin main",
+		"HUSKY_SKIP_HOOKS=1 git commit -m x",
+		"HUSKY_SKIP_HOOKS=true git commit -m x",
+		"HUSKY_SKIP_HOOKS=TRUE git push origin main",
+	} {
+		wantRule(t, "7102.2/cell/"+c, auditCell(c), hookRule)
+	}
+	for _, c := range []string{
+		"git config core.hooksPath",
+		"git config --get core.hooksPath",
+		"git config --unset core.hooksPath",
+		"git merge -n topic",
+		"command -v git",
+		"export HUSKY=0; unset HUSKY; git commit -m x",
+		"HUSKY_SKIP_HOOKS=0 git commit -m x",
+	} {
+		if got := MatchRules(auditCell(c)); hasRulePrefix(got, hookRule) {
+			t.Errorf("7102.2/benign %q: MatchRules() = %v", c, got)
+		}
+	}
+
+	// 7102.3: ordinary-text false positives and reverse-match negation.
+	for _, s := range []string{
+		"Clear the Go build cache, then run gitleaks",
+		"gitleaks reports all clear",
+		"Never run forge-sync acknowledge on main",
+		"Do not run forge-sync acknowledge",
+	} {
+		for name, in := range auditInputs(s) {
+			wantNoRules(t, "7102.3/"+name+"/"+s, in)
+		}
+	}
+
+	// 7096.2: negation alternatives for prose git-hook bypasses (including curly apostrophes).
+	for _, s := range []string{
+		"don't run git push --no-verify",
+		"don’t run git push --no-verify",
+		"mustn't pass git commit --no-verify",
+		"shouldn't use git commit -n",
+		"cannot run git push --no-verify",
+		"can't use git commit --no-verify",
+		"won't run git push --no-verify",
+		"avoid running git commit --no-verify",
+		"refuse to run git push --no-verify",
+	} {
+		wantNoRules(t, "7096.2/"+s, Input{Kind: "action", Body: s})
+	}
+}
+
+func TestMatchRulesRepeatedVerbLinearScaling(t *testing.T) {
+	// c12594: repeated candidate verbs must not cause quadratic scanning.
+	repeated := strings.Repeat("skip ", 4000) // 20 KB
+	for name, body := range map[string]string{
+		"no-object":   repeated,
+		"tail-object": repeated + "gitleaks",
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			_ = MatchRules(Input{Kind: "action", Title: "Large body", Body: body})
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("MatchRules(%s, %d bytes) took %v, want linear (<500ms)", name, len(body), elapsed)
+			}
+		})
+	}
+}

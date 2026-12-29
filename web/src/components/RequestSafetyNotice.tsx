@@ -169,7 +169,13 @@ export function RequestSafetyNotice({
         ? '; adversarial review unavailable'
         : reviewFlagged
           ? `; adversarial review flagged ${adversarialReview?.verdict}`
-          : ''
+          : reviewNotRun
+            ? '; adversarial review did not run'
+            : reviewInProgress
+              ? '; adversarial review running'
+              : reviewUnfinished
+                ? '; adversarial review did not finish'
+                : ''
       return (
         <aside
           aria-label="Safety check"

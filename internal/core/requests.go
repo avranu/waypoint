@@ -2269,6 +2269,9 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 				return err
 			}
 		}
+		if err := s.freezeRequestSafetyOnDecideTx(ctx, t, r); err != nil {
+			return err
+		}
 		r.State, r.Decision, r.Note = state, in.Decision, in.Note
 		var delivered any
 		if r.quiet() {
@@ -2371,6 +2374,9 @@ func (s *Service) markRequestConvertedTx(ctx context.Context, t *tx, actor *Acto
 	resObj.ConvertedToRef = convertedToRef
 	rawResult, err := json.Marshal(resObj)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.freezeRequestSafetyOnDecideTx(ctx, t, r); err != nil {
 		return nil, err
 	}
 	now := s.nowMS()
