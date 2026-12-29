@@ -68,6 +68,16 @@ func isReviewFloorBar(weakest string) bool {
 	return w == canonicalReviewFloorBar || w == canonicalLegacyReviewFloorBar
 }
 
+// currentAuditBar upgrades a stored floor bar (including legacyReviewFloorBar)
+// to the current reviewFloorBar so reruns and retries of older audits include
+// qwen4-35b-a3b.
+func currentAuditBar(weakest string) string {
+	if isReviewFloorBar(weakest) {
+		return reviewFloorBar
+	}
+	return weakest
+}
+
 // sameAuditBar reports whether two stored or computed audit bars represent the
 // same quality tier (order- and whitespace-insensitive), treating
 // legacyReviewFloorBar and reviewFloorBar as equal.

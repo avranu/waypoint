@@ -1480,7 +1480,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
 			if !isReviewFloorBar(a.Weakest) || isGatewayRouteModel(m) {
-				in.GatewayWeakest = a.Weakest
+				in.GatewayWeakest = currentAuditBar(a.Weakest)
 			}
 			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
 				in.GatewayPaid = "never"
@@ -2297,7 +2297,11 @@ func sonnetMeetsBar(weakest string) bool {
 	case "", strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
 		return true
 	}
-	if models, ok := opencode.ParseWeakest(weakest); ok && len(models) > 1 {
+	models, ok := opencode.ParseWeakest(weakest)
+	if !ok {
+		return false
+	}
+	if len(models) > 1 {
 		for _, m := range models {
 			if sonnetMeetsBar(m) {
 				return true
@@ -5584,7 +5588,7 @@ func auditSpentPoolKey(cli, model string) string {
 // family excludes (WP-2538, WP-2723).
 func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
 	if a.Weakest != "" {
-		weakest = a.Weakest
+		weakest = currentAuditBar(a.Weakest)
 		paid = "fallback"
 	}
 	if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
