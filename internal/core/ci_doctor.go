@@ -1276,6 +1276,22 @@ func stacksFailing(st CIStackStats) bool {
 	return st.Passed == 0 && stacksBad(st) >= doctorStacksFailing
 }
 
+// stacksChurning reports when a line's merge-train candidate health targets
+// regress (high line_changed/batch_split churn or low candidate pass survival
+// over at least 6 ended candidates; WP-2589, 7262.25/7278.1).
+func stacksChurning(st CIStackStats) (lineChanged, batchSplit, ended int, ok bool) {
+	ended = st.Passed + st.Failed + st.Conflicts + st.Cancelled
+	if ended < 6 {
+		return 0, 0, ended, false
+	}
+	lineChanged = st.Reasons[endLineChanged] + st.Reasons[endHeadAddedAhead] + st.Reasons[endHeadLeftLine] + st.Reasons[endReordered]
+	batchSplit = st.Reasons[endBatchSplit]
+	if (lineChanged+batchSplit)*2 >= ended || st.Passed*4 < ended {
+		return lineChanged, batchSplit, ended, true
+	}
+	return lineChanged, batchSplit, ended, false
+}
+
 // baseRedSays counts a line's candidates that ended base_red.
 func baseRedSays(n int, base string) string {
 	return fmt.Sprintf("%d candidate%s started in the last %s ended because %s was red, a full run each",
@@ -2884,6 +2900,19 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			add(CIFinding{Level: "info", Kind: "stacks_paused", Repo: l.Repo,
 				Title:  fmt.Sprintf("%s: stacks and batches are paused for %s", where, ShortDuration(st.PausedUntil.Sub(now))),
 				Detail: stacksPausedNote(*st.PausedUntil, now), URL: st.LastRun})
+		} else if lc, bs, ended, churn := stacksChurning(st); churn {
+			proj := stdcmp.Or(l.Project, l.Repo)
+			passPct := 100 * st.Passed / ended
+			churnPct := 100 * (lc + bs) / ended
+			detail := fmt.Sprintf("%d of %d ended candidates passed (%d%% survival); %d%% churn (%d line_changed/reordered/head_added_ahead/head_left_line, %d batch_split).",
+				st.Passed, ended, passPct, churnPct, lc, bs)
+			if l.Merges6h > 0 && st.Tried > 0 {
+				detail += fmt.Sprintf(" %.1f candidates tried per merge in the trend window (%d merges).", float64(st.Tried)/float64(l.Merges6h), l.Merges6h)
+			}
+			add(CIFinding{Level: "warn", Kind: "stacks_churning", Repo: l.Repo,
+				Title:  fmt.Sprintf("%s: merge-line candidates are churning (%d/%d passed, %d%% line_changed/batch_split)", where, st.Passed, ended, churnPct),
+				Detail: detail,
+				Next:   "wp report ci line -p " + proj})
 		}
 	}
 	told := map[int]bool{} // the lines whose base_red count a main_red carries

@@ -903,3 +903,61 @@ func TestAudit7271_ActiveCandidatePinsFromBatchedMergedPrefix(t *testing.T) {
 		t.Fatalf("expected runningHeads to contain only running p8, got %v", runningHeads)
 	}
 }
+
+// TestAudit7278_DoctorReportsStacksChurning verifies 7278.1 / 7262.25:
+// CIDoctor emits a stacks_churning finding when a merge line's candidate
+// line_changed/batch_split share is high or candidate pass survival regresses,
+// and stays silent on a healthy line.
+func TestAudit7278_DoctorReportsStacksChurning(t *testing.T) {
+	now := time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC)
+
+	// Unhealthy line: 10 ended candidates, only 2 passed (20%), 6 line_changed/head_added_ahead + 1 batch_split (70% churn).
+	bad := &CIDoctor{
+		Lines: []CILine{{
+			Repo: "me/app", Base: "main", Project: "APP", Merges6h: 2,
+			Stacks: CIStackStats{
+				Tried:     10,
+				Passed:    2,
+				Failed:    1,
+				Cancelled: 7,
+				Reasons: map[string]int{
+					endLineChanged:    4,
+					endHeadAddedAhead: 2,
+					endBatchSplit:     1,
+				},
+			},
+		}},
+	}
+	doctorFindings(bad, &CIBoard{}, now)
+	var found bool
+	for _, f := range bad.Findings {
+		if f.Kind == "stacks_churning" {
+			found = true
+			if !strings.Contains(f.Detail, "line_changed") || !strings.Contains(f.Detail, "batch_split") {
+				t.Errorf("expected stacks_churning detail to report line_changed and batch_split counts, got %q", f.Detail)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected stacks_churning finding for high-churn merge line, got %+v", bad.Findings)
+	}
+
+	// Healthy line: 8 ended candidates, 7 passed (87%), 1 line_changed (12%) -> no stacks_churning finding.
+	good := &CIDoctor{
+		Lines: []CILine{{
+			Repo: "me/app", Base: "main", Project: "APP", Merges6h: 7,
+			Stacks: CIStackStats{
+				Tried:     8,
+				Passed:    7,
+				Cancelled: 1,
+				Reasons:   map[string]int{endLineChanged: 1},
+			},
+		}},
+	}
+	doctorFindings(good, &CIBoard{}, now)
+	for _, f := range good.Findings {
+		if f.Kind == "stacks_churning" {
+			t.Fatalf("did not expect stacks_churning finding on healthy line, got %+v", f)
+		}
+	}
+}
