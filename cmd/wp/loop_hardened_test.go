@@ -1734,3 +1734,220 @@ func TestAudit7144Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestHardenedCapFreeLadderStagesAndUnifiedLedgerChurn(t *testing.T) {
+	ledgerPath := filepath.Join(t.TempDir(), "loop-history.jsonl")
+	t.Setenv("WP_LOOP_LEDGER", ledgerPath)
+
+	// 1. Auto-armed hardened loop defaults to cap-free (MaxRounds == 0), uses
+	// formatLoopRound (no "round 1/6"), and Stage A0 ground escalates through
+	// StageLadder and clears cleanly on `wp loop ground`.
+	t.Run("stage_a0_cap_free_and_ladder_clear", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const sid = "ses_hardened_a0_ladder"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Build parser cleanly",
+		}, false)
+		_, l := findLoopKey(&c.state, sid, repo, true)
+		if l == nil || l.MaxRounds != 0 || l.effectiveMaxRounds() != 0 {
+			t.Fatalf("auto-armed hardened loop must default to cap-free (MaxRounds=0), got %+v", l)
+		}
+		stopIn := hookEventInput{Harness: "opencode", SessionID: sid, Cwd: repo, Model: "opencode-go/muse-ember-1.1", HookEventName: harness.EventStop}
+		// Ignore Stage A0 across 3 commits -> Level 1 Ground & Refocus on 3rd Stop, no "round 1/6"!
+		commitFile(t, repo, "a.go", "package p\n// c1\n", "c1")
+		r1 := c.evalLoopStop(stopIn)
+		if strings.Contains(r1.Reason, "round 1/6") || !strings.Contains(r1.Reason, "Grounding gate (round 1)") {
+			t.Fatalf("Stage A0 must use cap-free formatLoopRound, got: %q", r1.Reason)
+		}
+		commitFile(t, repo, "a.go", "package p\n// c2\n", "c2")
+		_ = c.evalLoopStop(stopIn)
+		commitFile(t, repo, "a.go", "package p\n// c3\n", "c3")
+		r3 := c.evalLoopStop(stopIn)
+		if !strings.Contains(r3.Reason, "Ground & Refocus") || !strings.Contains(r3.Reason, "ground gate") {
+			t.Fatalf("3rd ignored Stage A0 Stop must trigger Level 1 Ground & Refocus, got: %+v", r3)
+		}
+		// Recording grounding clears StageLadder cleanly!
+		if err := cmdLoopGround(c, []string{"--summary", "Verified a.go contract", "--contracts", "a.go:1 verified package"}); err != nil {
+			t.Fatalf("cmdLoopGround: %v", err)
+		}
+		_, afterG := findLoopKey(&c.state, sid, repo, true)
+		if afterG.StageLadder.Level != 0 || afterG.IgnoredStage != "" {
+			t.Fatalf("cmdLoopGround must clear ground gate ladder progress, got: %+v", afterG)
+		}
+	})
+
+	// 2. Stage A2a hygiene and Stage B2 frontier integrate with StageLadder,
+	// clearLoopGateProgress, and Level-3 fail-closed ledger recording with
+	// unified analyzeLoopHealth HotFiles.
+	t.Run("stage_a2a_b2_and_exhausted_ledger_churn", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const sid = "ses_hardened_b2_ledger"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		t.Setenv("WP_OPENCODE_DB", "")
+
+		if _, err := c.armLoop(sid, repo, loopStartOpts{
+			Mode:                   "auto",
+			Goal:                   "Fix parser without regex churn",
+			RequireGrounding:       true,
+			RequireDiffHygiene:     true,
+			RequireCrossFamily:     true,
+			RequireFrontierSignoff: true,
+			AuthorModel:            "opencode-go/muse-ember-1.1",
+			AutoArmed:              true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, "run.sh", "#!/usr/bin/env bash\ndocker logs app 2>/dev/null\n", "bad sh 1")
+		if err := cmdLoopGround(c, []string{"--summary", "Grounded run.sh contract", "--contracts", "run.sh:1 checked script"}); err != nil {
+			t.Fatal(err)
+		}
+		stopIn := hookEventInput{Harness: "opencode", SessionID: sid, Cwd: repo, Model: "opencode-go/muse-ember-1.1", HookEventName: harness.EventStop}
+		// 3 commits still failing Stage A2a hygiene -> Ground & Refocus.
+		_ = c.evalLoopStop(stopIn)
+		commitFile(t, repo, "run.sh", "#!/usr/bin/env bash\n# retry 2\ndocker logs app 2>/dev/null\n", "bad sh 2")
+		_ = c.evalLoopStop(stopIn)
+		commitFile(t, repo, "run.sh", "#!/usr/bin/env bash\n# retry 3\ndocker logs app 2>/dev/null\n", "bad sh 3")
+		hyg3 := c.evalLoopStop(stopIn)
+		if !strings.Contains(hyg3.Reason, "Ground & Refocus") || !strings.Contains(hyg3.Reason, "hygiene gate") {
+			t.Fatalf("3rd ignored Stage A2a Stop must trigger Ground & Refocus, got: %+v", hyg3)
+		}
+		// Fix run.sh cleanly -> Stage A2a clears hygiene gate progress!
+		commitFile(t, repo, "run.sh", "#!/usr/bin/env bash\ndocker logs app 2>&1\n", "clean sh")
+		if err := cmdLoopCheck(c, nil); err != nil {
+			t.Fatalf("cmdLoopCheck clean: %v", err)
+		}
+		_, afterHyg := findLoopKey(&c.state, sid, repo, true)
+		if afterHyg.StageLadder.Level != 0 || afterHyg.IgnoredStage != "" {
+			t.Fatalf("clean diff-hygiene check must clear hygiene gate ladder progress, got: %+v", afterHyg)
+		}
+
+		// Trigger heuristic-churn across 4 commits (Level 1 -> Level 2 -> Level 3 fail-closed) and verify ledger records exhausted + unified HotFiles.
+		commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar r1 = regexp.MustCompile(`a+`)\n", "r1")
+		_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "opencode-go/deepseek-v4.1-flash", "--summary", "regex issue 1", "--gaps", "parser.go:3 regex fails"})
+		commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar r1 = regexp.MustCompile(`a+b+`)\nvar r2 = regexp.MustCompile(`c+`)\n", "r2")
+		_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "opencode-go/deepseek-v4.1-flash", "--summary", "regex issue 2", "--gaps", "parser.go:3 regex fails"})
+		commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar r1 = regexp.MustCompile(`a+b+c+`)\nvar r2 = regexp.MustCompile(`c+d+`)\n", "r3")
+		_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "opencode-go/deepseek-v4.1-flash", "--summary", "regex issue 3", "--gaps", "parser.go:3 regex fails"})
+		commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar r1 = regexp.MustCompile(`a+b+c+d+`)\nvar r2 = regexp.MustCompile(`c+d+e+`)\n", "r4")
+		_ = cmdLoopRecord(c, []string{"--verdict", "fail", "--verifier-model", "opencode-go/deepseek-v4.1-flash", "--summary", "regex issue 4", "--gaps", "parser.go:3 regex fails"})
+		if err := cmdLoopCheck(c, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Stop 1 emits Level 3 fail-closed notice; Stop 2 disarms and appends exhausted ledger entry.
+		failNotice := c.evalLoopStop(stopIn)
+		if failNotice.Decision != "continue" || !strings.Contains(failNotice.Reason, "Do NOT claim the goal is complete") {
+			t.Fatalf("expected Level-3 fail-closed notice on Stop, got: %+v", failNotice)
+		}
+		finalStop := c.evalLoopStop(stopIn)
+		if finalStop.Decision != "" {
+			t.Fatalf("expected Stop after exhausted_notice to disarm cleanly, got: %+v", finalStop)
+		}
+
+		raw, err := os.ReadFile(ledgerPath)
+		if err != nil {
+			t.Fatalf("read ledger: %v", err)
+		}
+		var entry loopLedgerEntry
+		if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &entry); err != nil {
+			t.Fatalf("unmarshal ledger: %v (%s)", err, string(raw))
+		}
+		if entry.Outcome != "exhausted" || len(entry.ChurnFiles) == 0 || entry.ChurnFiles[0] != "parser.go" {
+			t.Fatalf("expected exhausted ledger entry with unified analyzeLoopHealth HotFiles=[parser.go], got: %+v", entry)
+		}
+	})
+
+	// 3. Stage B2 frontier gate tracks ignored Stops through StageLadder and
+	// clears cleanly when frontier PASS is recorded.
+	t.Run("stage_b2_frontier_ladder_and_clear", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const sid = "ses_hardened_b2_clear"
+		t.Setenv("OPENCODE", "1")
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("XDG_DATA_HOME", t.TempDir())
+		t.Setenv("WP_OPENCODE_DB", "")
+
+		if _, err := c.armLoop(sid, repo, loopStartOpts{
+			Mode:                   "auto",
+			Goal:                   "Verify Stage B2 ladder clearing",
+			RequireGrounding:       true,
+			RequireCrossFamily:     true,
+			RequireFrontierSignoff: true,
+			AuthorModel:            "opencode-go/muse-ember-1.1",
+			AutoArmed:              true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, repo, "app.go", "package p\nfunc ok() bool { return true }\n", "impl")
+		if err := cmdLoopGround(c, []string{"--summary", "Verified app.go implementation", "--contracts", "app.go:2 verified ok()"}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "thread:b1-ds",
+			Cwd:           repo,
+			Model:         "opencode-go/deepseek-v4.1-flash",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nCheck app.go",
+		}, false)
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+			"--verifier-ref", "thread:b1-ds",
+			"--summary", "Stage B1 passed",
+			"--evidence", "Verified app.go cleanly on HEAD",
+		}); err != nil {
+			t.Fatalf("Stage B1 pass: %v", err)
+		}
+		stopIn := hookEventInput{Harness: "opencode", SessionID: sid, Cwd: repo, Model: "opencode-go/muse-ember-1.1", HookEventName: harness.EventStop}
+		r1 := c.evalLoopStop(stopIn)
+		if strings.Contains(r1.Reason, "round 1/6") || !strings.Contains(r1.Reason, "Final frontier sign-off gate (round 1,") {
+			t.Fatalf("Stage B2 must use cap-free formatLoopRound, got: %q", r1.Reason)
+		}
+		_ = c.evalLoopStop(stopIn)
+		r3 := c.evalLoopStop(stopIn)
+		if !strings.Contains(r3.Reason, "Ground & Refocus") || !strings.Contains(r3.Reason, "frontier gate") {
+			t.Fatalf("3rd ignored Stage B2 Stop must trigger Level 1 Ground & Refocus, got: %+v", r3)
+		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "antigravity",
+			SessionID:     "thread:b2-neon",
+			Cwd:           repo,
+			Model:         "antigravity/gemini-4-neon",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal check app.go",
+		}, false)
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "antigravity/gemini-4-neon",
+			"--verifier-ref", "thread:b2-neon",
+			"--summary", "Stage B2 frontier passed",
+			"--evidence", "Verified all requirement clauses on app.go cleanly",
+		}); err != nil {
+			t.Fatalf("Stage B2 pass: %v", err)
+		}
+		_, afterB2 := findLoopKey(&c.state, sid, repo, true)
+		if afterB2 == nil || afterB2.StageLadder.Level != 0 || afterB2.IgnoredStage != "" || !afterB2.LastFrontierPassed {
+			t.Fatalf("Stage B2 PASS must clear frontier gate ladder progress, got: %+v", afterB2)
+		}
+		finalStop := c.evalLoopStop(stopIn)
+		if finalStop.Decision != "" {
+			t.Fatalf("expected clean Stop after Stage B2 pass, got: %+v", finalStop)
+		}
+	})
+}

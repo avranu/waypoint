@@ -76,11 +76,15 @@ func clearAgentEnv(t *testing.T) {
 		"ANTIGRAVITY_CONVERSATION_ID",
 		"GEMINI_CLI",
 		"OPENCODE",
+		"OPENCODE_SESSION_ID",
 		"CODEX_SANDBOX",
 		"CODEX_SANDBOX_NETWORK_DISABLED",
 		"WAYPOINT_UNATTENDED",
 		"WAYPOINT_SESSION",
 		"WAYPOINT_AGENT",
+		"WAYPOINT_RUNNER_JOB",
+		"WAYPOINT_RUNNER_READ_ONLY",
+		"WAYPOINT_RUNNER_READ_JOB",
 		"CLAUDE_SESSION_ID",
 	} {
 		t.Setenv(k, "")
@@ -1006,39 +1010,39 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 		t.Fatalf("cmdLoopGround: %v", err)
 	}
 
-	// Commit round 1 touching parser.go -> record FAIL.
-	commitFile(t, repo, "parser.go", "package p\n// patch 1\n", "patch 1")
+	// Commit round 1 adding a regex patch to parser.go -> record FAIL.
+	commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar tagRE = regexp.MustCompile(`<tool.*?>`)\n", "patch 1")
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "fail",
 		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
 		"--summary", "Quadratic regex on unclosed tag",
-		"--gaps", "parser.go O(N^2)",
+		"--gaps", "parser.go:3 O(N^2) regex backtracking",
 	}); err != nil {
 		t.Fatalf("record fail 1: %v", err)
 	}
 
-	// Commit round 2 touching parser.go AGAIN (different HEAD!) -> record FAIL -> triggers file-churn architectural rethink!
-	commitFile(t, repo, "parser.go", "package p\n// patch 2\n", "patch 2")
+	// Commit round 2 mutating the regex in parser.go (different HEAD!) -> record FAIL -> triggers unified prchurn heuristic-churn escalation!
+	commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar tagRE = regexp.MustCompile(`<tool[^>]*?>`)\nvar fallbackRE = regexp.MustCompile(`</tool>`)\n", "patch 2")
 	out.Reset()
 	if err := cmdLoopRecord(c, []string{
 		"--verdict", "fail",
 		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
-		"--summary", "Prose truncation regression",
-		"--gaps", "parser.go truncates '< tool'",
+		"--summary", "Regex prose truncation regression",
+		"--gaps", "parser.go:3 tagRE truncates '< tool'",
 	}); err != nil {
 		t.Fatalf("record fail 2: %v", err)
 	}
-	if !strings.Contains(out.String(), "Architectural churn warning") || !strings.Contains(out.String(), "parser.go (2 failed rounds)") {
-		t.Fatalf("expected file-churn architectural warning across different HEADs, got:\n%s", out.String())
+	if !strings.Contains(out.String(), "Ground & Refocus") || !strings.Contains(out.String(), "heuristic-churn") || !strings.Contains(out.String(), "parser.go") {
+		t.Fatalf("expected unified analyzeLoopHealth heuristic-churn escalation across different HEADs, got:\n%s", out.String())
 	}
 
-	// Stop verification prompt surfaces BOTH the file-churn alert AND cross-family requirement.
+	// Stop verification prompt surfaces BOTH the unified health ladder guidance AND cross-family requirement.
 	stopRep = c.evalLoopStop(stopIn)
-	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Architectural churn detected") || !strings.Contains(stopRep.Reason, "muse-ember") {
-		t.Fatalf("expected churn + cross-family prompt on Stop, got: %+v", stopRep)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Ground & Refocus") || !strings.Contains(stopRep.Reason, "PYTHONPATH") || !strings.Contains(stopRep.Reason, "muse-ember") {
+		t.Fatalf("expected unified churn + cross-family prompt on Stop, got: %+v", stopRep)
 	}
 
-	// Verify-prompt includes Recorded Grounding Contract, Architectural Churn Alert, and Anti-Bait-and-Switch rules.
+	// Verify-prompt includes Recorded Grounding Contract, unified Loop Health & Churn Context, and Anti-Bait-and-Switch rules.
 	out.Reset()
 	if err := cmdLoopVerifyPrompt(c, nil); err != nil {
 		t.Fatalf("cmdLoopVerifyPrompt: %v", err)
@@ -1047,8 +1051,8 @@ func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
 	for _, want := range []string{
 		"Recorded Grounding Contract",
 		"hermes_state_maintenance.py:250",
-		"Architectural Churn Alert",
-		"parser.go (2 failed rounds)",
+		"Loop Health & Churn Context",
+		"parser.go",
 		"Literal requirements traceability & git freshness (zero bait-and-switch)",
 		"Upstream & runtime contract grounding",
 	} {

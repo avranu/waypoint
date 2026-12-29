@@ -1558,7 +1558,7 @@ func formatInterventionPrefix(level int, l *sessionLoop, health loopHealthReport
 			fmt.Fprintf(&b, "- Hot files: %s\n", strings.Join(health.HotFiles[:min(len(health.HotFiles), 4)], ", "))
 		}
 		fmt.Fprintf(&b, "Re-anchor to the verbatim Original Goal: %q\n", goalReminderExcerpt(l.OriginalGoal))
-		b.WriteString("Stop patching symptoms: inspect why earlier attempts did not resolve the underlying defect, remove any off-task drift, verify against real inputs/data, and commit a direct root-cause fix before re-verifying.\n\n")
+		b.WriteString("Stop patching symptoms: check active environment/import paths first (e.g. `PYTHONPATH`, venv, `which`, active checkout), inspect why earlier attempts did not resolve the underlying defect, remove any off-task drift, verify against real inputs/data, and commit a direct root-cause fix before re-verifying.\n\n")
 	case loopInterventionReassess:
 		fmt.Fprintf(&b, "Loop health escalation (%s — Architectural Reassessment & Handoff):\n", formatLoopRound(l))
 		b.WriteString("Churn or non-progress persisted after earlier grounding:\n")
@@ -1570,7 +1570,7 @@ func formatInterventionPrefix(level int, l *sessionLoop, health loopHealthReport
 		}
 		fmt.Fprintf(&b, "Original Goal: %q\n", goalReminderExcerpt(l.OriginalGoal))
 		b.WriteString("Do NOT push another incremental patch on the same approach. Step back and:\n")
-		b.WriteString("1. Reassess the overall architecture of this task/solution — is the current design or decomposition itself causing the whack-a-mole failures?\n")
+		b.WriteString("1. Reassess the overall architecture of this task/solution — is the current design or decomposition itself causing the whack-a-mole failures? Check active environment/import paths and unify duplicated parsers/guards into one canonical design with property/scaling/call-site integration tests.\n")
 		if len(health.TriedFamilies) > 0 {
 			fresh := suggestFreshFamilies(health.TriedFamilies)
 			if len(fresh) > 0 {

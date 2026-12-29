@@ -954,10 +954,14 @@ func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
+	dir := cmpStr(l.Top, l.Cwd)
 	repo := ""
-	if dir := cmpStr(l.Top, l.Cwd); dir != "" {
+	repoDir := ""
+	if dir != "" {
 		repo, _, _ = gitInfo(dir)
+		repoDir = cmpStr(checkoutOf(dir), dir)
 	}
+	churnFiles := analyzeLoopHealth(l, repoDir, gitCurrentHead(repoDir)).HotFiles
 	failRounds := 0
 	seenFailRound := map[int]bool{}
 	modelSet := map[string]bool{}
@@ -1000,7 +1004,7 @@ func appendLoopLedger(l *sessionLoop, outcome string, now time.Time) error {
 		CrossFamilyProof:           l.LastVerifyProof,
 		FrontierSignedOff:          l.LastFrontierSHA != "",
 		FrontierModel:              l.LastFrontierModel,
-		ChurnFiles:                 loopHotChurnFiles(l),
+		ChurnFiles:                 churnFiles,
 		FirstPass:                  outcome == "passed" && failRounds == 0 && len(l.History) > 0,
 		DurationSeconds:            dur,
 		StartedAt:                  l.StartedAt,

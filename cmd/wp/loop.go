@@ -3394,12 +3394,16 @@ func cmdLoopRecord(c *cli, args []string) error {
 			model = "self-verified"
 		}
 		parallelSameHeadFail = false
-		if v == "fail" && head != "" && head == l.LastFailHead && model != "" {
+		if v == "fail" && head != "" && head == l.LastFailHead && model != "" && l.NoProgressStreak == 1 {
 			seenDifferent := false
 			seenSame := false
+			var lastFailAt time.Time
 			for _, prev := range l.History {
 				if prev.Verdict != "fail" || prev.HeadSHA != head {
 					continue
+				}
+				if prev.At.After(lastFailAt) {
+					lastFailAt = prev.At
 				}
 				if strings.EqualFold(prev.VerifierModel, model) {
 					seenSame = true
@@ -3407,7 +3411,14 @@ func cmdLoopRecord(c *cli, args []string) error {
 					seenDifferent = true
 				}
 			}
-			parallelSameHeadFail = seenDifferent && !seenSame
+			intervenedAfter := false
+			for _, iv := range l.Interventions {
+				if iv.At.After(lastFailAt) || (iv.Action == "pivot" && iv.HeadSHA == head) {
+					intervenedAfter = true
+					break
+				}
+			}
+			parallelSameHeadFail = seenDifferent && !seenSame && !intervenedAfter
 		}
 		recRound := l.Round
 		if parallelSameHeadFail && recRound > 1 {
