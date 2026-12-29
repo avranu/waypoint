@@ -336,7 +336,7 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 	var failed []string
 	var failedChecks []PRCheck
 	for _, c := range checks {
-		if c.State == CheckFailed && (isMergeQueueCandidateCheck(c) || !cancelledCheck(c.Description)) {
+		if c.State == CheckFailed && !cancelledCheck(c.Description) {
 			failed = append(failed, c.Name)
 			failedChecks = append(failedChecks, c)
 		}

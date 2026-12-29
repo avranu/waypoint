@@ -523,8 +523,13 @@ func failedNotCancelled(checks []PRCheck) bool {
 }
 
 // cancelledCheck: Forgejo reports a cancelled job as a failed status "Has
-// been cancelled"; GitHub's check runs say "cancelled".
+// been cancelled"; GitHub's check runs say "cancelled". Merge-line candidate
+// failure statuses include the base branch name (which may contain "cancel",
+// e.g. "cancel-release") and are never cancelled jobs (WP-2953, audit 7163.1).
 func cancelledCheck(description string) bool {
+	if strings.HasPrefix(description, candFailDescPrefix) {
+		return false
+	}
 	return strings.Contains(strings.ToLower(description), "cancel")
 }
 

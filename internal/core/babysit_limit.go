@@ -453,6 +453,17 @@ func (s *Service) withdrawQueuedRoundWhy(ctx context.Context, b *Babysit, pr *Pu
 // agent at its next poll), for a round whose work was settled by someone else
 // while it ran (WP-2620).
 func (s *Service) withdrawRound(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64, why string, counter prometheus.Counter, running bool) bool {
+	return s.withdrawRoundWith(ctx, b, pr, jobID, why, counter, running, true)
+}
+
+// withdrawRoundWith is withdrawRound with explicit control over whether a
+// running job that already posted review verdicts is kept (checkActed=true for
+// settled-round retirement; checkActed=false for explicit human disarm/hold
+// cancellation). It verifies runner_jobs.state inside the write transaction and
+// updates babysits WHERE job_id = ? BEFORE calling finishRunnerJob so a stale
+// b.JobID never cancels an unrelated job and a concurrently completed job is
+// always preserved (WP-2953, audits 7163.2, 7163.3, c12582).
+func (s *Service) withdrawRoundWith(ctx context.Context, b *Babysit, pr *PullRequest, jobID int64, why string, counter prometheus.Counter, running, checkActed bool) bool {
 	var state string
 	live := func(st string) bool { return st == "queued" || running && st == "running" }
 	if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || !live(state) {
@@ -472,7 +483,7 @@ func (s *Service) withdrawRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if err := t.QueryRowContext(wctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil || !live(state) {
 			return err
 		}
-		if running && state == "running" {
+		if running && checkActed && state == "running" {
 			// Re-check inside the write transaction so a concurrent accept/partial/
 			// fix from the running round cannot race with cancellation.
 			acted, err := roundJobActed(wctx, t, pr.ID, jobID)

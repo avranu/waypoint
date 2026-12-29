@@ -362,8 +362,13 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 				tl.WriteString(line)
 			}
 		}
-		fmt.Fprintf(&b, "\nChronological finding timeline for hot file(s) (%d total):\n<untrusted>\n%s</untrusted>\n\n",
-			len(timeline), fence(tl.String()))
+		if omitted := len(findings) - len(timeline); omitted > 0 {
+			fmt.Fprintf(&b, "\nChronological finding timeline for hot file(s) (%d shown; %d in non-hot files omitted):\n<untrusted>\n%s</untrusted>\n\n",
+				len(timeline), omitted, fence(tl.String()))
+		} else {
+			fmt.Fprintf(&b, "\nChronological finding timeline for hot file(s) (%d total):\n<untrusted>\n%s</untrusted>\n\n",
+				len(timeline), fence(tl.String()))
+		}
 	} else {
 		b.WriteString("\n")
 	}

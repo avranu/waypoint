@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -153,13 +152,13 @@ func isChurnDiagnoseRound(b *Babysit, jobID int64) bool {
 	return false
 }
 
-// cancelHeldChurnDiagnosisJob atomically cancels an active (queued or running)
-// ChurnDiagnose round job if the PR was disarmed or marked with an explicit
-// human hold (do-not-merge / [hold]), taking back the uncompleted round only
-// when cancellation actually ended the job so a concurrently completed
-// diagnosis (including any held_patch) is preserved and re-arming or removing
-// the hold still gets its clean attempt (WP-2953, audits 6955.2, 7012.2,
-// c12582, c12584).
+// cancelHeldChurnDiagnosisJob atomically withdraws an active (queued or
+// running) ChurnDiagnose round job if the PR was disarmed or marked with an
+// explicit human hold (do-not-merge / [hold]), delegating to withdrawRoundWith
+// so babysits.job_id is verified before cancelling runner_jobs, concurrently
+// completed jobs (including any held_patch) are preserved, old_head logging is
+// accurate, and re-arming or removing the hold still gets its clean attempt
+// (WP-2953, audits 6955.2, 7012.2, 7163.2, 7163.3, c12582, c12584).
 func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, pr *PullRequest, job *RunnerJob) bool {
 	if b == nil || pr == nil || job == nil || !isChurnDiagnoseRound(b, b.JobID) {
 		return false
@@ -173,49 +172,9 @@ func (s *Service) cancelHeldChurnDiagnosisJob(ctx context.Context, b *Babysit, p
 	default:
 		return false
 	}
-	jobID := b.JobID
-	nb := &Babysit{Rounds: slices.Clone(b.Rounds), Round: b.Round, RoundSHA: b.RoundSHA, streaks: maps.Clone(b.streaks), prevStreaks: b.prevStreaks}
-	if i := slices.IndexFunc(nb.Rounds, func(r BabysitRound) bool { return r.Job == jobID }); i >= 0 {
-		takeBackRound(nb, i)
-	}
-	roundsRaw, _ := json.Marshal(nb.Rounds)
-	streaksRaw, _ := json.Marshal(nb.streaks)
-	now := s.now()
-	cancelled := false
-	wctx := context.WithoutCancel(ctx)
-	err := s.write(wctx, SystemActor(), func(t *tx) error {
-		cancelled = false
-		ended, err := t.endRunnerJob(wctx, jobID, "cancelled", nil, nil, "Withdrawn: "+why)
-		if err != nil || !ended {
-			return err
-		}
-		res, err := t.ExecContext(wctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, wait_at = ?, updated_at = ? WHERE id = ? AND job_id = ?`,
-			nb.Round, nb.RoundSHA, string(roundsRaw), string(streaksRaw), now.UnixMilli(), now.UnixMilli(), b.ID, jobID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
-		}
-		projectID, err := s.attachedProject(wctx, t, pr.ForgeID, pr.Repo)
-		if err != nil {
-			return err
-		}
-		cancelled = true
-		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: b.State, Data: prEventData(pr, map[string]any{"babysit": b.ID, "withdrawn": jobID})})
-		return nil
-	})
-	if err != nil {
-		s.log.WarnContext(ctx, "cancel held churn diagnosis job", "pr", pr.ID, "job", jobID, "err", err)
+	if !s.withdrawRoundWith(ctx, b, pr, b.JobID, "Withdrawn: "+why, babysitRoundsWithdrawn, true, false) {
 		return false
 	}
-	if !cancelled {
-		return false
-	}
-	b.Rounds, b.Round, b.RoundSHA, b.streaks, b.JobID, b.WaitSince = nb.Rounds, nb.Round, nb.RoundSHA, nb.streaks, 0, now
-	babysitRoundsWithdrawn.Inc()
-	s.log.Info("babysit round withdrawn", "state", job.State, "pr", pr.ID, "job", jobID, "old_head", short(b.RoundSHA), "new_head", short(pr.HeadSHA), "why", "Withdrawn: "+why)
-	s.kickRunners()
 	s.setState(ctx, b, pr, BabysitWatching, why)
 	return true
 }
@@ -315,13 +274,15 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 	}
 
 	model, effort := assessorModel, assessorEffort
+	complexWhy := "PR churn hold architectural diagnosis"
 	var gatewayWeakest, gatewayPaid string
 	if fb.fellBack && cli == "opencode" {
 		model = opencode.OpenLLMsCode
 		effort = ""
+		complexWhy = ""
 		gatewayWeakest = babysitStrongBar
 		gatewayPaid = "never"
-	} else {
+	} else if cli == "" {
 		cli = assessorCLI
 	}
 	if s.roundRunnerWaitFor(ctx, b, pr, cli, model) != "" {
@@ -375,7 +336,7 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 		SourceID:  b.ID,
 		Timeout:   roundWallTimeout(churnDiagnoseTimeout),
 		ProjectID: projectID,
-		Complex:   "PR churn hold architectural diagnosis",
+		Complex:   complexWhy,
 	})
 	if err != nil {
 		if !errors.Is(err, ErrNoRunner) && readFault(err) {
@@ -491,9 +452,18 @@ func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babys
 		return true
 	}
 
-	why := fmt.Sprintf("automatic one-shot CHURN HOLD diagnosis (round %d, %s) finished without recording a verdict", r.N, cmp(r.Outcome, "no outcome"))
-	r.Question = fmt.Sprintf("Automatic architectural diagnosis (round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", r.N, pr.Repo, pr.Number, pr.Number)
-	r.Because = fmt.Sprintf("The single automatic CHURN HOLD diagnosis attempt (%s) ended without clearing the hold; automatic diagnosis is capped at 1 attempt per churn escalation so a person must decide.", cmp(r.Outcome, "no outcome"))
+	var why string
+	outcome := cmp(r.Outcome, "no outcome")
+	if r.ChurnDiagnose {
+		why = fmt.Sprintf("automatic one-shot CHURN HOLD diagnosis (round %d, %s) finished without recording a verdict", r.N, outcome)
+		r.Question = fmt.Sprintf("Automatic architectural diagnosis (round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", r.N, pr.Repo, pr.Number, pr.Number)
+		r.Because = fmt.Sprintf("The single automatic CHURN HOLD diagnosis attempt (%s) ended without clearing the hold; automatic diagnosis is capped at 1 attempt per churn escalation so a person must decide.", outcome)
+	} else {
+		attempts := churnEpochRunnerAssessors(b, st)
+		why = fmt.Sprintf("churn-hold assessor rounds (%d attempt%s; round %d, %s) finished without clearing CHURN HOLD", attempts, plural(attempts), r.N, outcome)
+		r.Question = fmt.Sprintf("Assessor rounds (%d attempt%s, last round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", attempts, plural(attempts), r.N, pr.Repo, pr.Number, pr.Number)
+		r.Because = fmt.Sprintf("Assessor rounds under CHURN HOLD exhausted their budget (%d attempt%s; last %s) without clearing the hold so a person must decide.", attempts, plural(attempts), outcome)
+	}
 	s.parkBabysit(ctx, b, pr, why, r.Question, r.Checks, r.Conflict, r.Comments, r.Findings)
 
 	// Mark ParkedChurn=true on this Waypoint-generated escalation so recording
@@ -551,7 +521,7 @@ func (s *Service) churnDiagnosePrompt(ctx context.Context, b *Babysit, pr *PullR
 		quoteTitle(untrusted(excerpt(oneLine(cmp(pr.BaseRef, "main")), 120))),
 		short(pr.HeadSHA))
 	fmt.Fprintf(&p, "This is a bounded ONE-SHOT automatic architectural diagnosis round (strictly capped to 1 automatic attempt per churn escalation).\n"+
-		"Your job is to step back from symptom-patching, read the full finding history and hot files/hunks below, identify the structural root cause of the review churn, and unblock this PR cleanly:\n"+
+		"Your job is to step back from symptom-patching, read the hot-file finding timeline and hot files/hunks below, identify the structural root cause of the review churn, and unblock this PR cleanly:\n"+
 		"1. Record your architectural diagnosis verdict via:\n"+
 		"   `wp pr diagnose %d --verdict rearchitect|simplify|narrow|defer|proceed -m \"root cause and architectural plan\"`\n"+
 		"2. If a clean structural fix or simplification is straightforward within this bounded run, implement it, verify with targeted tests, and commit (Waypoint pushes committed work when you finish).\n"+

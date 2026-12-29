@@ -1700,3 +1700,96 @@ func TestRestFlakeRerunRefusesWhenAllFailedChecksAreBaseRed(t *testing.T) {
 		t.Fatalf("expected 0 branch updates and 0 check retries on base-red refusal, got updates=%d retries=%v", be.sg.updated(), be.retries())
 	}
 }
+
+// WP-2953 (7163.1, c12619): exempting candFailDescPrefix inside cancelledCheck
+// ensures every reader (stepWorkFor, restFlakeRerun, failedNotCancelled,
+// unparkBaseRed, dropSuperseded) classifies candidate failures on a "cancel-*"
+// base branch as failed rather than cancelled.
+func TestCancelBaseBranchCandidateFailureConsistentAcrossAllReaders(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := openPRWithBase(be, "cancel-release")
+	be.start(pr)
+
+	const candDesc = candFailDescPrefix + "cancel-release (#7)"
+	if cancelledCheck(candDesc) {
+		t.Fatalf("cancelledCheck(%q) = true, want false", candDesc)
+	}
+	if !cancelledCheck("Has been cancelled") {
+		t.Fatalf("cancelledCheck(real cancel) = false, want true")
+	}
+
+	be.sg.setChecks(pr.HeadSHA,
+		CommitCheck{Name: "ci / backend shard 1 (pull_request)", State: CheckSuccess},
+		CommitCheck{Name: "ci / backend shard 1 (push)", State: CheckFailed, Description: candDesc},
+	)
+	if err := be.s.refreshHead(be.ctx, be.f, pr.Repo, pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	pr = be.pr(pr.Number)
+	b := be.babysit()
+	checks, err := be.s.prChecks(be.ctx, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := be.s.stepWorkFor(be.ctx, b, pr, checks, nil, false)
+	if len(work.failed) != 1 || work.failed[0] != "ci / backend shard 1 (push)" {
+		t.Fatalf("stepWorkFor.failed = %v, want [ci / backend shard 1 (push)] (7163.1)", work.failed)
+	}
+	if len(work.cancelled) != 0 {
+		t.Fatalf("stepWorkFor.cancelled = %v, want empty (7163.1)", work.cancelled)
+	}
+}
+
+// WP-2953 (7163.2): when babysits.job_id changed concurrently before
+// cancelHeldChurnDiagnosisJob runs, delegating to withdrawRoundWith must NOT
+// cancel the runner job when UPDATE babysits matches 0 rows.
+func TestCancelHeldChurnDiagnosisStaleJobIDLeavesRunnerJobUntouched(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+	be.push(pr.HeadSHA)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	b := be.babysit()
+	now := be.clockNow()
+	b.Rounds = []BabysitRound{{
+		N: 1, SHA: pr.HeadSHA, At: now.Add(-30 * time.Minute),
+		Assessor: true, Parked: "pre-churn park", ParkSHA: pr.HeadSHA,
+		RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+	}}
+	b.Round, b.RoundSHA = 1, pr.HeadSHA
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{
+		"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 diagnosis job, got %d", len(jobs))
+	}
+	jobID := jobs[0]
+	b = be.babysit()
+	// Simulate another path changing babysits.job_id concurrently before cancel.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET job_id = NULL WHERE id = ?`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.disarm(pr.Number)
+	pr = be.pr(pr.Number)
+	if be.s.cancelHeldChurnDiagnosisJob(be.ctx, b, pr, &RunnerJob{ID: jobID, State: "queued"}) {
+		t.Fatal("expected cancelHeldChurnDiagnosisJob to return false when babysits.job_id no longer matches")
+	}
+	if st := runnerJobState(t, be, jobID); st != "queued" {
+		t.Fatalf("stale b.JobID cancelled runner job #%d (state=%q), want queued untouched (7163.2)", jobID, st)
+	}
+}
