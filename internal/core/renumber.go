@@ -70,24 +70,73 @@ func numberedPatterns(attrs string) (pats, dropped []string) {
 	return pats, dropped
 }
 
-// openPRsOn are the open and draft non-superseded pull requests into a base.
+// openPRsOn are the open and draft non-superseded pull requests into a base,
+// plus any stacked descendants rooted at that base in topological order
+// (parents before children) so migration renumbering propagates across stacked
+// chains rather than colliding at merge time (WP-ADR179).
 func (s *Service) openPRsOn(ctx context.Context, ref lineRef) ([]*PullRequest, error) {
 	// #nosec G202 -- a fixed column list; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.state IN ('open','draft') AND p.superseded_at IS NULL ORDER BY p.number`,
-		ref.forge, ref.repo, ref.base)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.state IN ('open','draft') AND p.superseded_at IS NULL
+		ORDER BY p.number`,
+		ref.forge, ref.repo)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*PullRequest
+	var direct []*PullRequest
+	var others []*PullRequest
 	for rows.Next() {
 		p, err := scanPR(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, p)
+		if p.BaseRef == ref.base {
+			direct = append(direct, p)
+		} else if p.headRepo == "" || strings.EqualFold(p.headRepo, p.Repo) {
+			others = append(others, p)
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(direct) == 0 || len(others) == 0 {
+		return direct, nil
+	}
+	// Expand stacked descendants rooted at direct PRs in topological order.
+	byHead := make(map[string]*PullRequest, len(direct)+len(others))
+	inTree := make(map[int64]bool, len(direct)+len(others))
+	for _, p := range direct {
+		inTree[p.ID] = true
+		if p.HeadRef != "" && (p.headRepo == "" || strings.EqualFold(p.headRepo, p.Repo)) {
+			byHead[p.HeadRef] = p
+		}
+	}
+	out := slices.Clone(direct)
+	for range 16 {
+		progress := false
+		for _, c := range others {
+			if inTree[c.ID] {
+				continue
+			}
+			if byHead[c.BaseRef] == nil {
+				continue
+			}
+			if kept, err := s.branchKept(ctx, s.db.R, c.ForgeID, c.Repo, c.BaseRef); err != nil || kept {
+				continue
+			}
+			inTree[c.ID] = true
+			out = append(out, c)
+			if c.HeadRef != "" {
+				byHead[c.HeadRef] = c
+			}
+			progress = true
+		}
+		if !progress {
+			break
+		}
+	}
+	return out, nil
 }
 
 // renumberOnPR looks at a pull request's base after it was opened or pushed to.

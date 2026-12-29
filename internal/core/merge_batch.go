@@ -11,8 +11,15 @@ const (
 	poolSatWait = 2 * time.Minute
 	// poolSatFresh: how long a reading of the pool is trusted.
 	poolSatFresh = 2 * time.Minute
+	// batchDefaultDepth is the initial batch size when a line has no prior
+	// batch history. Adaptive sizing grows up to batchMaxDepth on clean merges
+	// and bisects on failures.
+	batchDefaultDepth = 4
 	// batchMaxDepth is the most places one batch covers.
 	batchMaxDepth = 8
+	// maxSpeculativeTrains bounds concurrent in-flight merge-line batches when
+	// the runner pool has spare capacity (primary batch + 1 lookahead train).
+	maxSpeculativeTrains = 2
 )
 
 // poolVerdict is a reading of whether a forge's runners are saturated.
@@ -43,14 +50,18 @@ func (s *Service) poolSaturated(ctx context.Context, forgeID int64) bool {
 	return v.saturated
 }
 
-// notePoolSaturation records, from a CI snapshot, which forges have a job
-// that has waited poolSatWait or more for a runner.
+// notePoolSaturation records, from a CI snapshot, which forges are saturated:
+// either any job has waited poolSatWait+ for a runner, or (when runner capacity
+// reports are available) all reported slots are busy with jobs actively waiting.
+// Forges without host-capacity reports fall back gracefully to queue wait time.
 func (s *Service) notePoolSaturation(snap *ciSnapshot) {
 	if snap == nil {
 		return
 	}
 	now := s.now()
 	sat := map[int64]bool{}
+	runningByForge := map[int64]int{}
+	waitingByForge := map[int64]int{}
 	for _, d := range snap.repos {
 		if d == nil || d.err != nil || d.ref.forge == nil {
 			continue
@@ -61,10 +72,30 @@ func (s *Service) notePoolSaturation(snap *ciSnapshot) {
 		}
 		for _, run := range d.active {
 			for _, j := range d.jobs[run.ID] {
-				if j.Status == "waiting" && now.Sub(jobReadyAt(d, run, j)) >= poolSatWait {
-					sat[fid] = true
+				switch j.Status {
+				case "running":
+					runningByForge[fid]++
+				case "waiting":
+					waitingByForge[fid]++
+					if now.Sub(jobReadyAt(d, run, j)) >= poolSatWait {
+						sat[fid] = true
+					}
 				}
 			}
+		}
+	}
+	// When reported runner-pool capacity exists, also mark saturated if every
+	// reported slot is busy and jobs are waiting, preventing speculative trains
+	// from piling onto an already-full small or busy pool before poolSatWait elapses.
+	for fid, pool := range snap.pools {
+		totalCap := 0
+		for _, r := range pool {
+			if r.Capacity > 0 {
+				totalCap += r.Capacity
+			}
+		}
+		if totalCap > 0 && runningByForge[fid] >= totalCap && waitingByForge[fid] > 0 {
+			sat[fid] = true
 		}
 	}
 	for fid, v := range sat {

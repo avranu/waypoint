@@ -519,6 +519,57 @@ jobs:
           else
             echo "tested=false" >> "$GITHUB_OUTPUT"
           fi
+      # Preflight merge-conflict gate for draft PR pushes (WP-ADR179):
+      # Forgejo suppresses the mergeable flag on WIP: drafts, so conflicted
+      # drafts used to burn 4 heavy runner slots before failing in the merge
+      # line. Check git merge-tree in seconds via treeless/blobless fetch and
+      # fail fast on verified conflicts (fail open on transient fetch doubts).
+      - id: conflict
+        if: github.event_name == 'pull_request' && github.event.action != 'edited' && startsWith(github.event.pull_request.title, 'WIP:') && steps.mergeonly.outputs.tested != 'true'
+        timeout-minutes: 3
+        env:
+          TOKEN: ${{ github.token }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          command -v git >/dev/null || { echo "::warning title=Conflict preflight::git not installed; letting heavy checks run."; exit 0; }
+          v=$(git --version | sed -E 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/')
+          # shellcheck disable=SC2086
+          set -- $v
+          if [ "${1:-0}" -lt 2 ] || { [ "${1:-0}" -eq 2 ] && [ "${2:-0}" -lt 38 ]; }; then
+            echo "::warning title=Conflict preflight::git $v lacks merge-tree --write-tree; letting heavy checks run."
+            exit 0
+          fi
+          hdr=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git init -q "$tmp/r"
+          git -C "$tmp/r" config http.extraheader "Authorization: Basic $hdr"
+          git -C "$tmp/r" remote add origin "$REPO_URL"
+          if ! timeout 120 git -C "$tmp/r" fetch -q --no-tags --filter=blob:none origin \
+              "+refs/heads/$BASE:refs/remotes/o/base" "+refs/pull/$PR_NUMBER/head:refs/remotes/o/head" 2>"$tmp/err"; then
+            echo "::warning title=Conflict preflight::fetch failed ($(tr '\n' ' ' <"$tmp/err" | cut -c1-160)); letting heavy checks run."
+            exit 0
+          fi
+          if [ "$(git -C "$tmp/r" rev-parse refs/remotes/o/head)" != "$PR_HEAD" ]; then
+            echo "::notice title=Conflict preflight::PR moved past $PR_HEAD; skipping preflight."
+            exit 0
+          fi
+          rc=0
+          out=$(timeout 90 git -C "$tmp/r" merge-tree --write-tree --name-only refs/remotes/o/base refs/remotes/o/head 2>"$tmp/err") || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "Clean merge against $BASE."
+            exit 0
+          fi
+          if [ "$rc" -eq 1 ]; then
+            files=$(echo "$out" | tail -n +2 | grep -v '^$' | head -n 10 | tr '\n' ', ' | sed 's/, $//')
+            echo "::error title=Merge conflict::HEAD ($PR_HEAD) conflicts with $BASE${files:+ in: $files}; resolve conflicts before running heavy CI."
+            exit 1
+          fi
+          echo "::warning title=Conflict preflight::merge-tree exited $rc ($(tr '\n' ' ' <"$tmp/err" | cut -c1-120)); letting heavy checks run."
+          exit 0
 
   # The long checks (backend, lint, e2e) all start together on every push, so
   # they run on forgejo-ci-heavy, which two of the pool's three hosts offer
@@ -554,7 +605,7 @@ jobs:
   backend-shard:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || format('backend shard {0}', matrix.shard) }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -624,7 +675,7 @@ jobs:
               -gcflags='modernc.org/mathutil=-race=false' \
               -count=1 -timeout 30m -cover
           else
-            .forgejo/scripts/gotest-shard.sh "$SHARD" "$SHARDS" -timeout 30m -cover
+            NO_COVER=1 .forgejo/scripts/gotest-shard.sh "$SHARD" "$SHARDS" -timeout 30m
           fi
       - id: tools
         if: steps.plan.outputs.once == 'true' && steps.tier.outputs.full == 'true'
@@ -638,7 +689,7 @@ jobs:
   backend:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'backend' }}
     needs: [current, backend-shard]
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     timeout-minutes: 5
     steps:
@@ -654,7 +705,7 @@ jobs:
   lint:
     name: ${{ github.event.label && github.event.label.name != 'ci-urgent' && 'label added, nothing to run' || 'lint' }}
     needs: current
-    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
+    if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') && !(github.event_name == 'pull_request' && needs.current.result == 'failure') }}
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
     timeout-minutes: 40
     container:
@@ -721,6 +772,8 @@ jobs:
           go run ./cmd/dep-age -base origin/main
       - name: gofmt, golangci-lint, shard check, and web typecheck/format (parallel)
         if: steps.tier.outputs.code == 'true'
+        env:
+          FULL: ${{ steps.tier.outputs.full }}
         run: |
           tmp=$(mktemp -d)
           dumped=0
@@ -764,6 +817,28 @@ jobs:
           trap 'exit 130' INT
           trap cleanup EXIT
 
+          # On draft PRs (FULL != true), scope golangci-lint and web checks to
+          # changed packages/trees against origin/main (falling back to full
+          # tree whenever go.mod, .golangci.yml, or Makefile changed, or
+          # merge-base is unavailable). Full merge-train candidates and main
+          # always run the entire tree (WP-ADR179).
+          draft_scoped=0
+          changed_files=""
+          changed_go_pkgs=()
+          web_changed=1
+          if [ "$FULL" != true ] && git merge-base origin/main HEAD >/dev/null 2>&1; then
+            changed_files=$(git diff --name-only origin/main...HEAD || true)
+            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|\.golangci\.yml|Makefile)$' <<<"$changed_files"; then
+              draft_scoped=1
+              if ! grep -q '^web/' <<<"$changed_files"; then
+                web_changed=0
+              fi
+              while IFS= read -r dir; do
+                [ -n "$dir" ] && [ -d "$dir" ] && changed_go_pkgs+=("./$dir")
+              done < <(grep -E '^(cmd|internal|web)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
+            fi
+          fi
+
           # Run low-RAM web checks (without vite build, which empties web/dist
           # and would race golangci-lint on ./web's go:embed all:dist) and
           # shard check alongside golangci-lint.
@@ -779,13 +854,26 @@ jobs:
             # Measured on main: unbounded peaked at 7.37 GiB (OOM), 2GiB GC-thrashed 34+ min, and as
             # internal/core grew from 489k to 604k+ lines, 3500MiB GC-thrashed under load (WP-2542/WP-2937);
             # 4GiB matches Makefile and stays within the [1GiB, 5GiB] guard.
-            GOMEMLIMIT=4GiB golangci-lint run --concurrency=2 ./cmd/... ./internal/... ./web
+            if [ "$draft_scoped" -eq 1 ]; then
+              if [ "${#changed_go_pkgs[@]}" -gt 0 ]; then
+                echo "Draft fast lint: scoping golangci-lint to ${#changed_go_pkgs[@]} changed package(s)"
+                GOMEMLIMIT=4GiB golangci-lint run --concurrency=2 --new-from-rev=origin/main "${changed_go_pkgs[@]}"
+              else
+                echo "Draft fast lint: no Go files changed; skipping golangci-lint"
+              fi
+            else
+              GOMEMLIMIT=4GiB golangci-lint run --concurrency=2 ./cmd/... ./internal/... ./web
+            fi
           ) >"$tmp/golangci.log" 2>&1 &
           p_go=$!
           bg_pids+=("$p_go")
 
           (
             set -euo pipefail
+            if [ "$draft_scoped" -eq 1 ] && [ "$web_changed" -eq 0 ]; then
+              echo "Draft fast lint: no web/ files changed; skipping web typecheck/format"
+              exit 0
+            fi
             cd web
             npm ci --no-audit --no-fund
             npm run typecheck
@@ -878,20 +966,49 @@ jobs:
           # then run cross-check + TestInitStaysCheap after they exit so compiling
           # cmd/wp/internal/core (>4 GiB RSS per target) does not overlap wplint and
           # gosec and spike container RSS past 7 GiB (WP-2937).
+          draft_scoped=0
+          changed_go_pkgs=()
+          if [ "$FULL" != true ] && git merge-base origin/main HEAD >/dev/null 2>&1; then
+            changed_files=$(git diff --name-only origin/main...HEAD || true)
+            if [ -n "$changed_files" ] && ! grep -qE '^(go\.mod|go\.sum|Makefile|internal/wplint/)' <<<"$changed_files"; then
+              draft_scoped=1
+              while IFS= read -r dir; do
+                [ -n "$dir" ] && [ -d "$dir" ] && changed_go_pkgs+=("./$dir")
+              done < <(grep -E '^(cmd|internal)/.*\.go$' <<<"$changed_files" | xargs -r -n1 dirname | sort -u)
+            fi
+          fi
           (
             set -euo pipefail
             wplint_bin=$(mktemp)
             trap 'rm -f "$wplint_bin"' EXIT
             go build -o "$wplint_bin" ./cmd/wplint
-            "$wplint_bin" ./cmd/... ./internal/...
+            if [ "$draft_scoped" -eq 1 ]; then
+              if [ "${#changed_go_pkgs[@]}" -gt 0 ]; then
+                "$wplint_bin" "${changed_go_pkgs[@]}"
+              fi
+            else
+              "$wplint_bin" ./cmd/... ./internal/...
+            fi
             "$wplint_bin" repo -base origin/main -require-base
           ) >"$tmp/wplint.log" 2>&1 &
           p_wplint=$!
           bg_pids+=("$p_wplint")
 
-          # Run gosec on draft PRs too (not just FULL=true) so SAST findings like
-          # G115 fail on the PR itself instead of slipping into merge-line stacks.
-          make sast >"$tmp/sast.log" 2>&1 &
+          # Run gosec on draft PRs too (scoped to changed packages on drafts,
+          # full tree on FULL=true) so SAST findings like G115 fail early on the
+          # PR without burning 15m scanning untouched packages (WP-ADR179).
+          (
+            set -euo pipefail
+            if [ "$draft_scoped" -eq 1 ]; then
+              if [ "${#changed_go_pkgs[@]}" -gt 0 ]; then
+                make sast GOPKGS="${changed_go_pkgs[*]}"
+              else
+                echo "Draft fast sast: no Go files changed; skipping gosec"
+              fi
+            else
+              make sast
+            fi
+          ) >"$tmp/sast.log" 2>&1 &
           p_sast=$!
           bg_pids+=("$p_sast")
 
@@ -948,6 +1065,9 @@ jobs:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: forgejo-ci-heavy
     timeout-minutes: 30
+    concurrency:
+      group: advisories-main
+      cancel-in-progress: true
     container:
       image: git.jmann.me/claude/waypoint-ci:01f88b8a84a7@sha256:09b09acc434ef9e1e20713fc4b0109715eaab94937b828634ef2b345433e458c
     steps:
@@ -1177,18 +1297,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: coalesce release onto main tip
+        id: tip
+        run: |
+          remote_tip=$(git ls-remote origin refs/heads/main | awk '{print $1}')
+          if [ -n "$remote_tip" ] && [ "$remote_tip" != "$GITHUB_SHA" ]; then
+            echo "::notice title=Release coalesced::main is already at $remote_tip (newer than $GITHUB_SHA); skipping intermediate batch release."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: steps.tip.outputs.run == 'true'
         with:
           go-version-file: go.mod
           cache: false
       - uses: ./.forgejo/actions/go-cache
+        if: steps.tip.outputs.run == 'true'
         with:
           kind: release
       - uses: ./.forgejo/actions/go-mod
+        if: steps.tip.outputs.run == 'true'
       - name: verify module cache
+        if: steps.tip.outputs.run == 'true'
         run: go mod verify
       - name: tag and publish the release
         id: release
+        if: steps.tip.outputs.run == 'true'
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
         run: deploy/release.sh --publish

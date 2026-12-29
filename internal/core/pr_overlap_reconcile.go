@@ -2637,6 +2637,9 @@ func (s *Service) retargetPRForReconcile(ctx context.Context, f *Forge, projectI
 	if cur.BaseRef == curParent.HeadRef {
 		return nil
 	}
+	if why := s.prBlockedForAutoParent(ctx, curParent, cur); why != "" {
+		return invalid("refused stacking #%d onto #%d: %s", cur.Number, curParent.Number, why)
+	}
 	rb, ok := s.Forges.(ForgePRRetargeter)
 	if !ok {
 		return errors.New("this forge client can't change a pull request's base")
@@ -2701,13 +2704,56 @@ func stage2MatchesPlan(row *prOverlapRow, dec *proverlap.ReconcileDecision, prA,
 	return nil
 }
 
+// prBlockedForAutoParent reports a reason why parent must not automatically
+// become a blocking prerequisite (via ActionStack or reconcile merge_after)
+// for a healthy child PR. Prevents one stalled, unarmed, or human-parked PR
+// from transitively freezing armed, CI-green PRs behind it (WP-ADR179).
+func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *PullRequest) string {
+	if parent == nil || child == nil {
+		return ""
+	}
+	// Only guard when the child is already armed and CI-green; if the child
+	// itself is still converging or unarmed, normal ordering applies.
+	if child.ArmedAt == nil || child.CIState != CIPassed {
+		return ""
+	}
+	if parent.ArmedAt == nil {
+		return fmt.Sprintf("parent #%d is unarmed while #%d is armed and green", parent.Number, child.Number)
+	}
+	if b, err := s.activeBabysit(ctx, s.db.R, parent.ID); err == nil && b != nil {
+		switch b.State {
+		case BabysitNeedsPerson:
+			return fmt.Sprintf("parent #%d is parked waiting for a person", parent.Number)
+		case BabysitResting:
+			return fmt.Sprintf("parent #%d is resting", parent.Number)
+		case BabysitWorking:
+			// Actively being worked on by a babysitter round; not stalled.
+			return ""
+		}
+	}
+	if parent.Mergeable != nil && !*parent.Mergeable && parent.State == "open" {
+		return fmt.Sprintf("parent #%d has merge conflicts while #%d is armed and green", parent.Number, child.Number)
+	}
+	return ""
+}
+
 // setReconcileMergeAfter records childID merging after parentID unless parentID
 // already waits on childID (directly or transitively via pr_merge_after, blocks
-// relations, or stacking). Returns applied=false without error when a cycle
-// would be created, or an error if the database write fails.
+// relations, or stacking), or parent is blocked/stalled while child is healthy.
+// Returns applied=false without error when skipped, or an error if the database
+// write fails.
 func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID, parentID int64) (bool, error) {
 	if childID == 0 || parentID == 0 || childID == parentID {
 		return false, nil
+	}
+	if parent, err := s.prByID(ctx, s.db.R, parentID); err == nil {
+		if child, err := s.prByID(ctx, s.db.R, childID); err == nil {
+			if why := s.prBlockedForAutoParent(ctx, parent, child); why != "" {
+				s.log.InfoContext(ctx, "skipping automatic reconcile merge_after behind blocked parent",
+					"child", child.Number, "parent", parent.Number, "why", why)
+				return false, nil
+			}
+		}
 	}
 	var applied bool
 	err := s.write(ctx, SystemActor(), func(t *tx) error {

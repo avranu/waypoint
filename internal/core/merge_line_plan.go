@@ -2,9 +2,6 @@ package core
 
 import "fmt"
 
-// lineDepth: the places that get a candidate of their own.
-const lineDepth = 3
-
 // A candidate's state as the planner sees it.
 const (
 	candRunning  = "running"
@@ -146,22 +143,6 @@ func entriesUrgent(es []lineEntry) bool {
 		}
 	}
 	return false
-}
-
-// candWantUrgent reports whether a candidate covering the first n places
-// should run on the urgent CI lane (WP-2851). Under saturation the line runs
-// one candidate for the whole front batch, so any urgent entry in it makes it
-// urgent. Otherwise each candidate n speculatively tests place n-1, so only
-// places that are themselves urgent take the urgent lane (keeping non-urgent
-// speculative candidates from competing for urgent slots).
-func candWantUrgent(s lineSnap, n int) bool {
-	if n <= 0 || n > len(s.Entries) {
-		return false
-	}
-	if s.Saturated {
-		return entriesUrgent(s.Entries[:n])
-	}
-	return s.Entries[n-1].Urgent
 }
 
 // frontFullCovers reports whether the front's own full run on the base's tip
@@ -314,10 +295,12 @@ func planLine(s lineSnap) []lineAction {
 
 	ejected := false
 	redEnded := map[string]bool{}
-	// split: the batches ended here because they failed. While saturated the
-	// same heads aren't started again in this step (the snapshot's Tried and
-	// BatchDepth were read before the end): the next batch is two places.
+	// split: the batches ended here because they failed. bisectMax tracks the
+	// smallest binary-bisection midpoint (n/2) of any failed batch in this step
+	// so a failed batch of k splits cleanly to [0..k/2) instead of collapsing
+	// straight to serial testing (WP-ADR179).
 	split := map[string]bool{}
+	bisectMax := 0
 	// pendingRerun defers lineRerun until Phase 3 settles so a failed
 	// non-urgent candidate that is upgraded to an urgent candidate is ended
 	// and replaced instead of rerun on the normal lane.
@@ -355,9 +338,13 @@ func planLine(s lineSnap) []lineAction {
 				ejected = true
 			case has:
 			default:
-				acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the batch failed; its places are tested one by one", End: endBatchSplit})
+				acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the batch failed; bisecting to isolate the failing change", End: endBatchSplit})
 				delete(by, n)
 				split[candKey(c.Heads[c.Merged:])] = true
+				mid := max(1, n/2)
+				if bisectMax == 0 || mid < bisectMax {
+					bisectMax = mid
+				}
 			}
 		}
 	}
@@ -374,11 +361,7 @@ func planLine(s lineSnap) []lineAction {
 		return acts
 	}
 
-	limit := lineDepth
-	if s.Saturated {
-		limit = batchMaxDepth
-	}
-	places := min(len(s.Entries), limit)
+	places := min(len(s.Entries), batchMaxDepth)
 	for i, e := range s.Entries[:places] {
 		if e.Branch {
 			places = i
@@ -412,80 +395,134 @@ func planLine(s lineSnap) []lineAction {
 		delete(by, n)
 		acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "an urgent pull request needs the urgent CI lane", End: endUrgentLane})
 	}
-	start := func(n int) bool {
-		if !canStart(n) {
+	start := func(n int, urgent bool) bool {
+		if !canStart(n) || split[candKey(entryHeads(s.Entries, n))] {
 			return false
 		}
 		if _, live := by[n]; live {
 			return false
 		}
-		acts = append(acts, lineAction{Kind: lineStart, Heads: entryHeads(s.Entries, n), Urgent: candWantUrgent(s, n)})
+		hs := entryHeads(s.Entries, n)
+		acts = append(acts, lineAction{Kind: lineStart, Heads: hs, Urgent: urgent})
+		by[n] = lineCand{Heads: hs, State: candRunning, Urgent: urgent}
 		return true
 	}
+	// bisectStart starts the largest untried prefix <= want by halving on
+	// tried/split sets (want -> want/2 -> ... -> 1), keeping candidates strictly
+	// above minExclusive.
+	bisectStart := func(want, minExclusive int, urgent bool) bool {
+		n := min(want, places)
+		for n > minExclusive {
+			if start(n, urgent) {
+				return true
+			}
+			if n == 1 {
+				break
+			}
+			next := n / 2
+			if next <= minExclusive {
+				break
+			}
+			n = next
+		}
+		return false
+	}
+
+	depth := s.BatchDepth
+	if depth <= 0 {
+		depth = batchDefaultDepth
+	}
+	if bisectMax > 0 && bisectMax < depth {
+		depth = bisectMax
+	}
+	primaryLimit := min(places, depth)
+
+	// Step 1: isolate and prioritize urgent entries (ci-urgent or base-recovery
+	// fixer) on the urgent CI lane, upgrading any covering non-urgent candidate
+	// atomically in the same step (WP-2851).
+	urgentScope := places
 	if s.Saturated {
-		depth := max(s.BatchDepth, 1)
-		if len(split) > 0 {
-			depth = 2
+		urgentScope = primaryLimit
+	}
+	urgentN := 0
+	for i := range urgentScope {
+		if s.Entries[i].Urgent {
+			urgentN = i + 1
 		}
-		n := min(places, depth)
-		urgentN := 0
-		for i := range n {
-			if s.Entries[i].Urgent {
-				urgentN = i + 1
+	}
+	urgentCover := 0
+	if frontFullCovers(front) {
+		urgentCover = 1
+	}
+	for k, c := range by {
+		if k > urgentCover && c.Urgent && c.State == candRunning {
+			urgentCover = k
+		}
+	}
+	if urgentN > urgentCover {
+		target := 0
+		for k := urgentN; k > urgentCover; k-- {
+			if s.Entries[k-1].Urgent && canStartOrUpgrade(k) {
+				target = k
+				break
 			}
 		}
-		urgentCover := 0
-		if frontFullCovers(front) {
-			urgentCover = 1
-		}
-		for k, c := range by {
-			if k > urgentCover && c.Urgent && c.State == candRunning {
-				urgentCover = k
-			}
-		}
-		if urgentN > urgentCover {
-			target := 0
-			for k := urgentN; k > urgentCover; k-- {
-				if s.Entries[k-1].Urgent && canStartOrUpgrade(k) {
-					target = k
-					break
+		if target > 0 {
+			for k := urgentCover + 1; k <= len(s.Entries); k++ {
+				if c, ok := by[k]; ok && !c.Urgent && c.State == candRunning && entriesUrgent(s.Entries[urgentCover:k]) {
+					endForUrgent(k, c)
 				}
 			}
-			if target > 0 {
-				for k := urgentCover + 1; k <= len(s.Entries); k++ {
-					if c, ok := by[k]; ok && !c.Urgent && c.State == candRunning && entriesUrgent(s.Entries[urgentCover:k]) {
-						endForUrgent(k, c)
-					}
-				}
-				start(target)
+			start(target, true)
+			if s.Saturated {
 				flushReruns()
 				return acts
 			}
 		}
-		if len(by) == 0 {
-			if urgentN > 0 {
-				n = urgentN
-			}
-			if n < 1 || split[candKey(entryHeads(s.Entries, n))] || !start(n) {
-				start(1)
-			}
-		}
-		flushReruns()
-		return acts
 	}
-	for n := 1; n <= places; n++ {
-		if !canStart(n) {
-			continue
+
+	// Step 2: batch-first primary candidate when no candidate is running yet.
+	// Replaces redundant overlapping [1], [1,2], [1,2,3] fan-outs with one
+	// batch candidate [1..k], bisecting automatically on tried/split prefixes.
+	if len(by) == 0 {
+		want := primaryLimit
+		if urgentN > 0 {
+			want = urgentN
 		}
-		if c, live := by[n]; live {
-			if candWantUrgent(s, n) && !c.Urgent && c.State == candRunning {
-				endForUrgent(n, c)
-			} else {
-				continue
+		wantUrgent := want > 0 && want <= urgentN && entriesUrgent(s.Entries[:want])
+		if !bisectStart(want, 0, wantUrgent) && frontFullCovers(front) && places > 1 {
+			// Front already has its own full run covering place 1; speculatively
+			// test the batch behind it if unsaturated.
+			if !s.Saturated {
+				bisectStart(primaryLimit, 1, false)
 			}
 		}
-		start(n)
 	}
+
+	// Step 3: speculative lookahead pipelining when the runner pool has spare
+	// capacity (!Saturated). While the primary batch [1..maxCover] runs, start
+	// at most one lookahead train [1..nextN] covering additional settled PRs
+	// behind it (never re-testing sub-prefixes of the primary batch, and never
+	// speculating while actively bisecting a failure).
+	if !s.Saturated && bisectMax == 0 && len(by) < maxSpeculativeTrains {
+		maxCover := 0
+		if frontFullCovers(front) {
+			maxCover = 1
+		}
+		for k, c := range by {
+			if k > maxCover && c.State == candRunning {
+				maxCover = k
+			}
+		}
+		if maxCover > 0 && maxCover < places {
+			lookahead := min(places, maxCover+depth)
+			if !bisectStart(lookahead, maxCover, false) {
+				// If every halved step above maxCover was tried, try maxCover+1.
+				start(maxCover+1, false)
+			}
+		}
+	}
+
 	flushReruns()
 	return acts
 }

@@ -827,6 +827,13 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		if l.Armed == 0 && l.Merges24h == 0 {
 			continue
 		}
+		// Stacked PRs whose base is another open/draft PR's ephemeral head
+		// branch ride the root base's merge line (WP-ADR153 pt 3, WP-ADR179);
+		// skip reporting those ephemeral parent branches as stalled merge lines
+		// when nothing merges directly into them.
+		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
+			continue
+		}
 		d.Lines = append(d.Lines, *l)
 	}
 	if firstFixerErr != nil {

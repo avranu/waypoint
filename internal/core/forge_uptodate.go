@@ -197,7 +197,10 @@ func (s *Service) staleBaseRead(ctx context.Context, cl ForgeUpToDate, f *Forge,
 	}
 	has, err := cl.Contains(ctx, f, pr.Repo, m.sha, tip)
 	if err != nil {
-		return false
+		// Fail closed within staleReadWait: a transient forge read error right
+		// after Waypoint merged must not mark tip fresh and cancel surviving
+		// multi-head merge-line candidates (WP-ADR179).
+		return true
 	}
 	if has {
 		s.baseMerged.CompareAndDelete(baseKey(pr), v)
