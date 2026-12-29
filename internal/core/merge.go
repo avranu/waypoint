@@ -577,7 +577,7 @@ func (s *Service) prShipping(ctx context.Context, actor *Actor, pr *PullRequest)
 	if sh.Holds, err = s.prHolds(ctx, pr.ID); err != nil {
 		return nil, err
 	}
-	sh.CanMerge = s.mayMerge(ctx, actor, pr) == nil
+	sh.CanMerge = s.mayMergeReadOnly(ctx, actor, pr) == nil
 	return sh, nil
 }
 
@@ -594,21 +594,29 @@ func (s *Service) mayEditPRIn(ctx context.Context, actor *Actor, pr *PullRequest
 }
 
 // mayMerge says whether the actor may immediately merge a pull request:
-// editors of a project that has its repo, with agents held to the competence
-// floor (>= sonnet 5.5 medium) rather than PR authorship or ownership (WP-2987).
+// editors of a project that has its repo, with coding agents held to the
+// competence floor (>= sonnet 5.5 medium) rather than PR authorship or
+// ownership (WP-2987). Refusals on mutating calls are audited.
 func (s *Service) mayMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
-	_, err := s.mayMergeIn(ctx, actor, pr)
+	_, err := s.mayMergeIn(ctx, actor, pr, true)
+	return err
+}
+
+// mayMergeReadOnly checks merge eligibility without emitting refusal audit
+// entries (used to populate PRShipping.CanMerge on GET /pulls/{id}).
+func (s *Service) mayMergeReadOnly(ctx context.Context, actor *Actor, pr *PullRequest) error {
+	_, err := s.mayMergeIn(ctx, actor, pr, false)
 	return err
 }
 
 // mayMergeIn is mayMerge and also says which project lets the actor merge:
 // the first that has the repo and gives them editor rights (WP-999, WP-2987).
-func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest) (int64, error) {
+func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest, auditRefusal bool) (int64, error) {
 	pid, err := s.mayEditPRIn(ctx, actor, pr)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := s.requireCompetentPRAgent(ctx, actor, "merging a pull request directly"); err != nil {
+	if _, err := s.requireCompetentPRAgent(ctx, actor, pid, pr, "merging a pull request directly", auditRefusal); err != nil {
 		return 0, err
 	}
 	return pid, nil

@@ -321,6 +321,7 @@ export interface Babysit {
   via?: string
   rounds: BabysitRound[]
   end_reason?: string
+  stopped_by_agent?: boolean
   created_at: string
   ended_at?: string
 }

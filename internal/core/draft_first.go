@@ -23,8 +23,8 @@ const (
 	reasonDraft = "still a draft"
 )
 
-// cleanTitle drops the forge's "WIP:" prefix: Waypoint's records keep the
-// clean title, whether the pull request is a draft is its state.
+// cleanTitle drops the forge's "WIP:" or "Draft:" prefix: Waypoint's records
+// keep the clean title, whether the pull request is a draft is its state.
 func stripWIP(t string) string {
 	t = strings.TrimSpace(t)
 	for {
@@ -34,9 +34,62 @@ func stripWIP(t string) string {
 			t = strings.TrimSpace(t[4:])
 		case strings.HasPrefix(l, "[wip]"):
 			t = strings.TrimSpace(t[5:])
+		case strings.HasPrefix(l, "draft:"):
+			t = strings.TrimSpace(t[6:])
+		case strings.HasPrefix(l, "[draft]"):
+			t = strings.TrimSpace(t[7:])
 		default:
 			return t
 		}
+	}
+}
+
+// ForgePRDraftToggler changes a pull request's draft status on the forge
+// (Forgejo WIP title, GitLab Draft title, or GitHub GraphQL draft mutations).
+type ForgePRDraftToggler interface {
+	SetPRDraft(ctx context.Context, f *Forge, repo string, number int, cleanTitle string, draft bool) error
+}
+
+func (c *httpForgeClient) SetPRDraft(ctx context.Context, f *Forge, repo string, number int, cleanTitle string, draft bool) error {
+	switch f.Kind {
+	case "github":
+		owner, name, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || name == "" {
+			return fmt.Errorf("invalid GitHub repo %q", repo)
+		}
+		var qres struct {
+			Repository struct {
+				PullRequest struct {
+					ID string `json:"id"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		if err := c.graphql(ctx, f, `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){pullRequest(number:$num){id}}}`,
+			map[string]any{"owner": owner, "name": name, "num": number}, &qres); err != nil {
+			return err
+		}
+		nodeID := strings.TrimSpace(qres.Repository.PullRequest.ID)
+		if nodeID == "" {
+			return fmt.Errorf("GitHub pull request %s#%d has no GraphQL node id", repo, number)
+		}
+		if draft {
+			return c.graphql(ctx, f, `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}}`,
+				map[string]any{"id": nodeID}, nil)
+		}
+		return c.graphql(ctx, f, `mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}`,
+			map[string]any{"id": nodeID}, nil)
+	case "gitlab":
+		title := cleanTitle
+		if draft {
+			title = "Draft: " + cleanTitle
+		}
+		return c.EditPRTitle(ctx, f, repo, number, title)
+	default:
+		title := cleanTitle
+		if draft {
+			title = wipPrefix + cleanTitle
+		}
+		return c.EditPRTitle(ctx, f, repo, number, title)
 	}
 }
 

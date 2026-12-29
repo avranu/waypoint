@@ -30,7 +30,7 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.requireCompetentPRAgent(ctx, actor, "changing pull request labels"); err != nil {
+	if _, err := s.requireCompetentPRAgent(ctx, actor, projectID, pr, "changing pull request labels", true); err != nil {
 		return nil, err
 	}
 	if pr.State != "open" && pr.State != "draft" {
@@ -60,8 +60,15 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 	}
 
 	// Guard against adding the automerge label as an agent when the repo merges
-	// by hand or a pre-PR review block holds the branch.
-	if actor.WritesAsAgent() && slices.ContainsFunc(add, func(l string) bool { return strings.EqualFold(l, automergeLabel) }) {
+	// by hand, a pre-PR review block holds the branch, or diagnose/churn rules
+	// block arming (#7134.4).
+	if isPRGateAgent(actor) && slices.ContainsFunc(add, func(l string) bool { return strings.EqualFold(l, automergeLabel) }) {
+		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
+			return nil, err
+		}
+		if err := s.refuseChurnMerge(ctx, actor, pr); err != nil {
+			return nil, err
+		}
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			return nil, cerr
 		} else if why != "" {

@@ -115,7 +115,7 @@ type Babysit struct {
 	liveDeferSHA    string
 	liveDeferAt     int64
 	liveCapReleased bool
-	stoppedByAgent  bool
+	StoppedByAgent  bool `json:"stopped_by_agent,omitempty"`
 }
 
 // dependencyAgeRule is told to every round, the assessor's too: a version
@@ -352,7 +352,7 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &limits, &b.faultUntil, &b.prevStreaks, &b.handoffs, &b.ownerProject, &b.liveDeferSHA, &b.liveDeferAt, &b.NeedsPersonReasonKind, &b.NeedsPersonTriggerSite, &stoppedByAgent); err != nil {
 		return nil, err
 	}
-	b.stoppedByAgent = stoppedByAgent != 0
+	b.StoppedByAgent = stoppedByAgent != 0
 	b.Owner.ID = b.ownerID
 	b.CreatedAt, b.UpdatedAt, b.WaitSince = msTime(created), msTime(updated), msTime(waitAt)
 	if ended.Valid {
@@ -759,10 +759,25 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	if err != nil {
 		return nil, err
 	}
-	asAgent := actor.WritesAsAgent()
-	personClearingAgentHold := !asAgent && b != nil && b.State == BabysitStopped && b.stoppedByAgent
+	asAgent := isPRGateAgent(actor)
+	personClearingAgentHold := !asAgent && b != nil && b.State == BabysitStopped && b.StoppedByAgent
 	if b == nil || (!b.Active && b.State != BabysitGaveUp && !personClearingAgentHold) {
 		return nil, invalid("this pull request isn't babysat")
+	}
+	// Clearing an agent-stop comment hold on an already-stopped babysit only
+	// resets stopped_by_agent without re-running endBabysit, emitting a
+	// duplicate Stopped->Stopped event, or resending a "stopped" tell (#7134.23).
+	if personClearingAgentHold {
+		if err := s.write(ctx, actor, func(t *tx) error {
+			if _, err := t.ExecContext(ctx, `UPDATE babysits SET stopped_by_agent = 0, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
+				return err
+			}
+			t.audit(AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "cleared agent-stop comment hold"})
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return s.latestBabysit(ctx, s.db.R, prID)
 	}
 	who := actorName(actor)
 	if b.JobID != 0 {
@@ -3980,7 +3995,7 @@ func (s *Service) endBabysitWithStopper(ctx context.Context, b *Babysit, pr *Pul
 			return err
 		}
 		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: state, Data: prEventData(pr, map[string]any{"babysit": b.ID, "reason": reason})})
-		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite, b.stoppedByAgent = state, reason, "", "", stoppedByAgent
+		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite, b.StoppedByAgent = state, reason, "", "", stoppedByAgent
 		return nil
 	})
 	if err == nil && cancelledJob != 0 {

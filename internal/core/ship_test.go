@@ -326,8 +326,8 @@ func TestMergeAgentsAndLabels(t *testing.T) {
 	// authorship (WP-2987): opus is allowed to merge codex's PR (refused here
 	// only because CI checks haven't reported yet), while weak or unidentified
 	// agents are forbidden.
-	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{}); errors.Is(err, ErrForbidden) {
-		t.Errorf("competent agent (opus) was forbidden from merging another agent's pull request: %v", err)
+	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{}); !IsInvalid(err) || !strings.Contains(err.Error(), "checks haven't reported yet") {
+		t.Errorf("competent agent (opus) immediate merge err = %v, want invalid mentioning checks haven't reported yet", err)
 	}
 	haiku := agentActorFor(se.admin, "anthropic/claude-haiku-5-5")
 	if _, err := se.s.MergePR(se.ctx, haiku, se.pr(5).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
