@@ -870,3 +870,36 @@ func TestAudit7262_RetargetPreserveFalseAndAbsentParentWaiver(t *testing.T) {
 		t.Fatalf("expected preserveQueue=false to set base_ref=main and clear queued_at, got base=%q queued=%v", got.BaseRef, got.QueuedAt)
 	}
 }
+
+// TestAudit7271_ActiveCandidatePinsFromBatchedMergedPrefix verifies 7271.1:
+// activeCandidatePinsFrom derives pins directly from pre-loaded live stacks
+// (avoiding a second queue_stacks query in lineGather) and resolves MergedPrefix
+// via a single batched pull_requests query while scoping runningHeads strictly
+// to stackRunning candidates.
+func TestAudit7271_ActiveCandidatePinsFromBatchedMergedPrefix(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	p7 := se.pr(7)
+	p8 := se.pr(8)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE id = ?`, p7.ID); err != nil {
+		t.Fatal(err)
+	}
+	live := []*queueStack{
+		{ID: 1, State: stackPassed, Heads: []stackHead{{PRID: p7.ID, Number: 7, SHA: p7.HeadSHA}, {PRID: p8.ID, Number: 8, SHA: p8.HeadSHA}}},
+		{ID: 2, State: stackRunning, Heads: []stackHead{{PRID: p8.ID, Number: 8, SHA: p8.HeadSHA}}},
+	}
+	pins, runningHeads := se.s.activeCandidatePinsFrom(se.ctx, live)
+	if len(pins) != 2 {
+		t.Fatalf("expected 2 pins, got %d", len(pins))
+	}
+	if pins[0].MergedPrefix != 1 {
+		t.Fatalf("expected passed pin MergedPrefix=1 (p7 merged), got %d", pins[0].MergedPrefix)
+	}
+	if pins[1].MergedPrefix != 0 {
+		t.Fatalf("expected running pin MergedPrefix=0 (p8 open), got %d", pins[1].MergedPrefix)
+	}
+	if runningHeads[p7.ID] != "" || runningHeads[p8.ID] != p8.HeadSHA {
+		t.Fatalf("expected runningHeads to contain only running p8, got %v", runningHeads)
+	}
+}

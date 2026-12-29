@@ -241,61 +241,84 @@ type liveCandPin struct {
 	MergedPrefix int // count of leading heads already in state='merged'
 }
 
-// activeCandidatePins reads live running/passed/ready candidates for ref and
-// returns:
-//   - pins: all live candidates (running/passed/ready) with MergedPrefix computed
-//     from pull_requests.state='merged' so pinActiveCandidates rejects dead
-//     candidates whose leading/interior heads left unmerged (7262.8).
-//   - runningHeads: PRID -> HeadSHA ONLY for stackRunning candidates (NOT
-//     stackPassed/stackReady), so audit-flap shielding applies solely while CI
-//     is in flight and never wedges a passed candidate past frontGrace (7262.1).
-func (s *Service) activeCandidatePins(ctx context.Context, ref lineRef) ([]liveCandPin, map[int64]string) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, state, branch, heads FROM queue_stacks
-		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL AND state IN (?, ?, ?)
-		ORDER BY id`,
-		ref.forge, ref.repo, ref.base, stackRunning, stackPassed, stackReady)
+// loadLiveStacks reads all open (ended_at IS NULL) queue_stacks rows for ref
+// once per lineGather so both candidate pinning and lineCands share a single
+// DB query (7271.1 / 7262.33).
+func (s *Service) loadLiveStacks(ctx context.Context, f *Forge, ref lineRef) ([]*queueStack, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stackCols+` FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL ORDER BY id`,
+		ref.forge, ref.repo, ref.base)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 	defer rows.Close()
+	var live []*queueStack
+	for rows.Next() {
+		st, err := scanStack(rows)
+		if err != nil {
+			s.log.WarnContext(ctx, "read a live candidate", "err", err)
+			if st == nil || st.ID == 0 {
+				return nil, fmt.Errorf("read a live candidate: %w", err)
+			}
+			if err := s.candEnd(ctx, f, st, stackCancelled, endUnreadable, "its row could not be read"); err != nil {
+				return nil, fmt.Errorf("end an unreadable candidate: %w", err)
+			}
+			continue
+		}
+		live = append(live, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+// activeCandidatePinsFrom derives live running/passed/ready pins and
+// running-only HeadSHA map from already-loaded queue_stacks rows (zero extra
+// queue_stacks queries), using at most one batched pull_requests query to
+// resolve MergedPrefix (7262.1, 7262.8, 7271.1).
+func (s *Service) activeCandidatePinsFrom(ctx context.Context, live []*queueStack) ([]liveCandPin, map[int64]string) {
 	var pins []liveCandPin
 	runningHeads := map[int64]string{}
 	headIDs := map[int64]bool{}
-	for rows.Next() {
-		var id int64
-		var state, branch, raw string
-		if rows.Scan(&id, &state, &branch, &raw) != nil {
+	for _, st := range live {
+		if st.State != stackRunning && st.State != stackPassed && st.State != stackReady {
 			continue
 		}
-		var heads []stackHead
-		if json.Unmarshal([]byte(raw), &heads) != nil || len(heads) == 0 {
+		if len(st.Heads) == 0 {
 			continue
 		}
 		pins = append(pins, liveCandPin{
-			ID:     id,
-			State:  state,
-			Urgent: strings.HasSuffix(branch, stackUrgentSuffix),
-			Heads:  heads,
+			ID:     st.ID,
+			State:  st.State,
+			Urgent: st.urgent(),
+			Heads:  st.Heads,
 		})
-		for _, h := range heads {
+		for _, h := range st.Heads {
 			if h.PRID != 0 {
 				headIDs[h.PRID] = true
-				if state == stackRunning && h.SHA != "" {
+				if st.State == stackRunning && h.SHA != "" {
 					runningHeads[h.PRID] = h.SHA
 				}
 			}
 		}
 	}
-	// Resolve which leading heads in each candidate have already merged so
-	// pinActiveCandidates distinguishes a clean merged prefix from an unmerged
-	// head that left the line (7262.8).
 	if len(headIDs) > 0 {
-		merged := map[int64]bool{}
+		ids := make([]any, 0, len(headIDs))
+		ph := make([]string, 0, len(headIDs))
 		for id := range headIDs {
-			var st string
-			if s.db.R.QueryRowContext(ctx, `SELECT state FROM pull_requests WHERE id = ?`, id).Scan(&st) == nil && st == "merged" {
-				merged[id] = true
+			ids = append(ids, id)
+			ph = append(ph, "?")
+		}
+		merged := map[int64]bool{}
+		// #nosec G202 -- placeholders are fixed "?" tokens, values are bound
+		if mrows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'merged' AND id IN (`+strings.Join(ph, ",")+`)`, ids...); err == nil {
+			for mrows.Next() {
+				var id int64
+				if mrows.Scan(&id) == nil {
+					merged[id] = true
+				}
 			}
+			mrows.Close()
 		}
 		for i := range pins {
 			m := 0
@@ -315,9 +338,23 @@ func (s *Service) inLiveCandidate(ctx context.Context, ref lineRef, prID int64, 
 	if prID == 0 || ref.base == "" {
 		return false
 	}
-	pins, _ := s.activeCandidatePins(ctx, ref)
-	for _, pin := range pins {
-		for _, h := range pin.Heads {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT heads FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL AND state IN (?, ?, ?)`,
+		ref.forge, ref.repo, ref.base, stackRunning, stackPassed, stackReady)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var heads []stackHead
+		if json.Unmarshal([]byte(raw), &heads) != nil {
+			continue
+		}
+		for _, h := range heads {
 			if h.PRID == prID && h.SHA != "" && (headSHA == "" || sameSHA(h.SHA, headSHA)) {
 				return true
 			}
@@ -582,7 +619,11 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 		return nil, err
 	}
 	ls.f = f
-	livePins, pinnedHeads := s.activeCandidatePins(ctx, ref)
+	liveStacks, err := s.loadLiveStacks(ctx, f, ref)
+	if err != nil {
+		return nil, err
+	}
+	livePins, pinnedHeads := s.activeCandidatePinsFrom(ctx, liveStacks)
 	members, err := s.lineMembers(ctx, ref)
 	if err != nil {
 		return nil, err
@@ -707,7 +748,7 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	if ls.snap.Tried, err = s.lineTried(ctx, ref, ls.tip, ls.snap.BaseRed); err != nil {
 		return nil, err
 	}
-	if err := s.lineCands(ctx, ls); err != nil {
+	if err := s.lineCands(ctx, ls, liveStacks); err != nil {
 		return nil, err
 	}
 	if ls.snap.BaseRed && len(ls.snap.Entries) > 0 {
@@ -1010,34 +1051,9 @@ func (s *Service) lineTried(ctx context.Context, ref lineRef, tip string, baseRe
 	return tried, nil
 }
 
-// lineCands reads the live candidates of the line, ends the old batches and
-// the ones that merged, and polls the running ones.
-func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stackCols+` FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL ORDER BY id`,
-		ls.ref.forge, ls.ref.repo, ls.ref.base)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var live []*queueStack
-	for rows.Next() {
-		st, err := scanStack(rows)
-		if err != nil {
-			s.log.WarnContext(ctx, "read a live candidate", "err", err)
-			if st == nil || st.ID == 0 {
-				return fmt.Errorf("read a live candidate: %w", err)
-			}
-			if err := s.candEnd(ctx, ls.f, st, stackCancelled, endUnreadable, "its row could not be read"); err != nil {
-				return fmt.Errorf("end an unreadable candidate: %w", err)
-			}
-			continue
-		}
-		live = append(live, st)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
+// lineCands processes the live candidates already loaded by lineGather, ends
+// the old batches and the ones that merged, and polls the running ones.
+func (s *Service) lineCands(ctx context.Context, ls *lineState, live []*queueStack) error {
 	byCommit := map[string]int{}
 	for _, st := range live {
 		byCommit[st.CommitSHA]++
