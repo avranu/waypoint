@@ -111,8 +111,17 @@ func TestFrontGivesWayPastGraceAndRejoins(t *testing.T) {
 		t.Fatal(err)
 	}
 	se.s.joinLine(se.ctx, se.pr(7))
+	// #8 already has an active running candidate, so #7 queues behind it rather
+	// than preempting and cancelling #8's in-flight CI (WP-2589).
+	if got := se.lineOrderNumbers(); len(got) < 2 || got[0] != 8 || got[1] != 7 {
+		t.Fatalf("line %v, want #8 pinned ahead of #7 while #8's candidate runs", got)
+	}
+	// Once no candidate pins #8, #7 sits ahead of #8 again by arming order.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = 'cancelled', ended_at = CURRENT_TIMESTAMP WHERE ended_at IS NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if got := se.lineOrderNumbers(); len(got) < 2 || got[0] != 7 || got[1] != 8 {
-		t.Fatalf("line %v, want #7 back ahead of #8", got)
+		t.Fatalf("line %v, want #7 back ahead of #8 once no candidate pins #8", got)
 	}
 }
 

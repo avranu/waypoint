@@ -94,7 +94,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow, urgent_lane_missed
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, stacks_failing, stacks_paused, stacks_churning, stacks_base_red, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow, urgent_lane_missed
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -828,6 +828,22 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		return err
 	}
 	var firstFixerErr error
+	byKey := map[string]int{}
+	var deferredStacked []struct {
+		ref     lineRef
+		project string
+		line    *CILine
+	}
+	foldStacked := func(dst, src *CILine) {
+		dst.Armed += src.Armed
+		dst.Moving += src.Moving
+		dst.Resting += src.Resting
+		dst.Unwatched += src.Unwatched
+		dst.NeedsPerson = append(dst.NeedsPerson, src.NeedsPerson...)
+		dst.GaveUp = append(dst.GaveUp, src.GaveUp...)
+		dst.NoBabysitter = append(dst.NoBabysitter, src.NoBabysitter...)
+		dst.Drain = int64(dst.Moving) * dst.PerMerge
+	}
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
 		if !ok {
@@ -841,6 +857,38 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		if l.Armed == 0 && l.Merges24h == 0 {
 			continue
 		}
+		// Stacked PRs whose base is another open/draft PR's ephemeral head
+		// branch ride the root base's merge line (WP-ADR153 pt 3, WP-ADR179);
+		// fold their armed counts and parked/babysitter findings into their
+		// root merge line instead of reporting each ephemeral parent branch as
+		// a separate stalled line (7319.4).
+		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
+			if root := s.rootLineOf(ctx, ref.stub()); root.base != "" && root.base != ref.base {
+				deferredStacked = append(deferredStacked, struct {
+					ref     lineRef
+					project string
+					line    *CILine
+				}{ref: root, project: key, line: l})
+				continue
+			}
+		}
+		byKey[ref.key()] = len(d.Lines)
+		d.Lines = append(d.Lines, *l)
+	}
+	for _, st := range deferredStacked {
+		if idx, ok := byKey[st.ref.key()]; ok {
+			foldStacked(&d.Lines[idx], st.line)
+			continue
+		}
+		// Root branch had 0 direct armed PRs and 0 merges in 24h; materialize
+		// it so armed stacked PRs in quiet repos are never dropped (7262.17, 7319.4).
+		l, fixerErr, err := s.doctorLine(ctx, st.ref, st.project, now, hist[ciRepoKey(st.ref.forge, st.ref.repo)])
+		if err != nil {
+			return err
+		}
+		firstFixerErr = firstErr(firstFixerErr, fixerErr)
+		foldStacked(l, st.line)
+		byKey[st.ref.key()] = len(d.Lines)
 		d.Lines = append(d.Lines, *l)
 	}
 	if firstFixerErr != nil {
@@ -1252,6 +1300,31 @@ func stacksPausedNote(until, now time.Time) string {
 // and none passed, so stacking buys it nothing.
 func stacksFailing(st CIStackStats) bool {
 	return st.Passed == 0 && stacksBad(st) >= doctorStacksFailing
+}
+
+// stacksChurning reports when a line's merge-train candidate health targets
+// regress (high line_changed/batch_split churn or low candidate pass survival
+// with meaningful churn over at least 6 non-external ended candidates;
+// WP-2589, 7262.25/7278.1/7319.6). External cancellations (base_red,
+// head_moved/head_moved_ahead) are excluded so red-base or author-push episodes
+// never emit false-positive "0% line_changed/batch_split" churning warnings.
+func stacksChurning(st CIStackStats) (lineChanged, batchSplit, ended int, ok bool) {
+	ended = st.Passed + st.Failed + st.Conflicts + st.Cancelled
+	external := st.Reasons[endBaseRed] + st.Reasons[endHeadMoved] + st.Reasons[endHeadMovedAhead]
+	denom := ended - external
+	if denom < 6 {
+		return 0, 0, ended, false
+	}
+	lineChanged = st.Reasons[endLineChanged] + st.Reasons[endHeadAddedAhead] + st.Reasons[endHeadLeftLine] + st.Reasons[endReordered]
+	batchSplit = st.Reasons[endBatchSplit]
+	churn := lineChanged + batchSplit
+	if churn == 0 {
+		return 0, 0, ended, false
+	}
+	if churn*2 >= denom || (churn*4 >= denom && st.Passed*4 < denom) {
+		return lineChanged, batchSplit, ended, true
+	}
+	return lineChanged, batchSplit, ended, false
 }
 
 // baseRedSays counts a line's candidates that ended base_red.
@@ -2944,6 +3017,20 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				Key:    fmt.Sprintf("stacks_paused:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: stacks and batches are paused for %s", where, ShortDuration(st.PausedUntil.Sub(now))),
 				Detail: stacksPausedNote(*st.PausedUntil, now), URL: st.LastRun})
+		} else if lc, bs, ended, churn := stacksChurning(st); churn {
+			proj := stdcmp.Or(l.Project, l.Repo)
+			passPct := 100 * st.Passed / ended
+			churnPct := 100 * (lc + bs) / ended
+			detail := fmt.Sprintf("%d of %d ended candidates passed (%d%% survival); %d%% churn (%d line_changed/reordered/head_added_ahead/head_left_line, %d batch_split).",
+				st.Passed, ended, passPct, churnPct, lc, bs)
+			if l.Merges6h > 0 && st.Tried > 0 {
+				detail += fmt.Sprintf(" %.1f candidates tried per merge in the trend window (%d merges).", float64(st.Tried)/float64(l.Merges6h), l.Merges6h)
+			}
+			add(CIFinding{Level: "warn", Kind: "stacks_churning", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_churning:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
+				Title:  fmt.Sprintf("%s: merge-line candidates are churning (%d/%d passed, %d%% line_changed/batch_split)", where, st.Passed, ended, churnPct),
+				Detail: detail,
+				Next:   "wp report ci line -p " + proj})
 		}
 	}
 	told := map[int]bool{} // the lines whose base_red count a main_red carries

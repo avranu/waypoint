@@ -1927,7 +1927,13 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 					}
 				}
 			}
-			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
+			wait := s.roundWait(ctx, b.Round, b.JobID)
+			if isAnyQuotaWait(wait) && pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, wait)
+				pr.QueuedAt = nil
+				s.nudgeLine(ctx, pr)
+			}
+			s.setState(ctx, b, pr, BabysitWorking, wait)
 			return
 		}
 		s.recordRoundOutcome(ctx, b.ID, b.JobID)
@@ -2207,6 +2213,24 @@ afterQueuedJob:
 		}
 		s.babysitTell(ctx, b, pr, key, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 	case pr.ArmedAt != nil && mergeWaitIn(rd.Reasons) != "":
+		if root := s.rootLineOf(ctx, pr); root.base != "" && root.base != pr.BaseRef &&
+			pr.CIState == CIPassed && sameSHA(pr.ciSHA, pr.HeadSHA) && !s.hasNonStackBlockingReason(pr, rd.Reasons) {
+			// Stacked PR whose own checks and reviews are settled: if it is
+			// actively riding a live candidate on the root merge line, reflect
+			// that state without kicking it out; otherwise wake the root line
+			// only on state/wait transitions so we don't spin gathers every tick
+			// while an unsettled parent blocks admission (WP-ADR153 pt 3).
+			if s.inLiveCandidate(ctx, pr, root.base) {
+				s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+root.base+" (stacked on "+pr.BaseRef+")")
+				return
+			}
+			wait := mergeWaitIn(rd.Reasons)
+			if b.State != BabysitWatching || b.Wait != wait {
+				s.lineChangedAsync(root)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, mergeWaitIn(rd.Reasons))
 			pr.QueuedAt = nil
