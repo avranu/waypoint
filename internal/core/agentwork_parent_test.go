@@ -33,10 +33,12 @@ func TestAgentTaskParentText(t *testing.T) {
 		t.Errorf("unconfigured safety screen leaked unreviewed agent epic: %q", got)
 	}
 	// Once a safety screen model is configured and clears it, the parent text is included.
+	e.s.bg.Wait()
 	e.s.LLM = &fakeLLM{answer: `{"flags": [], "reason": ""}`}
 	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
 		t.Fatal(err)
 	}
+	e.s.bg.Wait()
 	if _, err := e.s.db.W.Exec(`DELETE FROM task_safety WHERE issue_id = ?`, agentEpic.ID); err != nil {
 		t.Fatal(err)
 	}

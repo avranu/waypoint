@@ -291,15 +291,37 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 			t.Fatalf("c12207: nitpicks_swept_at was set (%d) despite transient screen failure", sweptAt.Int64)
 		}
 
-		// 2. Recover model and expire transient cache entry: retry sweeps the comment and marks swept.
+		retryOwed := func() bool {
+			var at sql.NullInt64
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT nitpicks_retry_at FROM pull_requests WHERE id = ?`, pr.ID).Scan(&at); err != nil {
+				t.Fatal(err)
+			}
+			return at.Valid
+		}
+		if !retryOwed() {
+			t.Fatal("c12655: the skipped comment left nothing to retry it by")
+		}
+		// A retry while the model is still down keeps it owed.
+		be.s.botScreens.Clear()
+		be.s.retryNitpickSweeps(be.ctx)
+		if !retryOwed() {
+			t.Fatal("c12655: a failed retry dropped the sweep")
+		}
+
+		// 2. Recover model and expire transient cache entry: the scheduled retry,
+		// with no event on the pull request, sweeps the comment and marks swept.
 		screenErr = nil
 		be.s.botScreens.Clear()
-		n, err = be.s.sweepNitpicks(be.ctx, pr.ID)
-		if err != nil {
-			t.Fatalf("sweepNitpicks (recovered): %v", err)
+		be.s.retryNitpickSweeps(be.ctx)
+		var moved int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM review_comments WHERE id = ? AND audit_finding_id IS NOT NULL`, nitID).Scan(&moved); err != nil {
+			t.Fatal(err)
 		}
-		if n != 1 {
-			t.Fatalf("c12207: expected 1 nitpick swept after recovery, got %d", n)
+		if moved != 1 {
+			t.Fatal("c12655: the retry did not move the nitpick to the log")
+		}
+		if retryOwed() {
+			t.Fatal("c12655: a finished sweep still owes a retry")
 		}
 		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT nitpicks_swept_at FROM pull_requests WHERE id = ?`, pr.ID).Scan(&sweptAt); err != nil {
 			t.Fatal(err)
