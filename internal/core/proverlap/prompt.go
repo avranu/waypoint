@@ -119,9 +119,9 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		fmt.Fprintf(&p, "1. Review both PRs' diffs and hunk conflicts below (using read-only file search/read tools on PR #%d's checked-out repository for any surrounding codebase context) against the original task prompts and the project's long-term goals.\n", ctx.CheckedOutPR)
 		p.WriteString("2. Assess which features and architectural approaches from each PR best serve the project's long-term goals, and design the cleanest combined architecture that satisfies both tasks cleanly.\n")
 		p.WriteString("3. Choose the single best action:\n")
-		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
+		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests. Do NOT stack a `ci-urgent` PR onto a non-urgent PR unless an explicit blocking/parent dependency truly requires the non-urgent PR to land first.\n")
 		p.WriteString("   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. Waypoint will run Stage 2 on `keep_pr_number` to combine both tasks cleanly and will only close/supersede `close_pr_number` after `keep_pr_number` pushes cleanly.\n")
-		p.WriteString("   - `keep_separate`: When the shared files are genuinely independent and neither stacking nor consolidation is warranted (optionally set `parent_pr_number`/`child_pr_number` if merge ordering avoids churn).\n")
+		p.WriteString("   - `keep_separate`: When the shared files are genuinely independent and neither stacking nor consolidation is warranted (optionally set `parent_pr_number`/`child_pr_number` if merge ordering avoids churn, without ordering a `ci-urgent` PR behind a non-urgent PR unless truly required by an explicit dependency).\n")
 		p.WriteString("   - `escalate`: Only when the two PRs fundamentally contradict each other or project goals and a human must decide (`needs_human_reason` required).\n")
 		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields, with `implemented_on_branch: \"\"` and `conflicts_resolved: false` in read-only assessment).\n\n")
 	}
@@ -273,6 +273,9 @@ func buildPRSection(heading string, pr PRSummary, issues []IssueContext, diff, o
 	}
 	if pr.GateState != "" {
 		fmt.Fprintf(&head, ", review: %s", pr.GateState)
+	}
+	if pr.Urgent {
+		head.WriteString(", priority: ci-urgent")
 	}
 	head.WriteString(")\n")
 	writeFenced(&head, fmt.Sprintf("PR #%d Branches", pr.Number), fmt.Sprintf("head: %s\nbase: %s", cleanInline(pr.HeadRef), cleanInline(pr.BaseRef)), untrustedFn)

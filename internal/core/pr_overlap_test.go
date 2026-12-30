@@ -3073,3 +3073,158 @@ func TestPROverlapReconcileOpencodeFallbackUsesOpenLLMsFree(t *testing.T) {
 		t.Fatalf("selectReconcileRunner with FeatureOpenLLMs = %+v, want opencode/%s", pick, opencode.OpenLLMsFree)
 	}
 }
+
+// TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent verifies WP-2906:
+//  1. ActionStack attempting to stack a ci-urgent PR onto a non-urgent PR without
+//     an explicit dependency is downgraded to keep_separate (StatusResolved) even
+//     while the ci-urgent PR's CI is still pending/running.
+//  2. ActionKeepSeparate with Parent=non-urgent / Child=ci-urgent skips inserting
+//     pr_merge_after so the urgent PR is not stalled behind the non-urgent PR.
+//  3. When an explicit directional issue dependency (blocks) requires the
+//     non-urgent PR first, stacking IS warranted and proceeds normally.
+func TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent(t *testing.T) {
+	diff := `diff --git a/internal/core/renumber.go b/internal/core/renumber.go
+--- a/internal/core/renumber.go
++++ b/internal/core/renumber.go
+@@ -1,3 +1,4 @@ package core
++var x = 1
+`
+	setupPair := func(t *testing.T, withBlocksRel bool) (*bsEnv, *PullRequest, *PullRequest, int64, int64) {
+		t.Helper()
+		be := newOverlapEnv(t)
+		be.runnerOnline()
+		setOverlapDiff(be, "50aaa", diff)
+		setOverlapDiff(be, "51bbb", diff)
+
+		body50 := "Normal PR 50\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		body51 := "Urgent PR 51\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		if withBlocksRel {
+			i50, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Parent task 50", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			i51, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Urgent child task 51", Type: "task"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := be.s.AddRelation(be.ctx, be.admin, i50.Key, "blocks", i51.Key); err != nil {
+				t.Fatal(err)
+			}
+			body50 = "Normal PR 50\n\nCloses " + i50.Key + "\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+			body51 = "Urgent PR 51\n\nCloses " + i51.Key + "\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)"
+		}
+
+		be.pullHook("opened", ForgePR{
+			Number: 50, Title: "Normal PR 50", Author: "claude",
+			Body:    body50,
+			BaseRef: "main", HeadRef: "feat-50", HeadRepo: "me/app", HeadSHA: "50aaa", State: "open",
+		})
+		be.s.Wait()
+		be.pullHook("opened", ForgePR{
+			Number: 51, Title: "Urgent PR 51", Author: "claude",
+			Body:    body51,
+			BaseRef: "main", HeadRef: "feat-51", HeadRepo: "me/app", HeadSHA: "51bbb", State: "draft",
+			Labels: []string{"ci-urgent"},
+		})
+		be.s.Wait()
+
+		p50 := be.pr(50)
+		p51 := be.pr(51)
+		// Arm both PRs; #50 is CI-green while ci-urgent #51 is still CI-pending.
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ?, ci_state = ?, ci_sha = head_sha WHERE id = ?`, now, CIPassed, p50.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ?, ci_state = ?, labels = '["ci-urgent"]' WHERE id = ?`, now, CIPending, p51.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		ovs, err := be.s.ListPROverlaps(be.ctx, be.admin, p50.ID)
+		if err != nil || len(ovs) != 1 || ovs[0].RunnerJobID == 0 {
+			t.Fatalf("expected 1 queued overlap, got %+v err=%v", ovs, err)
+		}
+		return be, be.pr(50), be.pr(51), ovs[0].ID, ovs[0].RunnerJobID
+	}
+
+	t.Run("action_stack_downgraded_even_while_urgent_ci_pending", func(t *testing.T) {
+		be, _, _, ovID, jobID := setupPair(t, false)
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionStack,
+				ParentPRNumber:   50,
+				ChildPRNumber:    51,
+				GoalAlignment:    "Both touch renumber.go",
+				ArchitecturePlan: "Stack #51 onto #50",
+				Summary:          "Stack #51 on #50",
+			},
+			"pushed": false,
+		})
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved || ov.Action != PROverlapActionKeepSeparate {
+			t.Fatalf("expected ActionStack on ci-urgent child behind non-urgent parent to downgrade to resolved/keep_separate, got status=%q action=%q note=%q", ov.Status, ov.Action, ov.OutcomeNote)
+		}
+		if !strings.Contains(ov.OutcomeNote, "ci-urgent") {
+			t.Fatalf("expected outcome note to explain ci-urgent guard, got %q", ov.OutcomeNote)
+		}
+		if p51 := be.pr(51); p51.BaseRef != "main" {
+			t.Fatalf("ci-urgent #51 must NOT be retargeted off main, got base_ref=%q", p51.BaseRef)
+		}
+	})
+
+	t.Run("keep_separate_merge_after_skipped_for_urgent_child", func(t *testing.T) {
+		be, p50, p51, ovID, jobID := setupPair(t, false)
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionKeepSeparate,
+				ParentPRNumber:   50,
+				ChildPRNumber:    51,
+				GoalAlignment:    "Keep separate with ordering",
+				ArchitecturePlan: "Merge #50 then #51",
+				Summary:          "Keep separate",
+			},
+			"pushed": false,
+		})
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved {
+			t.Fatalf("expected resolved, got %+v", ov)
+		}
+		var cnt int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`, p51.ID, p50.ID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected NO pr_merge_after row stalling ci-urgent #51 behind non-urgent #50, got %d", cnt)
+		}
+	})
+
+	t.Run("explicit_blocks_dependency_allows_stacking", func(t *testing.T) {
+		be, _, _, ovID, jobID := setupPair(t, true)
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionStack,
+				ParentPRNumber:   50,
+				ChildPRNumber:    51,
+				GoalAlignment:    "PR #50's task explicitly blocks #51's task",
+				ArchitecturePlan: "Stack #51 onto #50",
+				Summary:          "Warranted stack on blocking prerequisite",
+			},
+			"pushed": false,
+		})
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status == PROverlapStatusResolved && ov.Action == PROverlapActionKeepSeparate {
+			t.Fatalf("expected explicit blocks dependency to allow stacking ci-urgent #51 onto #50, but it was downgraded: %+v", ov)
+		}
+		if p51 := be.pr(51); p51.BaseRef != "feat-50" {
+			t.Fatalf("expected ci-urgent #51 to be retargeted onto blocking parent feat-50, got base_ref=%q (ov=%+v)", p51.BaseRef, ov)
+		}
+	})
+}

@@ -361,6 +361,12 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
 					fmt.Sprintf("refused stacking #%d onto #%d: would create a stack cycle", childPR.Number, parentPR.Number))
 			}
+			// Guard against retargeting if the child became ci-urgent (or the
+			// parent became blocked) between Stage 1 and Stage 2 (WP-2906).
+			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
+				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
+				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, note)
+			}
 			f, ferr := s.forgeByID(ctx, prA.ForgeID)
 			if ferr != nil {
 				return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge: "+ferr.Error(), true)
@@ -1847,7 +1853,11 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
 				s.log.InfoContext(ctx, "downgrading automatic overlap stack behind blocked parent",
 					"overlap", row.ID, "child", childPR.Number, "parent", parentPR.Number, "why", why)
-				s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+				downgraded := *dec
+				downgraded.Action = proverlap.ActionKeepSeparate
+				downgraded.ParentPRNumber = 0
+				downgraded.ChildPRNumber = 0
+				s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
 				return
 			}
 			note := fmt.Sprintf("retargeted #%d onto %s (#%d); dispatching branch integration on #%d", childPR.Number, parentPR.HeadRef, parentPR.Number, childPR.Number)
@@ -2709,17 +2719,54 @@ func stage2MatchesPlan(row *prOverlapRow, dec *proverlap.ReconcileDecision, prA,
 	return nil
 }
 
+// hasExplicitPrerequisiteForPRs reports whether an explicit directional issue
+// dependency (blocks, supersedes, follows, parent) or a human-set merge-after
+// edge requires parent to land before child (WP-2906).
+func (s *Service) hasExplicitPrerequisiteForPRs(ctx context.Context, parent, child *PullRequest) (bool, error) {
+	if parent == nil || child == nil || parent.ID == 0 || child.ID == 0 {
+		return false, nil
+	}
+	if proverlap.HasExplicitPrerequisite(s.issueRelationsBetweenPRs(ctx, parent, child), parent.ID, child.ID) {
+		return true, nil
+	}
+	var one int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND created_by IS NOT NULL LIMIT 1`,
+		child.ID, parent.ID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // prBlockedForAutoParent reports a reason why parent must not automatically
 // become a blocking prerequisite (via ActionStack or reconcile merge_after)
-// for a healthy child PR. Prevents one stalled, unarmed, or human-parked PR
-// from transitively freezing armed, CI-green PRs behind it (WP-ADR179).
+// for child PR. Prevents priority inversion (stacking or ordering a ci-urgent
+// PR behind a non-urgent PR without an explicit dependency, WP-2906) and
+// prevents a stalled, unarmed, or human-parked PR from transitively freezing
+// armed, CI-green PRs behind it (WP-ADR179).
 func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *PullRequest) string {
 	if parent == nil || child == nil {
 		return ""
 	}
-	// Only guard when the child is already armed and CI-green on its current
-	// head; if the child itself is still converging or unarmed, normal ordering
-	// applies.
+	// Never automatically stack or order a ci-urgent PR behind a non-urgent PR
+	// unless an explicit directional dependency truly requires the non-urgent
+	// PR to land first (WP-2906). Applies even while the urgent PR's CI is
+	// still pending or running, and fails closed on read errors.
+	if child.urgent() && !parent.urgent() {
+		explicit, err := s.hasExplicitPrerequisiteForPRs(ctx, parent, child)
+		if err != nil {
+			s.log.WarnContext(ctx, "read explicit prerequisite for urgent overlap check", "parent", parent.ID, "child", child.ID, "err", err)
+		}
+		if err != nil || !explicit {
+			return fmt.Sprintf("child #%d is ci-urgent while parent #%d is non-urgent", child.Number, parent.Number)
+		}
+	}
+	// For non-urgent priority pairs, only guard when the child is already armed
+	// and CI-green on its current head; if the child itself is still converging
+	// or unarmed, normal ordering applies.
 	if child.ArmedAt == nil || child.CIState != CIPassed || (child.HeadSHA != "" && !sameSHA(child.ciSHA, child.HeadSHA)) {
 		return ""
 	}

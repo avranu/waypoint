@@ -248,10 +248,32 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	}
 }
 
+// HasExplicitPrerequisite reports whether relations contains an explicit
+// directional issue dependency requiring parentID to land before childID
+// (blocks, supersedes, follows, or parent; non-directional relates is ignored).
+func HasExplicitPrerequisite(relations []RelationSignal, parentID, childID int64) bool {
+	if parentID == 0 || childID == 0 || parentID == childID {
+		return false
+	}
+	for _, r := range relations {
+		switch r.Kind {
+		case "blocks", "supersedes":
+			if r.SourcePRID == parentID && r.TargetPRID == childID {
+				return true
+			}
+		case "follows", "parent":
+			if r.SourcePRID == childID && r.TargetPRID == parentID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // SuggestStackOrder picks a natural (parent, child) stacking order for two
-// overlapping PRs using explicit directional issue relations first, then PR
-// progress (approved gate > open over draft > green CI > earlier opened > lower
-// PR number).
+// overlapping PRs using explicit directional issue relations first, then
+// ci-urgent priority (WP-2906), then PR progress (approved gate > open over
+// draft > green CI > earlier opened > lower PR number).
 func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, childID int64, reason string) {
 	// 1. Directional issue relations:
 	//    - A blocks B   => A is parent, B stacks on A
@@ -292,7 +314,17 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 		return b.ID, a.ID, bWhy
 	}
 
-	// 2. Review gate approved wins.
+	// 2. Urgent CI lane (ci-urgent) takes precedence over non-urgent PRs unless
+	// an explicit directional relation above requires the non-urgent PR first
+	// (WP-2906).
+	if a.Urgent != b.Urgent {
+		if a.Urgent {
+			return a.ID, b.ID, fmt.Sprintf("#%d is ci-urgent while #%d is non-urgent", a.Number, b.Number)
+		}
+		return b.ID, a.ID, fmt.Sprintf("#%d is ci-urgent while #%d is non-urgent", b.Number, a.Number)
+	}
+
+	// 3. Review gate approved wins.
 	aApproved := a.GateState == "approved"
 	bApproved := b.GateState == "approved"
 	if aApproved != bApproved {

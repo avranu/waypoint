@@ -336,6 +336,7 @@ func prToSummary(pr *PullRequest) proverlap.PRSummary {
 		Agent:     pr.Agent,
 		CIState:   pr.CIState,
 		GateState: pr.GateState,
+		Urgent:    pr.urgent(),
 		Mergeable: pr.Mergeable,
 		OpenedAt:  pr.OpenedAt,
 		Files:     slices.Clone(pr.files),

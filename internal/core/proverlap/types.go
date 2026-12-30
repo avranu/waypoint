@@ -79,6 +79,7 @@ type PRSummary struct {
 	Agent       string     `json:"agent,omitempty"`
 	CIState     string     `json:"ci_state,omitempty"`
 	GateState   string     `json:"gate_state,omitempty"`
+	Urgent      bool       `json:"urgent,omitempty"`
 	Mergeable   *bool      `json:"mergeable,omitempty"`
 	OpenedAt    *time.Time `json:"opened_at,omitempty"`
 	Files       []string   `json:"files,omitempty"`

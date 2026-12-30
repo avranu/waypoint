@@ -752,6 +752,66 @@ func TestSuggestStackOrderSupersedes(t *testing.T) {
 	}
 }
 
+// TestSuggestStackOrderUrgentPriority verifies WP-2906: SuggestStackOrder
+// always prefers a ci-urgent PR as parent over a non-urgent PR (even if the
+// non-urgent PR is older, open, approved, and CI-green), UNLESS an explicit
+// directional issue relation (blocks/follows/parent/supersedes) requires the
+// non-urgent PR first. Also verifies prompt rendering surfaces ci-urgent and
+// HasExplicitPrerequisite distinguishes directional dependencies from relates.
+func TestSuggestStackOrderUrgentPriority(t *testing.T) {
+	early := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	late := early.Add(48 * time.Hour)
+	normal := PRSummary{ID: 1, Number: 10, State: "open", GateState: "approved", CIState: "success", OpenedAt: &early}
+	urgent := PRSummary{ID: 2, Number: 11, State: "draft", CIState: "pending", OpenedAt: &late, Urgent: true}
+
+	// Without an explicit dependency, ci-urgent #11 must be suggested as parent.
+	parent, child, why := SuggestStackOrder(normal, urgent, nil)
+	if parent != 2 || child != 1 || !strings.Contains(why, "ci-urgent") {
+		t.Fatalf("want ci-urgent #11 as parent without explicit dependency, got parent=%d child=%d why=%q", parent, child, why)
+	}
+
+	// Non-directional relates does NOT warrant stacking ci-urgent behind normal.
+	relates := []RelationSignal{{Kind: "relates", SourcePRID: 1, TargetPRID: 2, Summary: "WP-1 relates WP-2"}}
+	if HasExplicitPrerequisite(relates, 1, 2) {
+		t.Fatalf("relates must not count as an explicit prerequisite")
+	}
+	if p, _, _ := SuggestStackOrder(normal, urgent, relates); p != 2 {
+		t.Fatalf("want ci-urgent #11 as parent with only relates, got parent=%d", p)
+	}
+
+	// Explicit blocking/follows/parent dependency DOES warrant non-urgent #10 first.
+	for _, rel := range []RelationSignal{
+		{Kind: "blocks", SourcePRID: 1, TargetPRID: 2, Summary: "WP-1 (PR #10) blocks WP-2 (PR #11)"},
+		{Kind: "follows", SourcePRID: 2, TargetPRID: 1, Summary: "WP-2 (PR #11) follows WP-1 (PR #10)"},
+		{Kind: "parent", SourcePRID: 2, TargetPRID: 1, Summary: "WP-2 (PR #11) is a child of WP-1 (PR #10)"},
+		{Kind: "supersedes", SourcePRID: 1, TargetPRID: 2, Summary: "WP-1 (PR #10) supersedes WP-2 (PR #11)"},
+	} {
+		if !HasExplicitPrerequisite([]RelationSignal{rel}, 1, 2) {
+			t.Errorf("expected HasExplicitPrerequisite=true for %+v", rel)
+		}
+		if HasExplicitPrerequisite([]RelationSignal{rel}, 2, 1) {
+			t.Errorf("expected HasExplicitPrerequisite=false in reverse direction for %+v", rel)
+		}
+		p, c, _ := SuggestStackOrder(normal, urgent, []RelationSignal{rel})
+		if p != 1 || c != 2 {
+			t.Errorf("explicit %s relation should keep non-urgent #10 first, got parent=%d child=%d", rel.Kind, p, c)
+		}
+	}
+
+	// Prompt rendering must surface priority: ci-urgent and stacking guidance.
+	prompt := RenderReconcilePrompt(ReconcileContext{
+		PRA:    normal,
+		PRB:    urgent,
+		Signal: OverlapSignal{Severity: SeverityHigh, Reasons: []string{ReasonHunkConflict}},
+	}, ModeAssessAndApply, nil)
+	if !strings.Contains(prompt, "priority: ci-urgent") {
+		t.Errorf("expected reconcile prompt to surface priority: ci-urgent for urgent PR:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "ci-urgent") || !strings.Contains(prompt, "non-urgent") {
+		t.Errorf("expected reconcile prompt to include ci-urgent non-stacking policy guidance")
+	}
+}
+
 // c10888: a diff too long to show whole is cut by where the conflicts are, not
 // from its top. Stage 1 can't fetch what is cut, so the conflicting hunk at the
 // end of a long file, and the conflicting file after it, must both survive.
