@@ -152,12 +152,17 @@ func TestPR962ReviewFindings(t *testing.T) {
 	t.Run("a partly failed label change is reconciled", func(t *testing.T) {
 		se, _, pr := setupLabelEnv(t, "forgejo", 606)
 		se.s.Forges = &labelFailForge{se.sg}
+		sub := se.s.Hub.Subscribe(se.admin.User.ID)
+		defer se.s.Hub.Unsubscribe(sub)
 		if _, err := se.s.ChangePullRequestLabels(se.ctx, se.admin, pr.ID, ChangePRLabelsInput{Add: []string{"backend"}, Remove: []string{"wip"}}); err == nil {
 			t.Fatal("want the forge's error")
 		}
 		se.s.Wait()
 		if got := se.pr(606).Labels; !slices.Contains(got, "backend") {
 			t.Fatalf("labels = %v, want the add the forge made", got)
+		}
+		if !hubHas(sub, EvPRLabeled) {
+			t.Fatal("no pr.labeled event for the add the forge made")
 		}
 	})
 
@@ -181,6 +186,52 @@ func TestPR962ReviewFindings(t *testing.T) {
 		}
 	})
 
+	// The forge's webhook finds these rows already changed, so the local write
+	// has to say what happened.
+	for _, c := range []struct {
+		kind string
+		num  int
+	}{{"forgejo", 609}, {"gitlab", 610}} {
+		t.Run("marking ready tells the bots and the history on "+c.kind, func(t *testing.T) {
+			se, fp, pr := setupLabelEnv(t, c.kind, c.num)
+			if _, err := se.s.SetPRDraft(se.ctx, se.admin, pr.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			se.s.Wait()
+			sub := se.s.Hub.Subscribe(se.admin.User.ID)
+			defer se.s.Hub.Unsubscribe(sub)
+			if _, err := se.s.SetPRDraft(se.ctx, se.admin, pr.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			if !hubHas(sub, EvPRUpdated) {
+				t.Fatal("no pr.updated event")
+			}
+			if n := prHistoryCount(t, se, pr.ID, "ready"); n != 1 {
+				t.Fatalf("ready history rows = %d, want 1", n)
+			}
+			fp.State = "open"
+			if _, err := se.s.recordPR(se.ctx, se.f, "me/app", &fp, true); err != nil {
+				t.Fatal(err)
+			}
+			se.s.Wait()
+			if n := prHistoryCount(t, se, pr.ID, "ready"); n != 1 {
+				t.Fatalf("ready history rows after the webhook = %d, want 1", n)
+			}
+		})
+	}
+
+	t.Run("closing records the close in the history", func(t *testing.T) {
+		se, _, pr := setupLabelEnv(t, "forgejo", 611)
+		se.s.Forges = &closeForge{shipForge: se.sg}
+		if _, err := se.s.ClosePullRequest(se.ctx, se.admin, pr.ID, ClosePRInput{Reason: closeWhy}); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		if n := prHistoryCount(t, se, pr.ID, "closed"); n != 1 {
+			t.Fatalf("closed history rows = %d, want 1", n)
+		}
+	})
+
 	t.Run("a draft whose local write failed is still held after reconciling", func(t *testing.T) {
 		se, _, pr := setupLabelEnv(t, "forgejo", 608)
 		now := time.Now().UnixMilli()
@@ -200,6 +251,15 @@ func TestPR962ReviewFindings(t *testing.T) {
 			t.Fatalf("state=%q wipAuto=%v armed=%v queued=%v, want a held draft", got.State, got.WipAuto, got.ArmedAt, got.QueuedAt)
 		}
 	})
+}
+
+func prHistoryCount(t *testing.T, se *shipEnv, prID int64, kind string) int {
+	t.Helper()
+	var n int
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND kind = ?`, prID, kind).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 func setupLabelEnv(t *testing.T, kind string, num int) (*shipEnv, ForgePR, *PullRequest) {

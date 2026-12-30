@@ -21,6 +21,40 @@ func addedLabels(old, cur *PullRequest) []string {
 	return out
 }
 
+// noteLocalPRChange says what recordPR would have, for a change Waypoint wrote
+// to a pull request's row ahead of the forge's webhook: the webhook finds the
+// row already changed, so the history and the events are this write's to make.
+// before is the row as read inside the same write; when the webhook landed
+// first it already has the change, and nothing is said twice. projects are the
+// repo's botProjects.
+func (s *Service) noteLocalPRChange(ctx context.Context, t *tx, before *PullRequest, projects []int64) error {
+	cur, err := s.prByID(ctx, t, before.ID)
+	if err != nil {
+		return err
+	}
+	attached, err := s.attachedProject(ctx, t, cur.ForgeID, cur.Repo)
+	if err != nil {
+		return err
+	}
+	// The caller audits who did it, so the history names no forge account.
+	if err := s.savePREvents(ctx, t, cur, prHistory(before, cur, "", s.nowMS()), attached, false); err != nil {
+		return err
+	}
+	if cur.Outside {
+		return nil
+	}
+	labels, reason := addedLabels(before, cur), prChange(before, cur)
+	for _, pid := range projects {
+		for _, l := range labels {
+			t.emit(&Event{Kind: EvPRLabeled, ProjectID: pid, New: l, Data: prEventData(cur, map[string]any{"label": l})})
+		}
+		if reason != "" {
+			t.emit(&Event{Kind: EvPRUpdated, ProjectID: pid, New: reason, Data: prEventData(cur, map[string]any{"reason": reason})})
+		}
+	}
+	return nil
+}
+
 // ForgeWhoAmI says whose account a token is; httpForgeClient has it.
 type ForgeWhoAmI interface {
 	TokenLogin(ctx context.Context, f *Forge) (string, error)
