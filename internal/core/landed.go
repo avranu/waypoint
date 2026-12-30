@@ -196,10 +196,15 @@ func (s *Service) landPR(ctx context.Context, f *Forge, pr *PullRequest) (bool, 
 	s.audit(ctx, SystemActor(), AuditEntry{Action: "pr.landed", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 		Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: how + " “" + pr.Title + "”: its work had already landed on " + fp.BaseRef, About: pr.Agent, Actor: "landed pull requests"})
 	if fresh, err := prc.GetPR(ctx, f, pr.Repo, pr.Number); err == nil {
-		if _, err := s.recordPR(ctx, f, pr.Repo, fresh, false); err != nil {
+		rec, err := s.recordPR(ctx, f, pr.Repo, fresh, false)
+		if err != nil {
 			s.log.WarnContext(ctx, "record a landed pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
-		s.applyLinkState(ctx, fresh.URL, s.linkItem(ctx, f, &ForgeItem{Number: fresh.Number, Title: fresh.Title, State: fresh.State, URL: fresh.URL, IsPR: true, Author: fresh.Author}))
+		title := fresh.Title
+		if fresh.botSkippedText && rec != nil {
+			title = rec.Title
+		}
+		s.applyLinkState(ctx, fresh.URL, s.linkItem(ctx, f, &ForgeItem{Number: fresh.Number, Title: title, State: fresh.State, URL: fresh.URL, IsPR: true, Author: fresh.Author}))
 	}
 	s.nudgeBabysit(pr.ID, false)
 	return true, nil
