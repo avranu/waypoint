@@ -81,10 +81,10 @@ func TestCheckReportFetcherMatchAndSecurity(t *testing.T) {
 		"http://10.9.0.10:15380/reports/a\\..\\health",           // backslash
 		"http://user@10.9.0.10:15380/reports/a/b/c.md",           // userinfo
 		"http://10.9.0.10.evil.com:15380/reports/a/b/c.md",       // host suffix spoof
-		"http://checks.example.com/reports/a/b/c.md",              // https downgrade
-		"http://169.254.169.254/latest/meta-data/",                // metadata IP
-		"http://127.0.0.1:8080/healthz",                           // loopback untrusted
-		"file:///etc/passwd",                                      // non-http scheme
+		"http://checks.example.com/reports/a/b/c.md",             // https downgrade
+		"http://169.254.169.254/latest/meta-data/",               // metadata IP
+		"http://127.0.0.1:8080/healthz",                          // loopback untrusted
+		"file:///etc/passwd",                                     // non-http scheme
 		"http://10.9.0.10:15380/reports/a.md\r\nX-Injected: yes", // control char
 	}
 	for _, u := range rejected {
