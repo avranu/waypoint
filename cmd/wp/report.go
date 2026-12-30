@@ -44,20 +44,24 @@ var recordCmd = &command{
 var reportUsageCmd = &command{
 	name: "usage", aliases: []string{"cost", "spend", "quota"},
 	args:    "[--since 24h] [--until T] [--dir CLAUDE_CONFIG_DIR] [--top N] [--csv FILE] [--task KEY [--user NAME] | --no-task [--days N] [--user NAME] | --session [ID]]",
-	summary: "where this machine's Claude Code spend went in a window, and what looks wasteful",
-	about: `Reads this machine's Claude Code transcripts (main sessions, subagents and
-workflow agents) and prints one report in list-price dollars: totals by
-model with the cache split; by agent, project and how the session was
-started; what the premium-model main threads spent each call on (reading,
-searching, editing through the shell or the Edit tool, tests and builds, git,
-wp, delegating, waiting, text only), counting the commands of a compound line
-(a command that only filters a pipe doesn't count); what
-woke each call (typed prompt, notification, tool result, compaction); each
-session's spend before and after its first wp ship; the top sessions;
-limit incidents with how long each locked calls out and what the record says
-about extra usage; and what the report cannot see. A call is counted once however many records stream it (the largest
-usage wins). --since and --until take a duration ago (24h, 3d) or a time
-(2026-11-24T15:00:00Z, 2026-11-24). --csv writes one row per call.
+	summary: "where this machine's AI coding spend went in a window across harnesses, and what looks wasteful",
+	about: `Reads this machine's local transcripts across supported harnesses (Claude Code,
+Antigravity, Codex, OpenCode, and Gemini CLI — main sessions, subagents and
+workflow agents; pass --dir to scan only one Claude Code config directory) and
+prints one report in list-price dollars: totals by model with the cache split;
+by harness, agent, project and how the session was started; what the
+premium-model main threads spent each call on (reading, searching, editing
+through the shell or the Edit tool, tests and builds, git, wp, delegating,
+waiting, text only), counting the commands of a compound line (a command that
+only filters a pipe doesn't count); what woke each call (typed prompt,
+notification, tool result, compaction); each session's spend before and after
+its first wp ship; the top sessions; limit incidents with how long each locked
+calls out and what the record says about extra usage; and what the report
+cannot see. A call is counted once however many records stream it (the largest
+usage wins for Claude Code, the latest rewrite for Antigravity, and duplicate
+token_count refreshes are ignored for Codex). --since and --until take a
+duration ago (24h, 3d) or a time (2026-11-24T15:00:00Z, 2026-11-24). --csv
+writes one row per call.
 
 --task KEY shows what one task used, and what its agents had: its tokens,
 cost, tool calls, edits, time and merged pull requests, each run's versions

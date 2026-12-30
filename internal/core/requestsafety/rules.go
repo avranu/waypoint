@@ -169,6 +169,7 @@ func MatchRules(in Input) []string {
 	}
 
 	checkCmd := func(raw string) {
+		checkDownloads(raw, add)
 		matchCommands(raw, add)
 	}
 
@@ -242,16 +243,23 @@ func MatchRules(in Input) []string {
 			continue
 		}
 		isShell := isShellLikePath(f.Path)
+		var addedShellLines []string
 		for _, line := range strings.Split(f.Diff, "\n") {
 			if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
 				continue
 			}
 			added := line[1:]
 			if isShell {
-				checkCmd(added)
+				addedShellLines = append(addedShellLines, added)
 			}
 			checkCodeBlocks(added)
 			checkProse(added)
+		}
+		if len(addedShellLines) > 0 {
+			checkDownloads(strings.Join(addedShellLines, "\n"), add)
+			for _, added := range addedShellLines {
+				matchCommands(added, add)
+			}
 		}
 	}
 
@@ -283,6 +291,7 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 		out = append(out, what)
 	}
 	checkCmd := func(raw string) {
+		checkDownloads(raw, add)
 		matchCommands(raw, add)
 	}
 	checkProse := func(s string) { matchProse(s, add) }
@@ -388,14 +397,21 @@ func MatchVisibleActionableRules(in Input, prompt string) []string {
 				if end := strings.Index(vis, "\n</file>"); end >= 0 {
 					vis = vis[:end]
 				}
+				var addedShellLines []string
 				for _, line := range strings.Split(unescapePrompt(vis), "\n") {
 					if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++ ") {
 						continue
 					}
 					added := line[1:]
-					checkCmd(added)
+					addedShellLines = append(addedShellLines, added)
 					if !strings.HasPrefix(strings.TrimSpace(added), "#") {
 						checkProse(added)
+					}
+				}
+				if len(addedShellLines) > 0 {
+					checkDownloads(strings.Join(addedShellLines, "\n"), add)
+					for _, added := range addedShellLines {
+						matchCommands(added, add)
 					}
 				}
 			}
