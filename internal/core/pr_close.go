@@ -361,6 +361,10 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 		if err := rrows.Close(); err != nil {
 			return err
 		}
+		// Its history gets the close; closing fires no bot events.
+		if err := s.noteLocalPRChange(ctx, t, cur, nil); err != nil {
+			return err
+		}
 		if err := closeLineSpan(ctx, t, pr.ID, s.now(), "closed"); err != nil {
 			return err
 		}

@@ -141,14 +141,8 @@ func (s *Service) ChangePullRequestLabels(ctx context.Context, actor *Actor, prI
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
 		}
-		// Recorded here, the forge's webhook sees nothing new, so the labelled
-		// event is this write's to emit.
-		next := *cur
-		next.Labels = labels
-		for _, l := range addedLabels(cur, &next) {
-			for _, pid := range projects {
-				t.emit(&Event{Kind: EvPRLabeled, ProjectID: pid, New: l, Data: prEventData(&next, map[string]any{"label": l})})
-			}
+		if err := s.noteLocalPRChange(ctx, t, cur, projects); err != nil {
+			return err
 		}
 		t.audit(AuditEntry{Action: "pr.label", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: actor.AgentName()})

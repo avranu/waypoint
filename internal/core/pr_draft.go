@@ -109,6 +109,10 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 		return s.GetPullRequest(ctx, actor, pr.ID)
 	}
 
+	projects, err := s.botProjects(ctx, f.ID, pr.Repo)
+	if err != nil {
+		return nil, err
+	}
 	cleanTitle := stripWIP(pr.Title)
 	if cleanTitle == "" {
 		return nil, invalid("pull request #%d has no title to update", pr.Number)
@@ -155,7 +159,14 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 				return err
 			}
 		} else {
+			before, err := s.prByID(ctx, t, pr.ID)
+			if err != nil {
+				return err
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET state = 'open' WHERE id = ? AND state = 'draft' AND outside = 0 AND superseded_at IS NULL`, pr.ID); err != nil {
+				return err
+			}
+			if err := s.noteLocalPRChange(ctx, t, before, projects); err != nil {
 				return err
 			}
 		}
@@ -231,7 +242,9 @@ func (s *Service) reconcilePRFromForgeAsync(ctx context.Context, f *Forge, repo 
 			s.log.WarnContext(bg, "reconcile pull request from forge failed", "action", action, "repo", repo, "number", number, "err", err)
 			return
 		}
-		if _, err := s.recordPR(bg, f, repo, fresh, false); err != nil {
+		// fire: the change did happen on the forge, and once it is recorded the
+		// webhook finds nothing new to tell the bots and automations.
+		if _, err := s.recordPR(bg, f, repo, fresh, true); err != nil {
 			s.log.WarnContext(bg, "record reconciled pull request failed", "action", action, "repo", repo, "number", number, "err", err)
 			return
 		}

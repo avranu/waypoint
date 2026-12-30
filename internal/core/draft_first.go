@@ -277,6 +277,10 @@ func (s *Service) markReadyWith(ctx context.Context, pr *PullRequest, st *queueS
 	if err != nil {
 		return err
 	}
+	projects, err := s.botProjects(ctx, f.ID, pr.Repo)
+	if err != nil {
+		return err
+	}
 	onEdit, err := s.ciRunsOnEdit(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil {
 		return err
@@ -349,6 +353,10 @@ func (s *Service) markReadyWith(ctx context.Context, pr *PullRequest, st *queueS
 		writeActor = actor
 	}
 	err = s.write(ctx, writeActor, func(t *tx) error {
+		before, err := s.prByID(ctx, t, pr.ID)
+		if err != nil {
+			return err
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET state = 'open',
 			ci_state = CASE WHEN ? THEN 'pending' ELSE ci_state END, ci_announced_sha = CASE WHEN ? THEN '' ELSE ci_announced_sha END
 			WHERE id = ? AND state IN ('draft', 'open') AND ready_sha = ? AND superseded_at IS NULL`, onEdit, onEdit, pr.ID, pr.HeadSHA); err != nil {
@@ -357,6 +365,13 @@ func (s *Service) markReadyWith(ctx context.Context, pr *PullRequest, st *queueS
 		if _, err := t.ExecContext(ctx, `UPDATE ci_heads SET state = 'pending', settled_at = NULL, seen_at = ?, checked_at = 0 WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ? AND ?`,
 			now, pr.ForgeID, pr.Repo, pr.HeadSHA, onEdit); err != nil {
 			return err
+		}
+		// A person's or agent's ready is one bots hear of, as from the forge;
+		// Waypoint's own promotion of its draft already had its "opened".
+		if manual {
+			if err := s.noteLocalPRChange(ctx, t, before, projects); err != nil {
+				return err
+			}
 		}
 		pid, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
 		if err != nil {
