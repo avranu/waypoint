@@ -132,6 +132,7 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		}
 		for _, bad := range []AgentModel{
 			{CLI: "claude", Model: "claude-haiku-5-5"},
+			{CLI: "claude", Model: "claude-sonnet-5-4"},
 			{CLI: "cursor", Model: "grok-4.6-medium"},
 			{CLI: assessorCLI, Model: "gemini-helium-low"},
 			{CLI: "opencode", Model: "openrouter/meta/muse-ember-1.1:free"},
@@ -140,11 +141,6 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 				t.Errorf("nonGatewayModelMeetsBar(%+v, %q) = true, want false", bad, bar)
 			}
 		}
-	}
-	// Exercises entries after the first in trustedAuditBar: claude-sonnet-5-4
-	// clears grok-4.7-medium (cross-lineage Tier 2) but fails claude-sonnet-5-5 (7364.4).
-	if nonGatewayModelMeetsBar(AgentModel{CLI: "claude", Model: "claude-sonnet-5-4"}, trustedAuditBar) {
-		t.Errorf("nonGatewayModelMeetsBar(claude-sonnet-5-4, trustedAuditBar) = true, want false")
 	}
 
 	// Behavioral DB checks: historical legacyTrustedAuditBar rows in review_stakes
@@ -178,6 +174,27 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 	gotFloor, err := a.s.prAuditAtHead(a.ctx, pr, "claude-opus-5-5", reviewFloorBar, nil)
 	if err != nil || gotFloor != legacyAuditID {
 		t.Fatalf("prAuditAtHead(reviewFloorBar) = (%d, %v), want legacy audit %d", gotFloor, err, legacyAuditID)
+	}
+
+	// Negative prAuditAtHead checks: a trustedAuditBar (or legacyTrustedAuditBar)
+	// query must NOT adopt floor-bar or elevated-bar rows at head (7385.4).
+	a.grokPR(iss.ID, 904, "sha904")
+	var pr904ID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 904`).Scan(&pr904ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, weakBar := range []string{reviewFloorBar, elevatedAuditBar} {
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, pr_id, pr_number, repo, target, ref, status, model, models, weakest, owner_id, created_at)
+			VALUES (?, ?, ?, 904, 'acme/app', 'pr', 'sha904', 'done', 'gemini-helium', '[{"cli":"gateway","model":"audit"}]', ?, ?, 0)`,
+			a.p.ID, forgeID, pr904ID, weakBar, a.admin.User.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pr904 := &PullRequest{ID: pr904ID, ForgeID: forgeID, Repo: "acme/app", Number: 904, HeadSHA: "sha904"}
+	for _, wantBar := range []string{trustedAuditBar, legacyTrustedAuditBar} {
+		if got, err := a.s.prAuditAtHead(a.ctx, pr904, "claude-opus-5-5", wantBar, nil); err != nil || got != 0 {
+			t.Fatalf("prAuditAtHead(%q) on floor/elevated PR = (%d, %v), want (0, nil)", wantBar, got, err)
+		}
 	}
 
 	a.stopWith("Shipped as #902.")

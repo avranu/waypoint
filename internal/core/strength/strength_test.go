@@ -300,6 +300,13 @@ func TestVerifierBar(t *testing.T) {
 		{"multi trusted unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "", "gemini-4-neon", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
 		{"multi trusted opus+grok does not inflate to opus for neon finder", "gemini-4-neon", "", "", "claude-opus-5-5, grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
 		{"multi trusted opus+grok does not drop sonnet low to tier1 floor", "claude-sonnet-5-5", "low", "", "claude-opus-5-5, grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-opus-5-5, grok-4.7-medium"},
+		// Single-model Tier-2 low-effort guard (7385.7), suffixed/empty segments (7385.5),
+		// and empty/unranked trusted bar edges (7385.6).
+		{"single trusted sonnet 5.5 low stays at trusted not floor", "claude-sonnet-5-5", "low", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"suffixed entry grok high in multi trusted satisfies grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-high, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high, gemini-helium"},
+		{"empty comma segment skipped cleanly in multi trusted", "cursor/grok-4.7-high", "", "", "grok-4.7-medium,, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"empty trusted bar falls back to finder bare model", "claude-sonnet-5-5", "", "", "", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
+		{"unranked entry in trusted bar fails closed to finder bare model", "claude-sonnet-5-5", "", "", "grok-4.7-medium, qwen4-35b-a3b", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
 	} {
 		got := VerifierBar(Parse(c.finder, c.effort), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
 		if got != c.want {
