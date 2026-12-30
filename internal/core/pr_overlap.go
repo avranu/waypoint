@@ -828,13 +828,20 @@ func (s *Service) onPROverlapEvent(ctx context.Context, e *Event) {
 	}
 	switch e.Kind {
 	case EvPRActivity:
+		prID := dataInt(e, "pr_id")
+		if prID == 0 {
+			return
+		}
+		if e.New == "urgent" {
+			bg := withoutLineLocks(context.WithoutCancel(ctx))
+			s.goBG(func() {
+				s.clearReconcileMergeAfterForUrgentPR(bg, prID)
+			})
+			return
+		}
 		switch e.New {
 		case "opened", "reopened", "pushed", "ready", "edited", "closed", "merged", "superseded", "unsuperseded":
 		default:
-			return
-		}
-		prID := dataInt(e, "pr_id")
-		if prID == 0 {
 			return
 		}
 		bg := withoutLineLocks(context.WithoutCancel(ctx))

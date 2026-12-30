@@ -321,9 +321,8 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 	}
 
 	// 2. Urgent CI lane (ci-urgent) takes precedence over non-urgent PRs unless
-	// an explicit directional relation above requires the non-urgent PR first
-	// (WP-2906).
-	if a.Urgent != b.Urgent {
+	// any explicit directional relation above weighs in (WP-2906).
+	if aFirstVotes == 0 && bFirstVotes == 0 && a.Urgent != b.Urgent {
 		if a.Urgent {
 			return a.ID, b.ID, fmt.Sprintf("#%d is ci-urgent while #%d is non-urgent", a.Number, b.Number)
 		}

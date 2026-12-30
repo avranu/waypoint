@@ -342,14 +342,46 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 		return s.deferOverlapPreEnqueueCAS(ctx, row, snap, s.now().Add(5*time.Minute), "deferred to live session "+who+" on #"+strconv.Itoa(prB.Number))
 	}
 
-	// If a Stage-1 stack retarget failed transiently and deferred into StageApply,
-	// ensure the base retarget succeeds before enqueuing Stage 2.
+	// Before enqueuing Stage 2 on an ActionStack row, re-check the ci-urgent /
+	// blocked-parent guard on EVERY StageApply/ActionStack row — including rows
+	// where Stage 1 already retargeted childPR onto parentPR.HeadRef (c12781,
+	// 7371.1, WP-2906). If already retargeted, revert childPR's base back to
+	// row.BaseRef BEFORE finalizing resolved/keep_separate so the child is
+	// never left stranded on the parent's head branch.
 	if isApply && row.Action == proverlap.ActionStack {
 		parentPR, childPR := otherPR, targetPR
 		if row.ParentPRID == prA.ID && row.ChildPRID == prB.ID {
 			parentPR, childPR = prA, prB
 		} else if row.ParentPRID == prB.ID && row.ChildPRID == prA.ID {
 			parentPR, childPR = prB, prA
+		}
+		if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
+			if childPR.BaseRef == parentPR.HeadRef && row.BaseRef != "" && row.BaseRef != childPR.BaseRef {
+				f, ferr := s.forgeByID(ctx, prA.ForgeID)
+				if ferr != nil {
+					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge to revert stack base: "+ferr.Error(), true)
+				}
+				if rerr := s.revertPRBaseForReconcile(ctx, f, projectID, childPR, row.BaseRef, why); rerr != nil {
+					if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
+						return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
+							fmt.Sprintf("reverting #%d base from %s back to %s failed: %v", childPR.Number, childPR.BaseRef, row.BaseRef, rerr))
+					}
+					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
+						fmt.Sprintf("reverting #%d base from %s back to %s failed (will retry): %v", childPR.Number, childPR.BaseRef, row.BaseRef, rerr), true)
+				}
+			}
+			note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
+			s.log.InfoContext(ctx, "downgrading deferred stage-2 overlap stack behind blocked parent",
+				"overlap", row.ID, "child", childPR.Number, "parent", parentPR.Number, "why", why)
+			var downgraded proverlap.ReconcileDecision
+			if row.Decision != nil {
+				downgraded = *row.Decision
+			}
+			downgraded.Action = proverlap.ActionKeepSeparate
+			downgraded.ParentPRNumber = 0
+			downgraded.ChildPRNumber = 0
+			s.finalizeReconciliationCAS(ctx, nil, projectID, snap, 0, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+			return nil
 		}
 		if childPR.BaseRef != parentPR.HeadRef {
 			// Only retarget if both PRs are still on the recorded shared base;
@@ -360,22 +392,6 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 			if s.wouldCreateStackCycle(ctx, childPR, parentPR) {
 				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
 					fmt.Sprintf("refused stacking #%d onto #%d: would create a stack cycle", childPR.Number, parentPR.Number))
-			}
-			// Guard against retargeting if the child became ci-urgent (or the
-			// parent became blocked) between Stage 1 and Stage 2 (WP-2906, 7363.1).
-			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
-				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
-				s.log.InfoContext(ctx, "downgrading deferred stage-2 overlap stack behind blocked parent",
-					"overlap", row.ID, "child", childPR.Number, "parent", parentPR.Number, "why", why)
-				var downgraded proverlap.ReconcileDecision
-				if row.Decision != nil {
-					downgraded = *row.Decision
-				}
-				downgraded.Action = proverlap.ActionKeepSeparate
-				downgraded.ParentPRNumber = 0
-				downgraded.ChildPRNumber = 0
-				s.finalizeReconciliationCAS(ctx, nil, projectID, snap, 0, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
-				return nil
 			}
 			f, ferr := s.forgeByID(ctx, prA.ForgeID)
 			if ferr != nil {
@@ -1859,6 +1875,15 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		// cleanly to StatusResolved (kept separate) instead of retrying into
 		// needs_person escalation (WP-ADR179).
 		if row.Stage == proverlap.StageAssess {
+			// Re-read both PRs fresh so a ci-urgent label added after the
+			// initial Stage-1 job load is immediately seen before retargeting
+			// (c12793, WP-2906).
+			if freshParent, perr := s.prByID(ctx, s.db.R, parentPR.ID); perr == nil {
+				parentPR = freshParent
+			}
+			if freshChild, cerr := s.prByID(ctx, s.db.R, childPR.ID); cerr == nil {
+				childPR = freshChild
+			}
 			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
 				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
 				s.log.InfoContext(ctx, "downgrading automatic overlap stack behind blocked parent",
@@ -1922,6 +1947,39 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			return
 		}
+		// If Stage 2 pushed nothing (zero-conflict ConflictsResolved) and child
+		// became ci-urgent in the meantime, revert its base (if retargeted) and
+		// downgrade cleanly rather than finalizing a stack behind a non-urgent
+		// parent (WP-2906).
+		if !pushed {
+			freshParent, freshChild := parentPR, childPR
+			if p, perr := s.prByID(ctx, s.db.R, parentPR.ID); perr == nil {
+				freshParent = p
+			}
+			if c, cerr := s.prByID(ctx, s.db.R, childPR.ID); cerr == nil {
+				freshChild = c
+			}
+			if why := s.prBlockedForAutoParent(ctx, freshParent, freshChild); why != "" {
+				if freshChild.BaseRef == freshParent.HeadRef && row.BaseRef != "" && row.BaseRef != freshChild.BaseRef {
+					if rerr := s.revertPRBaseForReconcile(ctx, f, projectID, freshChild, row.BaseRef, why); rerr != nil {
+						s.log.WarnContext(ctx, "revert unpushed stage-2 stack base after urgent guard", "overlap", row.ID, "err", rerr)
+						// Leave row in failed state? Defer/escalate via markOverlapResolvedForJob is unsafe if stacked;
+						// keep hold by escalating to needs_person when revert fails.
+						dec.NeedsHumanReason = fmt.Sprintf("could not revert #%d base from %s back to %s (%v)", freshChild.Number, freshChild.BaseRef, row.BaseRef, rerr)
+						reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, dec, false)
+						s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, dec, proverlap.StatusNeedsPerson, parentPR.ID, childPR.ID, 0, 0, reqID, 0, "", dec.NeedsHumanReason, true)
+						return
+					}
+				}
+				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", freshChild.Number, freshParent.Number, why)
+				downgraded := *dec
+				downgraded.Action = proverlap.ActionKeepSeparate
+				downgraded.ParentPRNumber = 0
+				downgraded.ChildPRNumber = 0
+				s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+				return
+			}
+		}
 		if err := s.retargetPRForReconcile(ctx, f, projectID, parentPR, childPR, dec.Summary); err != nil {
 			// Stage-2 push already succeeded: park in StageRetarget with pushedSHA
 			// recorded so (1) the push webhook does not reset to Stage 1, (2) auto-merge
@@ -1955,6 +2013,32 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		if keepPR == nil || closePR == nil || keepPR.ID == closePR.ID {
 			s.markOverlapResolvedForJob(ctx, row.ID, jobID, proverlap.StatusFailed, "consolidate decision did not name valid PRs")
 			return
+		}
+		// Stage 1 guard: do not consolidate a ci-urgent PR into a non-urgent PR
+		// (closing the urgent PR into the normal lane) unless an explicit
+		// prerequisite requires it (WP-2906). Checked before prepareAgentSupersede
+		// so we downgrade cleanly to keep_separate instead of paging a human.
+		if row.Stage == proverlap.StageAssess {
+			freshKeep, freshClose := keepPR, closePR
+			if k, kerr := s.prByID(ctx, s.db.R, keepPR.ID); kerr == nil {
+				freshKeep = k
+			}
+			if c, cerr := s.prByID(ctx, s.db.R, closePR.ID); cerr == nil {
+				freshClose = c
+			}
+			if freshClose.urgent() && !freshKeep.urgent() {
+				if why := s.prBlockedForAutoParent(ctx, freshKeep, freshClose); why != "" {
+					note := fmt.Sprintf("kept pull requests separate (skipped consolidating ci-urgent #%d into non-urgent #%d: %s)", freshClose.Number, freshKeep.Number, why)
+					s.log.InfoContext(ctx, "downgrading automatic overlap consolidate closing urgent PR into non-urgent PR",
+						"overlap", row.ID, "close", freshClose.Number, "keep", freshKeep.Number, "why", why)
+					downgraded := *dec
+					downgraded.Action = proverlap.ActionKeepSeparate
+					downgraded.KeepPRNumber = 0
+					downgraded.ClosePRNumber = 0
+					s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+					return
+				}
+			}
 		}
 		// Stage 2 finished on keepPR: NEVER close closePR (or escalate as a
 		// post-push consolidation hold) unless keepPR pushed cleanly!
@@ -2690,6 +2774,46 @@ func (s *Service) retargetPRForReconcile(ctx context.Context, f *Forge, projectI
 	})
 }
 
+// revertPRBaseForReconcile restores child's base branch to targetBase on the
+// forge and in SQLite (under stackmove lock) when a deferred Stage-2 stack is
+// cancelled before any merge commit was pushed (c12781, 7371.1, WP-2906).
+func (s *Service) revertPRBaseForReconcile(ctx context.Context, f *Forge, projectID int64, child *PullRequest, targetBase, reason string) error {
+	defer forgeLocks.lock(fmt.Sprintf("stackmove:%d", child.ID))()
+	cur, err := s.prByID(ctx, s.db.R, child.ID)
+	if err != nil {
+		return err
+	}
+	if (cur.State != "open" && cur.State != "draft") || cur.SupersededAt != nil {
+		return invalid("PR #%d is %s", cur.Number, cur.State)
+	}
+	if cur.BaseRef == targetBase {
+		return nil
+	}
+	rb, ok := s.Forges.(ForgePRRetargeter)
+	if !ok {
+		return errors.New("this forge client can't change a pull request's base")
+	}
+	if err := rb.EditPRBase(ctx, f, cur.Repo, cur.Number, targetBase); err != nil {
+		return err
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := setPRBase(ctx, t, cur.ID, targetBase, s.now()); err != nil {
+			return err
+		}
+		detail := fmt.Sprintf("unstacked #%d (restored base from %s to %s)", cur.Number, cur.BaseRef, targetBase)
+		if reason != "" {
+			detail += ": " + excerpt(reason, 200)
+		}
+		t.audit(AuditEntry{
+			Action: "pr.edit", Category: AuditControl, ProjectID: projectID,
+			TargetType: "pr", TargetID: cur.ID, Target: fmt.Sprintf("%s#%d", cur.Repo, cur.Number),
+			URL: cur.URL, Actor: "pr overlap reconciliation", Detail: detail,
+		})
+		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "edited", Data: map[string]any{"pr_id": cur.ID}})
+		return nil
+	})
+}
+
 // stage2MatchesPlan verifies that a Stage-2 apply job's returned decision
 // matches the approved Stage-1 action and PR roles stored on row.
 func stage2MatchesPlan(row *prOverlapRow, dec *proverlap.ReconcileDecision, prA, prB *PullRequest) error {
@@ -2739,7 +2863,11 @@ func (s *Service) hasExplicitPrerequisiteForPRs(ctx context.Context, parent, chi
 	if parent == nil || child == nil || parent.ID == 0 || child.ID == 0 {
 		return false, nil
 	}
-	if proverlap.HasExplicitPrerequisite(s.issueRelationsBetweenPRs(ctx, parent, child), parent.ID, child.ID) {
+	rels, rerr := s.issueRelationsBetweenPRsErr(ctx, parent, child)
+	if rerr != nil {
+		return false, rerr
+	}
+	if proverlap.HasExplicitPrerequisite(rels, parent.ID, child.ID) {
 		return true, nil
 	}
 	var one int
@@ -2752,6 +2880,70 @@ func (s *Service) hasExplicitPrerequisiteForPRs(ctx context.Context, parent, chi
 		return false, err
 	}
 	return true, nil
+}
+
+// clearReconcileMergeAfterForUrgentPR drops any automatic waypoint/pr-reconcile
+// pr_merge_after rows that still order a newly ci-urgent PR behind a non-urgent
+// PR without an explicit prerequisite (WP-2906). Person-set edges
+// (created_agent == ""), other-agent edges, and explicit dependencies are
+// preserved untouched.
+func (s *Service) clearReconcileMergeAfterForUrgentPR(ctx context.Context, prID int64) {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || !pr.urgent() {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT after_id FROM pr_merge_after WHERE pr_id = ? AND created_agent = ?`,
+		pr.ID, "waypoint/pr-reconcile")
+	if err != nil {
+		s.log.WarnContext(ctx, "read reconcile merge_after rows for urgent PR", "pr", pr.ID, "err", err)
+		return
+	}
+	var afterIDs []int64
+	for rows.Next() {
+		var afterID int64
+		if rows.Scan(&afterID) == nil {
+			afterIDs = append(afterIDs, afterID)
+		}
+	}
+	_ = rows.Close()
+	if len(afterIDs) == 0 {
+		return
+	}
+	cleared := false
+	for _, afterID := range afterIDs {
+		parent, perr := s.prByID(ctx, s.db.R, afterID)
+		if perr != nil || parent.urgent() {
+			continue
+		}
+		explicit, eerr := s.hasExplicitPrerequisiteForPRs(ctx, parent, pr)
+		if eerr != nil {
+			s.log.WarnContext(ctx, "check explicit prerequisite before clearing reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", eerr)
+			continue
+		}
+		if explicit {
+			continue
+		}
+		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+			res, derr := t.ExecContext(ctx, `DELETE FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND created_agent = ?`,
+				pr.ID, afterID, "waypoint/pr-reconcile")
+			if derr != nil {
+				return derr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				cleared = true
+			}
+			return nil
+		}); werr != nil {
+			s.log.WarnContext(ctx, "delete stale reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", werr)
+		} else if cleared {
+			s.log.InfoContext(ctx, "cleared stale waypoint/pr-reconcile merge_after behind non-urgent parent after PR became ci-urgent",
+				"pr", pr.Number, "parent", parent.Number)
+		}
+	}
+	if cleared {
+		s.nudgeLine(ctx, pr)
+		s.nudgeBabysit(pr.ID, false)
+	}
 }
 
 // prBlockedForAutoParent reports a reason why parent must not automatically
@@ -2820,18 +3012,28 @@ func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID
 	if childID == 0 || parentID == 0 || childID == parentID {
 		return false, "invalid pair", nil
 	}
-	if parent, err := s.prByID(ctx, s.db.R, parentID); err == nil {
-		if child, err := s.prByID(ctx, s.db.R, childID); err == nil {
-			if why := s.prBlockedForAutoParent(ctx, parent, child); why != "" {
-				s.log.InfoContext(ctx, "skipping automatic reconcile merge_after behind blocked parent",
-					"child", child.Number, "parent", parent.Number, "why", why)
-				return false, why, nil
-			}
+	parent, err := s.prByID(ctx, s.db.R, parentID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, "parent pull request not found", nil
 		}
+		return false, "", err
+	}
+	child, err := s.prByID(ctx, s.db.R, childID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, "child pull request not found", nil
+		}
+		return false, "", err
+	}
+	if why := s.prBlockedForAutoParent(ctx, parent, child); why != "" {
+		s.log.InfoContext(ctx, "skipping automatic reconcile merge_after behind blocked parent",
+			"child", child.Number, "parent", parent.Number, "why", why)
+		return false, why, nil
 	}
 	var applied bool
 	var skipReason string
-	err := s.write(ctx, SystemActor(), func(t *tx) error {
+	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		loop, err := s.mergeLoop(ctx, t, parentID, childID, map[int64][]PRMergeWait{})
 		if err != nil {
 			return err

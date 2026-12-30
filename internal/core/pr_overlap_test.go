@@ -3310,4 +3310,111 @@ func TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent(t *testing.T) {
 			t.Fatalf("Stage-2 guard must not retarget ci-urgent #51 off main, got %q", p51After.BaseRef)
 		}
 	})
+
+	t.Run("stage2_already_retargeted_reverts_base_when_child_becomes_urgent", func(t *testing.T) {
+		be, p50, p51, ovID, _ := setupPair(t, false)
+		// Simulate the REAL Stage-1 -> Stage-2 flow: Stage 1 ran while #51 was non-urgent,
+		// retargeted #51 onto feat-50, and transitioned the row to StageApply/ActionStack.
+		// Then #51 is labeled ci-urgent before Stage 2 dispatches (c12781 / 7371.1).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET base_ref = 'feat-50' WHERE id = ?`, p51.ID); err != nil {
+			t.Fatal(err)
+		}
+		decJSON := `{"action":"stack","parent_pr_number":50,"child_pr_number":51,"summary":"stack 51 on 50"}`
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+			SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, target_pr_id = ?,
+			    runner_job_id = NULL, decision_json = ?
+			WHERE id = ?`,
+			PROverlapStatusApplying, "apply", PROverlapActionStack, p50.ID, p51.ID, p51.ID, decJSON, ovID); err != nil {
+			t.Fatal(err)
+		}
+		jobsBefore := len(overlapReconcileJobs(t, be))
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatal(err)
+		}
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved || ov.Action != PROverlapActionKeepSeparate {
+			t.Fatalf("expected already-retargeted Stage-2 guard to downgrade to resolved/keep_separate, got status=%q action=%q note=%q", ov.Status, ov.Action, ov.OutcomeNote)
+		}
+		if p51After := be.pr(51); p51After.BaseRef != "main" {
+			t.Fatalf("expected ci-urgent #51 base_ref reverted from feat-50 back to main, got %q", p51After.BaseRef)
+		}
+		if jobsAfter := len(overlapReconcileJobs(t, be)); jobsAfter != jobsBefore {
+			t.Fatalf("expected NO Stage-2 job enqueued after urgent downgrade, before=%d after=%d", jobsBefore, jobsAfter)
+		}
+	})
+
+	t.Run("urgent_activity_clears_stale_reconcile_merge_after_preserves_person_edge", func(t *testing.T) {
+		be, p50, p51, _, _ := setupPair(t, false)
+		now := be.clockNow().UnixMilli()
+		// Insert a stale waypoint/pr-reconcile ordering edge (#51 after #50) created before #51 became urgent.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_merge_after(pr_id, after_id, created_at, created_agent) VALUES (?, ?, ?, ?)`,
+			p51.ID, p50.ID, now, "waypoint/pr-reconcile"); err != nil {
+			t.Fatal(err)
+		}
+		// Trigger EvPRActivity("urgent") via onPROverlapEvent.
+		be.s.onPROverlapEvent(be.ctx, &Event{Kind: EvPRActivity, New: "urgent", Data: map[string]any{"pr_id": p51.ID}})
+		be.s.Wait()
+		var cnt int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`, p51.ID, p50.ID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 0 {
+			t.Fatalf("expected EvPRActivity(urgent) to clear stale waypoint/pr-reconcile merge_after row, got %d", cnt)
+		}
+
+		// Person-set merge_after (created_agent='') must NOT be deleted on urgent activity.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_merge_after(pr_id, after_id, created_at, created_by, created_agent) VALUES (?, ?, ?, ?, '')`,
+			p51.ID, p50.ID, now, be.admin.User.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.onPROverlapEvent(be.ctx, &Event{Kind: EvPRActivity, New: "urgent", Data: map[string]any{"pr_id": p51.ID}})
+		be.s.Wait()
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`, p51.ID, p50.ID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 1 {
+			t.Fatalf("expected person-set merge_after row to remain intact on urgent activity, got %d", cnt)
+		}
+	})
+
+	t.Run("action_consolidate_downgraded_when_closing_urgent_into_non_urgent", func(t *testing.T) {
+		be, _, _, ovID, jobID := setupPair(t, false)
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionConsolidate,
+				KeepPRNumber:     50,
+				ClosePRNumber:    51,
+				GoalAlignment:    "Combine into #50",
+				ArchitecturePlan: "Fold #51 into non-urgent #50 and close #51",
+				Summary:          "Consolidate #51 into #50",
+			},
+			"pushed": false,
+		})
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved || ov.Action != PROverlapActionKeepSeparate {
+			t.Fatalf("expected ActionConsolidate closing ci-urgent #51 into non-urgent #50 to downgrade to resolved/keep_separate, got status=%q action=%q note=%q", ov.Status, ov.Action, ov.OutcomeNote)
+		}
+	})
+
+	t.Run("build_overlap_context_uses_fresh_urgent_suggested_parent", func(t *testing.T) {
+		be, p50, p51, ovID, _ := setupPair(t, false)
+		row := &prOverlapRow{
+			ID:                  ovID,
+			Repo:                "me/app",
+			BaseRef:             "main",
+			Severity:            "high",
+			SuggestedParentPRID: p50.ID, // stale non-urgent parent stored before #51 became urgent
+		}
+		rctx, _ := be.s.buildPROverlapContext(be.ctx, row, p50, p51, be.p.ID, be.admin.User.ID, p51, p50, diff, diff)
+		if rctx.Signal.SuggestedParentID != p51.ID || rctx.Signal.SuggestedChildID != p50.ID {
+			t.Fatalf("expected buildPROverlapContext to use fresh urgent SuggestedParentID=%d, got parent=%d child=%d note=%q",
+				p51.ID, rctx.Signal.SuggestedParentID, rctx.Signal.SuggestedChildID, rctx.Signal.SuggestedOrderNote)
+		}
+	})
 }

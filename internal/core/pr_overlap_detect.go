@@ -390,11 +390,29 @@ func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (st
 // parent, duplicates, supersedes, relates) between issues linked to low and
 // issues linked to high.
 func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullRequest) []proverlap.RelationSignal {
+	rels, err := s.issueRelationsBetweenPRsErr(ctx, low, high)
+	if err != nil {
+		s.log.WarnContext(ctx, "read issue relations between overlapping PRs", "low", low.ID, "high", high.ID, "err", err)
+		return nil
+	}
+	return rels
+}
+
+// issueRelationsBetweenPRsErr is issueRelationsBetweenPRs returning database
+// read errors so fail-closed policy guards can distinguish a transient DB error
+// from an absence of explicit relations (WP-2906).
+func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
 	sys := SystemActor()
 	linksA, errA := s.prLinks(ctx, sys, []any{low.ID})
+	if errA != nil {
+		return nil, errA
+	}
 	linksB, errB := s.prLinks(ctx, sys, []any{high.ID})
-	if errA != nil || errB != nil || len(linksA) == 0 || len(linksB) == 0 {
-		return nil
+	if errB != nil {
+		return nil, errB
+	}
+	if len(linksA) == 0 || len(linksB) == 0 {
+		return nil, nil
 	}
 	aIssues := map[int64]string{}
 	for _, l := range linksA {
@@ -420,7 +438,7 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 		}
 	}
 	if len(allIDs) < 2 {
-		return nil
+		return nil, nil
 	}
 
 	var out []proverlap.RelationSignal
@@ -441,79 +459,91 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 		  AND (kind != 'follows' OR (coalesce(basis, '') != 'inferred' AND coalesce(found, '') NOT IN ('session', 'files')))`
 	args := append(slices.Clone(allIDs), allIDs...)
 	rows, err := s.db.R.QueryContext(ctx, q, args...)
-	if err == nil {
-		for rows.Next() {
-			var srcID, dstID int64
-			var kind, subkind string
-			if rows.Scan(&srcID, &dstID, &kind, &subkind) != nil {
-				continue
-			}
-			srcKeyA, srcInA := aIssues[srcID]
-			dstKeyB, dstInB := bIssues[dstID]
-			if srcInA && dstInB {
-				addSig(proverlap.RelationSignal{
-					Kind:        kind,
-					Subkind:     subkind,
-					SourcePRID:  low.ID,
-					TargetPRID:  high.ID,
-					SourceIssue: srcKeyA,
-					TargetIssue: dstKeyB,
-					Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyA, low.Number, kind, dstKeyB, high.Number),
-				})
-			}
-			srcKeyB, srcInB := bIssues[srcID]
-			dstKeyA, dstInA := aIssues[dstID]
-			if srcInB && dstInA {
-				addSig(proverlap.RelationSignal{
-					Kind:        kind,
-					Subkind:     subkind,
-					SourcePRID:  high.ID,
-					TargetPRID:  low.ID,
-					SourceIssue: srcKeyB,
-					TargetIssue: dstKeyA,
-					Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyB, high.Number, kind, dstKeyA, low.Number),
-				})
-			}
-		}
-		_ = rows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for rows.Next() {
+		var srcID, dstID int64
+		var kind, subkind string
+		if scanErr := rows.Scan(&srcID, &dstID, &kind, &subkind); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		srcKeyA, srcInA := aIssues[srcID]
+		dstKeyB, dstInB := bIssues[dstID]
+		if srcInA && dstInB {
+			addSig(proverlap.RelationSignal{
+				Kind:        kind,
+				Subkind:     subkind,
+				SourcePRID:  low.ID,
+				TargetPRID:  high.ID,
+				SourceIssue: srcKeyA,
+				TargetIssue: dstKeyB,
+				Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyA, low.Number, kind, dstKeyB, high.Number),
+			})
+		}
+		srcKeyB, srcInB := bIssues[srcID]
+		dstKeyA, dstInA := aIssues[dstID]
+		if srcInB && dstInA {
+			addSig(proverlap.RelationSignal{
+				Kind:        kind,
+				Subkind:     subkind,
+				SourcePRID:  high.ID,
+				TargetPRID:  low.ID,
+				SourceIssue: srcKeyB,
+				TargetIssue: dstKeyA,
+				Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyB, high.Number, kind, dstKeyA, low.Number),
+			})
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return nil, rerr
+	}
+	_ = rows.Close()
 
 	// #nosec G202 -- idList builds fixed ? placeholders; values are bound
 	pRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
-	if err == nil {
-		for pRows.Next() {
-			var childID, parentID int64
-			if pRows.Scan(&childID, &parentID) != nil {
-				continue
-			}
-			if cKey, okC := aIssues[childID]; okC {
-				if pKey, okP := bIssues[parentID]; okP {
-					addSig(proverlap.RelationSignal{
-						Kind:        "parent",
-						SourcePRID:  low.ID,
-						TargetPRID:  high.ID,
-						SourceIssue: cKey,
-						TargetIssue: pKey,
-						Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, low.Number, pKey, high.Number),
-					})
-				}
-			}
-			if cKey, okC := bIssues[childID]; okC {
-				if pKey, okP := aIssues[parentID]; okP {
-					addSig(proverlap.RelationSignal{
-						Kind:        "parent",
-						SourcePRID:  high.ID,
-						TargetPRID:  low.ID,
-						SourceIssue: cKey,
-						TargetIssue: pKey,
-						Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, high.Number, pKey, low.Number),
-					})
-				}
+	if err != nil {
+		return nil, err
+	}
+	for pRows.Next() {
+		var childID, parentID int64
+		if scanErr := pRows.Scan(&childID, &parentID); scanErr != nil {
+			_ = pRows.Close()
+			return nil, scanErr
+		}
+		if cKey, okC := aIssues[childID]; okC {
+			if pKey, okP := bIssues[parentID]; okP {
+				addSig(proverlap.RelationSignal{
+					Kind:        "parent",
+					SourcePRID:  low.ID,
+					TargetPRID:  high.ID,
+					SourceIssue: cKey,
+					TargetIssue: pKey,
+					Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, low.Number, pKey, high.Number),
+				})
 			}
 		}
-		_ = pRows.Close()
+		if cKey, okC := bIssues[childID]; okC {
+			if pKey, okP := aIssues[parentID]; okP {
+				addSig(proverlap.RelationSignal{
+					Kind:        "parent",
+					SourcePRID:  high.ID,
+					TargetPRID:  low.ID,
+					SourceIssue: cKey,
+					TargetIssue: pKey,
+					Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, high.Number, pKey, low.Number),
+				})
+			}
+		}
 	}
-	return out
+	if perr := pRows.Err(); perr != nil {
+		_ = pRows.Close()
+		return nil, perr
+	}
+	_ = pRows.Close()
+	return out, nil
 }
 
 func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, low, high *PullRequest, sig *proverlap.OverlapSignal, forceRecheck bool) (*proverlap.Record, bool, error) {
@@ -846,14 +876,16 @@ func (s *Service) buildPROverlapContext(ctx context.Context, row *prOverlapRow, 
 		hunkConflicts = proverlap.DetectHunkConflicts(diffA, diffB)
 	}
 	visibleRels := s.filterOverlapRelationsForActor(ctx, ownerActor, projectID, row.Relations)
-	_, _, orderNote := proverlap.SuggestStackOrder(sumA, sumB, visibleRels)
-	sugParent := row.SuggestedParentPRID
-	sugChild := prB.ID
-	switch sugParent {
-	case prB.ID:
-		sugChild = prA.ID
-	case 0:
-		sugParent = prA.ID
+	sugParent, sugChild, orderNote := proverlap.SuggestStackOrder(sumA, sumB, visibleRels)
+	if sugParent == 0 {
+		sugParent = row.SuggestedParentPRID
+		sugChild = prB.ID
+		switch sugParent {
+		case prB.ID:
+			sugChild = prA.ID
+		case 0:
+			sugParent = prA.ID
+		}
 	}
 
 	sig := proverlap.OverlapSignal{
