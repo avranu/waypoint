@@ -457,11 +457,13 @@ func TestRenumberReasons(t *testing.T) {
 			t.Errorf("reason = %q, want %q", got, tc.want)
 		}
 	}
-	pr := &PullRequest{BaseRef: "main"}
-	msg, lines := renumberMessage(pr, []numbering.Move{first, mv(numbering.WhyAfter, 0, "0003_y.sql")})
+	msg, lines := renumberMessage(renumberBaseLabel("main", ""), []numbering.Move{first, mv(numbering.WhyAfter, 0, "0003_y.sql")})
 	want := "Merge queue: renumber 2 files\n\n0002_x.sql to 0009_x.sql (its number is not above the highest on main)\n0003_y.sql to 0009_y.sql (it follows 0002_x.sql, which moved)"
 	if msg != want || len(lines) != 2 {
 		t.Errorf("message = %q", msg)
+	}
+	if got := renumberBaseLabel("feature-stack", "main"); got != "feature-stack or main" {
+		t.Errorf("renumberBaseLabel = %q, want %q", got, "feature-stack or main")
 	}
 }
 
@@ -778,7 +780,7 @@ func TestRenumberStackedPRLeavesDefaultBranchMigrationsUntouched(t *testing.T) {
 	if len(se.sg.union.log) != 1 {
 		t.Fatalf("expected exactly 1 commit, got %q", se.sg.union.log)
 	}
-	if !strings.Contains(se.sg.union.log[0], "0421_stacked_new.sql to 0422_stacked_new.sql") {
+	if !strings.Contains(se.sg.union.log[0], "0421_stacked_new.sql to 0422_stacked_new.sql (its number is not above the highest on "+stackBase+" or main)") {
 		t.Fatalf("unexpected commit message: %q", se.sg.union.log[0])
 	}
 	if strings.Contains(se.sg.union.log[0], "0402_model_registry") || strings.Contains(se.sg.union.log[0], "0420_agent_sessions") {
@@ -1016,5 +1018,121 @@ func TestRenumberStackedPRDuplicateSuffixAgainstMainAndTooLarge(t *testing.T) {
 	// PR #6 (too-large) must NOT be flagged for exact-path m402Main.
 	if len(findings) != 1 || findings[0].PR != 5 || !strings.Contains(findings[0].Detail, "0430_model_registry.sql duplicates 0402_model_registry.sql already on main") {
 		t.Fatalf("unexpected clash findings: %+v", findings)
+	}
+}
+
+// WP-3033: fail-closed when default branch lookup or head read fails, memo
+// re-checks default branch head after renumberRetry without a webhook, and
+// renumberBaseMoved on a non-default base leaves sibling stacked memos intact.
+func TestRenumberStackedPRFailClosedAndMemoRefresh(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.noWaits()
+
+	const (
+		stackBase = "stack-a"
+		baseTip   = "base-tip-1"
+		mainTip1  = "main-tip-1"
+		mainTip2  = "main-tip-2"
+	)
+	m420 := rnDir + "0420_main_existing.sql"
+	m421 := rnDir + "0421_pr_new.sql"
+
+	se.sg.union = unionFake{
+		blobs: true,
+		head: map[string]string{
+			m420: "CREATE TABLE existing (id INTEGER);\n",
+			m421: "CREATE TABLE pr_new (id INTEGER);\n",
+		},
+	}
+	se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+	se.sg.fileAt[rnHead+":"+m421] = se.sg.union.head[m421]
+
+	renumberBase.Store(se.sg, &renumberDir{
+		heads: map[string][]string{
+			baseTip:  {rnDir + "0001_a.sql"},
+			mainTip1: {rnDir + "0001_a.sql", m420},
+			mainTip2: {rnDir + "0001_a.sql", m420, rnDir + "0421_landed_on_main.sql"},
+		},
+	})
+	se.sg.tips = map[string]string{
+		"fix-login": rnHead,
+		stackBase:   baseTip,
+		"main":      mainTip1,
+	}
+
+	pr := testPR
+	pr.HeadRepo, pr.BaseRef = "me/app", stackBase
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", pr)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(m420, m421)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+
+	// 1. DefaultBranch failure fails closed without committing.
+	se.sg.defaultBranch = "-"
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("committed when DefaultBranch failed: %q", se.sg.union.log)
+	}
+	se.sg.defaultBranch = ""
+
+	// 2. Missing default-branch head fails closed without committing.
+	delete(se.sg.tips, "main")
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("committed when default branch head read failed: %q", se.sg.union.log)
+	}
+	se.sg.tips["main"] = mainTip1
+
+	// 3. Clean pass establishes a memo with defBranch="main", defTip=mainTip1.
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("unexpected commit when PR migration is above main: %q", se.sg.union.log)
+	}
+
+	// Pushing to an unrelated non-default base must NOT drop stack-a's memo.
+	se.s.renumberBaseMoved(lineRef{forge: se.f.ID, repo: "me/app", base: "stack-other"})
+	if _, ok := renumberSeen.Load(se.s.lineRunKey(ref)); !ok {
+		t.Fatalf("renumberBaseMoved on non-default sibling base dropped %s's memo", stackBase)
+	}
+
+	// 4. Advance clock past renumberRetry with main unchanged: defTip matches,
+	// so DirAt is NOT called again.
+	asked := se.rnAsked()
+	later := se.s.now().Add(6 * time.Minute)
+	se.s.SetClock(func() time.Time { return later })
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if se.rnAsked() != asked {
+		t.Errorf("re-listed directories when main tip was unchanged: %d -> %d", asked, se.rnAsked())
+	}
+
+	// 5. Advance main without a push webhook (no renumberBaseMoved) and advance
+	// clock past renumberRetry again: cached defTip mismatch triggers re-run and
+	// renumbers 0421_pr_new.sql -> 0422_pr_new.sql while leaving 0420 untouched.
+	se.sg.tips["main"] = mainTip2
+	evenLater := later.Add(6 * time.Minute)
+	se.s.SetClock(func() time.Time { return evenLater })
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr_new.sql to 0422_pr_new.sql") {
+		t.Fatalf("expected renumber after main moved without webhook, got %q", se.sg.union.log)
+	}
+	if _, ok := se.sg.union.head[m420]; !ok {
+		t.Errorf("already-merged %s was deleted", m420)
 	}
 }

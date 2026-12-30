@@ -706,7 +706,7 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, defBranc
 	if err != nil {
 		return fail(what, err)
 	}
-	msg, lines := renumberMessageFor(renumberBaseLabel(pr.BaseRef, defBranch), moves)
+	msg, lines := renumberMessage(renumberBaseLabel(pr.BaseRef, defBranch), moves)
 	s.renumberBegin(pr.ID)
 	defer s.renumberEnd(pr.ID)
 	sha, err := rt.cl.CommitToBranch(ctx, rt.f, pr.Repo, pr.HeadRef, msg, files)
@@ -809,11 +809,7 @@ func renumberBaseLabel(base, defBranch string) string {
 }
 
 // renumberMessage is the commit message and the history's lines for moves.
-func renumberMessage(pr *PullRequest, moves []numbering.Move) (msg string, lines []string) {
-	return renumberMessageFor(pr.BaseRef, moves)
-}
-
-func renumberMessageFor(base string, moves []numbering.Move) (msg string, lines []string) {
+func renumberMessage(base string, moves []numbering.Move) (msg string, lines []string) {
 	for i, m := range moves {
 		prev := m
 		if i > 0 {
