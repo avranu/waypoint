@@ -445,7 +445,7 @@ func doctorPipelineFindings(ps []CIPipelineHealth) []CIFinding {
 				}
 				detail += "."
 				if h.StackedBlockedByParent > 0 {
-					detail += fmt.Sprintf(" %d stacked PR%s sit behind an unsettled or blocked parent.", h.StackedBlockedByParent, plural(h.StackedBlockedByParent))
+					detail += fmt.Sprintf(" %d stacked PR%s sit behind an unarmed, unsettled, or blocked parent.", h.StackedBlockedByParent, plural(h.StackedBlockedByParent))
 				}
 				detail += " Deep stacking serializes PRs and multiplies churn when parents move; prefer independent PRs unless code strictly depends on an open parent."
 				out = append(out, CIFinding{

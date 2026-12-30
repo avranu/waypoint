@@ -131,6 +131,9 @@ func TestCIDoctorPipelineHealthStackingCandYieldAndRounds(t *testing.T) {
 			t.Errorf("finding %q level = %q, want warn (%s)", kind, f.Level, f.Title)
 		}
 	}
+	if !strings.Contains(findingsByKind["stacking_drag"].Detail, "unarmed, unsettled, or blocked parent") {
+		t.Errorf("expected stacking_drag detail to mention unarmed parents, got %q", findingsByKind["stacking_drag"].Detail)
+	}
 }
 
 func TestCIDoctorFullRunIncludesQueuePushCandidates(t *testing.T) {

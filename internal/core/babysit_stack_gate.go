@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 )
@@ -12,12 +11,7 @@ import (
 const (
 	stackedParentHoldPrefix       = "waiting for stacked parent #"
 	stackedSupersededParentPrefix = "stacked on superseded pull request #"
-	// stackedUnarmedParentHoldMax bounds how long a stacked child holds behind
-	// an otherwise-healthy unarmed parent so a human-held unarmed base PR
-	// cannot silently deadlock an armed child forever (Audit #7340.2).
-	// Matches doctorGreenDraftIdle (2h) and rate-limits rounds behind a
-	// persistently unarmed parent to at most one per 2h (Audit #7346.6).
-	stackedUnarmedParentHoldMax = 2 * time.Hour
+	stackedNudgeMaxNodes          = 64
 )
 
 func isStackedParentHoldWait(wait string) bool {
@@ -77,9 +71,6 @@ func unstableParentReason(armed, superseded bool, mergeable *bool, ciState, baby
 
 // stackedParentUnstable reports whether pr is git-stacked on an open/draft
 // ancestor PR (up to its root base) that is currently unstable or blocked.
-// Hard blockers (superseded, conflicts, CI failed, active/blocked babysitter)
-// take precedence over a soft "unarmed" intermediate ancestor so an expired
-// unarmed-parent hold cannot mask a deeper broken ancestor (Audit #7346.7).
 // DB read errors fail closed (holding the child and logging a warning) so a
 // transient SQLite error does not cause churn rounds behind a churning parent
 // (Audit #7340.4).
@@ -87,13 +78,11 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 	if pr == nil || pr.BaseRef == "" {
 		return 0, ""
 	}
-	var softParent int
-	var softWhy string
 	seen := map[int64]bool{pr.ID: true}
 	cur := pr
 	for range 16 {
 		if cur.BaseRef == "" {
-			break
+			return 0, ""
 		}
 		kept, err := s.branchKept(ctx, s.db.R, cur.ForgeID, cur.Repo, cur.BaseRef)
 		if err != nil {
@@ -101,7 +90,7 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 			return cur.Number, "parent status unreadable"
 		}
 		if kept {
-			break
+			return 0, ""
 		}
 		parent, err := s.stackParent(ctx, s.db.R, cur)
 		if err != nil {
@@ -109,26 +98,21 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 			return cur.Number, "parent status unreadable"
 		}
 		if parent == nil || seen[parent.ID] {
-			break
+			return 0, ""
 		}
 		if parent.State != "open" && parent.State != "draft" {
-			break
+			return 0, ""
 		}
 		if endedBefore(parent, cur) {
-			break
+			return 0, ""
 		}
 		seen[parent.ID] = true
 		if why := s.stackAncestorUnstableReason(ctx, parent); why != "" {
-			if why != "unarmed" {
-				return parent.Number, why
-			}
-			if softParent == 0 {
-				softParent, softWhy = parent.Number, why
-			}
+			return parent.Number, why
 		}
 		cur = parent
 	}
-	return softParent, softWhy
+	return 0, ""
 }
 
 func (s *Service) stackAncestorUnstableReason(ctx context.Context, parent *PullRequest) string {
@@ -153,9 +137,9 @@ func (s *Service) stackAncestorUnstableReason(ctx context.Context, parent *PullR
 //     an unhealthy parent (Audit #7340.5).
 //   - A KeepOpen-superseded open ancestor escalates immediately to
 //     BabysitNeedsPerson instead of holding silently forever (Audit #7340.3).
-//   - An otherwise-healthy unarmed ancestor holds for at most
-//     stackedUnarmedParentHoldMax so a human-held unarmed parent cannot
-//     deadlock an armed child indefinitely (Audit #7340.2).
+//   - Any other unstable or unarmed open/draft ancestor holds the child
+//     cleanly until the ancestor settles, is armed, or closes/merges (waking
+//     the child via nudgeStackedChildren / onBabysitEvent; Audit #7354.1).
 func (s *Service) shouldHoldForStackedParent(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	if pr == nil || pr.urgent() {
 		return false
@@ -167,9 +151,6 @@ func (s *Service) shouldHoldForStackedParent(ctx context.Context, b *Babysit, pr
 	phase := "round"
 	if b.early != nil {
 		phase = "early"
-	}
-	if why == "unarmed" && b.State == BabysitWatching && isStackedParentHoldWait(b.Wait) && strings.Contains(b.Wait, "(unarmed)") && s.now().Sub(b.WaitSince) >= stackedUnarmedParentHoldMax {
-		return false
 	}
 	babysitStackedParentHolds.WithLabelValues(phase, why).Inc()
 	if why == "superseded" {
@@ -190,17 +171,10 @@ func (s *Service) shouldHoldForStackedParent(ctx context.Context, b *Babysit, pr
 	return true
 }
 
-// nudgeStackedChildren wakes active babysits on PRs stacked directly or
-// transitively on parent when parent leaves an unstable/blocked state so
-// held children resume immediately without waiting for the periodic sweep.
-func (s *Service) nudgeStackedChildren(ctx context.Context, parent *PullRequest) {
-	s.nudgeStackedChildrenMode(ctx, parent, false)
-}
-
-// nudgeHeldStackedChildrenByPRID loads parent by ID and wakes only stacked
-// descendants whose active babysit is currently in a stacked-parent hold,
-// covering non-babysit parent updates (CI green, arming, conflict clearing,
-// supersede clearing) even when the parent has no babysit row (Audit #7340.1).
+// nudgeHeldStackedChildrenByPRID loads parent by ID and wakes stacked
+// descendants currently held behind a stacked parent, covering non-babysit
+// parent updates (CI green, arming, conflict clearing, supersede clearing)
+// even when the parent has no babysit row (Audit #7340.1).
 func (s *Service) nudgeHeldStackedChildrenByPRID(ctx context.Context, parentID int64) {
 	if parentID == 0 {
 		return
@@ -209,30 +183,39 @@ func (s *Service) nudgeHeldStackedChildrenByPRID(ctx context.Context, parentID i
 	if err != nil || parent == nil {
 		return
 	}
-	s.nudgeStackedChildrenMode(ctx, parent, true)
+	s.nudgeStackedChildren(ctx, parent)
 }
 
-func (s *Service) nudgeStackedChildrenMode(ctx context.Context, parent *PullRequest, heldOnly bool) {
+// nudgeStackedChildren walks PRs stacked directly or transitively on parent
+// (BFS capped at stackedNudgeMaxNodes) and wakes only descendants whose active
+// babysit is currently in a stacked-parent wait so held children resume
+// immediately without disturbing unrelated siblings.
+func (s *Service) nudgeStackedChildren(ctx context.Context, parent *PullRequest) {
 	if parent == nil || parent.HeadRef == "" {
 		return
 	}
 	seen := map[int64]bool{parent.ID: true}
 	queue := []*PullRequest{parent}
-	for len(queue) > 0 && len(seen) < 64 {
+	for len(queue) > 0 && len(seen) < stackedNudgeMaxNodes {
 		cur := queue[0]
 		queue = queue[1:]
 		kids, err := s.prsStackedOn(ctx, cur)
 		if err != nil {
+			s.log.WarnContext(ctx, "stacked-parent gate: read stacked children for nudge", "parent_pr", cur.ID, "err", err)
 			continue
 		}
 		for _, k := range kids {
 			if seen[k.ID] {
 				continue
 			}
+			if len(seen) >= stackedNudgeMaxNodes {
+				return
+			}
 			seen[k.ID] = true
-			if !heldOnly {
-				s.nudgeBabysit(k.ID, false)
-			} else if kb, err := s.activeBabysit(ctx, s.db.R, k.ID); err == nil && kb != nil && isStackedParentWait(kb.Wait) {
+			kb, err := s.activeBabysit(ctx, s.db.R, k.ID)
+			if err != nil {
+				s.log.WarnContext(ctx, "stacked-parent gate: read child babysit for nudge", "child_pr", k.ID, "err", err)
+			} else if kb != nil && isStackedParentWait(kb.Wait) {
 				s.nudgeBabysit(k.ID, false)
 			}
 			queue = append(queue, k)
