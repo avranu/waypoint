@@ -291,7 +291,7 @@ func TestSlowHostFindings(t *testing.T) {
 func TestNotifyCIHealthOncePerWindow(t *testing.T) {
 	be := newBabysitEnv(t)
 	admins := []int64{be.admin.User.ID}
-	f := CIFinding{Kind: "host_no_progress", Title: "CI host runner2 has made no progress", key: "host_no_progress:runner2"}
+	f := CIFinding{Kind: "host_no_progress", Title: "CI host runner2 has made no progress", Key: "host_no_progress:runner2"}
 	count := func() int {
 		t.Helper()
 		var n int

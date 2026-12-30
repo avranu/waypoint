@@ -397,7 +397,7 @@ func (s *Service) guardTrip(ctx context.Context, t *tx, actor *Actor, machine st
 		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET left_alone_at = coalesce(left_alone_at, ?) WHERE id = ?`, at, sid.Int64); err != nil {
 			return nil, err
 		}
-		if err := s.stopStep(ctx, t, sid.Int64, "guard", "the quota guard stopped the session"); err != nil {
+		if err := s.stopStep(ctx, t, sid.Int64, StopGuard, "the quota guard stopped the session"); err != nil {
 			return nil, err
 		}
 	}
