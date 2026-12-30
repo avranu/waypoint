@@ -2584,6 +2584,17 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
+	if forced == nil {
+		if parentNum, why := s.stackedParentUnstable(ctx, pr); parentNum != 0 {
+			wait := stackedParentHoldWait(parentNum, why)
+			if b.early != nil {
+				b.early.outcome, b.early.wait = roundHeld, wait
+				return
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
+	}
 	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 		if b.early != nil {
 			if !isLiveSessionWait(b.Wait) {
@@ -3853,12 +3864,14 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	// rewrite of it is the same hold, not a new one.
 	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson ||
 		b.NeedsPersonReasonKind != "" && b.NeedsPersonReasonKind != reasonKind)
+	prevState := b.State
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
 		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait)) ||
 		(isRunnerWait(b.Wait) && isRunnerWait(wait)) ||
-		(isBabysitQuotaWait(b.Wait) && isBabysitQuotaWait(wait))) {
+		(isBabysitQuotaWait(b.Wait) && isBabysitQuotaWait(wait)) ||
+		(isStackedParentHoldWait(b.Wait) && isStackedParentHoldWait(wait))) {
 		since = b.WaitSince
 	}
 	newDeferSHA, newDeferAt := b.liveDeferSHA, b.liveDeferAt
@@ -3908,6 +3921,10 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, triggerSite
 	if stampDefer {
 		b.liveDeferSHA, b.liveDeferAt = newDeferSHA, newDeferAt
+	}
+	if pr != nil && ((isUnstableParentBabysitState(prevState) && !isUnstableParentBabysitState(state)) || (prevState != BabysitReady && state == BabysitReady)) {
+		pCopy := *pr
+		s.goBG(func() { s.nudgeStackedChildren(context.WithoutCancel(ctx), &pCopy) })
 	}
 	if enteredNeedsPerson {
 		cat := needsperson.CategoryFor(reasonKind)

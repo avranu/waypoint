@@ -49,14 +49,15 @@ const (
 
 // CIDoctor is wp ci doctor.
 type CIDoctor struct {
-	GeneratedAt time.Time     `json:"generated_at"`
-	Verdict     string        `json:"verdict"` // ok, warn, problem
-	Bottleneck  CIBottleneck  `json:"bottleneck"`
-	Findings    []CIFinding   `json:"findings"` // problems first
-	Pool        CIDoctorPool  `json:"pool"`
-	Lines       []CILine      `json:"lines"` // longest to drain first
-	Mains       []CIMain      `json:"mains"`
-	Jobs        []CIDoctorJob `json:"jobs"` // unreliable, then each repo's slowest full-tier jobs
+	GeneratedAt time.Time          `json:"generated_at"`
+	Verdict     string             `json:"verdict"` // ok, warn, problem
+	Bottleneck  CIBottleneck       `json:"bottleneck"`
+	Findings    []CIFinding        `json:"findings"` // problems first
+	Pool        CIDoctorPool       `json:"pool"`
+	Lines       []CILine           `json:"lines"` // longest to drain first
+	Mains       []CIMain           `json:"mains"`
+	Jobs        []CIDoctorJob      `json:"jobs"` // unreliable, then each repo's slowest full-tier jobs
+	Pipeline    []CIPipelineHealth `json:"pipeline,omitempty"`
 	// Missing: parts of the answer the doctor couldn't read in time (WP-1851).
 	Missing []string   `json:"missing,omitempty"`
 	CIWork  []CIWorkPR `json:"ci_work"` // armed pull requests that work on CI
@@ -403,11 +404,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds, Duplicates time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds, Duplicates, Pipeline time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second, Duplicates: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second, Duplicates: 10 * time.Second, Pipeline: 5 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -686,6 +687,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	})
 	var verifyFindings []CIFinding
 	var dupFindings []CIFinding
+	var pipelineFindings []CIFinding
 	side(func() {
 		t.step(s, ctx, "verify_holds", "the stuck pull request audit holds", bud.VerifyHolds, func(c context.Context) error {
 			var err error
@@ -705,6 +707,13 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return firstErr(err1, err2, err3)
 		})
 	})
+	side(func() {
+		t.step(s, ctx, "pipeline", "pipeline stacking, candidate yield, and round efficiency", bud.Pipeline, func(c context.Context) error {
+			var err error
+			d.Pipeline, pipelineFindings, err = s.doctorPipeline(c, now, visibleIn(c))
+			return err
+		})
+	})
 	wg.Wait()
 	d.Findings = append(d.Findings, limits.Findings...)
 
@@ -721,6 +730,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	extra = append(extra, churnFindings...)
 	extra = append(extra, verifyFindings...)
 	extra = append(extra, dupFindings...)
+	extra = append(extra, pipelineFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Key: "doctor_partial",
 			Title:  "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
@@ -877,6 +887,7 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 	}
 	var holdsSince int64
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(first_at), 0) FROM merge_holds`).Scan(&holdsSince)
+	candSHAsByPR := s.mergedCandidateSHAs(ctx, ref, now.Add(-doctorWeek-24*time.Hour))
 	var tot6, tot24, tot7 []float64
 	var timed []CIMergeTiming
 	for i, m := range merges {
@@ -891,7 +902,7 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		mt := CIMergeTiming{Number: m.number, Title: m.title, MergedAt: merged}
 		var run ciFullRun
 		if repo != nil {
-			run = fullRunOf(repo.hist, m.head)
+			run = fullRunForMerge(repo.hist, m.head, candSHAsByPR[m.id])
 		}
 		headAt := msTime(m.headAt)
 		if m.headAt == 0 {
@@ -1356,10 +1367,74 @@ type ciFullRun struct {
 	passed              bool
 }
 
+// isQueuePushRun reports whether task t belongs to a merge-queue candidate
+// push run (wp-queue/* branch). On draft-first repos these push runs carry
+// the actual full-tier CI validation for merged PRs.
+func isQueuePushRun(h *ciHistory, t ActionTask) bool {
+	if h == nil || t.Event != "push" {
+		return false
+	}
+	r, ok := h.runs[t.RunNumber]
+	if !ok {
+		return false
+	}
+	ref := strings.TrimPrefix(r.PrettyRef, "refs/heads/")
+	return strings.HasPrefix(ref, stackPrefix)
+}
+
+// mergedCandidateSHAs returns recent merged merge-queue candidate commit SHAs
+// keyed by pull request ID (newest first), so fullRunForMerge can time the
+// actual wp-queue/* full CI run on draft-first repos instead of only the tiny
+// post-ready `current` pull_request job.
+func (s *Service) mergedCandidateSHAs(ctx context.Context, ref lineRef, since time.Time) map[int64][]string {
+	out := map[int64][]string{}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT heads, commit_sha FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ? AND commit_sha != '' AND ended_at >= ?
+		ORDER BY ended_at DESC, id DESC`,
+		ref.forge, ref.repo, ref.base, stackMerged, since.UnixMilli())
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw, sha string
+		if rows.Scan(&raw, &sha) != nil || sha == "" {
+			continue
+		}
+		var heads []stackHead
+		if json.Unmarshal([]byte(raw), &heads) != nil {
+			continue
+		}
+		for _, h := range heads {
+			if h.PRID != 0 {
+				out[h.PRID] = append(out[h.PRID], sha)
+			}
+		}
+	}
+	return out
+}
+
+// fullRunForMerge finds the full-tier CI run for a merged pull request: on
+// draft-first repos that merged on a wp-queue/* candidate, it prefers the
+// candidate's full-tier push run over the post-ready pull_request stub; else
+// it falls back to fullRunOf(h, sha).
+func fullRunForMerge(h *ciHistory, sha string, candSHAs []string) ciFullRun {
+	for _, csha := range candSHAs {
+		if r := fullRunOfWithQueuePush(h, csha, true); r.ok {
+			return r
+		}
+	}
+	return fullRunOf(h, sha)
+}
+
 // fullRunOf finds the full-tier run of a pull request's head: its jobs'
 // first start and last end, when it was made, how many jobs ran again, the
 // job it ended on and whether it passed.
 func fullRunOf(h *ciHistory, sha string) ciFullRun {
+	return fullRunOfWithQueuePush(h, sha, false)
+}
+
+func fullRunOfWithQueuePush(h *ciHistory, sha string, allowQueuePush bool) ciFullRun {
 	var r ciFullRun
 	if h == nil || sha == "" {
 		return r
@@ -1368,7 +1443,13 @@ func fullRunOf(h *ciHistory, sha string) ciFullRun {
 	tries := map[string]int{}
 	latest := map[string]ActionTask{}
 	for _, t := range h.tasks {
-		if !strings.EqualFold(t.SHA, sha) || t.Event == "push" || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
+		if !strings.EqualFold(t.SHA, sha) || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
+			continue
+		}
+		if t.Event == "push" && (!allowQueuePush || !isQueuePushRun(h, t)) {
+			continue
+		}
+		if allowQueuePush && t.Event != "push" {
 			continue
 		}
 		runs[t.RunNumber] = true
@@ -2433,7 +2514,7 @@ func doctorJobs(d *CIDoctor, b *CIBoard, snap *ciSnapshot, selfStopped, conflict
 			continue
 		}
 		for _, t := range r.hist.tasks {
-			if t.Status != "success" || t.Event == "push" || r.hist.tierOf(t) == ciDraftTier || !validTime(t.Started) || t.Updated.Before(since) {
+			if t.Status != "success" || (t.Event == "push" && !isQueuePushRun(r.hist, t)) || r.hist.tierOf(t) == ciDraftTier || !validTime(t.Started) || t.Updated.Before(since) {
 				continue
 			}
 			k := ciJobKey(r.ref.repo, t.WorkflowID, t.Name)

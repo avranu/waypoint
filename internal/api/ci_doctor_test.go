@@ -28,12 +28,25 @@ func TestCIDoctorText(t *testing.T) {
 				Held: []core.CIHold{{What: "quiet", Seconds: 600}}, CIMergeSteps: core.CIMergeSteps{FullRun: 1500, Total: 2400}}}}},
 		Jobs: []core.CIDoctorJob{{Repo: "Robin/juno", Name: "juno-browser", Runs: 9, Success: 5, Failure: 1, Cancelled: 1, StoppedByFailure: 2, StoppedBy: "e2e", SlowRank: 2},
 			{Repo: "Robin/juno", Name: "e2e shard 2", Runs: 17, Success: 7, Failure: 4, OnePR: 272}},
+		Pipeline: []core.CIPipelineHealth{{
+			Repo: "Robin/juno", WindowDays: 7,
+			OpenPRs: 10, StackedPRs: 6, MaxStackDepth: 3, StackedBlockedByParent: 4,
+			OpenHoursTotal: 100, OpenHoursStacked: 75, OpenPushesTotal: 50, OpenPushesStacked: 40,
+			CandEnded: 20, CandMergedOn: 2, CandBatchEnded: 10, CandBatchMergedOn: 1, TopCancelReason: "head left line", TopCancelCount: 12,
+			RoundsTotal: 40, RoundsClassed: 40, RoundsNothingPushed: 20, RoundsRepeat: 8, RoundsCausedByLast: 4,
+		}},
 		CIWork: []core.CIWorkPR{{Repo: "Robin/juno", Number: 120, Title: "Fix flaky browser job", Position: 3, State: "watching", Issue: "JUNO-313"}},
 	}
 	out := ciDoctorText(d, "", true)
-	for _, want := range []string{"PROBLEM", "Bottleneck (stalled)", "next: wp pr babysit 117", "front #117", "STALLED", "full run 25m", "2 job re-runs", "#3 in line", "stacked places 6h: 6, 2 passed, 3 failed (2 refused), 1 cancelled; 3 re-run, 1 of them passed", "JUNO-313",
+	for _, want := range []string{"PROBLEM", "Bottleneck (stalled)", "next: wp pr babysit 117", "front #117", "STALLED", "full run 25m", "2 job re-runs", "#3 in line", "merge-queue candidates 6h: 6, 2 passed, 3 failed (2 refused), 1 cancelled; 3 re-run, 1 of them passed", "JUNO-313",
 		"full run ends on: juno-browser in 3 (takes 40m)", "held by (of 3 merges): waiting for forge-checks/codeql 18m in 2",
-		"merged before its full run passed", "after green: quiet 10m", "slowest #2", "2 stopped when e2e failed", "e2e shard 2: 17 runs, 7 passed, 4 failed, 0 cancelled [fails only with #272]"} {
+		"merged before its full run passed", "after green: quiet 10m", "slowest #2", "2 stopped when e2e failed", "e2e shard 2: 17 runs, 7 passed, 4 failed, 0 cancelled [fails only with #272]",
+		"Pipeline health (7d; open PR stacking, candidate yield, babysit rounds):",
+		"6/10 open PRs git-stacked (max depth 3, 75% open hours, 80% pushes, 4 behind unsettled parent)",
+		"merge-queue candidates 2/20 merged on (10%) [batches 1/10], top cancel: head left line (12)",
+		"40 babysit rounds (50% nothing pushed, 20% repeat, 10% caused by last)",
+		"Note: wp ci doctor is a rule-based snapshot",
+		"`wp pr flow`, `wp report ci line`, `wp pr rounds`, and `wp report ai`"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
