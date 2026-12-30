@@ -764,10 +764,21 @@ func TestSuggestStackOrderUrgentPriority(t *testing.T) {
 	normal := PRSummary{ID: 1, Number: 10, State: "open", GateState: "approved", CIState: "success", OpenedAt: &early}
 	urgent := PRSummary{ID: 2, Number: 11, State: "draft", CIState: "pending", OpenedAt: &late, Urgent: true}
 
-	// Without an explicit dependency, ci-urgent #11 must be suggested as parent.
+	// Without an explicit dependency, ci-urgent #11 must be suggested as parent
+	// regardless of argument order.
 	parent, child, why := SuggestStackOrder(normal, urgent, nil)
 	if parent != 2 || child != 1 || !strings.Contains(why, "ci-urgent") {
 		t.Fatalf("want ci-urgent #11 as parent without explicit dependency, got parent=%d child=%d why=%q", parent, child, why)
+	}
+	if p, c, _ := SuggestStackOrder(urgent, normal, nil); p != 2 || c != 1 {
+		t.Fatalf("want ci-urgent #11 as parent when passed first, got parent=%d child=%d", p, c)
+	}
+
+	// Both urgent falls through to normal progress rules (approved/open/green/older #10 wins).
+	urgentOld := normal
+	urgentOld.Urgent = true
+	if p, c, _ := SuggestStackOrder(urgentOld, urgent, nil); p != 1 || c != 2 {
+		t.Fatalf("both urgent should fall through to gate/state/CI ordering, got parent=%d child=%d", p, c)
 	}
 
 	// Non-directional relates does NOT warrant stacking ci-urgent behind normal.

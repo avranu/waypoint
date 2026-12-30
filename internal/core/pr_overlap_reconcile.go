@@ -362,10 +362,20 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 					fmt.Sprintf("refused stacking #%d onto #%d: would create a stack cycle", childPR.Number, parentPR.Number))
 			}
 			// Guard against retargeting if the child became ci-urgent (or the
-			// parent became blocked) between Stage 1 and Stage 2 (WP-2906).
+			// parent became blocked) between Stage 1 and Stage 2 (WP-2906, 7363.1).
 			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
 				note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", childPR.Number, parentPR.Number, why)
-				return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusResolved, note)
+				s.log.InfoContext(ctx, "downgrading deferred stage-2 overlap stack behind blocked parent",
+					"overlap", row.ID, "child", childPR.Number, "parent", parentPR.Number, "why", why)
+				var downgraded proverlap.ReconcileDecision
+				if row.Decision != nil {
+					downgraded = *row.Decision
+				}
+				downgraded.Action = proverlap.ActionKeepSeparate
+				downgraded.ParentPRNumber = 0
+				downgraded.ChildPRNumber = 0
+				s.finalizeReconciliationCAS(ctx, nil, projectID, snap, 0, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+				return nil
 			}
 			f, ferr := s.forgeByID(ctx, prA.ForgeID)
 			if ferr != nil {
@@ -2720,8 +2730,11 @@ func stage2MatchesPlan(row *prOverlapRow, dec *proverlap.ReconcileDecision, prA,
 }
 
 // hasExplicitPrerequisiteForPRs reports whether an explicit directional issue
-// dependency (blocks, supersedes, follows, parent) or a human-set merge-after
-// edge requires parent to land before child (WP-2906).
+// dependency (blocks, supersedes, follows, parent) or a person-set merge-after
+// edge (created_agent == "") requires parent to land before child (WP-2906,
+// 7363.2, 7363.5). Filtering on created_agent == "" excludes agent-written and
+// waypoint/pr-reconcile edges while remaining intact if the author user is
+// later deleted (ON DELETE SET NULL on created_by).
 func (s *Service) hasExplicitPrerequisiteForPRs(ctx context.Context, parent, child *PullRequest) (bool, error) {
 	if parent == nil || child == nil || parent.ID == 0 || child.ID == 0 {
 		return false, nil
@@ -2730,7 +2743,7 @@ func (s *Service) hasExplicitPrerequisiteForPRs(ctx context.Context, parent, chi
 		return true, nil
 	}
 	var one int
-	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND created_by IS NOT NULL LIMIT 1`,
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND coalesce(created_agent, '') = '' LIMIT 1`,
 		child.ID, parent.ID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -2754,13 +2767,14 @@ func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *Pul
 	// Never automatically stack or order a ci-urgent PR behind a non-urgent PR
 	// unless an explicit directional dependency truly requires the non-urgent
 	// PR to land first (WP-2906). Applies even while the urgent PR's CI is
-	// still pending or running, and fails closed on read errors.
+	// still pending or running; fails closed on DB read errors.
 	if child.urgent() && !parent.urgent() {
 		explicit, err := s.hasExplicitPrerequisiteForPRs(ctx, parent, child)
 		if err != nil {
 			s.log.WarnContext(ctx, "read explicit prerequisite for urgent overlap check", "parent", parent.ID, "child", child.ID, "err", err)
+			return fmt.Sprintf("could not verify whether ci-urgent #%d explicitly depends on #%d", child.Number, parent.Number)
 		}
-		if err != nil || !explicit {
+		if !explicit {
 			return fmt.Sprintf("child #%d is ci-urgent while parent #%d is non-urgent", child.Number, parent.Number)
 		}
 	}
@@ -2798,9 +2812,10 @@ func (s *Service) prBlockedForAutoParent(ctx context.Context, parent, child *Pul
 
 // setReconcileMergeAfter records childID merging after parentID unless parentID
 // already waits on childID (directly or transitively via pr_merge_after, blocks
-// relations, or stacking), or parent is blocked/stalled while child is healthy.
-// Returns applied=false and a descriptive skipReason when skipped, or an error
-// if the database write fails.
+// relations, or stacking), child is ci-urgent while parent is non-urgent without
+// an explicit prerequisite (WP-2906), or parent is blocked/stalled while child
+// is armed and green (WP-ADR179). Returns applied=false and a descriptive
+// skipReason when skipped, or an error if the database write fails.
 func (s *Service) setReconcileMergeAfter(ctx context.Context, projectID, childID, parentID int64) (bool, string, error) {
 	if childID == 0 || parentID == 0 || childID == parentID {
 		return false, "invalid pair", nil

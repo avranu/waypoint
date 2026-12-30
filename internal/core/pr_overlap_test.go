@@ -3227,4 +3227,87 @@ func TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent(t *testing.T) {
 			t.Fatalf("expected ci-urgent #51 to be retargeted onto blocking parent feat-50, got base_ref=%q (ov=%+v)", p51.BaseRef, ov)
 		}
 	})
+
+	t.Run("person_merge_after_allows_but_agent_merge_after_blocked", func(t *testing.T) {
+		be, p50, p51, _, _ := setupPair(t, false)
+		now := be.clockNow().UnixMilli()
+		// Verify prToSummary propagated Urgent=true through service detection (7363.12).
+		if sum := prToSummary(p51); !sum.Urgent {
+			t.Fatalf("expected prToSummary(#51).Urgent = true")
+		}
+		if sum := prToSummary(p50); sum.Urgent {
+			t.Fatalf("expected prToSummary(#50).Urgent = false")
+		}
+
+		// Agent-set pr_merge_after (created_by set + created_agent non-empty) must NOT bypass ci-urgent guard (7363.2).
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_merge_after(pr_id, after_id, created_at, created_by, created_agent) VALUES (?, ?, ?, ?, 'claude')`,
+			p51.ID, p50.ID, now, be.admin.User.ID); err != nil {
+			t.Fatal(err)
+		}
+		if why := be.s.prBlockedForAutoParent(be.ctx, p50, p51); !strings.Contains(why, "ci-urgent") {
+			t.Fatalf("agent-set pr_merge_after must not bypass ci-urgent guard, got why=%q", why)
+		}
+
+		// Person-set pr_merge_after (created_agent == "", even if created_by is NULL after user delete; 7363.5) DOES allow stacking.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_merge_after SET created_by = NULL, created_agent = '' WHERE pr_id = ? AND after_id = ?`,
+			p51.ID, p50.ID); err != nil {
+			t.Fatal(err)
+		}
+		if why := be.s.prBlockedForAutoParent(be.ctx, p50, p51); why != "" {
+			t.Fatalf("person-set pr_merge_after (created_agent='') should allow stacking, got why=%q", why)
+		}
+	})
+
+	t.Run("keep_separate_with_explicit_blocks_records_merge_after", func(t *testing.T) {
+		be, p50, p51, ovID, jobID := setupPair(t, true)
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{
+				Action:           PROverlapActionKeepSeparate,
+				ParentPRNumber:   50,
+				ChildPRNumber:    51,
+				GoalAlignment:    "Keep separate with explicit dependency",
+				ArchitecturePlan: "Merge #50 then #51",
+				Summary:          "Keep separate",
+			},
+			"pushed": false,
+		})
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil || ov.Status != PROverlapStatusResolved {
+			t.Fatalf("expected resolved, got %+v err=%v", ov, err)
+		}
+		var cnt int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`, p51.ID, p50.ID).Scan(&cnt); err != nil {
+			t.Fatal(err)
+		}
+		if cnt != 1 {
+			t.Fatalf("expected pr_merge_after row when explicit blocks dependency warrants ordering, got %d", cnt)
+		}
+	})
+
+	t.Run("stage2_dispatch_guard_records_keep_separate_when_child_becomes_urgent", func(t *testing.T) {
+		be, p50, p51, ovID, _ := setupPair(t, false)
+		// Simulate Stage 1 already transitioned to StageApply/ActionStack (e.g. before #51 was labeled ci-urgent),
+		// with base still on main so Stage-2 dispatch runs the pre-retarget guard (7363.1).
+		decJSON := `{"action":"stack","parent_pr_number":50,"child_pr_number":51,"summary":"stack 51 on 50"}`
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+			SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, target_pr_id = ?,
+			    runner_job_id = NULL, decision_json = ?
+			WHERE id = ?`,
+			PROverlapStatusApplying, "apply", PROverlapActionStack, p50.ID, p51.ID, p51.ID, decJSON, ovID); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatal(err)
+		}
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved || ov.Action != PROverlapActionKeepSeparate {
+			t.Fatalf("expected Stage-2 guard to record resolved/keep_separate, got status=%q action=%q note=%q", ov.Status, ov.Action, ov.OutcomeNote)
+		}
+		if p51After := be.pr(51); p51After.BaseRef != "main" {
+			t.Fatalf("Stage-2 guard must not retarget ci-urgent #51 off main, got %q", p51After.BaseRef)
+		}
+	})
 }
