@@ -841,7 +841,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		title, body := fp.Title, fp.Body
 		if known != nil {
 			title, body = s.approvedTitle(ctx, repo.Forge, known, fp), s.approvedBody(ctx, repo.Forge, known, fp)
-		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(fp.Author, fp.Body)) {
+		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(repo.Forge, fp.Author, fp.Body)) {
 			title, body = outsideTitleInPrompt, ""
 		}
 		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(title, 160))
@@ -979,9 +979,13 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
 		if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 			a.Weakest = reviewFloorBar
+		} else if isTrustedAuditBar(a.Weakest) {
+			a.Weakest = trustedAuditBar
 		}
 	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
+	} else if isTrustedAuditBar(a.Weakest) {
+		a.Weakest = trustedAuditBar
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
 	if a.Purpose == AuditObjective {
@@ -1443,7 +1447,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 						exclude = append(exclude, g)
 					}
 				}
-				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
+				if a.Purpose == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel {
 					peer := s.prAuditPeerState(ctx, a)
 					if peer.deferWait {
 						// Persist any slots skipped before reaching gateway/audit so the
@@ -1479,7 +1483,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 						}
 					}
 				}
-				if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
+				if a.Purpose == AuditReview && !isTrustedAuditBar(a.Weakest) {
 					// If a primary round audit falls back from Cursor to untargeted
 					// gateway/audit below the trusted bar, exclude families already
 					// launched as council siblings so primary never duplicates a
@@ -1514,7 +1518,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 			s.applyAuditJobRouting(ctx, a, m, &in, &exclude)
-			if len(in.GatewayPriorFamilies) > 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+			if len(in.GatewayPriorFamilies) > 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
 				if priorGlobs := gatewayExcludeForFamilies(in.GatewayPriorFamilies[:1]); len(priorGlobs) > 0 && slices.Contains(exclude, priorGlobs[0]) {
 					addExcludeFam(in.GatewayPriorFamilies[0])
 				}
@@ -2106,7 +2110,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		// (and without parking the gateway bar or granting waiverNoModelAtBar;
 		// Audit #5295.3).
 		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && (kind == gatewayNoModelAtBar || kind == gatewayNoMatchingFamily || kind == gatewayExcludedModel) &&
-			a.Retries == 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel &&
+			a.Retries == 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel &&
 			!hasGatewayAttemptInRound(a) && s.jobHadSoftPriorFamilyExclude(ctx, jobID, a) {
 			att.Outcome = "skipped"
 			att.GatewayError = ""
@@ -2331,16 +2335,16 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
 // bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
-// elevatedAuditBar, trustedAuditBar), any individual model listed in
-// reviewFloorBar, and any weakest list containing a model satisfied by Sonnet,
-// but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
+// elevatedAuditBar, trustedAuditBar, legacyTrustedAuditBar), any individual
+// model listed in reviewFloorBar or trustedAuditBar, and any weakest list
+// containing a model satisfied by Sonnet, but NOT custom bars explicitly
+// demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
-	if isReviewFloorBar(weakest) {
+	if isReviewFloorBar(weakest) || isTrustedAuditBar(weakest) {
 		return true
 	}
 	w := strings.ToLower(strings.TrimSpace(weakest))
-	switch w {
-	case "", strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+	if w == "" || w == strings.ToLower(elevatedAuditBar) {
 		return true
 	}
 	models, ok := opencode.ParseWeakest(weakest)
@@ -2355,10 +2359,12 @@ func sonnetMeetsBar(weakest string) bool {
 		}
 		return false
 	}
-	if floorModels, ok := opencode.ParseWeakest(reviewFloorBar); ok {
-		for _, fm := range floorModels {
-			if strings.EqualFold(w, fm) {
-				return true
+	for _, builtIn := range []string{reviewFloorBar, trustedAuditBar} {
+		if barModels, ok := opencode.ParseWeakest(builtIn); ok {
+			for _, bm := range barModels {
+				if strings.EqualFold(w, bm) {
+					return true
+				}
 			}
 		}
 	}

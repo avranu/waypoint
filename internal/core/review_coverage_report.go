@@ -1173,13 +1173,12 @@ func auditMeetsStakes(tier, weakest, model string) bool {
 		return true
 	case StakesElevated:
 		w := strings.ToLower(strings.TrimSpace(weakest))
-		if w == strings.ToLower(elevatedAuditBar) || w == strings.ToLower(trustedAuditBar) {
+		if w == strings.ToLower(elevatedAuditBar) || isTrustedAuditBar(weakest) {
 			return true
 		}
 		return modelMeetsElevated(model)
 	case StakesHigh:
-		w := strings.ToLower(strings.TrimSpace(weakest))
-		if w == strings.ToLower(trustedAuditBar) {
+		if isTrustedAuditBar(weakest) {
 			return true
 		}
 		return modelMeetsHigh(model)

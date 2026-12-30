@@ -260,11 +260,34 @@ func (s *Service) botProjects(ctx context.Context, forgeID int64, repo string) (
 // and names who opened the original in its first line.
 var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*\n]+)\*\* as `)
 
-// effectiveAuthor is who wrote a pull request: for a mirror's copies of
-// GitHub pull requests, the GitHub author.
-func effectiveAuthor(author, body string) string {
-	if m := mirrorAuthorRE.FindStringSubmatch(strings.TrimSpace(body)); m != nil {
-		return m[1]
+// isForgeSyncBranch reports whether ref is a forge-sync mirror branch
+// (forge-sync/pr/*).
+func isForgeSyncBranch(ref string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ref)), "forge-sync/pr/")
+}
+
+// isMirrored reports whether pr is a mirrored copy (a forge-sync/pr/* branch
+// or a PR whose unwrapped Author differs from its forge-reported forgeAuthor,
+// which only occurs for MirrorAccount copies).
+func (pr *PullRequest) isMirrored() bool {
+	if pr == nil {
+		return false
+	}
+	if isForgeSyncBranch(pr.HeadRef) {
+		return true
+	}
+	return pr.forgeAuthor != "" && pr.Author != "" && !strings.EqualFold(strings.TrimSpace(pr.forgeAuthor), strings.TrimSpace(pr.Author))
+}
+
+// effectiveAuthor is who wrote a pull request: for f's configured mirror
+// account copying GitHub pull requests, the GitHub author named on the first
+// line; for any other account (or when no mirror account is configured), the
+// forge-reported author as-is (WP-2706).
+func effectiveAuthor(f *Forge, author, body string) string {
+	if isMirrorAccount(f, author) {
+		if m := mirrorAuthorRE.FindStringSubmatch(strings.TrimSpace(body)); m != nil {
+			return m[1]
+		}
 	}
 	return author
 }
@@ -272,13 +295,19 @@ func effectiveAuthor(author, body string) string {
 // knownBots are accounts that aren't people, beyond GitHub's "[bot]" logins.
 var knownBots = []string{"renovate", "dependabot", "github-actions", "forgejo-actions", "llm-review", "automerge", "release-please"}
 
-// isBotLogin says whether an account is a bot.
+// isBotLogin reports whether login is a GitHub App "[bot]" login (with a valid
+// non-empty bot prefix) or an exact match in knownBots. Heuristic "-bot" /
+// "_bot" suffixes and "<known>-" prefixes are rejected because any user can
+// register such accounts (WP-2707).
 func isBotLogin(login string) bool {
-	l := strings.ToLower(login)
-	if strings.HasSuffix(l, "[bot]") || strings.HasSuffix(l, "-bot") || strings.HasSuffix(l, "_bot") {
+	l := strings.ToLower(strings.TrimSpace(login))
+	if l == "" {
+		return false
+	}
+	if validTrustedRelayedReviewBot(l) {
 		return true
 	}
-	return slices.ContainsFunc(knownBots, func(b string) bool { return l == b || strings.HasPrefix(l, b+"-") })
+	return slices.Contains(knownBots, l)
 }
 
 // onForgePull records a pull request webhook and, when it brings a new
@@ -292,7 +321,7 @@ func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *Fo
 	if fp.HeadSHA == "" || fp.Author == "" {
 		if c, ok := s.Forges.(ForgePRs); ok {
 			if full, err := c.GetPR(ctx, f, repo, fp.Number); err == nil {
-				full.actor, full.MergedBy, full.requested = fp.actor, cmp(full.MergedBy, fp.MergedBy), fp.requested
+				full.actor, full.hookAction, full.addedLabel, full.MergedBy, full.requested = fp.actor, fp.hookAction, fp.addedLabel, cmp(full.MergedBy, fp.MergedBy), fp.requested
 				if full.OpenedAt == nil {
 					full.OpenedAt = fp.OpenedAt
 				}
@@ -362,7 +391,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared, headChanged bool
-	var reheld, reholdQueued, reholdGateGreen bool
+	var reheld, reholdQueued, reholdGateGreen, releasedOutside bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -383,10 +412,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			labels = []string{}
 		}
 		lb, _ := json.Marshal(labels)
-		author := effectiveAuthor(fp.Author, fp.Body)
-		if fp.Author == "" || (!isMirrorAccount(f, fp.Author) && voice.outside(ctx, t, fp.Author)) {
-			author = fp.Author
-		}
+		author := effectiveAuthor(f, fp.Author, fp.Body)
 		now := s.nowMS()
 		live := fp.State == "open" || fp.State == "draft"
 		ended = !live && old != nil && (old.State == "open" || old.State == "draft")
@@ -490,10 +516,13 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
 		}
+		reheld, reholdQueued, reholdGateGreen, releasedOutside = false, false, false, false
 		if pr.Outside {
 			reheld = old != nil && !old.Outside
 			reholdQueued = wasQueued
 			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
+		} else if old != nil && old.Outside {
+			releasedOutside = true
 		}
 		if fp.wipAuto || s.ownDraftComing(f.ID, repo, fp) {
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
@@ -519,11 +548,13 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			pr.Mergeable = fp.Mergeable
 		}
 		mergeableCleared = live && !pr.Outside && !fp.mergeMute && old != nil && old.Mergeable != nil && !*old.Mergeable && fp.Mergeable != nil && *fp.Mergeable
-		if err := s.armByLabel(ctx, t, pr, live); err != nil {
+		if err := s.armByLabel(ctx, t, f, old, pr, fp, live); err != nil {
 			return err
 		}
 		out = pr
-		s.recordPRMentions(ctx, t, f.ID, repo, pr.ID, stripWIP(fp.Title)+"\n"+fp.Body)
+		if !pr.Outside {
+			s.recordPRMentions(ctx, t, f.ID, repo, pr.ID, stripWIP(fp.Title)+"\n"+fp.Body)
+		}
 		history := prHistory(old, pr, fp.actor, now)
 		if err := s.savePREvents(ctx, t, pr, history, attached, old != nil); err != nil {
 			return err
@@ -603,6 +634,9 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
 		}
+	}
+	if err == nil && releasedOutside && out != nil {
+		s.activateReleasedPRLinks(ctx, f, out)
 	}
 	if err == nil && out != nil && (reheld || reholdQueued || reholdGateGreen) {
 		bg, prCopy := withoutLineLocks(context.WithoutCancel(ctx)), out
@@ -2028,13 +2062,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		log          []ModelAttempt
 		err          error
 	}
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	runRunnerChain := func(runCtx context.Context, runnerChain []ChainModel, targetFiles []fileDiff) runnerReviewOutcome {
 		var out runnerReviewOutcome
 		if len(targetFiles) == 0 {
 			return out
 		}
 		allHits := hitsIn(ruleFound, targetFiles)
-		allConv := reviewConversationFor(earlier, sr.threads, targetFiles)
+		allConv := reviewConversationFor(earlier, sr.threads, targetFiles, ours)
 		allChurn := churnFor(targetFiles)
 		inlineBudget := runnerInlineBudget(fp, rules, opts.Focus, allConv, intent, history, allChurn, allHits)
 		canCheckoutDiff := s.runnerSupportsReviewDiff(runCtx, runnerChain)
@@ -2059,7 +2094,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				ch.hits, conv, churn = allHits, allConv, allChurn
 			} else {
 				ch.hits = hitsIn(ruleFound, ch.files)
-				conv = reviewConversationFor(earlier, sr.threads, ch.files)
+				conv = reviewConversationFor(earlier, sr.threads, ch.files, ours)
 				churn = churnFor(ch.files)
 			}
 			manifest := ""
@@ -2212,7 +2247,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				continue
 			}
 			ch.hits = hitsIn(ruleFound, ch.files)
-			conversation := reviewConversationFor(earlier, sr.threads, ch.files)
+			conversation := reviewConversationFor(earlier, sr.threads, ch.files, ours)
 			churnText := churnFor(ch.files)
 			chunkChains := make([][]ChainModel, len(activeSlots))
 			chunkPrompts := make([]string, len(activeSlots))
