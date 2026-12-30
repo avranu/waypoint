@@ -74,55 +74,76 @@ func TestLocalAndReserved(t *testing.T) {
 
 func TestSearchDomains(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(p, []byte("# c\nnameserver 127.0.0.53\nsearch a.lan b.lan\ndomain c.lan\n"), 0o600); err != nil {
+	if err := os.WriteFile(p, []byte("# c\n; c2\nnameserver 127.0.0.53\nsearch a.lan b.lan\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := searchDomains(p); !slices.Equal(got, []string{"a.lan", "b.lan", "c.lan"}) {
+	if got := searchDomains(p); !slices.Equal(got, []string{"a.lan", "b.lan"}) {
 		t.Errorf("search = %q", got)
 	}
 	if searchDomains(filepath.Join(t.TempDir(), "none")) != nil {
 		t.Error("a missing file has no search list")
 	}
 
-	// Overlapping suffixes (shorter before longer, trailing dots, mixed case,
-	// inline comments) must normalize and sort longest-first so a shorter
-	// suffix cannot shadow a more specific one.
-	p2 := filepath.Join(t.TempDir(), "resolv-overlap.conf")
-	if err := os.WriteFile(p2, []byte("search ts.net lan TAIL92F27.ts.net. ts.net # comment\ndomain corp.local. ; trailing\n"), 0o600); err != nil {
+	// Last directive wins (matching Go's net/dnsconfig_unix.go), and domain
+	// takes only its first field.
+	pDomain := filepath.Join(t.TempDir(), "resolv-domain.conf")
+	if err := os.WriteFile(pDomain, []byte("search old.lan\ndomain c.lan ignored.lan\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"tail92f27.ts.net", "corp.local", "ts.net", "lan"}
+	if got := searchDomains(pDomain); !slices.Equal(got, []string{"c.lan"}) {
+		t.Errorf("domain override = %q, want [c.lan]", got)
+	}
+
+	// Overlapping suffixes (shorter before longer, leading/trailing dots,
+	// mixed case, duplicates) must normalize and sort longest-first so a
+	// shorter suffix cannot shadow a more specific one.
+	p2 := filepath.Join(t.TempDir(), "resolv-overlap.conf")
+	if err := os.WriteFile(p2, []byte("search stale.corp\nsearch .ts.net lan TAIL92F27.ts.net.. ts.net.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"tail92f27.ts.net", "ts.net", "lan"}
 	if got := searchDomains(p2); !slices.Equal(got, want) {
 		t.Errorf("overlapping search = %q, want %q", got, want)
 	}
 }
 
 func TestRefuseStripsLongestSearchDomain(t *testing.T) {
-	origSearch := search
 	mu.Lock()
+	origSearch := search
 	origTried := make(map[string]int, len(tried))
 	for k, v := range tried {
 		origTried[k] = v
 	}
+	// Deliberately place the shorter suffix before the longer overlapping one.
+	search = []string{".ts.net", "lan", "tail92f27.ts.net.."}
 	tried = map[string]int{}
 	mu.Unlock()
 	t.Cleanup(func() {
-		search = origSearch
 		mu.Lock()
+		search = origSearch
 		tried = origTried
 		mu.Unlock()
 	})
 
-	// Deliberately place the shorter suffix before the longer overlapping one.
-	search = []string{"ts.net", "lan", "tail92f27.ts.net"}
+	// DNS lookups strip the longest matching search suffix.
+	refuse("DNS ", "git.example.com.tail92f27.ts.net.", "", true)
+	refuse("DNS ", "git.example.com.TAIL92F27.TS.NET.", "", true)
+	refuse("DNS ", "wp1065-nowhere.nohost-wp.org.tail92f27.ts.net.", "", true)
+	refuse("DNS ", "ts.net.", "", true)
+	refuse("DNS ", "notts.net.", "", true)
 
-	refuse("DNS ", "git.example.com.tail92f27.ts.net.", "")
-	refuse("DNS ", "git.example.com.TAIL92F27.TS.NET.", "")
-	refuse("DNS ", "wp1065-nowhere.nohost-wp.org.tail92f27.ts.net.", "")
-	refuse("DNS ", "ts.net.", "")
-	refuse("DNS ", "notts.net.", "")
+	// Direct HTTP dials must NOT strip search domains: a literal dial to a real
+	// host under a search domain whose prefix looks reserved must still fail.
+	if _, err := http.Get("https://git.example.com.tail92f27.ts.net/"); !errors.Is(err, ErrRefused) {
+		t.Errorf("literal dial under search domain: %v", err)
+	}
 
-	want := []string{"DNS notts.net", "DNS ts.net", "DNS wp1065-nowhere.nohost-wp.org"}
+	want := []string{
+		"DNS notts.net",
+		"DNS ts.net",
+		"DNS wp1065-nowhere.nohost-wp.org",
+		"git.example.com.tail92f27.ts.net:443",
+	}
 	if got := Tried(); !slices.Equal(got, want) {
 		t.Errorf("Tried() = %q, want %q", got, want)
 	}
