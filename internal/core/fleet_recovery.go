@@ -307,9 +307,9 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		LEFT JOIN agent_sessions sess ON sess.id = p.session_id
 		WHERE p.state = 'draft' AND p.armed_at IS NULL AND p.outside = 0 AND p.superseded_at IS NULL AND p.wip_auto = 1
 			AND (p.session_id IS NULL OR p.session_id = 0 OR sess.id IS NULL OR sess.ended_at IS NOT NULL OR sess.last_seen_at < ?)
+			AND NOT EXISTS(SELECT 1 FROM babysits bs WHERE bs.id = (SELECT MAX(id) FROM babysits WHERE pr_id = p.id) AND bs.state = ?)
 			AND (
 				(NOT EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL)
-					AND NOT EXISTS(SELECT 1 FROM babysits bs WHERE bs.id = (SELECT MAX(id) FROM babysits WHERE pr_id = p.id) AND bs.state = ?)
 					AND (p.ci_state = ? OR EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium'))))
 				OR (coalesce(p.arm_declined, 0) = 0 AND p.ci_state = ?
 					AND EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done' AND coalesce(ca.commit_count, -1) != 0 AND coalesce(ca.attempts, '') NOT LIKE '%"outcome":"nothing"%'))

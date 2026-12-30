@@ -2001,6 +2001,18 @@ func TestWP2999_Audit7301_InFlightLedgerNotPrunedAndHumanStoppedBabysitAndNothin
 	if attempts != 1 {
 		t.Fatalf("in-flight ledger attempts = %d, want 1 (7301.1)", attempts)
 	}
+	// Human CancelRunnerJob on the continuation MUST NOT be re-dispatched by Detector B (7301.1).
+	var contJobID int64
+	if err := be.s.db.R.QueryRow(`SELECT id FROM runner_jobs WHERE source = 'fleet_recovery' AND source_id = ? ORDER BY id DESC LIMIT 1`, iss.ID).Scan(&contJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.CancelRunnerJob(be.ctx, be.admin, contJobID); err != nil {
+		t.Fatalf("CancelRunnerJob: %v", err)
+	}
+	be.setClock(now.Add(70 * time.Minute))
+	if repCancel := be.s.RunFleetRecoveryOnce(be.ctx); repCancel.Executed != 0 {
+		t.Fatalf("Layer 2 Detector B re-dispatched a human-cancelled continuation job: %+v (7301.1)", repCancel)
+	}
 	// Clean up follow-up before next sub-case.
 	_, _ = be.s.db.W.Exec(`DELETE FROM review_quota_events WHERE retro_issue_id = ?`, iss.ID)
 	_, _ = be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source_id = ?`, iss.ID)
@@ -2025,6 +2037,26 @@ func TestWP2999_Audit7301_InFlightLedgerNotPrunedAndHumanStoppedBabysitAndNothin
 	_ = be.s.db.R.QueryRow(`SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, prStopped.ID).Scan(&activeBS)
 	if activeBS != 0 {
 		t.Fatalf("human-stopped babysitter was restarted: active=%d (7301.2)", activeBS)
+	}
+	// Also test CIPassed + completed head audit with open high finding + human-stopped babysitter:
+	// MUST NOT slip through the second OR branch of Detector C and restart the babysitter (7301.2).
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET ci_state = ?, arm_declined = 0 WHERE id = ?`, CIPassed, prStopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	modelsStopped, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
+	sres, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, pr_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
+		VALUES (?, ?, ?, ?, 'pr', ?, ?, 'main', ?, 0, 'done', 2, ?, ?)`,
+		be.p.ID, prStopped.ID, be.f.ID, be.repo.Repo, prStopped.HeadSHA, prStopped.HeadSHA, string(modelsStopped), be.admin.User.ID, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sAuditID, _ := sres.LastInsertId()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, severity, state, path, title, problem)
+		VALUES (?, 1, 'high', 'open', 'a.go', 'Open finding on stopped PR', 'Fix me')`, sAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 restarted human-stopped babysitter on CIPassed+open-finding draft #%d: %+v (7301.2)", prStopped.ID, rep)
 	}
 
 	// 3. Detector C MUST NOT count a read-nothing audit (commit_count=0 / outcome='nothing') as reviewed (7301.3).
