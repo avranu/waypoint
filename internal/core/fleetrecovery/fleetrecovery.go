@@ -39,6 +39,8 @@ const (
 
 	DefaultMaxAttempts = 2
 	DefaultBackoffBase = 5 * time.Minute
+	// DefaultOverrideTTL bounds an in-memory Layer 2 babysit pool override to
+	// ~1-2 babysit rounds (15m) so it self-heals after expiry or restart (Audit 7296.12).
 	DefaultOverrideTTL = 15 * time.Minute
 )
 

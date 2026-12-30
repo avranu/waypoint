@@ -123,8 +123,6 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 		"head_limit": true, "HeadLimit": true, "multiline": true, "Multiline": true,
 		"output_mode": true, "OutputMode": true, "ignore_case": true, "IgnoreCase": true,
 		"include_hidden": true, "IncludeHidden": true, "extensions": true, "Extensions": true,
-		"DocumentOptions": true, "ImageOptions": true, "SpreadsheetOptions": true,
-		"AudioOptions": true, "VideoOptions": true,
 	}
 
 	var checkUnknownValue func(v any) (bool, string)
@@ -140,11 +138,11 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 			// Any path-like string (absolute, home, traversal, relative path
 			// containing a separator, or bare relative name that exists as an
 			// entry/symlink in root) must resolve within confineRoot so symlinks
-			// under unlisted keys cannot bypass confinement (Audit 7213.14, 7287.6).
+			// under unlisted keys cannot bypass confinement (Audit 7213.14, 7287.6, 7296.10).
 			if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "~") || strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") {
 				return checkPath(s)
 			}
-			if !strings.ContainsAny(s, " \t\r\n") {
+			if !strings.ContainsRune(s, 0) {
 				if _, lerr := os.Lstat(filepath.Join(root, s)); lerr == nil {
 					return checkPath(s)
 				}
@@ -241,15 +239,33 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 }
 
 // resolveClosestSymlink resolves symlinks for path or its deepest existing
-// ancestor so non-existent targets beneath a symlink outside the root are
-// caught accurately.
+// ancestor (including dangling symlinks via os.Readlink) so non-existent
+// targets beneath or pointed to by a symlink outside the root are caught
+// accurately (Audit 7296.3).
 func resolveClosestSymlink(p string) string {
+	return resolveClosestSymlinkDepth(p, 0)
+}
+
+func resolveClosestSymlinkDepth(p string, depth int) string {
 	if r, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(r)
 	}
 	cur := p
 	var tail []string
 	for {
+		if depth < 8 {
+			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				if target, rerr := os.Readlink(cur); rerr == nil {
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(filepath.Dir(cur), target)
+					}
+					for i := len(tail) - 1; i >= 0; i-- {
+						target = filepath.Join(target, tail[i])
+					}
+					return resolveClosestSymlinkDepth(filepath.Clean(target), depth+1)
+				}
+			}
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return filepath.Clean(p)

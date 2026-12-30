@@ -27,9 +27,10 @@ const limitRetry = 30 * time.Minute
 // like any failed round and the pull request still reaches a person.
 const limitTries = 4
 
-// opencodeNoBarLimitTries caps unknown-reset OpenLLMs no_model_at_bar drops so
-// transient fleet outages ride through short cooldowns while persistent outages
-// still escalate to needs_person (Audit 7287.1).
+// opencodeNoBarLimitTries caps unknown-reset OpenLLMs no_model_at_bar drops
+// (6 × 5m fleet cooldown = 30m window matching limitRetry) so transient fleet
+// outages ride through short cooldowns while persistent outages still escalate
+// to needs_person (Audit 7287.1, 7296.12).
 const opencodeNoBarLimitTries = 6
 
 // cliLimit is a usage limit a round stopped on, kept per CLI in

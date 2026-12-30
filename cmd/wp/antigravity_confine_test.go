@@ -136,16 +136,31 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		{"grep unknown key outside path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": outside}},
 		{"grep unknown key relative symlink path", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape_dir/secret.txt"}},
 		{"grep unknown key bare relative symlink", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape_dir"}},
+		{"grep unknown key bare relative symlink with whitespace", "grep_search", map[string]any{"SearchPath": work, "Query": "x", "ExtraTarget": "escape dir"}},
+		{"view_file dangling symlink escaping checkout", "view_file", map[string]any{"AbsolutePath": filepath.Join(work, "dangling_escape")}},
+		{"view_file outside path nested in DocumentOptions", "view_file", map[string]any{"AbsolutePath": inside, "DocumentOptions": map[string]any{"Path": outside}}},
+		{"unknown tool run_command denied", "run_command", map[string]any{"CommandLine": "cat /etc/passwd"}},
 	}
-	// Plant an escaping directory symlink AFTER buildDriver to prove the hook
-	// itself resolves relative symlink paths under unlisted keys (Audit 7213.14).
+	// Plant escaping symlinks AFTER buildDriver to prove the hook itself resolves
+	// relative, whitespace, and dangling symlinks (Audit 7213.14, 7296.3, 7296.10).
 	if err := os.Symlink(outsideDir, filepath.Join(work, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(work, "escape dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "future-secret.txt"), filepath.Join(work, "dangling_escape")); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range denyCases {
 		if got := decide(tc.tool, tc.args); got != "deny" {
 			t.Errorf("%s (%s): decision = %q, want deny", tc.name, tc.tool, got)
 		}
+	}
+	// Direct default-deny check on confineReadPathAllowed for unknown tool names (Audit 7296.9).
+	rawUnknown, _ := json.Marshal(map[string]any{"Path": inside})
+	if ok, _ := confineReadPathAllowed(work, "run_command", rawUnknown); ok {
+		t.Fatalf("confineReadPathAllowed allowed unknown tool run_command (7296.9)")
 	}
 }
 
@@ -242,6 +257,23 @@ func TestPROpenUnarmedMergeInvariants(t *testing.T) {
 	})
 	if !strings.Contains(out3, "Warning: pull request is unarmed:") {
 		t.Fatalf("merge armed=false/by_hand=false missing unarmed warning:\n%s", out3)
+	}
+
+	// 4. by_hand:true with empty reasons or 'Merge automatically'-only reason -> treated as
+	//    manual-merge policy with no spurious unarmed warning (Audit 7296.8).
+	out4 := runCase(t, "open", false, "", map[string]any{
+		"by_hand": true,
+		"reasons": []string{},
+	})
+	if strings.Contains(out4, "Warning: pull request is unarmed:") {
+		t.Fatalf("by_hand:true with empty reasons emitted spurious unarmed warning:\n%s", out4)
+	}
+	out5 := runCase(t, "open", false, "", map[string]any{
+		"by_hand": true,
+		"reasons": []string{"Merge automatically is off for this repository"},
+	})
+	if strings.Contains(out5, "Warning: pull request is unarmed:") {
+		t.Fatalf("by_hand:true with Merge automatically reason emitted spurious unarmed warning:\n%s", out5)
 	}
 }
 

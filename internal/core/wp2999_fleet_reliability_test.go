@@ -1927,3 +1927,47 @@ func TestWP2999_Audit7287_OpencodeNoBarEventuallyReachesLimitCap(t *testing.T) {
 		t.Fatalf("persistent OpenLLMs no_model_at_bar exceeded opencodeNoBarLimitTries=%d without counting toward needs_person (7287.1)", opencodeNoBarLimitTries)
 	}
 }
+
+func TestWP2999_Audit7296_OverrideSweepAndPoolPolicyExpiryClamps(t *testing.T) {
+	e := newEnv(t)
+	e.s.Forges = &prForge{}
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	e.setClock(now)
+
+	// 1. Expired fleetRecoveryOverrides are purged by RunFleetRecoveryOnce (7296.2).
+	e.s.fleetRecoveryOverrides.Store(int64(101), fleetRecoveryPoolOverride{cli: assessorCLI, model: assessorModel, expires: now.Add(-1 * time.Minute)})
+	e.s.fleetRecoveryOverrides.Store(int64(102), fleetRecoveryPoolOverride{cli: assessorCLI, model: assessorModel, expires: now.Add(10 * time.Minute)})
+	_ = e.s.RunFleetRecoveryOnce(e.ctx)
+	if _, ok := e.s.fleetRecoveryOverrides.Load(int64(101)); ok {
+		t.Fatalf("expired fleetRecoveryOverrides entry 101 was not swept (7296.2)")
+	}
+	if _, ok := e.s.fleetRecoveryOverrides.Load(int64(102)); !ok {
+		t.Fatalf("active fleetRecoveryOverrides entry 102 was prematurely swept (7296.2)")
+	}
+
+	// 2. opencodeNoBarActive clears on expiry, and noteOpencodeNoBar falls back for past/zero until (7296.7).
+	e.s.noteOpencodeNoBar(time.Time{})
+	until, active := e.s.opencodeNoBarActive(now)
+	if !active || !until.Equal(now.Add(opencodeFleetNoBarCooldown)) {
+		t.Fatalf("noteOpencodeNoBar(zero) = (%v, %v), want (%v, true) (7296.7)", until, active, now.Add(opencodeFleetNoBarCooldown))
+	}
+	if _, still := e.s.opencodeNoBarActive(until); still {
+		t.Fatalf("opencodeNoBarActive returned true at expiry boundary (7296.7)")
+	}
+
+	// 3. helperBarCooldownUntil expiry+deletion, wait > maxBusyWait clamp to helperNoBarCooldown, and empty-bar 'default' normalization (7296.7).
+	e.s.noteHelperBarCooldown("", 24*time.Hour)
+	hUntil, hOK := e.s.helperBarCooldownUntil("", now)
+	if !hOK || !hUntil.Equal(now.Add(helperNoBarCooldown)) {
+		t.Fatalf("helperBarCooldownUntil('', 24h) = (%v, %v), want clamped (%v, true) (7296.7)", hUntil, hOK, now.Add(helperNoBarCooldown))
+	}
+	if _, still := e.s.helperBarCooldownUntil("", hUntil); still {
+		t.Fatalf("helperBarCooldownUntil did not expire at boundary (7296.7)")
+	}
+	e.s.helperBarMu.Lock()
+	_, exists := e.s.helperBarUntil["default"]
+	e.s.helperBarMu.Unlock()
+	if exists {
+		t.Fatalf("expired helperBarUntil['default'] entry was not deleted (7296.7)")
+	}
+}

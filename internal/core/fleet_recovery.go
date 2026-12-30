@@ -78,6 +78,9 @@ func (s *Service) RunFleetRecoveryWithConfig(ctx context.Context, cfg fleetrecov
 		}
 		return FleetRecoveryReport{}
 	}
+	// Sweep expired in-memory pool overrides so stale PR entries do not
+	// accumulate across ticks when a PR is never processed again (Audit 7296.2).
+	s.sweepExpiredFleetRecoveryOverrides(now)
 	// Prune stale resolved ledger rows (target no longer stalled and last
 	// attempt older than 1h) so later separate stall episodes on the same head
 	// recover cleanly instead of remaining permanently escalated (Audit 7213.10).
@@ -146,7 +149,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		var modelsRaw, authorModel, jobCLI, jobInput string
 		var slot int
 		var queuedMS int64
-		if arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &slot, &authorModel, &ra.item.TargetFamily, &ra.item.ExplicitModels, &ra.requestKey, &ra.ref, &jobCLI, &jobInput, &queuedMS, &ra.prID, &ra.fixIssueID) != nil {
+		if serr := arows.Scan(&ra.item.AuditID, &ra.item.JobID, &ra.item.OwnerID, &ra.item.ProjectID, &ra.item.Repo, &modelsRaw, &slot, &authorModel, &ra.item.TargetFamily, &ra.item.ExplicitModels, &ra.requestKey, &ra.ref, &jobCLI, &jobInput, &queuedMS, &ra.prID, &ra.fixIssueID); serr != nil {
+			s.log.WarnContext(ctx, "fleet recovery: scan stuck audit row", "err", serr)
 			continue
 		}
 		if ra.item.ExplicitModels {
@@ -255,7 +259,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	for drows.Next() {
 		var item fleetrecovery.DeferredItem
 		var eventPRID, resetMS, eventCreatedMS int64
-		if drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &eventPRID, &item.IssueKey, &item.OriginalIssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &eventCreatedMS, &item.HumanBlocked) != nil {
+		if serr := drows.Scan(&item.IssueID, &item.ProjectID, &item.OwnerID, &eventPRID, &item.IssueKey, &item.OriginalIssueKey, &item.Repo, &item.Branch, &item.HeadSHA, &resetMS, &eventCreatedMS, &item.HumanBlocked); serr != nil {
+			s.log.WarnContext(ctx, "fleet recovery: scan deferred follow-up row", "err", serr)
 			continue
 		}
 		if resetMS > 0 {
@@ -319,7 +324,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		var rd rawUnarmedDraft
 		var updatedMS int64
 		var ciState string
-		if urows.Scan(&rd.item.PRID, &rd.forgeID, &rd.sessID, &rd.item.ProjectID, &rd.item.Repo, &rd.headRef, &rd.item.Number, &rd.item.HeadSHA, &rd.item.WipAuto, &rd.item.ArmDeclined, &ciState, &updatedMS, &rd.item.HasBabysit, &rd.item.HasFindings, &rd.hasPendingAudits, &rd.hasCompletedAudit, &rd.hasNewComments) != nil {
+		if serr := urows.Scan(&rd.item.PRID, &rd.forgeID, &rd.sessID, &rd.item.ProjectID, &rd.item.Repo, &rd.headRef, &rd.item.Number, &rd.item.HeadSHA, &rd.item.WipAuto, &rd.item.ArmDeclined, &ciState, &updatedMS, &rd.item.HasBabysit, &rd.item.HasFindings, &rd.hasPendingAudits, &rd.hasCompletedAudit, &rd.hasNewComments); serr != nil {
+			s.log.WarnContext(ctx, "fleet recovery: scan unarmed draft row", "err", serr)
 			continue
 		}
 		rd.item.HasFailedCI = ciState == CIFailed
@@ -379,7 +385,8 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 		var item fleetrecovery.RestingBabysitItem
 		var updatedMS int64
 		var cliLimitsRaw string
-		if brows.Scan(&item.BabysitID, &item.PRID, &item.OwnerID, &item.ProjectID, &item.Repo, &item.Number, &item.HeadSHA, &item.Wait, &cliLimitsRaw, &updatedMS) != nil {
+		if serr := brows.Scan(&item.BabysitID, &item.PRID, &item.OwnerID, &item.ProjectID, &item.Repo, &item.Number, &item.HeadSHA, &item.Wait, &cliLimitsRaw, &updatedMS); serr != nil {
+			s.log.WarnContext(ctx, "fleet recovery: scan resting babysit row", "err", serr)
 			continue
 		}
 		item.HumanBlocked = s.hasOpenHumanRequest(ctx, 0, item.PRID)
@@ -435,10 +442,12 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 	var candPRs []candPR
 	for crows.Next() {
 		var c candPR
-		if crows.Scan(&c.pr.ID, &c.pr.ForgeID, &c.projectID, &c.pr.Repo, &c.pr.Number, &c.pr.HeadSHA, &c.pr.BaseRef, &c.updatedMS, &c.blockingDownstream) == nil {
-			c.humanBlocked = s.hasOpenHumanRequest(ctx, 0, c.pr.ID)
-			candPRs = append(candPRs, c)
+		if serr := crows.Scan(&c.pr.ID, &c.pr.ForgeID, &c.projectID, &c.pr.Repo, &c.pr.Number, &c.pr.HeadSHA, &c.pr.BaseRef, &c.updatedMS, &c.blockingDownstream); serr != nil {
+			s.log.WarnContext(ctx, "fleet recovery: scan obsolete candidate row", "err", serr)
+			continue
 		}
+		c.humanBlocked = s.hasOpenHumanRequest(ctx, 0, c.pr.ID)
+		candPRs = append(candPRs, c)
 	}
 	_ = crows.Close()
 	for _, c := range candPRs {
@@ -618,6 +627,15 @@ func (s *Service) siblingAuditFamilies(ctx context.Context, auditID, prID int64,
 		}
 	}
 	return fams
+}
+
+func (s *Service) sweepExpiredFleetRecoveryOverrides(now time.Time) {
+	s.fleetRecoveryOverrides.Range(func(k, v any) bool {
+		if ov, ok := v.(fleetRecoveryPoolOverride); !ok || !ov.expires.After(now) {
+			s.fleetRecoveryOverrides.Delete(k)
+		}
+		return true
+	})
 }
 
 // pruneResolvedFleetRecoveryLedger removes ledger entries whose target is no
