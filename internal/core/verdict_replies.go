@@ -33,6 +33,9 @@ func verdictMarker(rc *PRReviewComment, to, note, commit string) string {
 	if rc.relayID == "" || answer == "" {
 		return ""
 	}
+	if rc.mirror != "" && !rc.mirrored() {
+		return ""
+	}
 	if to == VerdictDismissed && deferredRE.MatchString(note) {
 		answer = "deferred"
 	}
