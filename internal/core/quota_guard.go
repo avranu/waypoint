@@ -1078,18 +1078,61 @@ type guardJob struct {
 // tokens.cost_usd or non-Claude session_id. A reused helper run counts too: the
 // runner carries no cost over from the run it reuses (reuse() leaves cost_usd
 // at 0), so its cost_usd is only the second reads this job ran on it.
+func helperModelPartIsClaude(part string) bool {
+	m := strings.ToLower(strings.TrimSpace(stripModelContext(part)))
+	if m == "" || strings.HasPrefix(m, "openllms/") || strings.HasPrefix(m, "gateway/") || strings.HasPrefix(m, "opencode/") {
+		return false
+	}
+	if strings.Contains(m, "claude") {
+		return true
+	}
+	for _, prefix := range []string{"haiku", "sonnet", "opus", "fable", "mythos"} {
+		if m == prefix || strings.HasPrefix(m, prefix+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+func helperEntryIsClaude(model, judgeModel string, helpersClaude bool) bool {
+	m := strings.TrimSpace(model)
+	jm := strings.TrimSpace(judgeModel)
+	if m == "" && jm == "" {
+		return helpersClaude
+	}
+	for part := range strings.SplitSeq(m, "+") {
+		if helperModelPartIsClaude(part) {
+			return true
+		}
+	}
+	for part := range strings.SplitSeq(jm, "+") {
+		if helperModelPartIsClaude(part) {
+			return true
+		}
+	}
+	return false
+}
+
 func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost, helperCost float64, sessions, helperSessions []string) {
 	helpersClaude := helpersCLI == "claude" || (helpersCLI == "" && (helpersJSON != "" || helperSessionIDsJSON != ""))
 	if cli == "claude" && tokensCost > 0 {
 		cost += tokensCost
 	}
-	if helpersClaude && helpersJSON != "" {
+	if helpersJSON != "" {
 		var helpers []struct {
-			CostUSD float64 `json:"cost_usd"`
+			Model         string   `json:"model"`
+			JudgeModel    string   `json:"judge_model"`
+			CostUSD       float64  `json:"cost_usd"`
+			ClaudeCostUSD *float64 `json:"claude_cost_usd"`
 		}
 		if json.Unmarshal([]byte(helpersJSON), &helpers) == nil {
 			for _, h := range helpers {
-				if h.CostUSD > 0 {
+				switch {
+				case h.ClaudeCostUSD != nil:
+					if *h.ClaudeCostUSD > 0 {
+						helperCost += *h.ClaudeCostUSD
+					}
+				case h.CostUSD > 0 && helperEntryIsClaude(h.Model, h.JudgeModel, helpersClaude):
 					helperCost += h.CostUSD
 				}
 			}
@@ -1108,7 +1151,7 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 	if cli == "claude" {
 		add(mainID)
 	}
-	if (cli == "claude" || helpersClaude) && sessionIDsJSON != "" {
+	if (cli == "claude" || helpersClaude || helperSessionIDsJSON != "") && sessionIDsJSON != "" {
 		var ids []string
 		if json.Unmarshal([]byte(sessionIDsJSON), &ids) == nil {
 			for _, id := range ids {
@@ -1119,7 +1162,10 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 			}
 		}
 	}
-	if helpersClaude && helperSessionIDsJSON != "" {
+	// helper_session_ids only records Claude CLI sessions spawned by helpers
+	// (including Sonnet-tier judges and Claude fallback calls), so always count
+	// them regardless of input.helpers.cli.
+	if helperSessionIDsJSON != "" {
 		var ids []string
 		if json.Unmarshal([]byte(helperSessionIDsJSON), &ids) == nil {
 			for _, id := range ids {

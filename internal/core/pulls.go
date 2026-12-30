@@ -2292,7 +2292,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				chunkChains[k] = slotSegs[i][0].models
 				chunkPrompts[k] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 			}
-			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts)
+			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts, nil)
 			reviewed := false
 			slotAnsweredHTTP := make([]bool, len(activeSlots))
 			for k, a := range answers {

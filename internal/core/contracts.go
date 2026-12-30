@@ -400,12 +400,17 @@ type AgentJob struct {
 	WarmTTLSecs int `json:"warm_ttl_secs,omitempty"`
 }
 
+// ReviewFloorBar is the minimum rated model capability bar for code reviews,
+// verifiers, and runner fallbacks (WP-1440). Kept in contracts so lower groups
+// (ai, babysit) and cmd/wp share one canonical constant without upward edges.
+const ReviewFloorBar = "deepseek-v4.1-flash"
+
 // WarmAuditCLISupported reports whether cli supports warm audit worktree and
 // CLI session reuse (single source of truth shared by server routing and
 // runner cache; WP-2571, WP-2573).
 func WarmAuditCLISupported(cli string) bool {
 	c := strings.ToLower(strings.TrimSpace(cli))
-	return c == "cursor" || c == claudeCLI
+	return c == "cursor" || c == claudeCLI || c == assessorCLI
 }
 
 // WarmAuditDefaultTTLSecs returns the default warm-cache lease TTL in seconds
@@ -417,6 +422,8 @@ func WarmAuditDefaultTTLSecs(cli string) int {
 		return 20 * 60
 	case claudeCLI:
 		return 5 * 60
+	case assessorCLI:
+		return 10 * 60
 	default:
 		return 10 * 60
 	}
@@ -440,6 +447,7 @@ type AuditHelpers struct {
 	FallbackModel string       `json:"fallback_model,omitempty"`
 	Weakest       string       `json:"weakest,omitempty"`
 	JudgeWeakest  string       `json:"judge_weakest,omitempty"`
+	Exclude       []string     `json:"exclude,omitempty"`
 	MaxFindings   int          `json:"max_findings,omitempty"`
 	DiffType      string       `json:"diff_type,omitempty"`
 	// Prior are done, unanswered panel runs of the round's reviewer audits, from an attempt

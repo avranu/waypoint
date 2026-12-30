@@ -81,8 +81,8 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 	var p strings.Builder
 
 	if mode == ModeExecutePlan && ctx.PriorDecision != nil {
-		fmt.Fprintf(&p, "Execute the architectural reconciliation plan for overlapping PRs #%d and #%d (repository and branches in Target Branches below).\n",
-			ctx.PRA.Number, ctx.PRB.Number)
+		fmt.Fprintf(&p, "Execute the approved architectural reconciliation plan for overlapping pull requests #%d and #%d (checked out on #%d; other PR is #%d).\n\n",
+			ctx.PRA.Number, ctx.PRB.Number, ctx.CheckedOutPR, ctx.OtherPR)
 		writeTargetBranches(&p, ctx, untrustedFn)
 		p.WriteString("\n## Approved Reconciliation Plan to Execute\n")
 		fmt.Fprintf(&p, "- Action: %s\n", ctx.PriorDecision.Action)
@@ -95,28 +95,27 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		writeFenced(&p, "Goal alignment rationale", ctx.PriorDecision.GoalAlignment, untrustedFn)
 		writeFenced(&p, "Combined architecture plan", ctx.PriorDecision.ArchitecturePlan, untrustedFn)
 		p.WriteString("\nInstructions:\n")
-		fmt.Fprintf(&p, "1. Fetch and inspect PR #%d's remote branch alongside your checked-out branch for PR #%d (using the branch names in Target Branches above).\n", ctx.OtherPR, ctx.CheckedOutPR)
 		switch ctx.PriorDecision.Action {
+		case ActionStack:
+			fmt.Fprintf(&p, "1. Fetch and merge the parent PR (#%d) branch into your checked-out stacked child branch (#%d) (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), resolving all conflicts per the combined architecture plan above.\n",
+				ctx.PriorDecision.ParentPRNumber, ctx.PriorDecision.ChildPRNumber)
 		case ActionConsolidate:
-			fmt.Fprintf(&p, "2. Integrate PR #%d's changes into your checked-out branch for PR #%d (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), combining both tasks cleanly per the architecture plan so PR #%d can be superseded.\n", ctx.OtherPR, ctx.CheckedOutPR, ctx.OtherPR)
+			fmt.Fprintf(&p, "1. Fetch and inspect PR #%d's remote branch alongside your checked-out branch for PR #%d (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), combining both tasks cleanly per the architecture plan so #%d can be superseded.\n",
+				ctx.PriorDecision.ClosePRNumber, ctx.PriorDecision.KeepPRNumber, ctx.PriorDecision.ClosePRNumber)
 		default:
-			fmt.Fprintf(&p, "2. Merge parent PR #%d's remote branch into your stacked child PR #%d's checked-out branch (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force), resolving all merge conflicts according to the combined architecture plan and both tasks' requirements.\n", ctx.OtherPR, ctx.CheckedOutPR)
+			p.WriteString("1. Fetch and inspect the other PR's remote branch alongside your checked-out branch (`git fetch origin -- <other-branch> && git merge origin/<other-branch>` — do not rebase, the push is non-force) and integrate cleanly per the architecture plan above.\n")
 		}
-		p.WriteString("3. Run targeted tests covering all modified packages to verify both features work cleanly together.\n")
-		p.WriteString("4. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
-		fmt.Fprintf(&p, "5. Return the structured JSON decision matching the approved `%s` plan above (with the same PR numbers), setting `implemented_on_branch` to PR #%d's checked-out branch name and `conflicts_resolved` = true.\n", ctx.PriorDecision.Action, ctx.CheckedOutPR)
-		p.WriteString("6. If conflicts cannot be resolved cleanly, the two PRs contradict each other, or tests fail and cannot be fixed cleanly, do NOT commit broken or partial changes: leave the working tree clean and return `action`: `\"escalate\"` with `needs_human_reason` explaining what blocked integration (`implemented_on_branch`: `\"\"`, `conflicts_resolved`: false).\n\n")
+		p.WriteString("2. Run targeted tests covering all modified packages to verify both features work cleanly together.\n")
+		p.WriteString("3. Commit your reconciled changes cleanly (Waypoint pushes your commits on exit).\n")
+		p.WriteString("4. Return the structured JSON decision matching the approved plan above (with the same action and PR numbers), setting `implemented_on_branch` to your checked-out branch name and `conflicts_resolved` = true.\n")
+		p.WriteString("5. If conflicts cannot be resolved cleanly, the two PRs contradict each other, or tests fail and cannot be fixed cleanly, do NOT commit broken or partial changes: leave the working tree clean and return `action`: `\"escalate\"` with `needs_human_reason` explaining what blocked integration (`implemented_on_branch`: `\"\"`, `conflicts_resolved`: false).\n\n")
 	} else {
-		fmt.Fprintf(&p, "Assess overlapping/conflicting pull requests #%d and #%d (both currently targeting the same base branch unstacked; repository and branches in Target Branches below).\n",
-			ctx.PRA.Number, ctx.PRB.Number)
-		writeTargetBranches(&p, ctx, untrustedFn)
-		fmt.Fprintf(&p, "\nYou are in READ-ONLY assessment mode on PR #%d's checked-out branch; the other PR is #%d.\n",
-			ctx.CheckedOutPR, ctx.OtherPR)
-		p.WriteString("You have read-only file/search tools on PR #" + fmt.Sprintf("%d", ctx.CheckedOutPR) + "'s working tree and do NOT have shell or git execution in this stage.\n")
+		p.WriteString("Assess two overlapping/conflicting pull requests (both currently targeting the same base branch unstacked; repository and branches in Target Branches below).\n")
+		p.WriteString("You are in READ-ONLY assessment mode on the checked-out PR's branch with read-only file/search tools and NO shell or git execution in this stage.\n")
 		p.WriteString("Do NOT edit files, merge, commit, or push during this assessment stage; Waypoint will automatically retarget bases and execute the chosen branch integration in Stage 2.\n\n")
 		p.WriteString("## Your Job: Goal-Aware Architectural Reconciliation Assessment\n")
 		p.WriteString("Both PRs' diffs, modified file lists, hunk conflict ranges, linked task prompts, permitted human prompts, PR descriptions, and project goals are provided directly below so you do not need to run git commands or search for them.\n")
-		fmt.Fprintf(&p, "1. Review both PRs' diffs and hunk conflicts below (using read-only file search/read tools on PR #%d's checked-out repository for any surrounding codebase context) against the original task prompts and the project's long-term goals.\n", ctx.CheckedOutPR)
+		p.WriteString("1. Review both PRs' diffs and hunk conflicts below (using read-only file search/read tools on the checked-out repository for any surrounding codebase context) against the original task prompts and the project's long-term goals.\n")
 		p.WriteString("2. Assess which features and architectural approaches from each PR best serve the project's long-term goals, and design the cleanest combined architecture that satisfies both tasks cleanly.\n")
 		p.WriteString("3. Choose the single best action:\n")
 		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
@@ -126,8 +125,82 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields, with `implemented_on_branch: \"\"` and `conflicts_resolved: false` in read-only assessment).\n\n")
 	}
 
-	// Section 1: Overlap & conflict evidence (trusted Waypoint facts, fenced paths)
+	// Project-wide static context comes BEFORE pair-specific PR data in Stage 1
+	// and is sorted canonically by ID so concurrent and back-to-back assessments
+	// in the same project share a byte-identical cacheable prefix (Goals + Decisions).
+	p.WriteString("## Project Long-Term Goals & Architectural Decisions\n")
+	if len(ctx.Goals) == 0 {
+		p.WriteString("No project goals are linked or recorded for this project yet; optimize for clarity, modularity, maintainability, and faithful satisfaction of both tasks.\n\n")
+	} else {
+		goalsSorted := slices.Clone(ctx.Goals)
+		slices.SortStableFunc(goalsSorted, func(a, b GoalContext) int {
+			if a.ID != b.ID {
+				if a.ID < b.ID {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Code, b.Code)
+		})
+		p.WriteString("Project goals are the authoritative statement of what the project aims to achieve. Prefer the combined architecture that best advances these goals:\n")
+		for _, g := range goalsSorted {
+			// The label holds only what Waypoint generated (code, id).
+			// Pair-specific LinkedIssues go in the Overlap Evidence section
+			// below so this project-wide section stays cache-identical across pairs.
+			label := "Goal " + g.Code
+			if g.Code == "" {
+				label = fmt.Sprintf("Goal #%d", g.ID)
+			}
+			var parents []string
+			for _, t := range g.ParentChain {
+				if t = cleanInline(t); t != "" {
+					parents = append(parents, t)
+				}
+			}
+			writeFenced(&p, label, titledBody(g.Title, strings.Join(parents, " -> "), capText(strings.TrimSpace(g.Body), maxGoalBodyChars)), untrustedFn)
+		}
+		p.WriteString("\n")
+	}
+	if len(ctx.Decisions) > 0 {
+		decisionsSorted := slices.Clone(ctx.Decisions)
+		slices.SortStableFunc(decisionsSorted, func(a, b DecisionContext) int {
+			if a.ID != b.ID {
+				if a.ID < b.ID {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.Code, b.Code)
+		})
+		p.WriteString("### Relevant Approved Architectural Decisions\n")
+		for _, d := range decisionsSorted {
+			label := "Decision " + d.Code
+			if d.Code == "" {
+				label = fmt.Sprintf("Decision #%d", d.ID)
+			}
+			writeFenced(&p, label, titledBody(d.Title, "", capText(strings.TrimSpace(d.Body), maxDecisionChars)), untrustedFn)
+		}
+		p.WriteString("\n")
+	}
+
+	// Pair-specific sections follow the cacheable project-wide prefix in Stage 1.
+	if mode != ModeExecutePlan || ctx.PriorDecision == nil {
+		fmt.Fprintf(&p, "## Target Pull Requests: #%d and #%d\n", ctx.PRA.Number, ctx.PRB.Number)
+		writeTargetBranches(&p, ctx, untrustedFn)
+		fmt.Fprintf(&p, "\nChecked-out PR: #%d (read-only); other PR: #%d.\n\n", ctx.CheckedOutPR, ctx.OtherPR)
+	}
+
+	// Overlap & conflict evidence (trusted Waypoint facts, fenced paths)
 	p.WriteString("## Overlap & Conflict Evidence\n")
+	for _, g := range ctx.Goals {
+		if len(g.LinkedIssues) > 0 {
+			label := g.Code
+			if label == "" {
+				label = fmt.Sprintf("#%d", g.ID)
+			}
+			fmt.Fprintf(&p, "- Goal %s directly linked to: %s\n", label, strings.Join(g.LinkedIssues, ", "))
+		}
+	}
 	fmt.Fprintf(&p, "- Severity: %s\n", ctx.Signal.Severity)
 	fmt.Fprintf(&p, "- Reasons: %s\n", strings.Join(ctx.Signal.Reasons, ", "))
 	if ctx.Signal.SuggestedParentID != 0 && ctx.Signal.SuggestedChildID != 0 {
@@ -184,44 +257,6 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("</untrusted>\n")
 	}
 	p.WriteString("\n")
-
-	// Section 2: Project Goals & Architectural Decisions
-	p.WriteString("## Project Long-Term Goals & Architectural Decisions\n")
-	if len(ctx.Goals) == 0 {
-		p.WriteString("No project goals are linked or recorded for this project yet; optimize for clarity, modularity, maintainability, and faithful satisfaction of both tasks.\n\n")
-	} else {
-		p.WriteString("Project goals are the authoritative statement of what the project aims to achieve. Prefer the combined architecture that best advances these goals:\n")
-		for _, g := range ctx.Goals {
-			// The label holds only what Waypoint generated (code, id, issue
-			// keys). Titles are people's words, so they go inside the fence.
-			label := "Goal " + g.Code
-			if g.Code == "" {
-				label = fmt.Sprintf("Goal #%d", g.ID)
-			}
-			if len(g.LinkedIssues) > 0 {
-				label += " (directly linked to: " + strings.Join(g.LinkedIssues, ", ") + ")"
-			}
-			var parents []string
-			for _, t := range g.ParentChain {
-				if t = cleanInline(t); t != "" {
-					parents = append(parents, t)
-				}
-			}
-			writeFenced(&p, label, titledBody(g.Title, strings.Join(parents, " -> "), capText(strings.TrimSpace(g.Body), maxGoalBodyChars)), untrustedFn)
-		}
-		p.WriteString("\n")
-	}
-	if len(ctx.Decisions) > 0 {
-		p.WriteString("### Relevant Approved Architectural Decisions\n")
-		for _, d := range ctx.Decisions {
-			label := "Decision " + d.Code
-			if d.Code == "" {
-				label = fmt.Sprintf("Decision #%d", d.ID)
-			}
-			writeFenced(&p, label, titledBody(d.Title, "", capText(strings.TrimSpace(d.Body), maxDecisionChars)), untrustedFn)
-		}
-		p.WriteString("\n")
-	}
 
 	// Section 3: Full context for PR A and PR B (including task prompts, human
 	// prompts, files, and Stage-1 diffs). Budget each PR symmetrically so large
@@ -607,8 +642,10 @@ func capPrompt(s string, maxChars int) string {
 }
 
 type diffSection struct {
-	path string
-	text string
+	oldPath string
+	newPath string
+	path    string
+	text    string
 }
 
 // minDiffPiece is the least room worth giving one file or hunk of a diff that
@@ -983,15 +1020,15 @@ func focusSection(sec diffSection, selfFile, otherFile parsedDiffFile, room int)
 func splitDiffSections(diff string) []diffSection {
 	var sections []diffSection
 	var cur strings.Builder
-	var curPath string
+	var curOld, curNew, curPath string
 	inHeader := false
 	flush := func() {
 		if cur.Len() == 0 {
 			return
 		}
-		sections = append(sections, diffSection{path: curPath, text: cur.String()})
+		sections = append(sections, diffSection{oldPath: curOld, newPath: curNew, path: curPath, text: cur.String()})
 		cur.Reset()
-		curPath = ""
+		curOld, curNew, curPath = "", "", ""
 		inHeader = false
 	}
 	for line := range strings.SplitSeq(diff, "\n") {
@@ -1000,12 +1037,26 @@ func splitDiffSections(diff string) []diffSection {
 			inHeader = true
 		} else if inHeader {
 			switch {
+			case strings.HasPrefix(line, "rename from "):
+				if p := diffSidePath(line[len("rename from "):], ""); p != "" {
+					curOld = p
+					if curPath == "" {
+						curPath = p
+					}
+				}
+			case strings.HasPrefix(line, "rename to "):
+				if p := diffSidePath(line[len("rename to "):], ""); p != "" {
+					curNew = p
+					curPath = p
+				}
 			case strings.HasPrefix(line, "--- "):
 				if p := diffSidePath(line[4:], "a/"); p != "" {
+					curOld = p
 					curPath = p
 				}
 			case strings.HasPrefix(line, "+++ "):
 				if p := diffSidePath(line[4:], "b/"); p != "" {
+					curNew = p
 					curPath = p
 				}
 			case strings.HasPrefix(line, "@@ "):

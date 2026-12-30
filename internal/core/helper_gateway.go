@@ -392,6 +392,26 @@ func (s *Service) GatewayHelperChat(ctx context.Context, actor *Actor, jobID int
 		}
 		body["routing"] = routing
 	}
+	// OpenLLMs expects "exclude" at the top level of the chat request body,
+	// gated on GatewayExclude. Compute from stored Helpers.Exclude or derive
+	// directly from the job's primary audit model/CLI so anti-self-verification
+	// works even when claim-time rewrites are not persisted to SQLite.
+	if slices.Contains(exts, GatewayExclude) {
+		var excl []string
+		if j.in.Helpers != nil && len(j.in.Helpers.Exclude) > 0 {
+			excl = j.in.Helpers.Exclude
+		} else if ref := primaryAuditRef(j.in); ref != "" {
+			excl = gatewayExcludeFor(ref)
+		}
+		if len(excl) == 0 && len(j.in.GatewayExclude) > 0 {
+			if cleaned, err := cleanGatewayExclude(j.in.GatewayExclude); err == nil && len(cleaned) > 0 {
+				excl = cleaned
+			}
+		}
+		if len(excl) > 0 {
+			body["exclude"] = excl
+		}
+	}
 
 	callLimit := gatewayHelperCallTimeout
 	if j.left > 0 && j.left < callLimit {

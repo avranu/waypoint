@@ -30,13 +30,14 @@ import (
 // Input includes the cache writes (CacheWrite, and its 5m and 1h parts): a
 // total is Input + Output + CacheRead.
 type tokenUse struct {
-	Input        int64   `json:"input"`
-	Output       int64   `json:"output"`
-	CacheRead    int64   `json:"cache_read,omitempty"`
-	CacheWrite   int64   `json:"cache_write,omitempty"`
-	CacheWrite5m int64   `json:"cache_write_5m,omitempty"`
-	CacheWrite1h int64   `json:"cache_write_1h,omitempty"`
-	CostUSD      float64 `json:"cost_usd,omitempty"`
+	Input         int64   `json:"input"`
+	Output        int64   `json:"output"`
+	CacheRead     int64   `json:"cache_read,omitempty"`
+	CacheWrite    int64   `json:"cache_write,omitempty"`
+	CacheWrite5m  int64   `json:"cache_write_5m,omitempty"`
+	CacheWrite1h  int64   `json:"cache_write_1h,omitempty"`
+	CostUSD       float64 `json:"cost_usd,omitempty"`
+	claudeCostUSD float64
 }
 
 func (t *tokenUse) add(o tokenUse) {
@@ -47,6 +48,7 @@ func (t *tokenUse) add(o tokenUse) {
 	t.CacheWrite5m += o.CacheWrite5m
 	t.CacheWrite1h += o.CacheWrite1h
 	t.CostUSD += o.CostUSD
+	t.claudeCostUSD += o.claudeCostUSD
 }
 
 // cliDriver is how one CLI is run and its output read.
@@ -757,8 +759,13 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			ch.commits, map[bool]string{true: "", false: "s"}[ch.commits == 1], len(change))
 	}
 	fullPrompt := in.Prompt
+	var changeSymCtx string
+	if (kind == "audit" || kind == "review") && in.perm() == "read" && !in.NoTools && change != "" {
+		changeSymCtx = buildDiffSymbolContext(ctx, work, change)
+	}
 	if in.Helpers != nil {
 		hx = p.newHelpers(run, in.Helpers, work)
+		hx.diffSymCtx = changeSymCtx
 		hx.startPanel(ctx, change, changeRange)
 		defer func() {
 			if !handedOff {
@@ -802,6 +809,27 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return out
 	}
 
+	appendSymbolContext := func(target *agentJob) {
+		if (kind != "review" && kind != "audit") || target.perm() != "read" || target.NoTools {
+			return
+		}
+		var symCtx string
+		switch {
+		case kind == "review":
+			// Strictly isolate the diff portion after the LAST "\nThe diff:\n"
+			// so quoted diff snippets inside untrusted PR descriptions/comments
+			// can never spoof or evict changed files.
+			symCtx = buildDiffSymbolContext(ctx, work, extractReviewDiffSection(target.Prompt))
+		case overMade != "" && sinceSection != "":
+			symCtx = buildDiffSymbolContext(ctx, work, sinceSection)
+		case changeSymCtx != "":
+			symCtx = changeSymCtx
+		default:
+			symCtx = buildDiffSymbolContext(ctx, work, change)
+		}
+		appendSymbolContextToJob(target, symCtx)
+	}
+
 	attemptIn := in
 	if warmReused {
 		attemptIn.ResumeSession = warmSessionID
@@ -810,6 +838,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}
 	} else {
 		attemptIn.ResumeSession = ""
+		appendSymbolContext(&attemptIn)
 	}
 	attempt := p.runAgentCLI(ctx, run, attemptIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, warmReused)
 	jobDrv = attempt.drv
@@ -865,6 +894,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		coldIn := in
 		coldIn.Prompt = fullPrompt
 		coldIn.ResumeSession = ""
+		appendSymbolContext(&coldIn)
 		attempt = p.runAgentCLI(ctx, run, coldIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, false)
 		jobDrv = attempt.drv
 	}

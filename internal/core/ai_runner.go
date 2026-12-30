@@ -177,12 +177,13 @@ func withRunnerFallback(ctx context.Context, owner int64) context.Context {
 	return withRunnerScope(ctx, cp)
 }
 
-// localReviewFallbackCLIs lists the confined coding-agent CLIs tried in order
-// when a review or reply chain has no explicit CLI entry and every configured
-// provider model failed (WP-2137).
+// localReviewFallbackCLIs lists the confined coding-agent CLIs tried when a
+// review or reply chain has no explicit CLI entry and every configured
+// provider model failed (WP-2137). OpenLLMs uses the barred openllms/review
+// route (never unbarred openllms/free) so capability floors stay enforced.
 var localReviewFallbackCLIs = []ChainModel{
 	{CLI: "claude", Model: "sonnet"},
-	{CLI: "opencode", Model: opencode.OpenLLMsFree},
+	{CLI: "opencode", Model: opencode.OpenLLMsReview},
 }
 
 // fallbackRunnerOwner chooses whose confined runner a system-seeded review or
@@ -275,13 +276,27 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		}
 		return nil, 0, false
 	}
+	now := s.now()
+	var heldClaude bool
 	for _, candidate := range localReviewFallbackCLIs {
-		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
-			continue
-		}
 		needs := jobNeeds{kind: JobReview, cli: candidate.CLI}
 		if candidate.CLI == "opencode" && opencode.IsOpenLLMs(candidate.Model) {
 			needs.feature = FeatureOpenLLMs
+		}
+		if candidate.CLI == claudeCLI {
+			if s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, now) {
+				continue
+			}
+			if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, owner, sc.projectID); qerr == nil && hold != nil {
+				// Only signal deferral when owner actually has an online
+				// Claude-capable runner that could take the job once unheld.
+				if slices.ContainsFunc(runners, func(r *Runner) bool {
+					return r.Online && runnerCanTake(r, needs)
+				}) {
+					heldClaude = true
+				}
+				continue
+			}
 		}
 		var ready, sawDraining bool
 		for _, r := range runners {
@@ -302,7 +317,7 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, owner, draining
+		return nil, owner, draining || heldClaude
 	}
 	return candidates, owner, false
 }
@@ -531,6 +546,21 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	}
 	call := max(perCall, runnerCallMin)
 	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx) && llmToolsOf(ctx) == nil, ReviewDiff: reviewDiff}
+	if openLLMs {
+		if gr := gatewayRoutingOf(ctx); gr != nil && gr.weakest != "" {
+			in.GatewayWeakest = gr.weakest
+		}
+		if in.GatewayWeakest == "" {
+			in.GatewayWeakest = ReviewFloorBar
+		}
+		// Local opencode/openllms runner failover always stays free-only
+		// (matching babysit and helper OpenLLMs paths) rather than inheriting
+		// paid="allowed" from server-side gateway reviewRouting.
+		in.GatewayPaid = "never"
+		if excl := sanitizeRunnerGatewayExclude(gatewayExcludeOf(ctx)); len(excl) > 0 {
+			in.GatewayExclude = excl
+		}
+	}
 	if schema != nil {
 		b, _ := json.Marshal(schema)
 		in.JSONSchema = string(b)
@@ -568,8 +598,99 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	if err := decodeRunnerAnswer(job.Result, out); err != nil {
 		return fail("bad_output", (&badOutputError{err}).Error(), &badOutputError{err})
 	}
-	a := ModelAttempt{Model: name, Outcome: "ok", MS: time.Since(start).Milliseconds()}
-	return ChainModel{CLI: cm.CLI, Model: name}, a, nil
+	// For OpenLLMs virtual routes (e.g. openllms/review), surface the actual
+	// upstream served_model reported by the runner (X-OpenLLMs-Model) so
+	// anti-self-verification (WP-363) and reviewerTrust track real model
+	// weights. Keep runnerEntryName ("claude sonnet (runner)") for direct CLIs
+	// so runner provenance stays explicit in comments and bot_runs.
+	reported := name
+	if openLLMs {
+		if sm, _ := job.Result["served_model"].(string); sm != "" {
+			if cleaned := sanitizeServedModelName(sm); cleaned != "" {
+				reported = cleaned
+			}
+		}
+	}
+	a := ModelAttempt{Model: reported, Outcome: "ok", MS: time.Since(start).Milliseconds()}
+	return ChainModel{CLI: cm.CLI, Model: reported}, a, nil
+}
+
+// sanitizeRunnerGatewayExclude converts context exclude patterns (which may
+// contain runner display labels like "claude sonnet (runner)" or
+// "*/claude sonnet (runner)") into valid OpenLLMs gateway exclude globs
+// preserving family wildcards (e.g. "*claude*") so second-model / verifier
+// exclusion actually matches served upstream weights.
+func sanitizeRunnerGatewayExclude(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(cand []string) {
+		if len(out) >= maxExcludes {
+			return
+		}
+		cleaned, err := cleanGatewayExclude(cand)
+		if err != nil {
+			return
+		}
+		for _, c := range cleaned {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+				if len(out) >= maxExcludes {
+					return
+				}
+			}
+		}
+	}
+	for _, p := range raw {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		// Runner display labels ("claude sonnet (runner)", "*/claude sonnet (runner)"):
+		// expand to canonical family globs (*claude*, *gemini*, etc.) rather than
+		// bare aliases that fail exact OpenLLMs glob matching.
+		if strings.HasSuffix(p, " (runner)") {
+			base := strings.TrimSpace(strings.TrimSuffix(p, " (runner)"))
+			base = strings.TrimPrefix(base, "*/")
+			if famExcl := gatewayExcludeFor(base); len(famExcl) > 0 {
+				add(famExcl)
+				continue
+			}
+			if _, after, ok := strings.Cut(base, " "); ok {
+				if famExcl := gatewayExcludeFor(strings.TrimSpace(after)); len(famExcl) > 0 {
+					add(famExcl)
+					continue
+				}
+				add(excludePatterns(strings.TrimSpace(after)))
+				continue
+			}
+			add(excludePatterns(base))
+			continue
+		}
+		add([]string{p})
+	}
+	return out
+}
+
+func sanitizeServedModelName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '`' {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if len(s) > 100 {
+		s = s[:100]
+	}
+	return s
 }
 
 // waitRunnerJob waits for a job to finish: until ctx ends or it has taken

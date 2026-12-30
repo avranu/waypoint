@@ -26,6 +26,8 @@ type runnerCLI struct {
 	Models              []core.RunnerModel `json:"models,omitempty"`
 	excludeDynamic      bool
 	excludeDynamicKnown bool
+	disableSlash        bool
+	disableSlashKnown   bool
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
@@ -95,6 +97,10 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 		if !c.excludeDynamicKnown && prev[j].excludeDynamicKnown {
 			out[i].excludeDynamic = prev[j].excludeDynamic
 			out[i].excludeDynamicKnown = true
+		}
+		if !c.disableSlashKnown && prev[j].disableSlashKnown {
+			out[i].disableSlash = prev[j].disableSlash
+			out[i].disableSlashKnown = true
 		}
 	}
 	return out
@@ -198,11 +204,36 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 				c.Detail = "no saved credentials (free models only)"
 			}
 		case "antigravity":
+			if helpOut, hcode := cliProbe(ctx, path, "--help"); hcode != probeKilled {
+				c.disableSlash = helpListsFlag(helpOut, "--disable-slash-commands")
+				c.disableSlashKnown = true
+			}
 			c.SignedIn, c.Detail, c.Models = antigravityStatusModels(ctx, path)
 		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// helpListsFlag reports whether CLI --help output lists flag as an option
+// definition line (e.g. "  --disable-slash-commands   Disable ..."), avoiding
+// false positives on prose deprecation notes that merely mention the flag name.
+func helpListsFlag(helpOut, flag string) bool {
+	for line := range strings.SplitSeq(helpOut, "\n") {
+		s := strings.TrimLeft(line, " \t")
+		// Allow optional short flag prefix like "-x, --flag".
+		if len(s) >= 4 && s[0] == '-' && s[1] != '-' && s[2] == ',' {
+			s = strings.TrimLeft(s[3:], " \t")
+		}
+		if !strings.HasPrefix(s, flag) {
+			continue
+		}
+		rest := s[len(flag):]
+		if rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '=' || rest[0] == ',' {
+			return true
+		}
+	}
+	return false
 }
 
 // agyModelIDRE is a model's id, the first column of a row of `agy models`
