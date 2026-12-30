@@ -112,12 +112,21 @@ func hitsIn(hits []Finding, files []fileDiff) []Finding {
 
 // ruleHitsSection tells a reviewer what the rules found, so it doesn't repeat it.
 func ruleHitsSection(hits []Finding) string {
+	return ruleHitsSectionBounded(hits, 0)
+}
+
+func ruleHitsSectionBounded(hits []Finding, maxBytes int) string {
 	if len(hits) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	for _, h := range hits {
-		fmt.Fprintf(&b, "- (%s) %s\n", h.Severity, oneLine(h.Claim))
+	for i, h := range hits {
+		line := fmt.Sprintf("- (%s) %s\n", h.Severity, oneLine(h.Claim))
+		if maxBytes > 0 && b.Len()+len(line) > maxBytes {
+			fmt.Fprintf(&b, "… (%d more rule findings omitted)\n", len(hits)-i)
+			break
+		}
+		b.WriteString(line)
 	}
 	return fmt.Sprintf(promptRuleHits, untrusted(b.String()))
 }

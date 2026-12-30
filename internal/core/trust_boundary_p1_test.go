@@ -488,6 +488,9 @@ func TestTrustBoundaryP1_Audit5721HardeningAndEdgeCases(t *testing.T) {
 	// honored, while resolving Waypoint's finding thread or a human's thread is cleared.
 	t.Run("mirror thread resolution honored only for trusted review bot's own relayed thread", func(t *testing.T) {
 		be := newBabysitEnv(t)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM forge_people WHERE forge_id = ? AND login = 'coderabbitai[bot]' COLLATE NOCASE`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -2552,7 +2555,7 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=1 -->\nFinding"},
 			mappedBotMirror,
 		}}
-		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, th, 1); err != nil || !ok || got.ID != mappedBotMirror.ID {
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, th, 1, be.s.waypointPosters(be.ctx, fj)); err != nil || !ok || got.ID != mappedBotMirror.ID {
 			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot via mirror) = (%+v, %v, %v), want %s", got, ok, err, mappedBotMirror.ID)
 		}
 		// Same for a native forge mapped person with a bot-like login.
@@ -2566,7 +2569,7 @@ func TestAudit6020AndRound8MirrorFixes(t *testing.T) {
 			{ID: "root", Author: "waypoint", Body: "<!-- waypoint-finding run=1 n=2 -->\nFinding"},
 			mappedBotNative,
 		}}
-		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, thNative, 1); err != nil || !ok || got.ID != mappedBotNative.ID {
+		if got, ok, err := be.s.lastUnansweredPersonReply(be.ctx, be.s.db.R, fj, pr.ID, thNative, 1, be.s.waypointPosters(be.ctx, fj)); err != nil || !ok || got.ID != mappedBotNative.ID {
 			t.Fatalf("lastUnansweredPersonReply(mapped helper-bot native) = (%+v, %v, %v), want %s", got, ok, err, mappedBotNative.ID)
 		}
 	})

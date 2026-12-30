@@ -715,7 +715,7 @@ func TestForgeWebhookAndSync(t *testing.T) {
 		return e.s.HandleForgeWebhook(e.ctx, f.ID, h, []byte(body))
 	}
 	branch := strings.ToLower(i.Key) + "-login"
-	pr := `{"action":"opened","pull_request":{"number":3,"title":"Fix login","body":"also ` + secretIssue.Key + `","html_url":"https://git.example.com/me/app/pulls/3","state":"open","merged":false,"head":{"ref":"` + branch + `"}},"repository":{"full_name":"me/app"}}`
+	pr := `{"action":"opened","pull_request":{"number":3,"title":"Fix login","body":"also ` + secretIssue.Key + `","html_url":"https://git.example.com/me/app/pulls/3","state":"open","merged":false,"user":{"login":"me"},"head":{"ref":"` + branch + `"}},"repository":{"full_name":"me/app"}}`
 	if err := send("pull_request", pr); err != nil {
 		t.Fatal(err)
 	}
