@@ -85,6 +85,17 @@ func TestSearchDomains(t *testing.T) {
 	}
 }
 
+func TestRefuseCutsTheLongestSearchDomain(t *testing.T) {
+	saved := search
+	defer func() { search = saved }()
+	search = []string{"ts.net", "lan", "tail0.ts.net"}
+	before := Tried()
+	refuse("DNS ", "git.example.com.tail0.ts.net.", "")
+	if got := Tried(); !slices.Equal(got, before) {
+		t.Errorf("a reserved name with a search domain was recorded: %q", got)
+	}
+}
+
 func TestReport(t *testing.T) {
 	if Report(3) != 3 {
 		t.Error("a failed run keeps its code")
