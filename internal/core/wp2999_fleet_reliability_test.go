@@ -2130,3 +2130,226 @@ func TestWP2999_Audit7301_InFlightLedgerNotPrunedAndHumanStoppedBabysitAndNothin
 		t.Fatalf("active entry 203 was prematurely swept (7301.6)")
 	}
 }
+
+// TestWP2999_PR962_StackReconciliation verifies cross-PR invariants between
+// PR #962 (WP-2987 agent PR actions, competence gates, stopped_by_agent,
+// pr_close_requests) and PR #964 (WP-2999 Layer 2 fleet recovery & --no-arm).
+func TestWP2999_PR962_StackReconciliation(t *testing.T) {
+	newCompetentAgent := func(t *testing.T, be *bsEnv, cliID string) *Actor {
+		t.Helper()
+		nowMS := be.s.nowMS()
+		res, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, title, state, started_at, last_seen_at)
+			 VALUES (?, 'box', ?, 'antigravity', 'google/antigravity', 'gemini-4-neon', ?, 'working', ?, ?)`,
+			be.admin.User.ID, cliID, cliID, nowMS, nowMS)
+		if err != nil {
+			t.Fatalf("insert competent session: %v", err)
+		}
+		sessID, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("last insert id: %v", err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`INSERT INTO session_observed(session_id, kind, value, source, at) VALUES (?, 'effort', 'high', 'hook', ?)`,
+			sessID, nowMS); err != nil {
+			t.Fatalf("insert effort: %v", err)
+		}
+		a := agentActorFor(be.admin, "google/antigravity")
+		a.Session = sessID
+		return a
+	}
+
+	seedGreenCleanDraft := func(t *testing.T, be *bsEnv, now time.Time) *PullRequest {
+		t.Helper()
+		pr := be.open()
+		oldAt := now.Add(-30 * time.Minute).UnixMilli()
+		if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1 WHERE forge_id = ? AND repo = ? COLLATE NOCASE`, pr.ForgeID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, arm_declined = 0, armed_at = NULL, ci_state = ?, updated_at = ? WHERE id = ?`,
+			CIPassed, oldAt, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
+		if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, pr_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, owner_id, created_at)
+			VALUES (?, ?, ?, ?, 'pr', ?, ?, 'main', ?, 0, 'done', 1, ?, ?)`,
+			be.p.ID, pr.ID, pr.ForgeID, pr.Repo, pr.HeadSHA, pr.HeadSHA, string(modelsRaw), be.admin.User.ID, oldAt); err != nil {
+			t.Fatal(err)
+		}
+		return pr
+	}
+
+	t.Run("open PR-close Request blocks Layer 2 and clearing it lets fleet recovery arm under #962 competence gate", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		pr := seedGreenCleanDraft(t, be, now)
+		// File a real open PR-close Request (unlinked to any issue so only
+		// pr_close_requests associates the Request with pr.ID).
+		r, _, err := be.s.CreateRequest(be.ctx, be.admin, RequestInput{
+			Kind:    "question",
+			Project: be.p.Key,
+			Title:   "Close PR without merging?",
+			Questions: []Question{{
+				Question: "Should this PR be closed?",
+				Choices:  []Choice{{Label: prCloseChoiceApprove}, {Label: prCloseChoiceKeepOpen}},
+			}},
+			Followup: "never",
+			Force:    true,
+		})
+		if err != nil {
+			t.Fatalf("CreateRequest: %v", err)
+		}
+		if _, err := be.s.db.W.Exec(`INSERT INTO pr_close_requests(request_id, pr_id, head_sha, reason, decision) VALUES (?, ?, ?, 'superseded', '')`,
+			r.ID, pr.ID, pr.HeadSHA); err != nil {
+			t.Fatalf("insert pr_close_requests: %v", err)
+		}
+
+		if !be.s.hasOpenHumanRequest(be.ctx, 0, pr.ID) {
+			t.Fatalf("hasOpenHumanRequest(0, pr=%d) = false, want true while pr_close_requests row is open", pr.ID)
+		}
+		if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 || rep.Executed != 0 {
+			t.Fatalf("Layer 2 acted on PR with open PR-close Request: rep=%+v", rep)
+		}
+		if cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID); cur.ArmedAt != nil {
+			t.Fatalf("PR was armed while open PR-close Request was pending")
+		}
+
+		// Human answers "Keep pull request open": Request closes, clearing the
+		// human hold. Layer 2 should now arm the clean WipAuto draft via
+		// MergePR(WhenReady: true) under #962's competence gate using the
+		// internal fleet recovery agent actor.
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, r.Ref, RequestDecision{
+			Decision: "answer",
+			Answers:  []Answer{{Choices: []string{prCloseChoiceKeepOpen}}},
+		}); err != nil {
+			t.Fatalf("DecideRequest: %v", err)
+		}
+		be.s.Wait()
+		if be.s.hasOpenHumanRequest(be.ctx, 0, pr.ID) {
+			t.Fatalf("hasOpenHumanRequest(0, pr=%d) = true after PR-close Request was answered", pr.ID)
+		}
+		rep := be.s.RunFleetRecoveryOnce(be.ctx)
+		if rep.Executed != 1 {
+			t.Fatalf("expected Layer 2 to arm green clean draft after PR-close Request resolved, got rep=%+v", rep)
+		}
+		cur, err := be.s.prByID(be.ctx, be.s.db.R, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur.ArmedAt == nil {
+			t.Fatalf("expected clean WipAuto draft to be armed")
+		}
+		if cur.ArmedAgent != "waypoint-fleet-recovery" {
+			t.Fatalf("ArmedAgent = %q, want waypoint-fleet-recovery", cur.ArmedAgent)
+		}
+	})
+
+	t.Run("recoverGreenDraft respects branchUnarmedBlock under #962 isPRGateAgent", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+		be.setClock(now)
+
+		pr := seedGreenCleanDraft(t, be, now)
+		// Seed a capped pre-PR review round on pr's branch with blocking findings
+		// so branchUnarmedBlock holds it for agent actors.
+		oldAt := now.Add(-30 * time.Minute).UnixMilli()
+		bpRaw, _ := json.Marshal(map[string]any{
+			"repo":         pr.Repo,
+			"branch":       pr.HeadRef,
+			"cap_blocking": 2,
+		})
+		wres, err := be.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, before_pr, created_at, updated_at)
+			VALUES (NULL, 'review', 'done', ?, ?, ?)`,
+			string(bpRaw), oldAt, oldAt)
+		if err != nil {
+			t.Fatalf("insert capped work_log: %v", err)
+		}
+		roundID, _ := wres.LastInsertId()
+		if _, err := be.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, arm, created_at)
+			VALUES (?, ?, ?)`, roundID, AgainCap, oldAt); err != nil {
+			t.Fatalf("insert review_again_decisions: %v", err)
+		}
+		if _, _, why, err := be.s.branchUnarmedBlock(be.ctx, pr.Repo, pr.HeadRef, pr.ID); err != nil || why == "" {
+			t.Fatalf("precondition failed: branchUnarmedBlock = (%q, %v), want non-empty block", why, err)
+		}
+
+		// Both Layer 2 snapshot gating AND direct recoverGreenDraft -> MergePR
+		// must respect branchUnarmedBlock and leave the PR unarmed.
+		if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+			t.Fatalf("Layer 2 armed branchUnarmedBlock-held draft: rep=%+v", rep)
+		}
+		outcome, _ := be.s.recoverGreenDraft(be.ctx, fleetrecovery.PlanAction{
+			TargetID:  pr.ID,
+			ProjectID: be.p.ID,
+			OwnerID:   be.admin.User.ID,
+		})
+		if outcome != "by_hand" {
+			t.Fatalf("direct recoverGreenDraft on branchUnarmedBlock PR = %q, want by_hand", outcome)
+		}
+		if cur, _ := be.s.prByID(be.ctx, be.s.db.R, pr.ID); cur.ArmedAt != nil {
+			t.Fatalf("PR blocked by branchUnarmedBlock was armed")
+		}
+	})
+
+	t.Run("SetPRDraft clears wip_auto and preserves arm_declined; StopBabysit stopped_by_agent keeps Detector C off", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		agent := newCompetentAgent(t, be, "sess-reconcile-draft")
+
+		// 1. SetPRDraft(true) on a green clean WipAuto draft clears wip_auto=0
+		// and sets arm_declined=1 so Layer 2 does not auto-arm or wake it.
+		prDraft := seedGreenCleanDraft(t, be, now)
+		if _, err := be.s.SetPRDraft(be.ctx, agent, prDraft.ID, true); err != nil {
+			t.Fatalf("SetPRDraft(true): %v", err)
+		}
+		curDraft, err := be.s.prByID(be.ctx, be.s.db.R, prDraft.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if curDraft.WipAuto || curDraft.armDeclined == 0 {
+			t.Fatalf("after SetPRDraft(true): WipAuto=%v armDeclined=%d, want false and !=0", curDraft.WipAuto, curDraft.armDeclined)
+		}
+		if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+			t.Fatalf("Layer 2 acted on explicitly drafted PR: rep=%+v", rep)
+		}
+
+		// 2. SetPRDraft(false) on a --no-arm draft does NOT clear arm_declined
+		// or arm auto-merge.
+		if _, err := be.s.SetPRDraft(be.ctx, agent, prDraft.ID, false); err != nil {
+			t.Fatalf("SetPRDraft(false): %v", err)
+		}
+		curReady, err := be.s.prByID(be.ctx, be.s.db.R, prDraft.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if curReady.State != "open" || curReady.armDeclined == 0 || curReady.ArmedAt != nil {
+			t.Fatalf("after SetPRDraft(false): state=%q armDeclined=%d armed=%v, want open, arm_declined!=0, unarmed",
+				curReady.State, curReady.armDeclined, curReady.ArmedAt)
+		}
+
+		// 3. Agent StopBabysit sets stopped_by_agent=1 and state=BabysitStopped;
+		// Detector C respects it and does not restart babysitting.
+		prStop := be.open()
+		oldAt := now.Add(-30 * time.Minute).UnixMilli()
+		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = NULL, ci_state = ?, updated_at = ? WHERE id = ?`,
+			CIFailed, oldAt, prStop.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StartBabysit(be.ctx, be.s.fleetRecoveryAgentActor(be.ctx, be.p.ID, be.admin.User.ID), prStop.ID, BabysitInput{Via: "automation"}); err != nil {
+			t.Fatalf("StartBabysit with fleetRecoveryAgentActor: %v", err)
+		}
+		stopped, err := be.s.StopBabysit(be.ctx, agent, prStop.ID)
+		if err != nil {
+			t.Fatalf("StopBabysit by competent agent: %v", err)
+		}
+		if stopped.State != BabysitStopped || !stopped.StoppedByAgent {
+			t.Fatalf("StopBabysit = (state=%q, stopped_by_agent=%v), want (%q, true)", stopped.State, stopped.StoppedByAgent, BabysitStopped)
+		}
+		if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+			t.Fatalf("Layer 2 restarted agent-stopped babysitter: rep=%+v", rep)
+		}
+	})
+}

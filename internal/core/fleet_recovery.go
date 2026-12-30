@@ -899,6 +899,7 @@ func (s *Service) hasOpenHumanRequest(ctx context.Context, issueID, prID int64) 
 			JOIN pull_requests p ON p.id = ?
 			WHERE rq.state = 'open' AND (
 				rq.tool_use_id LIKE ? OR rq.tool_use_id LIKE ?
+				OR EXISTS(SELECT 1 FROM pr_close_requests pcr WHERE pcr.request_id = rq.id AND pcr.pr_id = p.id)
 				OR (rq.issue_id IS NOT NULL AND EXISTS(SELECT 1 FROM external_links el WHERE el.issue_id = rq.issue_id AND el.kind = 'pull' AND el.url = p.url))
 			)`, prID, fmt.Sprintf("%s%d:%%", parkRequestKey, prID), fmt.Sprintf("%s%d:%%", heldRequestKey, prID)).Scan(&n) == nil && n > 0 {
 			return true
