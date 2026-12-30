@@ -716,7 +716,7 @@ func TestAudit7262_RenumberStackedChildModifyingParentMigrationNoFalseDuplicate(
 	p2 := ins(302, "feat-child", "feat-parent")
 
 	in, _, sure := be.s.renumberInputs(be.ctx, &renumberTools{}, lineRef{forge: be.f.ID, repo: "me/app", base: "main"},
-		[]string{"internal/db/migrations/*.sql"}, map[string]bool{}, map[int64]int{}, []*PullRequest{p1, p2})
+		[]string{"internal/db/migrations/*.sql"}, map[string]bool{}, nil, map[int64]int{}, []*PullRequest{p1, p2})
 	if !sure || len(in) != 2 {
 		t.Fatalf("expected sure=true len=2, got sure=%v len=%d", sure, len(in))
 	}

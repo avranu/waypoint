@@ -48,11 +48,13 @@ type renumberTools struct {
 var renumberSeen sync.Map
 
 type renumberMemo struct {
-	tip     string
-	rest    string // open heads, what keeps a commit off each, and line order
-	until   int64  // ms; 0: finished, good until the state changes
-	checked int64  // ms; when tip was last read or given
-	moved   bool   // the pass renamed files of a pull request in the line
+	tip       string
+	defBranch string // repo default branch when ref.base != default branch
+	defTip    string // default branch head SHA when defBranch != ""
+	rest      string // open heads, what keeps a commit off each, and line order
+	until     int64  // ms; 0: finished, good until the state changes
+	checked   int64  // ms; when tip (and defTip) was last read or given
+	moved     bool   // the pass renamed files of a pull request in the line
 }
 
 const renumberRetry = 5 * 60 * 1000
@@ -202,9 +204,22 @@ func (s *Service) sweepRenumber(ctx context.Context) {
 }
 
 // renumberBaseMoved forgets the last pass's tip after a push to ref's base,
-// so the next pass reads the new one.
+// so the next pass reads the new one. When the moved branch is (or may be) the
+// repository's default branch, cached passes for non-default stacked bases of
+// the same repository are dropped too, since their passes read numbered files
+// from both their base and the default branch (WP-3033).
 func (s *Service) renumberBaseMoved(ref lineRef) {
 	renumberSeen.Delete(s.lineRunKey(ref))
+	def := strings.TrimPrefix(s.defaultBranchKnown(&PullRequest{ForgeID: ref.forge, Repo: ref.repo}), "refs/heads/")
+	if def == "" || def == strings.TrimPrefix(ref.base, "refs/heads/") {
+		prefix := s.lineRunKey(lineRef{forge: ref.forge, repo: ref.repo, base: ""})
+		renumberSeen.Range(func(k, _ any) bool {
+			if ks, ok := k.(string); ok && strings.HasPrefix(ks, prefix) {
+				renumberSeen.Delete(k)
+			}
+			return true
+		})
+	}
 }
 
 // renumberToolsFor is the forge and capabilities a pass needs for ref's repo.
@@ -250,6 +265,9 @@ func (s *Service) renumberMemoStands(m renumberMemo, key, tip string) bool {
 	if m.rest != key || (m.until != 0 && now >= m.until) {
 		return false
 	}
+	if m.defBranch != "" && now >= m.checked+renumberRetry {
+		return false
+	}
 	return tip == m.tip || (tip == "" && now < m.checked+renumberRetry)
 }
 
@@ -285,62 +303,100 @@ func (s *Service) renumberPass(ctx context.Context, ref lineRef, tip string, ord
 			s.log.WarnContext(ctx, "renumber: read the base's head", "repo", ref.repo, "base", ref.base, "err", err)
 			return false
 		}
-		if last != nil && s.renumberMemoStands(*last, key, tip) {
+		if last != nil && last.defBranch == "" && s.renumberMemoStands(*last, key, tip) {
+			last.checked = s.nowMS()
+			renumberSeen.Store(seenKey, *last)
+			return last.moved
+		}
+	}
+	var cachedDefBranch, cachedDefTip string
+	if last != nil && last.defBranch != "" {
+		if cachedDefTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, last.defBranch); err != nil || cachedDefTip == "" {
+			s.log.WarnContext(ctx, "renumber: read the default branch's head", "repo", ref.repo, "base", ref.base, "default", last.defBranch, "err", err)
+			return false
+		}
+		cachedDefBranch = last.defBranch
+		if last.rest == key && (last.until == 0 || s.nowMS() < last.until) && tip == last.tip && cachedDefTip == last.defTip {
 			last.checked = s.nowMS()
 			renumberSeen.Store(seenKey, *last)
 			return last.moved
 		}
 	}
 	complete := true
+	var defBranch, defTip string
 	defer func() {
-		m := renumberMemo{tip: tip, rest: key, moved: moved, checked: s.nowMS()}
+		m := renumberMemo{tip: tip, defBranch: defBranch, defTip: defTip, rest: key, moved: moved, checked: s.nowMS()}
 		if !complete || moved {
 			m.until = s.nowMS() + renumberRetry
 		}
 		renumberSeen.Store(seenKey, m)
 	}()
-	complete, moved = s.renumberRun(ctx, rt, ref, tip, prs, place)
+	defBranch, defTip, complete, moved = s.renumberRun(ctx, rt, ref, tip, cachedDefBranch, cachedDefTip, prs, place)
 	return moved
 }
 
-// renumberRun is a pass's work on a base at tip: whether it read everything
-// it needed, and whether it renamed files of a pull request in the line.
-func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRef, tip string, prs []*PullRequest, place map[int64]int) (complete, moved bool) {
+// renumberRun is a pass's work on a base at tip: when ref.base is not the
+// repository's default branch, it also reads numbered files on the default
+// branch so already-merged migrations are never renamed and newly numbered
+// files land above both (WP-3033). It reports the non-default pass's default
+// branch and tip (empty when ref.base is the default branch or there are no
+// numbered patterns), whether it read everything it needed, and whether it
+// renamed files of a pull request in the line.
+func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRef, tip, prefetchedDefBranch, prefetchedDefTip string, prs []*PullRequest, place map[int64]int) (defBranch, defTip string, complete, moved bool) {
 	attrs, err := rt.rd.FileAt(ctx, rt.f, ref.repo, ".gitattributes", tip)
 	if errors.Is(err, ErrNotFound) {
-		return true, false
+		return "", "", true, false
 	} else if err != nil {
 		s.log.WarnContext(ctx, "renumber: read .gitattributes", "repo", ref.repo, "base", ref.base, "err", err)
-		return false, false
+		return "", "", false, false
 	}
 	pats, dropped := numberedPatterns(attrs)
 	for _, p := range dropped {
 		s.log.WarnContext(ctx, "renumber: a marked pattern needs a literal directory, as literal/dir/glob; it is ignored", "repo", ref.repo, "pattern", p)
 	}
 	if len(pats) == 0 {
-		return true, false
+		return "", "", true, false
 	}
-	baseFiles, onBase, err := s.renumberBase(ctx, rt, ref, tip, pats)
+	def, ok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, false)
+	if !ok {
+		s.log.WarnContext(ctx, "renumber: read the repository's default branch", "repo", ref.repo, "base", ref.base)
+		return "", "", false, false
+	}
+	def = strings.TrimPrefix(def, "refs/heads/")
+	if def != strings.TrimPrefix(ref.base, "refs/heads/") {
+		defBranch = def
+		if prefetchedDefBranch == defBranch && prefetchedDefTip != "" {
+			defTip = prefetchedDefTip
+		} else {
+			if defTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, defBranch); err != nil || defTip == "" {
+				s.log.WarnContext(ctx, "renumber: read the default branch's head", "repo", ref.repo, "base", ref.base, "default", defBranch, "err", err)
+				return defBranch, "", false, false
+			}
+		}
+	}
+	baseFiles, onBase, onDefault, err := s.renumberBase(ctx, rt, ref, tip, defBranch, defTip, pats)
 	if err != nil {
-		return false, false
+		return defBranch, defTip, false, false
 	}
-	in, byID, sure := s.renumberInputs(ctx, rt, ref, pats, onBase, place, prs)
+	in, byID, sure := s.renumberInputs(ctx, rt, ref, pats, onBase, onDefault, place, prs)
 	if !sure {
 		// A plan that can't see a pull request's numbers may land on them.
-		return false, false
+		return defBranch, defTip, false, false
 	}
 	moves, stuck, dups := numbering.Plan(baseFiles, in)
 	if len(stuck) > 0 {
 		s.log.WarnContext(ctx, "renumber: files whose next number is wider than theirs were not renamed", "repo", ref.repo, "base", ref.base, "files", stuck)
 	}
-	s.reportRenumberDuplicates(ctx, ref, prs, byID, dups)
-	return s.renumberCarryAll(ctx, rt, byID, in, moves)
+	s.reportRenumberDuplicates(ctx, ref, defBranch, onBase, onDefault, prs, byID, dups)
+	baseLabel := renumberBaseLabel(ref.base, defBranch)
+	complete, moved = s.renumberCarryAll(ctx, rt, baseLabel, byID, in, moves)
+	return defBranch, defTip, complete, moved
 }
 
 // reportRenumberDuplicates logs and records duplicate-suffix numbered file
 // clashes (WP-2512) without renumbering them, and clears stale clash records
 // for PRs in prs that no longer clash.
-func (s *Service) reportRenumberDuplicates(ctx context.Context, ref lineRef, prs []*PullRequest, byID map[int64]*PullRequest, dups []numbering.Duplicate) {
+func (s *Service) reportRenumberDuplicates(ctx context.Context, ref lineRef, defBranch string, onBase, onDefault map[string]bool, prs []*PullRequest, byID map[int64]*PullRequest, dups []numbering.Duplicate) {
 	byPR := map[int64][]numbering.Duplicate{}
 	var dupPRIDs []int64
 	for _, d := range dups {
@@ -412,7 +468,11 @@ func (s *Service) reportRenumberDuplicates(ctx context.Context, ref lineRef, prs
 				lines = append(lines, fmt.Sprintf("%s duplicates #%d's %s", path.Base(d.File), d.By, path.Base(d.Existing)))
 				extParts = append(extParts, fmt.Sprintf("%s:#%d", d.File, d.By))
 			default:
-				lines = append(lines, fmt.Sprintf("%s duplicates %s already on %s", path.Base(d.File), path.Base(d.Existing), cmp(ref.base, "base")))
+				where := cmp(ref.base, "base")
+				if defBranch != "" && onDefault[d.Existing] && !onBase[d.Existing] {
+					where = defBranch
+				}
+				lines = append(lines, fmt.Sprintf("%s duplicates %s already on %s", path.Base(d.File), path.Base(d.Existing), where))
 				extParts = append(extParts, d.File+":base")
 			}
 		}
@@ -440,28 +500,52 @@ func (s *Service) reportRenumberDuplicates(ctx context.Context, ref lineRef, prs
 	}
 }
 
-// renumberBase lists the numbered files on the base at tip.
-func (s *Service) renumberBase(ctx context.Context, rt *renumberTools, ref lineRef, tip string, pats []string) (files []string, onBase map[string]bool, err error) {
+// renumberBase lists the numbered files on the base at tip and, when defTip
+// is non-empty (ref.base is not the repository's default branch), also on the
+// default branch at defTip (WP-3033). files is the union of both so
+// numbering.Plan places newly numbered files above the max of both; onBase
+// tracks files on ref.base and onDefault tracks files on the default branch.
+func (s *Service) renumberBase(ctx context.Context, rt *renumberTools, ref lineRef, tip, defBranch, defTip string, pats []string) (files []string, onBase, onDefault map[string]bool, err error) {
 	onBase = map[string]bool{}
-	for _, d := range uniqueDirs(pats) {
+	dirs := uniqueDirs(pats)
+	for _, d := range dirs {
 		listed, err := rt.ls.DirAt(ctx, rt.f, ref.repo, d, tip)
 		if err != nil {
 			s.log.WarnContext(ctx, "renumber: list a directory on the base", "repo", ref.repo, "dir", d, "err", err)
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		for _, p := range listed {
-			if matchesAny(pats, p) {
+			if matchesAny(pats, p) && !onBase[p] {
 				onBase[p] = true
 				files = append(files, p)
 			}
 		}
 	}
-	return files, onBase, nil
+	if defTip == "" {
+		return files, onBase, nil, nil
+	}
+	onDefault = map[string]bool{}
+	for _, d := range dirs {
+		listed, err := rt.ls.DirAt(ctx, rt.f, ref.repo, d, defTip)
+		if err != nil {
+			s.log.WarnContext(ctx, "renumber: list a directory on the default branch", "repo", ref.repo, "default", defBranch, "dir", d, "err", err)
+			return nil, nil, nil, err
+		}
+		for _, p := range listed {
+			if matchesAny(pats, p) && !onDefault[p] {
+				onDefault[p] = true
+				if !onBase[p] {
+					files = append(files, p)
+				}
+			}
+		}
+	}
+	return files, onBase, onDefault, nil
 }
 
 // renumberInputs are the pull requests as the rule sees them. sure is false
 // when some pull request's numbers could not be read.
-func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lineRef, pats []string, onBase map[string]bool, place map[int64]int, prs []*PullRequest) (in []numbering.PR, byID map[int64]*PullRequest, sure bool) {
+func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lineRef, pats []string, onBase, onDefault map[string]bool, place map[int64]int, prs []*PullRequest) (in []numbering.PR, byID map[int64]*PullRequest, sure bool) {
 	byID = map[int64]*PullRequest{}
 	// openPRsOn returns parents before stacked children; track numbered files
 	// introduced by each open branch (including inherited ancestor adds) so a
@@ -493,9 +577,25 @@ func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lin
 			if !matchesAny(pats, fp) {
 				continue
 			}
+			// Already-merged files present on the repository's default branch
+			// are immutable: never renumbered or treated as PR additions, even
+			// on a stacked PR whose base lags the default branch (WP-3033).
+			if onDefault[fp] {
+				continue
+			}
 			if parentAdds[fp] {
 				// File was introduced by an open stack ancestor (not by p);
 				// modifying it in the child is not a duplicate-number add.
+				continue
+			}
+			if p.BaseRef != ref.base && onBase[fp] {
+				// Stacked child routed into the root base pass (ref.base ==
+				// default branch, so onDefault is nil and onBase holds the
+				// default branch's files): if the child merged ref.base while
+				// its parent branch lagged ref.base, the child's diff/head
+				// against p.BaseRef reports already-merged files as added.
+				// Never treat exact-path files already on ref.base as child
+				// additions (WP-3033 + WP-2589).
 				continue
 			}
 			if !onBase[fp] || fromHead {
@@ -588,7 +688,7 @@ func (s *Service) renumberHeadFiles(ctx context.Context, rt *renumberTools, ref 
 
 // renumberCarryAll commits each pull request's moves. complete is false when
 // one is to be tried again.
-func (s *Service) renumberCarryAll(ctx context.Context, rt *renumberTools, byID map[int64]*PullRequest, in []numbering.PR, moves []numbering.Move) (complete, moved bool) {
+func (s *Service) renumberCarryAll(ctx context.Context, rt *renumberTools, baseLabel string, byID map[int64]*PullRequest, in []numbering.PR, moves []numbering.Move) (complete, moved bool) {
 	byPR := map[int64][]numbering.Move{}
 	var ids []int64
 	for _, m := range moves {
@@ -602,7 +702,7 @@ func (s *Service) renumberCarryAll(ctx context.Context, rt *renumberTools, byID 
 		if ctx.Err() != nil {
 			return false, moved
 		}
-		committed, retry := s.renumberCarry(ctx, rt, byID[id], byPR[id])
+		committed, retry := s.renumberCarry(ctx, rt, baseLabel, byID[id], byPR[id])
 		if retry {
 			complete = false
 		}
@@ -657,7 +757,7 @@ func renumberSkip(pr *PullRequest) string {
 // files' names where the pull request's other changed files mention them.
 // committed says a commit was made; retry that a later pass should try again:
 // a fork, or a forge that can't commit, is not.
-func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *PullRequest, moves []numbering.Move) (committed, retry bool) {
+func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, baseLabel string, pr *PullRequest, moves []numbering.Move) (committed, retry bool) {
 	if why := renumberSkip(pr); why != "" {
 		if pr != nil {
 			s.log.InfoContext(ctx, "renumber: left a pull request alone", "repo", pr.Repo, "number", pr.Number, "why", why)
@@ -693,7 +793,7 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 	if err != nil {
 		return fail(what, err)
 	}
-	msg, lines := renumberMessage(pr, moves)
+	msg, lines := renumberMessage(baseLabel, moves)
 	s.renumberBegin(pr.ID)
 	defer s.renumberEnd(pr.ID)
 	sha, err := rt.cl.CommitToBranch(ctx, rt.f, pr.Repo, pr.HeadRef, msg, files)
@@ -786,14 +886,23 @@ func (s *Service) renumberEdits(ctx context.Context, rt *renumberTools, pr *Pull
 	return files, "", nil
 }
 
+// renumberBaseLabel names the base branch(es) checked by a pass.
+func renumberBaseLabel(base, defBranch string) string {
+	b := cmp(base, "the base")
+	if defBranch != "" && defBranch != base {
+		return b + " or " + defBranch
+	}
+	return b
+}
+
 // renumberMessage is the commit message and the history's lines for moves.
-func renumberMessage(pr *PullRequest, moves []numbering.Move) (msg string, lines []string) {
+func renumberMessage(base string, moves []numbering.Move) (msg string, lines []string) {
 	for i, m := range moves {
 		prev := m
 		if i > 0 {
 			prev = moves[i-1]
 		}
-		lines = append(lines, fmt.Sprintf("%s to %s (%s)", path.Base(m.From), path.Base(m.To), renumberReason(m, pr.BaseRef, prev)))
+		lines = append(lines, fmt.Sprintf("%s to %s (%s)", path.Base(m.From), path.Base(m.To), renumberReason(m, base, prev)))
 	}
 	if len(lines) == 1 {
 		return "Merge queue: renumber " + lines[0], lines
