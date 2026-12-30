@@ -1444,7 +1444,13 @@ type ciFullRun struct {
 // push run (wp-queue/* branch). On draft-first repos these push runs carry
 // the actual full-tier CI validation for merged PRs.
 func isQueuePushRun(h *ciHistory, t ActionTask) bool {
-	if h == nil || t.Event != "push" {
+	if t.Event != "push" {
+		return false
+	}
+	if b := strings.TrimPrefix(t.Branch, "refs/heads/"); strings.HasPrefix(b, stackPrefix) {
+		return true
+	}
+	if h == nil {
 		return false
 	}
 	r, ok := h.runs[t.RunNumber]
@@ -1462,9 +1468,9 @@ func isQueuePushRun(h *ciHistory, t ActionTask) bool {
 func (s *Service) mergedCandidateSHAs(ctx context.Context, ref lineRef, since time.Time) map[int64][]string {
 	out := map[int64][]string{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT heads, commit_sha FROM queue_stacks
-		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ? AND commit_sha != '' AND ended_at >= ?
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ? AND note LIKE ? AND commit_sha != '' AND ended_at >= ?
 		ORDER BY ended_at DESC, id DESC`,
-		ref.forge, ref.repo, ref.base, stackMerged, since.UnixMilli())
+		ref.forge, ref.repo, ref.base, stackMerged, ciLineMergedPrefix+"%", since.UnixMilli())
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read merged merge-queue candidate SHAs", "repo", ref.repo, "base", ref.base, "err", err)

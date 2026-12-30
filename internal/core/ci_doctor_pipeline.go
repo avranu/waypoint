@@ -244,9 +244,15 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 			cur = par
 		}
 		if depth == stackedParentMaxDepth && cur.base != "" {
-			if par := byHead[headKey{forge: cur.forgeID, repo: strings.ToLower(cur.repo), head: cur.base}]; par != nil && !seen[par.id] {
-				s.log.WarnContext(ctx, "ci doctor pipeline: stack depth exceeds limit; marking blocked", "repo", p.repo, "pr", p.number, "depth", stackedParentMaxDepth)
-				blocked = true
+			kept, err := isKept(cur.forgeID, cur.repo, cur.base)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !kept {
+				if par := byHead[headKey{forge: cur.forgeID, repo: strings.ToLower(cur.repo), head: cur.base}]; par != nil && !seen[par.id] {
+					s.log.WarnContext(ctx, "ci doctor pipeline: stack depth exceeds limit; marking blocked", "repo", p.repo, "pr", p.number, "depth", stackedParentMaxDepth)
+					blocked = true
+				}
 			}
 		}
 		if depth > 0 {
@@ -276,7 +282,7 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 	}
 	candRuns := map[string]*candRunAgg{}
 	sRows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, branch, state, coalesce(end_reason, ''), note, heads, pos
-		FROM queue_stacks WHERE ended_at IS NOT NULL AND created_at >= ? ORDER BY id`, sinceMS)
+		FROM queue_stacks WHERE ended_at IS NOT NULL AND ended_at >= ? ORDER BY id`, sinceMS)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read merge-queue candidates for pipeline health: %w", err)
 	}

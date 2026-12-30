@@ -205,6 +205,10 @@ func TestCIDoctorFullRunIncludesQueuePushCandidates(t *testing.T) {
 	if fb := fullRunForMerge(h, "prhead", []string{"missing-sha"}); !fb.ok || fb.last != "current" {
 		t.Fatalf("fullRunForMerge fallback without matching candidate = %+v, want current", fb)
 	}
+	// Older wp-queue/* push tasks whose RunNumber fell out of the newest-50 h.runs window still match via ActionTask.Branch.
+	if !isQueuePushRun(&ciHistory{}, ActionTask{Event: "push", Branch: "wp-queue/main/99-old"}) {
+		t.Fatal("isQueuePushRun must recognize wp-queue/* tasks via ActionTask.Branch even when h.runs lacks the run")
+	}
 }
 
 func TestCIDoctorPipelineIgnoresForksAndKeptBranches(t *testing.T) {
@@ -367,8 +371,11 @@ func TestCIDoctorMergedCandidateSHAsEndToEnd(t *testing.T) {
 	headsRaw, _ := json.Marshal([]stackHead{{PRID: prID, Number: 77, SHA: "prhead77"}})
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO queue_stacks
 		(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, end_reason, created_at, ended_at)
-		VALUES (?, 'me/app', 'main', ?, 'base0', ?, 0, 'wp-queue/main/77-xyz', 'candsha77', ?, ?, ?, ?, ?)`,
-		be.f.ID, prID, string(headsRaw), stackMerged, ciLineMergedPrefix+"m77", endMerged, now.Add(-60*time.Minute).UnixMilli(), mergedAt); err != nil {
+		VALUES
+		(?, 'me/app', 'main', ?, 'base0', ?, 0, 'wp-queue/main/77-xyz', 'candsha77', ?, ?, ?, ?, ?),
+		(?, 'me/app', 'main', ?, 'base0', ?, 0, 'wp-queue/main/77-other', 'candsha-other', ?, 'every head merged', 'merged', ?, ?)`,
+		be.f.ID, prID, string(headsRaw), stackMerged, ciLineMergedPrefix+"m77", endMerged, now.Add(-60*time.Minute).UnixMilli(), mergedAt,
+		be.f.ID, prID, string(headsRaw), stackMerged, now.Add(-90*time.Minute).UnixMilli(), now.Add(-40*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	ref := lineRef{forge: be.f.ID, repo: "me/app", base: "main"}

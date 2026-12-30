@@ -165,6 +165,9 @@ func TestBabysitStackGateFullStateMatrix(t *testing.T) {
 	if supChildBS.State != BabysitNeedsPerson || !strings.Contains(supChildBS.Wait, "superseded") || !strings.Contains(supChildBS.Wait, "#30") {
 		t.Fatalf("expected child of superseded open parent to park in needs_person, got state=%q wait=%q", supChildBS.State, supChildBS.Wait)
 	}
+	if staleWaitRevivable(supChild, supChildBS.Wait) {
+		t.Fatalf("superseded-parent needs_person wait must not be auto-revived by watchdog: %q", supChildBS.Wait)
+	}
 
 	// B. Unarmed parent holds child cleanly with no arbitrary timer expiry (7354.1, 7354.6),
 	// increments metric (7340.18), preserves WaitSince on identical holds (7340.28),
