@@ -2477,12 +2477,18 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	held := []string{weakest}
 	named := 0
 	if isReviewFloorBar(weakest) {
-		for _, h := range []string{reviewFloorBar, legacyReviewFloorBar, elevatedAuditBar, trustedAuditBar} {
+		for _, h := range []string{reviewFloorBar, legacyReviewFloorBar, elevatedAuditBar, trustedAuditBar, legacyTrustedAuditBar} {
 			if !slices.Contains(held, h) {
 				held = append(held, h)
 			}
 		}
 		named = 1
+	} else if isTrustedAuditBar(weakest) {
+		for _, h := range []string{trustedAuditBar, legacyTrustedAuditBar} {
+			if !slices.Contains(held, h) {
+				held = append(held, h)
+			}
+		}
 	}
 	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
 		EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = code_audits.id)

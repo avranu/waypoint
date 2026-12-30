@@ -832,7 +832,7 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 		// Never let a floor-bar sibling or cross-family companion substitute
 		// for a failed high-stakes (trustedAuditBar) frontier primary audit
 		// (WP-3004: never reduce code quality standards on quota exhaustion).
-		if stakes.bar == trustedAuditBar && sa.Weakest != "" && sa.Weakest != trustedAuditBar {
+		if isTrustedAuditBar(stakes.bar) && sa.Weakest != "" && !isTrustedAuditBar(sa.Weakest) {
 			continue
 		}
 		if lerr := s.loadFindings(ctx, sa); lerr != nil {
