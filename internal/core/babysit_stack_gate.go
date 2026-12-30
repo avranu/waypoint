@@ -10,15 +10,22 @@ import (
 )
 
 const (
-	stackedParentHoldPrefix = "waiting for stacked parent #"
+	stackedParentHoldPrefix       = "waiting for stacked parent #"
+	stackedSupersededParentPrefix = "stacked on superseded pull request #"
 	// stackedUnarmedParentHoldMax bounds how long a stacked child holds behind
 	// an otherwise-healthy unarmed parent so a human-held unarmed base PR
 	// cannot silently deadlock an armed child forever (Audit #7340.2).
+	// Matches doctorGreenDraftIdle (2h) and rate-limits rounds behind a
+	// persistently unarmed parent to at most one per 2h (Audit #7346.6).
 	stackedUnarmedParentHoldMax = 2 * time.Hour
 )
 
 func isStackedParentHoldWait(wait string) bool {
 	return strings.HasPrefix(wait, stackedParentHoldPrefix)
+}
+
+func isStackedParentWait(wait string) bool {
+	return isStackedParentHoldWait(wait) || strings.HasPrefix(wait, stackedSupersededParentPrefix)
 }
 
 func stackedParentHoldWait(parentNum int, why string) string {
@@ -53,20 +60,26 @@ func unstableParentReason(armed, superseded bool, mergeable *bool, ciState, baby
 	if superseded {
 		return "superseded"
 	}
-	if !armed {
-		return "unarmed"
-	}
 	if mergeable != nil && !*mergeable {
 		return "has merge conflicts"
 	}
 	if ciState == CIFailed {
 		return "CI failed"
 	}
-	return unstableBabysitStateReason(babysitState)
+	if why := unstableBabysitStateReason(babysitState); why != "" {
+		return why
+	}
+	if !armed {
+		return "unarmed"
+	}
+	return ""
 }
 
 // stackedParentUnstable reports whether pr is git-stacked on an open/draft
 // ancestor PR (up to its root base) that is currently unstable or blocked.
+// Hard blockers (superseded, conflicts, CI failed, active/blocked babysitter)
+// take precedence over a soft "unarmed" intermediate ancestor so an expired
+// unarmed-parent hold cannot mask a deeper broken ancestor (Audit #7346.7).
 // DB read errors fail closed (holding the child and logging a warning) so a
 // transient SQLite error does not cause churn rounds behind a churning parent
 // (Audit #7340.4).
@@ -74,11 +87,13 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 	if pr == nil || pr.BaseRef == "" {
 		return 0, ""
 	}
+	var softParent int
+	var softWhy string
 	seen := map[int64]bool{pr.ID: true}
 	cur := pr
 	for range 16 {
 		if cur.BaseRef == "" {
-			return 0, ""
+			break
 		}
 		kept, err := s.branchKept(ctx, s.db.R, cur.ForgeID, cur.Repo, cur.BaseRef)
 		if err != nil {
@@ -86,7 +101,7 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 			return cur.Number, "parent status unreadable"
 		}
 		if kept {
-			return 0, ""
+			break
 		}
 		parent, err := s.stackParent(ctx, s.db.R, cur)
 		if err != nil {
@@ -94,21 +109,26 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 			return cur.Number, "parent status unreadable"
 		}
 		if parent == nil || seen[parent.ID] {
-			return 0, ""
+			break
 		}
 		if parent.State != "open" && parent.State != "draft" {
-			return 0, ""
+			break
 		}
 		if endedBefore(parent, cur) {
-			return 0, ""
+			break
 		}
 		seen[parent.ID] = true
 		if why := s.stackAncestorUnstableReason(ctx, parent); why != "" {
-			return parent.Number, why
+			if why != "unarmed" {
+				return parent.Number, why
+			}
+			if softParent == 0 {
+				softParent, softWhy = parent.Number, why
+			}
 		}
 		cur = parent
 	}
-	return 0, ""
+	return softParent, softWhy
 }
 
 func (s *Service) stackAncestorUnstableReason(ctx context.Context, parent *PullRequest) string {
@@ -153,7 +173,7 @@ func (s *Service) shouldHoldForStackedParent(ctx context.Context, b *Babysit, pr
 	}
 	babysitStackedParentHolds.WithLabelValues(phase, why).Inc()
 	if why == "superseded" {
-		msg := fmt.Sprintf("stacked on superseded pull request #%d; retarget it onto its replacement or the base branch", parentNum)
+		msg := fmt.Sprintf("%s%d; retarget it onto its replacement or the base branch", stackedSupersededParentPrefix, parentNum)
 		if b.early != nil {
 			b.early.outcome, b.early.wait = roundHeld, msg
 			return true
@@ -212,7 +232,7 @@ func (s *Service) nudgeStackedChildrenMode(ctx context.Context, parent *PullRequ
 			seen[k.ID] = true
 			if !heldOnly {
 				s.nudgeBabysit(k.ID, false)
-			} else if kb, err := s.activeBabysit(ctx, s.db.R, k.ID); err == nil && kb != nil && isStackedParentHoldWait(kb.Wait) {
+			} else if kb, err := s.activeBabysit(ctx, s.db.R, k.ID); err == nil && kb != nil && isStackedParentWait(kb.Wait) {
 				s.nudgeBabysit(k.ID, false)
 			}
 			queue = append(queue, k)

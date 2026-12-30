@@ -3872,8 +3872,7 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
 		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait)) ||
 		(isRunnerWait(b.Wait) && isRunnerWait(wait)) ||
-		(isBabysitQuotaWait(b.Wait) && isBabysitQuotaWait(wait)) ||
-		(isStackedParentHoldWait(b.Wait) && isStackedParentHoldWait(wait))) {
+		(isBabysitQuotaWait(b.Wait) && isBabysitQuotaWait(wait))) {
 		since = b.WaitSince
 	}
 	newDeferSHA, newDeferAt := b.liveDeferSHA, b.liveDeferAt

@@ -253,6 +253,14 @@ func TestCIDoctorPipelineFindingsBoundaries(t *testing.T) {
 			wantKinds: map[string]string{},
 		},
 		{
+			name: "exact 40% hours with StackedPRs < 3 is still suppressed",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				OpenPRs: 5, StackedPRs: 2, OpenHoursTotal: 100, OpenHoursStacked: 40,
+			},
+			wantKinds: map[string]string{},
+		},
+		{
 			name: "healthy rates produce no findings",
 			in: CIPipelineHealth{
 				Repo: "me/app", WindowDays: 7,
@@ -351,5 +359,70 @@ func TestCIDoctorMergedCandidateSHAsEndToEnd(t *testing.T) {
 	}
 	if len(line.Merged) != 1 || line.Merged[0].EndedBy != "backend" || line.Merged[0].FullRun != 1200 {
 		t.Fatalf("expected doctorLine to time 20m candidate backend run, got %+v", line.Merged)
+	}
+}
+
+func TestCIDoctorPipelineSupersededParentWindowVisibilityAndKeptError(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := be.clockNow()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, be.p.ID, be.f.ID, "me/app"); err != nil {
+		t.Fatal(err)
+	}
+	opened := now.Add(-10 * time.Hour).UnixMilli()
+	// 1. KeepOpen-superseded open parent #80 + non-superseded child #81 stacked on it (7346.3).
+	// Plus an outside=1 PR #82 (excluded from OpenPRs, 7346.5).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, armed_at, superseded_at, outside, opened_at, created_at, updated_at)
+		VALUES
+		(?, 'me/app', 80, 'Superseded open parent', 'open', 'main', 'feat/sup80', 'sha80', 'https://forge/me/app/pulls/80', 'alice', 'passed', ?, ?, 0, ?, ?, ?),
+		(?, 'me/app', 81, 'Child on superseded', 'draft', 'feat/sup80', 'feat/c81', 'sha81', 'https://forge/me/app/pulls/81', 'alice', 'passed', ?, NULL, 0, ?, ?, ?),
+		(?, 'me/app', 82, 'Outside PR', 'open', 'main', 'feat/out82', 'sha82', 'https://forge/me/app/pulls/82', 'ext', 'passed', NULL, NULL, 1, ?, ?, ?)`,
+		be.f.ID, opened, opened, opened, opened, opened,
+		be.f.ID, opened, opened, opened, opened,
+		be.f.ID, opened, opened, opened); err != nil {
+		t.Fatal(err)
+	}
+	// Old babysit round (>7d ago) must be excluded from 7d round totals (7346.5).
+	var c81ID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pull_requests WHERE number = 81`).Scan(&c81ID); err != nil {
+		t.Fatal(err)
+	}
+	oldAndNewRounds, _ := json.Marshal([]BabysitRound{
+		{N: 1, At: now.Add(-8 * 24 * time.Hour), Class: RoundNothingPushed}, // outside 7d window
+		{N: 2, At: now.Add(-2 * time.Hour), Class: RoundNew},                // inside 7d window
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, rounds, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, 'watching', ?, ?, ?, ?, ?)`,
+		c81ID, BabysitWatching, string(oldAndNewRounds), be.admin.User.ID, opened, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Visible filter hiding the repo produces empty results (7346.5).
+	hidden, _, err := be.s.doctorPipeline(be.ctx, now, func(int64, string) (string, bool) { return "", false })
+	if err != nil || len(hidden) != 0 {
+		t.Fatalf("hidden repo should return empty pipeline, got %+v err=%v", hidden, err)
+	}
+
+	// Visible repo counts #81 as stacked and blocked behind KeepOpen-superseded open parent #80,
+	// excludes outside PR #82 and superseded PR #80 from OpenPRs, and excludes the 8d-old round.
+	got, _, err := be.s.doctorPipeline(be.ctx, now, func(int64, string) (string, bool) { return "APP", true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].OpenPRs != 1 || got[0].StackedPRs != 1 || got[0].StackedBlockedByParent != 1 || got[0].RoundsTotal != 1 || got[0].RoundsNothingPushed != 0 {
+		t.Fatalf("unexpected pipeline health for superseded parent + 7d window: %+v", got)
+	}
+
+	// branchKept DB read error must propagate as an error (so CIDoctor surfaces it in Missing rather than
+	// silently treating the branch as kept and undercounting stacking, 7346.1).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE server_settings RENAME TO server_settings_away`); err != nil {
+		t.Fatal(err)
+	}
+	_, _, berr := be.s.doctorPipeline(be.ctx, now, func(int64, string) (string, bool) { return "APP", true })
+	if _, rerr := be.s.db.W.ExecContext(be.ctx, `ALTER TABLE server_settings_away RENAME TO server_settings`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if berr == nil {
+		t.Fatalf("expected doctorPipeline to return an error when branchKept fails, got nil")
 	}
 }

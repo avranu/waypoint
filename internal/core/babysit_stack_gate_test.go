@@ -187,6 +187,40 @@ func TestBabysitStackGateFullStateMatrix(t *testing.T) {
 	if held := be.s.shouldHoldForStackedParent(be.ctx, unarmedChildBS, unarmedChild); held {
 		t.Fatalf("expected unarmed stacked-parent hold to expire after %s", stackedUnarmedParentHoldMax)
 	}
+	// When the reason changes to a different stacked-parent hold, WaitSince resets cleanly (7346.6).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ? WHERE id = ?`, CIFailed, unarmedParent.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.setState(be.ctx, unarmedChildBS, unarmedChild, BabysitWatching, stackedParentHoldWait(32, "CI failed"))
+	if unarmedChildBS.WaitSince.Equal(firstWaitSince) {
+		t.Fatalf("WaitSince must reset when stacked-parent hold reason changes, stayed %v", firstWaitSince)
+	}
+
+	// B2. Early-round superseded & unarmed holds, and deeper unhealthy ancestor overriding unarmed expiry (7346.7).
+	earlySup := &earlyCI{running: []string{"ci / test"}}
+	supChildBS.early = earlySup
+	if !be.s.shouldHoldForStackedParent(be.ctx, supChildBS, supChild) || earlySup.outcome != roundHeld || !strings.Contains(earlySup.wait, "superseded") {
+		t.Fatalf("expected early round on superseded parent to return roundHeld, got %+v", earlySup)
+	}
+	supChildBS.early = nil
+	unarmedEarlyParent := insertPR(39, "draft", "main", "feat/unarmed-early", "sha39", CIPassed, false, nil, false, "[]")
+	unarmedEarlyChild := insertPR(49, "draft", unarmedEarlyParent.HeadRef, "feat/unarmed-early-c", "sha49", CIPassed, true, nil, false, "[]")
+	unarmedEarlyBS := insertBS(unarmedEarlyChild.ID, BabysitWatching, "watching", nowMS)
+	earlyUnarmed := &earlyCI{running: []string{"ci / test"}}
+	unarmedEarlyBS.early = earlyUnarmed
+	if !be.s.shouldHoldForStackedParent(be.ctx, unarmedEarlyBS, unarmedEarlyChild) || earlyUnarmed.outcome != roundHeld || !strings.Contains(earlyUnarmed.wait, "unarmed") {
+		t.Fatalf("expected early round on unarmed parent to return roundHeld, got %+v", earlyUnarmed)
+	}
+	unarmedEarlyBS.early = nil
+
+	deepFailGrand := insertPR(36, "draft", "main", "feat/deep-fail", "sha36", CIFailed, true, nil, false, "[]")
+	deepUnarmedMid := insertPR(37, "draft", deepFailGrand.HeadRef, "feat/deep-mid", "sha37", CIPassed, false, nil, false, "[]")
+	deepLeaf := insertPR(38, "draft", deepUnarmedMid.HeadRef, "feat/deep-leaf", "sha38", CIFailed, true, nil, false, "[]")
+	deepLeafBS := insertBS(deepLeaf.ID, BabysitWatching, stackedParentHoldWait(37, "unarmed"), now.Add(-3*time.Hour).UnixMilli())
+	// Even though direct parent #37 is unarmed past 2h, deeper CI-failed ancestor #36 MUST still hold #38!
+	if !be.s.shouldHoldForStackedParent(be.ctx, deepLeafBS, deepLeaf) || !strings.Contains(deepLeafBS.Wait, "#36") || !strings.Contains(deepLeafBS.Wait, "CI failed") {
+		t.Fatalf("expected deeper CI-failed ancestor #36 to still hold #38 despite unarmed parent #37, got wait=%q", deepLeafBS.Wait)
+	}
 
 	// C. Conflict, NeedsPerson, Resting, GaveUp parent reasons.
 	f := false
@@ -320,6 +354,20 @@ func TestBabysitStackGateWakesHeldChildrenOnParentEventsWithoutParentBabysit(t *
 		cID, BabysitWatching, stackedParentHoldWait(70, "CI failed"), be.admin.User.ID, now, now, now); err != nil {
 		t.Fatal(err)
 	}
+	// Sibling child #76 is NOT in a stacked-parent hold (parked on manual review); heldOnly=true must leave it untouched (7346.4).
+	resC76, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 76, 'Sibling non-held', 'draft', 'feat/p70', 'feat/c76', 'sha76', 'https://forge/me/app/pulls/76', 'alice', 'passed', 'sha76', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c76ID, _ := resC76.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, 'manual review requested', ?, ?, ?, ?)`,
+		c76ID, BabysitNeedsPerson, be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
 	// Parent #70's CI now turns green and emits EvPRCI (still no babysit on #70!).
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ? WHERE id = ?`, CIPassed, pID); err != nil {
 		t.Fatal(err)
@@ -333,5 +381,121 @@ func TestBabysitStackGateWakesHeldChildrenOnParentEventsWithoutParentBabysit(t *
 	}
 	if isStackedParentHoldWait(after.Wait) {
 		t.Fatalf("expected child #71 to wake on parent EvPRCI and clear stacked-parent hold, still got %q", after.Wait)
+	}
+	after76, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c76ID)
+	if after76 == nil || after76.State != BabysitNeedsPerson || after76.Wait != "manual review requested" {
+		t.Fatalf("non-held sibling #76 must not be disturbed by heldOnly wake, got %+v", after76)
+	}
+
+	// Superseded child parked in BabysitNeedsPerson must also wake when parent's supersede clears (EvPRUpdated, 7346.2, 7346.4).
+	resPS, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, superseded_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 72, 'Superseded parent', 'open', 'main', 'feat/p72', 'sha72', 'https://forge/me/app/pulls/72', 'alice', 'passed', 'sha72', ?, ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p72ID, _ := resPS.LastInsertId()
+	resCS, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 73, 'Superseded child', 'draft', 'feat/p72', 'feat/c73', 'sha73', 'https://forge/me/app/pulls/73', 'alice', 'passed', 'sha73', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c73ID, _ := resCS.LastInsertId()
+	c73, _ := be.s.prByID(be.ctx, be.s.db.R, c73ID)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, 'watching', ?, ?, ?, ?)`,
+		c73ID, BabysitWatching, be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	c73BS, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c73ID)
+	if !be.s.shouldHoldForStackedParent(be.ctx, c73BS, c73) || c73BS.State != BabysitNeedsPerson {
+		t.Fatalf("expected c73 parked in needs_person, got state=%q wait=%q", c73BS.State, c73BS.Wait)
+	}
+	// Clear superseded_at on #72 and emit EvPRUpdated; #73 must wake out of superseded needs_person!
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET superseded_at = NULL WHERE id = ?`, p72ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.onBabysitEvent(be.ctx, &Event{Kind: EvPRUpdated, Data: map[string]any{"pr_id": p72ID}})
+	be.s.bg.Wait()
+	after73, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c73ID)
+	if strings.Contains(after73.Wait, "superseded") {
+		t.Fatalf("expected child #73 to wake on EvPRUpdated when parent supersede cleared, still got %q", after73.Wait)
+	}
+
+	// Transition-driven wake in setStateMeta (BabysitWorking -> BabysitWatching) wakes stacked children (7346.4).
+	resP74, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 74, 'Working parent', 'draft', 'main', 'feat/p74', 'sha74', 'https://forge/me/app/pulls/74', 'alice', 'passed', 'sha74', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p74ID, _ := resP74.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, 'round 1: working', ?, ?, ?, ?)`, p74ID, BabysitWorking, be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	resC75, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 75, 'Held child of 74', 'draft', 'feat/p74', 'feat/c75', 'sha75', 'https://forge/me/app/pulls/75', 'alice', 'passed', 'sha75', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c75ID, _ := resC75.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, c75ID, BabysitWatching, stackedParentHoldWait(74, "babysitter round in progress"), be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	p74, _ := be.s.prByID(be.ctx, be.s.db.R, p74ID)
+	p74BS, _ := be.s.activeBabysit(be.ctx, be.s.db.R, p74ID)
+	// Staying unstable (Working -> Resting) must NOT nudge child #75 out of its hold (7346.4).
+	be.s.setState(be.ctx, p74BS, p74, BabysitResting, "resting")
+	be.s.bg.Wait()
+	stillHeld75, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c75ID)
+	if stillHeld75 == nil || !isStackedParentHoldWait(stillHeld75.Wait) {
+		t.Fatalf("expected child #75 to stay held when parent transitions Working->Resting, got %+v", stillHeld75)
+	}
+	// Leaving unstable (Resting -> Watching) MUST nudge child #75 via setStateMeta!
+	be.s.setState(be.ctx, p74BS, p74, BabysitWatching, "in the merge line for main")
+	be.s.bg.Wait()
+	after75, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c75ID)
+	if isStackedParentHoldWait(after75.Wait) {
+		t.Fatalf("expected child #75 to wake via setStateMeta transition, still got %q", after75.Wait)
+	}
+
+	// EvExternalPRMerged, EvExternalPRClosed, EvPRActivity also wake held children (7346.4).
+	for i, kind := range []string{EvExternalPRMerged, EvExternalPRClosed, EvPRActivity} {
+		pNum := 80 + i*2
+		cNum := 81 + i*2
+		resEP, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+			(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+			VALUES (?, 'me/app', ?, 'Parent ev', 'merged', 'main', ?, 'sha', 'https://forge/me/app/pulls/1', 'alice', 'passed', 'sha', ?, ?, ?, ?)`,
+			be.f.ID, pNum, "feat/pev-"+kind, now, now, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		epID, _ := resEP.LastInsertId()
+		resEC, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+			(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+			VALUES (?, 'me/app', ?, 'Child ev', 'draft', ?, ?, 'shac', 'https://forge/me/app/pulls/2', 'alice', 'passed', 'shac', ?, ?, ?, ?)`,
+			be.f.ID, cNum, "feat/pev-"+kind, "feat/cev-"+kind, now, now, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ecID, _ := resEC.LastInsertId()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, ecID, BabysitWatching, stackedParentHoldWait(pNum, "unarmed"), be.admin.User.ID, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+		be.s.onBabysitEvent(be.ctx, &Event{Kind: kind, Data: map[string]any{"pr_id": epID}})
+		be.s.bg.Wait()
+		afterEC, _ := be.s.activeBabysit(be.ctx, be.s.db.R, ecID)
+		if afterEC == nil || isStackedParentHoldWait(afterEC.Wait) {
+			t.Fatalf("expected child #%d to wake on %s, still got %+v", cNum, kind, afterEC)
+		}
 	}
 }

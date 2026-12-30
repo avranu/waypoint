@@ -23,8 +23,8 @@ const (
 	doctorStackDragMinPRs   = 3
 	doctorStackDragHoursPct = 40
 	// doctorSpeculativeMinEnded requires at least 6 non-base_red ended
-	// candidates over the 7d window (matching stacksChurning's floor) before
-	// flagging speculative_low_yield when <20% were merged on.
+	// candidates over the 7d window before flagging speculative_low_yield
+	// when <20% were merged on.
 	doctorSpeculativeMinEnded    = 6
 	doctorSpeculativeMinYieldPct = 20
 	// doctorRoundChurnMinClassed requires at least 10 classified babysit
@@ -94,10 +94,13 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		return h
 	}
 
-	// 1. Open/draft non-superseded PRs: stacking depth, open hours, pushes,
-	// and blocked-parent count. Parent matching mirrors stackParent
-	// (same repo head_repo, newest PR ID wins, skipping kept branches;
-	// Audit #7340.8).
+	// 1. Open/draft PRs: stacking depth, open hours, pushes, and blocked-parent
+	// count. Superseded open PRs (KeepOpen=true) are loaded into byHead so
+	// children stacked on them are detected and counted as blocked (matching
+	// stackParent and babysit_stack_gate.go; Audit #7346.3), while excluded
+	// from OpenPRs/OpenHoursTotal/OpenPushesTotal themselves. Parent matching
+	// mirrors stackParent (same repo head_repo, newest PR ID wins, skipping
+	// kept branches; Audit #7340.8).
 	type openPRInfo struct {
 		id, forgeID  int64
 		repo         string
@@ -105,16 +108,17 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		base, head   string
 		headRepo     string
 		armed        bool
+		superseded   bool
 		ciState      string
 		mergeable    *bool
 		openedAt     int64
 		babysitState string
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.forge_id, p.repo, p.number, p.base_ref, p.head_ref, coalesce(p.head_repo, ''),
-		p.armed_at IS NOT NULL, coalesce(p.ci_state, ''), p.mergeable, coalesce(p.opened_at, p.created_at),
+		p.armed_at IS NOT NULL, p.superseded_at IS NOT NULL, coalesce(p.ci_state, ''), p.mergeable, coalesce(p.opened_at, p.created_at),
 		coalesce((SELECT b.state FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL ORDER BY b.id DESC LIMIT 1), '')
 		FROM pull_requests p
-		WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
+		WHERE p.state IN ('open', 'draft') AND p.outside = 0
 		ORDER BY p.forge_id, lower(p.repo), p.id ASC`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read open pull requests for pipeline health: %w", err)
@@ -124,7 +128,7 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 	for rows.Next() {
 		var p openPRInfo
 		var mergeableVal *int
-		if err := rows.Scan(&p.id, &p.forgeID, &p.repo, &p.number, &p.base, &p.head, &p.headRepo, &p.armed, &p.ciState, &mergeableVal, &p.openedAt, &p.babysitState); err != nil {
+		if err := rows.Scan(&p.id, &p.forgeID, &p.repo, &p.number, &p.base, &p.head, &p.headRepo, &p.armed, &p.superseded, &p.ciState, &mergeableVal, &p.openedAt, &p.babysitState); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -136,7 +140,9 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 			p.mergeable = &v
 		}
 		openPRs = append(openPRs, p)
-		openIDs = append(openIDs, p.id)
+		if !p.superseded {
+			openIDs = append(openIDs, p.id)
+		}
 	}
 	err = rows.Err()
 	rows.Close()
@@ -185,23 +191,24 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		}
 	}
 	keptCache := map[headKey]bool{}
-	isKept := func(forgeID int64, repo, branch string) bool {
+	isKept := func(forgeID int64, repo, branch string) (bool, error) {
 		k := headKey{forge: forgeID, repo: strings.ToLower(repo), head: branch}
 		if v, ok := keptCache[k]; ok {
-			return v
+			return v, nil
 		}
 		v, err := s.branchKept(ctx, s.db.R, forgeID, repo, branch)
 		if err != nil {
-			// Conservative: treat unreadable branchKept as kept so we don't
-			// invent false stacking findings during a transient DB error.
-			return true
+			return false, fmt.Errorf("read kept branch %s/%s: %w", repo, branch, err)
 		}
 		keptCache[k] = v
-		return v
+		return v, nil
 	}
 
 	for i := range openPRs {
 		p := &openPRs[i]
+		if p.superseded {
+			continue
+		}
 		h := ensure(p.forgeID, p.repo)
 		h.OpenPRs++
 		hrs := math.Max(0, now.Sub(msTime(p.openedAt)).Hours())
@@ -215,7 +222,14 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		seen := map[int64]bool{p.id: true}
 		cur := p
 		for depth < 16 {
-			if cur.base == "" || isKept(cur.forgeID, cur.repo, cur.base) {
+			if cur.base == "" {
+				break
+			}
+			kept, err := isKept(cur.forgeID, cur.repo, cur.base)
+			if err != nil {
+				return nil, nil, err
+			}
+			if kept {
 				break
 			}
 			par := byHead[headKey{forge: cur.forgeID, repo: strings.ToLower(cur.repo), head: cur.base}]
@@ -224,7 +238,7 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 			}
 			seen[par.id] = true
 			depth++
-			if unstableParentReason(par.armed, false, par.mergeable, par.ciState, par.babysitState) != "" {
+			if unstableParentReason(par.armed, par.superseded, par.mergeable, par.ciState, par.babysitState) != "" {
 				blocked = true
 			}
 			cur = par
