@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -68,6 +69,11 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 		}
 		if strings.HasPrefix(p, "~") {
 			return false, "This is a confined read-only job: reading outside the checkout is not allowed."
+		}
+		// Join and Clean drop "link/.." lexically, but the OS follows link
+		// first, so a ".." can leave the checkout past the check below.
+		if slices.Contains(strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }), "..") {
+			return false, "This is a confined read-only job: paths cannot contain \"..\"; name the file inside the checkout directly."
 		}
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(root, p)
@@ -143,7 +149,7 @@ func confineReadPathAllowed(confineRoot, toolName string, rawInput json.RawMessa
 				return checkPath(s)
 			}
 			if !strings.ContainsRune(s, 0) {
-				if _, lerr := os.Lstat(filepath.Join(root, s)); lerr == nil {
+				if _, lerr := os.Lstat(filepath.Join(root, s)); lerr == nil { // #nosec G703 -- metadata only; s has no separator or "..", and checkPath then confines it
 					return checkPath(s)
 				}
 			}
@@ -254,7 +260,7 @@ func resolveClosestSymlinkDepth(p string, depth int) string {
 	var tail []string
 	for {
 		if depth < 8 {
-			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 { // #nosec G703 -- metadata only; the resolved path is what gets confined
 				if target, rerr := os.Readlink(cur); rerr == nil {
 					if !filepath.IsAbs(target) {
 						target = filepath.Join(filepath.Dir(cur), target)

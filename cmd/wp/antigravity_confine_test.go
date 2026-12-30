@@ -140,6 +140,10 @@ func TestAntigravityConfinedDriverAndReadGuard(t *testing.T) {
 		{"view_file dangling symlink escaping checkout", "view_file", map[string]any{"AbsolutePath": filepath.Join(work, "dangling_escape")}},
 		{"view_file outside path nested in DocumentOptions", "view_file", map[string]any{"AbsolutePath": inside, "DocumentOptions": map[string]any{"Path": outside}}},
 		{"unknown tool run_command denied", "run_command", map[string]any{"CommandLine": "cat /etc/passwd"}},
+		// The OS follows escape_dir before "..", so these are outside the
+		// checkout although they clean to a path inside it.
+		{"view_file dot-dot after escaping symlink", "view_file", map[string]any{"AbsolutePath": work + "/escape_dir/../main.go"}},
+		{"view_file relative dot-dot after escaping symlink", "view_file", map[string]any{"AbsolutePath": "escape_dir/../main.go"}},
 	}
 	// Plant escaping symlinks AFTER buildDriver to prove the hook itself resolves
 	// relative, whitespace, and dangling symlinks (Audit 7213.14, 7296.3, 7296.10).
