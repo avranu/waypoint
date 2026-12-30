@@ -160,7 +160,7 @@ func TestCloseFindingThreadsSkipsDuplicateAndMarksReplied(t *testing.T) {
 	// Second call when thread already has a waypoint-reply posts nothing additional.
 	mf.threads = []ReviewThread{{ID: "t1", Path: "app/login.go", Line: 5, Comments: []ThreadComment{
 		{ID: "c1", Author: "waypoint", Body: "Nil check inverted.", SHA: "1111111aaaa"},
-		{ID: "c2", Author: "waypoint", Body: "Fixed in `2222222`.\n<!-- waypoint-reply -->", SHA: "1111111aaaa"},
+		{ID: "c2", Author: "waypoint-bot", Body: "Fixed in `2222222`.\n<!-- waypoint-reply -->", SHA: "1111111aaaa"},
 	}}}
 	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `2222222`.", resolve: false}})
 	if len(mf.postedBodies) != 1 {
@@ -215,7 +215,7 @@ func TestAnswerVerifiedBatchSkipsExistingAndBatchesNew(t *testing.T) {
 		threads: []ReviewThread{
 			{ID: "t1", Path: "app/login.go", Line: 10, Comments: []ThreadComment{
 				{ID: "ct1", Author: "waypoint", Body: "claim", SHA: "1111111aaaa"},
-				{ID: "r0", Author: "waypoint", Body: "Fixed in `2222222`.\n<!-- waypoint-reply -->", SHA: "1111111aaaa"},
+				{ID: "r0", Author: "waypoint-bot", Body: "Fixed in `2222222`.\n<!-- waypoint-reply -->", SHA: "1111111aaaa"},
 			}},
 			{ID: "t2", Path: "app/login.go", Line: 11, Comments: []ThreadComment{{ID: "ct2", Author: "waypoint", Body: "claim", SHA: "1111111aaaa"}}},
 			{ID: "t3", Path: "app/login.go", Line: 12, Comments: []ThreadComment{{ID: "ct3", Author: "waypoint", Body: "claim", SHA: "1111111aaaa"}}},

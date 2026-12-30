@@ -99,21 +99,56 @@ func TestRunnerFaultAskedWhenProjectUnreadable(t *testing.T) {
 	}
 }
 
-// An approved held change whose project can't be read is still pushed, not
-// failed (finding A3).
+// A held change whose project can't be read is never failed (finding A3): an
+// automated allow holds at heldVerified until the project gate is readable
+// (WP-2706 fail-closed), then pushes once readable; a person-approved push
+// proceeds immediately with no project.
 func TestHeldChangeApprovedProjectUnreadableIsNotFailed(t *testing.T) {
-	be, pr, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
-	defer be.breakTable("project_repos")()
-	be.finishHeld(job, protHeldCI, false)
-	h := be.heldOf()
-	if h == nil || h.State == heldFailed {
-		t.Fatalf("held change failed on an unreadable project: %+v", h)
-	}
-	if h.State != heldApplying || len(be.heldJobs()) != 1 {
-		t.Fatalf("held %+v jobs %v, want it applying", h, be.heldJobs())
-	}
-	_ = pr
+	t.Run("automated allow retries instead of failing when project gate is unreadable", func(t *testing.T) {
+		be, _, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
+		restore := be.breakTable("project_repos")
+		be.finishHeld(job, protHeldCI, false)
+		h := be.heldOf()
+		if h == nil || h.State == heldFailed {
+			restore()
+			t.Fatalf("held change failed on an unreadable project: %+v", h)
+		}
+		if h.State != heldVerified || len(be.heldJobs()) != 0 {
+			restore()
+			t.Fatalf("held %+v jobs %v, want it waiting at verified until project gate is readable", h, be.heldJobs())
+		}
+		restore()
+		be.step()
+		h = be.heldOf()
+		if h == nil || h.State != heldApplying || len(be.heldJobs()) != 1 {
+			t.Fatalf("after project_repos restored: held %+v jobs %v, want it applying", h, be.heldJobs())
+		}
+	})
+
+	t.Run("person-approved held change pushes immediately without failing when project is unreadable", func(t *testing.T) {
+		be, _, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
+		be.finishHeld(job, protHeldCI, false)
+		h := be.heldOf()
+		if h == nil || h.State != heldAsked || h.Request == 0 {
+			t.Fatalf("expected heldAsked with request, got %+v", h)
+		}
+		q := be.request(h.Request)
+		defer be.breakTable("project_repos")()
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, q.Ref, RequestDecision{Decision: "answer", Text: heldPush}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.step()
+		h = be.heldOf()
+		if h == nil || h.State == heldFailed {
+			t.Fatalf("person-approved held change failed on an unreadable project: %+v", h)
+		}
+		if h.State != heldApplying || len(be.heldJobs()) != 1 {
+			t.Fatalf("held %+v jobs %v, want it applying", h, be.heldJobs())
+		}
+	})
 }
 
 // A repo whose pull requests cannot be listed is the refresh failing, so it
