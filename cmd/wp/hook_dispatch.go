@@ -562,10 +562,31 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					notes = append(notes, gateRep.Context)
 				}
 			}
+		}
 
-			// Record invoke_subagent launches only after guard and gate allow the
-			// tool call, so a denied launch never leaks unbound entries or defers
-			// subsequent top-level SessionStarts.
+		if classifierPath != "" {
+			calls := canonicalClassifierCalls(ev)
+			if len(calls) > 0 {
+				dec, reason, _ := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					if rep.Decision == "" {
+						rep.Decision = "allow"
+					}
+				}
+			}
+		}
+
+		if preToolWatched(in.ToolName) {
+			// Record invoke_subagent launches only after guard, gate, and
+			// classifier allow the tool call, so a denied launch never leaks
+			// unbound entries or defers subsequent top-level SessionStarts.
 			if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
 				parentModel := concreteSubagentModel(in.Model)
 				if parentModel == "" {
@@ -577,7 +598,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
 			}
 
-			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+			if isNudgeTool(in.ToolName) {
 				nudgeRep, nudgePost := evalHookNudge(c, toolIn)
 				if nudgePost != nil {
 					postFns = append(postFns, nudgePost)
@@ -601,25 +622,6 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				_, evPost := evalHookEvent(c, toolIn, noPrompts)
 				if evPost != nil {
 					postFns = append(postFns, evPost)
-				}
-			}
-		}
-
-		if classifierPath != "" {
-			calls := canonicalClassifierCalls(ev)
-			if len(calls) > 0 {
-				dec, reason, _ := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
-				switch dec {
-				case "deny":
-					rep.Decision = "deny"
-					rep.Reason = reason
-					writeAdapterReply(stdout, adapter, rep)
-					runPostWrite(postFns...)
-					return
-				case "auto_approve":
-					if rep.Decision == "" {
-						rep.Decision = "allow"
-					}
 				}
 			}
 		}
@@ -875,33 +877,44 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 					return
 				}
 			}
-			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
-				nudgeRep, nudgePost := evalHookNudge(c, in)
-				if nudgePost != nil {
-					postFns = append(postFns, nudgePost)
-				}
-				if nudgeRep.Decision == "deny" {
-					nudgeRep.Event = harness.EventPermission
-					nudgeRep.RawEvent = in.RawEvent
-					writeAdapterReply(stdout, adapter, nudgeRep)
-					runPostWrite(postFns...)
-					return
-				}
-				if nudgeRep.Decision == "allow" {
-					wpDecision = "allow"
-				}
-			}
 		}
-		if classifierPath := resolvePermissionClassifier(); classifierPath != "" {
-			calls := canonicalClassifierCalls(ev)
-			dec, reason, failed := evalPermissionClassifier(context.Background(), classifierPath, in.SessionID, in.Cwd, in.ToolUseID, calls)
-			switch dec {
-			case "deny":
+		classifierPath := resolvePermissionClassifier()
+		var classifierDec string
+		var classifierFailed bool
+		var classifierCalls []classifierToolCall
+		if classifierPath != "" {
+			classifierCalls = canonicalClassifierCalls(ev)
+			var reason string
+			classifierDec, reason, classifierFailed = evalPermissionClassifier(context.Background(), classifierPath, in.SessionID, in.Cwd, in.ToolUseID, classifierCalls)
+			if classifierDec == "deny" {
 				rep.Decision = "deny"
 				rep.Reason = reason
 				writeAdapterReply(stdout, adapter, rep)
 				runPostWrite(postFns...)
 				return
+			}
+		}
+		if !ev.FromCache && in.ToolName != "" && preToolWatched(in.ToolName) && isNudgeTool(in.ToolName) {
+			nudgeRep, nudgePost := evalHookNudge(c, in)
+			if nudgePost != nil {
+				postFns = append(postFns, nudgePost)
+			}
+			if nudgeRep.Decision == "deny" {
+				nudgeRep.Event = harness.EventPermission
+				nudgeRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, nudgeRep)
+				runPostWrite(postFns...)
+				return
+			}
+			if nudgeRep.Decision == "allow" {
+				wpDecision = "allow"
+			}
+			if nudgeRep.Context != "" && (caps.DeferredContextHook || caps.PostToolContext) {
+				c.addDeferredHookNote(in.SessionID, nudgeRep.Context)
+			}
+		}
+		if classifierPath != "" {
+			switch classifierDec {
 			case "auto_approve":
 				rep.Decision = "allow"
 			default:
@@ -911,7 +924,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				// "ask") from a healthy classifier, honor Waypoint's explicit
 				// verified permit (WP-1137 picture read); otherwise downgrade
 				// any ev.effect="allow" to "ask".
-				if !failed && len(calls) > 0 && wpDecision == "allow" {
+				if !classifierFailed && len(classifierCalls) > 0 && wpDecision == "allow" {
 					rep.Decision = "allow"
 				} else {
 					rep.Decision = "ask"
@@ -935,7 +948,8 @@ func preToolWatched(name string) bool {
 	switch name {
 	case harness.ToolBash, harness.ToolRead, harness.ToolEdit, harness.ToolWrite,
 		harness.ToolMultiEdit, harness.ToolNotebookEdit, harness.ToolAgent,
-		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor:
+		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor,
+		harness.ToolGrep, harness.ToolGlob:
 		return true
 	}
 	return false
