@@ -81,13 +81,13 @@ func TestApprovedBodyAndOutsideCommentsCapAtReviewedExcerpt(t *testing.T) {
 
 	// Same check for outside PR conversation comment via screenNotes.
 	notes := []PRNote{{ID: "c1", Kind: "comment", Author: "outsider", Body: longBody}}
-	if out := ae.s.screenNotes(ae.ctx, f, pr, notes); len(out) != 0 {
-		t.Fatalf("unapproved outside comment should be held, got %d", len(out))
+	if out, err := ae.s.screenNotes(ae.ctx, f, pr, notes); err != nil || len(out) != 0 {
+		t.Fatalf("unapproved outside comment should be held, got %d err=%v", len(out), err)
 	}
 	ae.exec(`UPDATE outside_pr_text SET state = 'approved' WHERE pr_id = ? AND external_id = 'c1'`, pr.ID)
-	out := ae.s.screenNotes(ae.ctx, f, pr, []PRNote{{ID: "c1", Kind: "comment", Author: "outsider", Body: longBody}})
-	if len(out) != 1 {
-		t.Fatalf("approved outside comment missing, got %d", len(out))
+	out, err := ae.s.screenNotes(ae.ctx, f, pr, []PRNote{{ID: "c1", Kind: "comment", Author: "outsider", Body: longBody}})
+	if err != nil || len(out) != 1 {
+		t.Fatalf("approved outside comment missing, got %d err=%v", len(out), err)
 	}
 	if strings.Contains(out[0].Body, "HIDDEN_INJECTION_TAIL") {
 		t.Fatalf("screenNotes leaked unseen bytes past 20000-char excerpt")
