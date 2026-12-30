@@ -316,6 +316,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			aerr := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a
 				WHERE lower(a.repo) = lower(?) AND a.status = ?
 					AND coalesce(a.commit_count, -1) != 0
+					AND coalesce(a.attempts, '') NOT LIKE '%"outcome":"nothing"%'
 					AND a.created_at >= ?
 					AND (lower(a.to_sha) = lower(?) OR lower(a.ref) = lower(?))
 					AND NOT EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND f.state = 'open' AND f.severity IN ('critical', 'high'))

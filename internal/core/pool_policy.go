@@ -211,6 +211,9 @@ func (s *Service) poolAvailabilityAt(ctx context.Context, q queryer, ownerID, pr
 			}
 		} else if hold != nil {
 			out.State = quota.PoolPaceHeld
+			if hold.Kind == PauseGuard {
+				out.State = quota.PoolPauseGuarded
+			}
 			out.HoldKind = hold.Kind
 			out.Reason = babysitQuotaWaitText(hold, now)
 			out.Until = hold.Until

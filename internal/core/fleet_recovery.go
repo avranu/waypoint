@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,10 +61,13 @@ func (s *Service) RunFleetRecoveryOnce(ctx context.Context) FleetRecoveryReport 
 
 // RunFleetRecoveryWithConfig runs one Layer 2 tick with explicit thresholds.
 func (s *Service) RunFleetRecoveryWithConfig(ctx context.Context, cfg fleetrecovery.Config) FleetRecoveryReport {
+	now := s.now()
+	// Sweep expired in-memory pool overrides on every tick (including disabled
+	// or transient-error ticks) so stale PR entries never linger (Audit 7296.2, 7301.7).
+	s.sweepExpiredFleetRecoveryOverrides(now)
 	if s.DisableFleetRecovery {
 		return FleetRecoveryReport{}
 	}
-	now := s.now()
 	snap, err := s.collectFleetRecoverySnapshot(ctx, now)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -78,12 +82,10 @@ func (s *Service) RunFleetRecoveryWithConfig(ctx context.Context, cfg fleetrecov
 		}
 		return FleetRecoveryReport{}
 	}
-	// Sweep expired in-memory pool overrides so stale PR entries do not
-	// accumulate across ticks when a PR is never processed again (Audit 7296.2).
-	s.sweepExpiredFleetRecoveryOverrides(now)
-	// Prune stale resolved ledger rows (target no longer stalled and last
-	// attempt older than 1h) so later separate stall episodes on the same head
-	// recover cleanly instead of remaining permanently escalated (Audit 7213.10).
+	// Prune stale resolved ledger rows ONLY after verifying ground-truth
+	// resolution (never while a continuation/recovery job is still in flight)
+	// so future separate stall episodes recover cleanly without resetting the
+	// bounded retry cap mid-flight (Audit 7213.10, 7301.1).
 	s.pruneResolvedFleetRecoveryLedger(ctx, snap, ledger, now)
 	actions := fleetrecovery.Plan(now, cfg, snap, ledger)
 	rep := FleetRecoveryReport{Planned: len(actions), Actions: actions}
@@ -250,6 +252,11 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 					AND prev.source_id = i.id
 					AND s.ended_at IS NULL AND s.last_seen_at >= ?
 			)
+			AND NOT EXISTS (
+				SELECT 1 FROM runner_jobs hc
+				WHERE hc.id = (SELECT MAX(id) FROM runner_jobs WHERE source IN ('quota_followup_resume', 'fleet_recovery') AND source_id = i.id)
+					AND hc.state = 'cancelled' AND hc.error LIKE 'Cancelled by %'
+			)
 			AND NOT EXISTS (SELECT 1 FROM runner_jobs rj WHERE rj.source IN ('quota_followup_resume', 'fleet_recovery') AND rj.source_id = i.id AND rj.state IN ('queued', 'running'))
 		ORDER BY max(coalesce(e.reset_at, 0), coalesce(i.hold_until, 0), coalesce(e.created_at, 0)) ASC LIMIT 30`,
 		QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatTodo, CatInProgress, JobSession, doneGraceMS, JobSession, sessionStartGraceMS, staleSessCutoff)
@@ -293,7 +300,7 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 			EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL),
 			EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium')),
 			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND ca.status IN ('queued', 'running', 'failed')),
-			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done'),
+			EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done' AND coalesce(ca.commit_count, -1) != 0 AND coalesce(ca.attempts, '') NOT LIKE '%"outcome":"nothing"%'),
 			EXISTS(SELECT 1 FROM review_comments rc WHERE rc.pr_id = p.id AND rc.resolved = 0 AND rc.outdated = 0 AND rc.verdict IN ('new', 'seen', 'accepted', 'partial', 'needs_person', 'fixing'))
 		FROM pull_requests p
 		LEFT JOIN project_repos pr_proj ON pr_proj.forge_id = p.forge_id AND lower(pr_proj.repo) = lower(p.repo)
@@ -302,11 +309,12 @@ func (s *Service) collectFleetRecoverySnapshot(ctx context.Context, now time.Tim
 			AND (p.session_id IS NULL OR p.session_id = 0 OR sess.id IS NULL OR sess.ended_at IS NOT NULL OR sess.last_seen_at < ?)
 			AND (
 				(NOT EXISTS(SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL)
+					AND NOT EXISTS(SELECT 1 FROM babysits bs WHERE bs.id = (SELECT MAX(id) FROM babysits WHERE pr_id = p.id) AND bs.state = ?)
 					AND (p.ci_state = ? OR EXISTS(SELECT 1 FROM code_audits ca JOIN code_audit_findings f ON f.audit_id = ca.id WHERE ca.pr_id = p.id AND ca.status = 'done' AND f.state = 'open' AND f.severity IN ('critical', 'high', 'medium'))))
 				OR (coalesce(p.arm_declined, 0) = 0 AND p.ci_state = ?
-					AND EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done'))
+					AND EXISTS(SELECT 1 FROM code_audits ca WHERE ca.pr_id = p.id AND (lower(ca.ref) = lower(p.head_sha) OR (ca.to_sha != '' AND lower(ca.to_sha) = lower(p.head_sha))) AND ca.status = 'done' AND coalesce(ca.commit_count, -1) != 0 AND coalesce(ca.attempts, '') NOT LIKE '%"outcome":"nothing"%'))
 			)
-		ORDER BY p.updated_at ASC LIMIT 50`, staleSessCutoff, CIFailed, CIPassed)
+		ORDER BY p.updated_at ASC LIMIT 50`, staleSessCutoff, BabysitStopped, CIFailed, CIPassed)
 	if err != nil {
 		return snap, err
 	}
@@ -577,18 +585,20 @@ func (s *Service) siblingAuditFamilies(ctx context.Context, auditID, prID int64,
 			if err == nil {
 				for rows.Next() {
 					var model, tf, modelsRaw string
-					if rows.Scan(&model, &tf, &modelsRaw) == nil {
-						if tf != "" {
-							addFam(tf)
-						}
-						if f := modelFamilyOf(model); f != "" {
+					if serr := rows.Scan(&model, &tf, &modelsRaw); serr != nil {
+						s.log.WarnContext(ctx, "fleet recovery: scan review-round sibling audit row", "audit", auditID, "err", serr)
+						continue
+					}
+					if tf != "" {
+						addFam(tf)
+					}
+					if f := modelFamilyOf(model); f != "" {
+						addFam(f)
+					}
+					var ms []AgentModel
+					if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
+						if f := modelFamilyOf(ms[0].Model); f != "" {
 							addFam(f)
-						}
-						var ms []AgentModel
-						if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
-							if f := modelFamilyOf(ms[0].Model); f != "" {
-								addFam(f)
-							}
 						}
 					}
 				}
@@ -604,22 +614,24 @@ func (s *Service) siblingAuditFamilies(ctx context.Context, auditID, prID int64,
 			for rows.Next() {
 				var model, tf, modelsRaw string
 				var slot int
-				if rows.Scan(&model, &tf, &modelsRaw, &slot) == nil {
-					if tf != "" {
-						addFam(tf)
+				if serr := rows.Scan(&model, &tf, &modelsRaw, &slot); serr != nil {
+					s.log.WarnContext(ctx, "fleet recovery: scan PR sibling audit row", "audit", auditID, "pr", prID, "err", serr)
+					continue
+				}
+				if tf != "" {
+					addFam(tf)
+				}
+				if f := modelFamilyOf(model); f != "" {
+					addFam(f)
+				}
+				var ms []AgentModel
+				if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
+					idx := 0
+					if slot >= 0 && slot < len(ms) {
+						idx = slot
 					}
-					if f := modelFamilyOf(model); f != "" {
+					if f := modelFamilyOf(ms[idx].Model); f != "" {
 						addFam(f)
-					}
-					var ms []AgentModel
-					if json.Unmarshal([]byte(modelsRaw), &ms) == nil && len(ms) > 0 {
-						idx := 0
-						if slot >= 0 && slot < len(ms) {
-							idx = slot
-						}
-						if f := modelFamilyOf(ms[idx].Model); f != "" {
-							addFam(f)
-						}
 					}
 				}
 			}
@@ -674,7 +686,9 @@ func (s *Service) pruneResolvedFleetRecoveryLedger(ctx context.Context, snap fle
 			continue
 		}
 		if e.LastAttemptAt.IsZero() || !e.LastAttemptAt.After(staleCutoff) {
-			prune = append(prune, k)
+			if s.isRecoveryTargetResolved(ctx, k, e.LastAttemptAt) {
+				prune = append(prune, k)
+			}
 		}
 	}
 	if len(prune) == 0 {
@@ -694,6 +708,72 @@ func (s *Service) pruneResolvedFleetRecoveryLedger(ctx context.Context, snap fle
 	}
 	for _, k := range prune {
 		delete(ledger, k)
+	}
+}
+
+// isRecoveryTargetResolved verifies from ground-truth SQLite state that a
+// ledger entry's target has actually reached a terminal/resolved state rather
+// than merely being absent from the stalled snapshot because a recovery job or
+// live session is currently in flight (Audit 7301.1).
+func (s *Service) isRecoveryTargetResolved(ctx context.Context, k fleetrecovery.LedgerKey, lastAttemptAt time.Time) bool {
+	switch k.TargetType {
+	case fleetrecovery.TargetIssue:
+		var cat string
+		err := s.db.R.QueryRowContext(ctx, `SELECT st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, k.TargetID).Scan(&cat)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		return cat == CatDone || cat == CatCanceled
+	case fleetrecovery.TargetAudit:
+		var status string
+		err := s.db.R.QueryRowContext(ctx, `SELECT status FROM code_audits WHERE id = ?`, k.TargetID).Scan(&status)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		return status == AuditDone || status == AuditFailed || status == AuditCancelled
+	case fleetrecovery.TargetPR:
+		var state, ciState string
+		var armedAt *int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT state, ci_state, armed_at FROM pull_requests WHERE id = ?`, k.TargetID).Scan(&state, &ciState, &armedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if state != "open" && state != "draft" {
+			return true
+		}
+		if k.Kind == fleetrecovery.KindUnarmedDraft && armedAt != nil {
+			return true
+		}
+		if k.Kind == fleetrecovery.KindObsoleteCandidate && ciState == CIPassed {
+			return true
+		}
+		return false
+	case fleetrecovery.TargetBabysit:
+		var state string
+		var endedAt *int64
+		var jobID, updatedMS int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, coalesce(job_id, 0), updated_at FROM babysits WHERE id = ?`, k.TargetID).Scan(&state, &endedAt, &jobID, &updatedMS)
+		if errors.Is(err, sql.ErrNoRows) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if endedAt != nil {
+			return true
+		}
+		return state == BabysitWatching && jobID == 0 && updatedMS > lastAttemptAt.UnixMilli()
+	default:
+		return false
 	}
 }
 

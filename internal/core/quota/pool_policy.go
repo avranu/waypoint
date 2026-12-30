@@ -15,9 +15,13 @@ type PoolState string
 const (
 	// PoolAvailable means the pool has headroom and is not held or exhausted.
 	PoolAvailable PoolState = "available"
-	// PoolPaceHeld means the pool is deferred by a temporary pacing, ceiling,
-	// or burst-guard hold (e.g. PauseWeek, PauseFiveHour, PauseWeekMax, PauseGuard).
+	// PoolPaceHeld means the pool is deferred by a temporary pacing or ceiling
+	// hold (e.g. PauseWeek, PauseFiveHour, PauseWeekMax).
 	PoolPaceHeld PoolState = "pace_held"
+	// PoolPauseGuarded means a live runaway-spend emergency brake (PauseGuard)
+	// is active on this pool; cross-pool failover to other paid pools is halted
+	// until lifted (Audit 7301.4).
+	PoolPauseGuarded PoolState = "pause_guarded"
 	// PoolExhausted means the pool hit a hard usage limit, >=99% exhaustion,
 	// runtime limit backoff, or fleet-wide no_model_at_bar cooldown.
 	PoolExhausted PoolState = "exhausted"
@@ -86,6 +90,13 @@ func SelectAvailablePool(now time.Time, primary PoolCandidate, fallbacks []PoolC
 	if pa, ok := avail[primary.Pool]; ok && pa.Usable() && !excluded(primary.Family) {
 		c := primary
 		return FallbackDecision{Chosen: &c, FellBack: false}
+	}
+	if pa, ok := avail[primary.Pool]; ok && pa.State == PoolPauseGuarded {
+		return FallbackDecision{
+			AllBlocked: true,
+			WaitReason: pa.Reason,
+			WaitUntil:  pa.Until,
+		}
 	}
 
 	var earliest time.Time

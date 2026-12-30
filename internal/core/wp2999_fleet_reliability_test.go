@@ -1971,3 +1971,130 @@ func TestWP2999_Audit7296_OverrideSweepAndPoolPolicyExpiryClamps(t *testing.T) {
 		t.Fatalf("expired helperBarUntil['default'] entry was not deleted (7296.7)")
 	}
 }
+
+func TestWP2999_Audit7301_InFlightLedgerNotPrunedAndHumanStoppedBabysitAndNothingAuditAndPauseGuard(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+
+	// 1. In-flight 90m deferred continuation MUST NOT have its ledger row pruned at 61m (7301.1).
+	iss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Resume review and ship: wp/inflight-cap"})
+	pastReset := now.Add(-1 * time.Hour).UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, 'wp/inflight-cap', 'shacap1', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, iss.ID, be.admin.User.ID, be.repo.Repo, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+	rep1 := be.s.RunFleetRecoveryOnce(be.ctx)
+	if rep1.Executed != 1 {
+		t.Fatalf("attempt 1 executed = %d, want 1", rep1.Executed)
+	}
+	// Job is still queued/running 61 minutes later; tick MUST NOT prune its ledger row!
+	be.setClock(now.Add(61 * time.Minute))
+	_ = be.s.RunFleetRecoveryOnce(be.ctx)
+	var attempts int
+	if err := be.s.db.R.QueryRow(`SELECT attempts FROM fleet_recovery_actions WHERE kind = ? AND target_id = ?`,
+		fleetrecovery.KindStrandedDeferred, iss.ID).Scan(&attempts); err != nil {
+		t.Fatalf("in-flight deferred continuation ledger row was prematurely pruned at 61m: %v (7301.1)", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("in-flight ledger attempts = %d, want 1 (7301.1)", attempts)
+	}
+	// Clean up follow-up before next sub-case.
+	_, _ = be.s.db.W.Exec(`DELETE FROM review_quota_events WHERE retro_issue_id = ?`, iss.ID)
+	_, _ = be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source_id = ?`, iss.ID)
+	_, _ = be.s.db.W.Exec(`DELETE FROM fleet_recovery_actions`)
+
+	// 2. Detector C MUST NOT restart a babysitter that a person explicitly stopped (7301.2).
+	be.setClock(now)
+	prStopped := be.open()
+	oldAt := now.Add(-45 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', wip_auto = 1, armed_at = NULL, ci_state = ?, updated_at = ? WHERE id = ?`,
+		CIFailed, oldAt, prStopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.start(prStopped)
+	if _, err := be.s.StopBabysit(be.ctx, be.admin, prStopped.ID); err != nil {
+		t.Fatalf("StopBabysit: %v", err)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 restarted a human-stopped babysitter on draft #%d: %+v (7301.2)", prStopped.ID, rep)
+	}
+	var activeBS int
+	_ = be.s.db.R.QueryRow(`SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, prStopped.ID).Scan(&activeBS)
+	if activeBS != 0 {
+		t.Fatalf("human-stopped babysitter was restarted: active=%d (7301.2)", activeBS)
+	}
+
+	// 3. Detector C MUST NOT count a read-nothing audit (commit_count=0 / outcome='nothing') as reviewed (7301.3).
+	if _, err := be.s.db.W.Exec(`UPDATE project_repos SET auto_merge = 1 WHERE id = ?`, be.repo.ID); err != nil {
+		t.Fatal(err)
+	}
+	prNothing := bsPR
+	prNothing.Number = 88
+	prNothing.HeadRef = "wp/nothing-audit"
+	prNothing.HeadSHA = "shanothing88"
+	nres, err := be.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, base_ref, head_sha, url, wip_auto, arm_declined, ci_state, created_at, updated_at)
+		VALUES (?, ?, 88, 'Nothing audit draft', 'draft', 'wp/nothing-audit', 'main', 'shanothing88', 'https://git.example.com/me/app/pulls/88', 1, 0, ?, ?, ?)`,
+		be.f.ID, be.repo.Repo, CIPassed, oldAt, oldAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prNothingID, _ := nres.LastInsertId()
+	modelsRaw, _ := json.Marshal([]AgentModel{{CLI: assessorCLI, Model: assessorModel}})
+	nothingAttempts, _ := json.Marshal([]AuditAttempt{{Model: auditModelName(antigravityAuditModel), Outcome: "nothing"}})
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, pr_id, forge_id, repo, target, ref, to_sha, base, models, slot, status, commit_count, attempts, owner_id, created_at)
+		VALUES (?, ?, ?, ?, 'pr', 'shanothing88', 'shanothing88', 'main', ?, 0, 'done', 0, ?, ?, ?)`,
+		be.p.ID, prNothingID, be.f.ID, be.repo.Repo, string(modelsRaw), string(nothingAttempts), be.admin.User.ID, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Executed != 0 {
+		t.Fatalf("Layer 2 auto-armed draft whose only audit read nothing: %+v (7301.3)", rep)
+	}
+
+	// 4. Live PauseGuard on Claude MUST halt deferred resume in BOTH Layer 1 and Layer 2 Detector B (7301.4).
+	seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(2*time.Hour), "runaway spend")
+	issGuard := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Resume review and ship: wp/guard-stop"})
+	if _, err := be.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, retro_issue_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, ?, 'wp/guard-stop', 'shaguard', ?, 'pre_pr', ?, ?)`,
+		be.p.ID, issGuard.ID, be.admin.User.ID, be.repo.Repo, QuotaStrategySkipped, pastReset, pastReset); err != nil {
+		t.Fatal(err)
+	}
+	if n := be.s.resumeDueQuotaFollowups(be.ctx); n != 0 {
+		t.Fatalf("Layer 1 resumeDueQuotaFollowups dispatched %d Antigravity jobs during live PauseGuard (7301.4)", n)
+	}
+	if rep := be.s.RunFleetRecoveryOnce(be.ctx); rep.Planned != 0 || rep.Executed != 0 {
+		t.Fatalf("Layer 2 Detector B dispatched Antigravity continuation during live PauseGuard: %+v (7301.4)", rep)
+	}
+	_, _ = be.s.db.W.Exec(`DELETE FROM quota_guard_state`)
+
+	// 5. Candidate hygiene equal-base_sha keep branch & rowPRID fallback (7301.5).
+	prCand := be.open()
+	if _, err := be.s.db.W.Exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, base_sha, heads, branch, state, pr_id, created_at, ended_at)
+		VALUES (?, ?, 'main', 'tip-eq-sha', '', 'wp-queue/main/eq-abc', ?, ?, ?, ?)`,
+		be.f.ID, be.repo.Repo, stackFailed, prCand.ID, oldAt, oldAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, obs, err := be.s.obsoleteCandidateBaseSHA(be.ctx, prCand, "tip-eq-sha"); err != nil || obs {
+		t.Fatalf("obsoleteCandidateBaseSHA(equal tip) = (obs=%v, err=%v), want (false, nil) (7301.5)", obs, err)
+	}
+	if base, obs, err := be.s.obsoleteCandidateBaseSHA(be.ctx, prCand, "newer-tip-sha"); err != nil || !obs || base != "tip-eq-sha" {
+		t.Fatalf("obsoleteCandidateBaseSHA(rowPRID fallback, moved tip) = (%q, %v, %v), want ('tip-eq-sha', true, nil) (7301.5)", base, obs, err)
+	}
+
+	// 6. Direct sweepExpiredFleetRecoveryOverrides boundary (expires == now) and non-matching type branch (7301.6).
+	be.s.fleetRecoveryOverrides.Store(int64(201), fleetRecoveryPoolOverride{cli: assessorCLI, model: assessorModel, expires: now})
+	be.s.fleetRecoveryOverrides.Store(int64(202), "unexpected-type")
+	be.s.fleetRecoveryOverrides.Store(int64(203), fleetRecoveryPoolOverride{cli: assessorCLI, model: assessorModel, expires: now.Add(time.Second)})
+	be.s.sweepExpiredFleetRecoveryOverrides(now)
+	if _, ok := be.s.fleetRecoveryOverrides.Load(int64(201)); ok {
+		t.Fatalf("expires == now boundary entry 201 was not swept (7301.6)")
+	}
+	if _, ok := be.s.fleetRecoveryOverrides.Load(int64(202)); ok {
+		t.Fatalf("non-fleetRecoveryPoolOverride entry 202 was not swept (7301.6)")
+	}
+	if _, ok := be.s.fleetRecoveryOverrides.Load(int64(203)); !ok {
+		t.Fatalf("active entry 203 was prematurely swept (7301.6)")
+	}
+}

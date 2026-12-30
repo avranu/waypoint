@@ -352,7 +352,11 @@ func Plan(now time.Time, cfg Config, snap Snapshot, ledger map[LedgerKey]LedgerE
 			})
 			continue
 		}
-		alt := pickHealthyAlternate(snap.poolsFor(d.OwnerID, d.ProjectID), "", "", nil, nil, "agent", nil)
+		pools := snap.poolsFor(d.OwnerID, d.ProjectID)
+		if anyPoolPauseGuarded(pools) {
+			continue
+		}
+		alt := pickHealthyAlternate(pools, "", "", nil, nil, "agent", nil)
 		if alt == nil {
 			continue
 		}
@@ -501,6 +505,15 @@ func poolPauseGuarded(pools []PoolHealth, pool string) bool {
 	for i := range pools {
 		if strings.EqualFold(pools[i].Pool, pool) {
 			return pools[i].PauseGuarded
+		}
+	}
+	return false
+}
+
+func anyPoolPauseGuarded(pools []PoolHealth) bool {
+	for i := range pools {
+		if pools[i].PauseGuarded {
+			return true
 		}
 	}
 	return false
