@@ -54,7 +54,8 @@ to 3 run beside it while memory isn't short (where it can't be measured, no
 more than --max-jobs).
 
 Needs wp auth login first, as you. wp runner install starts it at login
-(systemd user unit, launchd agent); wp setup does that and the hooks.`,
+(systemd user unit on Linux, launchd agent on macOS, Windows scheduled task
+on Windows); wp setup does that and the hooks.`,
 	examples: []string{
 		"wp runner --allow ~/projects",
 		"wp runner install --allow ~/projects --label gpu",
@@ -74,12 +75,16 @@ func init() {
 		{name: "restart", summary: "restart the installed runner service without changing its settings",
 			about: `Restarts (or starts, if stopped) the already-installed Waypoint runner
 service (systemd user unit waypoint-runner.service on Linux, launchd agent
-org.waypoint.runner on macOS). Takes no service-configuration flags and never
-modifies the unit, --allow directories, or environment.
+org.waypoint.runner on macOS, Windows scheduled task WaypointRunner on
+Windows). Takes no service-configuration flags and never modifies the unit,
+--allow directories, or environment.
 
 Restarting interrupts any jobs currently running on this machine, so wp refuses
 to run it from inside a Waypoint runner job.`,
 			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
+		{name: "_service", hidden: true, args: "--config PATH",
+			summary: "internal runner supervisor used by the Windows scheduled task",
+			run:     cmdRunnerServiceRun},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",

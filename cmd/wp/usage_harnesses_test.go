@@ -1340,3 +1340,324 @@ func TestCodexTextOnlyTurnResetsLastTool(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionBurnReportsUnpricedModels(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	ts := time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339)
+
+	// 1. Codex session with unlisted gpt-5.4: --session text & JSON must surface unpriced_models.
+	codexP := filepath.Join(home, ".codex", "sessions", "2026", "12", "28", "rollout-2026-12-28T10-00-00-cx-unpriced.jsonl")
+	whWrite(t, codexP, strings.Join([]string{
+		`{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"cx-unpriced","cwd":"/work/app"}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"token_count","info":{"model":"gpt-5.4","last_token_usage":{"input_tokens":50000,"output_tokens":1000,"total_tokens":51000}}}}`,
+	}, "\n")+"\n")
+
+	var textOut bytes.Buffer
+	cText := &cli{out: &textOut, dir: t.TempDir()}
+	if err := cmdReportUsage(cText, []string{"--session", "cx-unpriced"}); err != nil {
+		t.Fatalf("cmdReportUsage --session text: %v", err)
+	}
+	if !strings.Contains(textOut.String(), "no price is listed for gpt-5.4: left out of dollar totals") {
+		t.Fatalf("--session text omitted unpriced model warning:\n%s", textOut.String())
+	}
+
+	var jsonOut bytes.Buffer
+	cJSON := &cli{out: &jsonOut, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(cJSON, []string{"--session", "cx-unpriced", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage --session json: %v", err)
+	}
+	var rep burnReport
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Cost != 0 || len(rep.UnpricedModels) != 1 || rep.UnpricedModels[0] != "gpt-5.4" {
+		t.Fatalf("burnReport = %+v, want Cost=0 and UnpricedModels=[gpt-5.4]", rep)
+	}
+
+	// 2. Codex session with no model ("unknown") also reports unpriced_models.
+	codexUnk := filepath.Join(home, ".codex", "sessions", "2026", "12", "28", "rollout-2026-12-28T10-01-00-cx-nomodel.jsonl")
+	whWrite(t, codexUnk, strings.Join([]string{
+		`{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"cx-nomodel","cwd":"/work/app"}}`,
+		`{"timestamp":"` + ts + `","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":10000,"output_tokens":500,"total_tokens":10500}}}}`,
+	}, "\n")+"\n")
+	jsonOut.Reset()
+	if err := cmdReportUsage(cJSON, []string{"--session", "cx-nomodel", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage --session cx-nomodel: %v", err)
+	}
+	rep = burnReport{}
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.UnpricedModels) != 1 || rep.UnpricedModels[0] != "unknown" {
+		t.Fatalf("burnReport for unnamed model = %+v, want UnpricedModels=[unknown]", rep)
+	}
+
+	// 3. Unlisted free model stays $0 without unpriced_models warning, while an
+	//    unlisted non-free model on Claude/Antigravity path reports unpriced_models.
+	tree := newBurnTree()
+	tree.recordHarnessCall(harnessCall{
+		Key: "free-1", Session: "s-free", AgentID: "main", Kind: "main", Main: true,
+		Harness: "opencode", Model: "opencode/deepseek-v4.1-flash-free", Input: 10000, Output: 500,
+	}, nil)
+	freeRep := tree.report("free")
+	if freeRep.Cost != 0 || len(freeRep.UnpricedModels) != 0 {
+		t.Fatalf("free model reported as unpriced: %+v", freeRep)
+	}
+
+	claudeTree := newBurnTree()
+	claudeTree.price(nil, "acme-unpriced-1")
+	claudeRep := claudeTree.report("claude")
+	if len(claudeRep.UnpricedModels) != 1 || claudeRep.UnpricedModels[0] != "acme-unpriced-1" {
+		t.Fatalf("burnTree.price missed unpriced model: %+v", claudeRep)
+	}
+}
+
+func TestHarnessFailedRepliesKeepTriggerAndError(t *testing.T) {
+	home := t.TempDir()
+	isolateHarnessEnv(t, home)
+	base := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	baseMS := base.UnixMilli()
+
+	// 1. OpenCode DB:
+	//    - m_u1: user prompt
+	//    - m_a1: assistant with tokens + bash tool
+	//    - m_a2: zero-token assistant with error (must NOT reset lastTool=Bash)
+	//    - m_a3: assistant with tokens -> must have Trigger="tool result: Bash"
+	//    - m_u2: user prompt
+	//    - m_a4 (t+5s): zero-token assistant with rate limit error (starts incident)
+	//    - m_a5 (t+10s): partial-token assistant WITH rate limit error -> MUST emit error,
+	//      price its tokens, keep trigger="typed prompt", AND NOT end lockout at t+10s!
+	//    - m_a6 (t+20s): successful retry assistant with tokens -> Trigger="typed prompt",
+	//      lockout ends at t+20s (15s after t+5s, single incident with 2 records).
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text, parent_id text, slug text, directory text, title text, version text, agent text, model text, cost real DEFAULT 0, tokens_input integer DEFAULT 0, tokens_output integer DEFAULT 0, tokens_reasoning integer DEFAULT 0, tokens_cache_read integer DEFAULT 0, tokens_cache_write integer DEFAULT 0, time_created integer, time_updated integer)`,
+		`CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer, time_updated integer, data text)`,
+		`CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = db.Exec(`INSERT INTO session_v2 (id, parent_id, directory, title, agent, model, time_created, time_updated) VALUES ('oc-fail', '', '/work/app', 'Fail Test', 'build', '', ?, ?)`, baseMS, baseMS+20000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_u1', 'oc-fail', 'user', 1, ?, ?, '{"text":"run tests"}')`, baseMS, baseMS)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a1', 'oc-fail', 'assistant', 2, ?, ?, '{"model":{"id":"claude-sonnet-5-5"},"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+1000)+`,"completed":`+jsonInt(baseMS+1000)+`}}')`, baseMS+1000, baseMS+1000)
+	_, _ = db.Exec(`INSERT INTO session_part VALUES ('m_a1', 'oc-fail', 1, 'tool', 'c1', ?, ?, '{"type":"tool","name":"bash","state":{"status":"completed","input":{"command":"go test"}}}')`, baseMS+1000, baseMS+1000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a2', 'oc-fail', 'assistant', 3, ?, ?, '{"error":{"name":"APIError","message":"upstream 502"},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+2000)+`,"completed":`+jsonInt(baseMS+2000)+`}}')`, baseMS+2000, baseMS+2000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a3', 'oc-fail', 'assistant', 4, ?, ?, '{"model":{"id":"claude-sonnet-5-5"},"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+3000)+`,"completed":`+jsonInt(baseMS+3000)+`}}')`, baseMS+3000, baseMS+3000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_u2', 'oc-fail', 'user', 5, ?, ?, '{"text":"continue"}')`, baseMS+4000, baseMS+4000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a4', 'oc-fail', 'assistant', 6, ?, ?, '{"error":{"name":"APIError","message":"You have hit your usage limit"},"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+5000)+`,"completed":`+jsonInt(baseMS+5000)+`}}')`, baseMS+5000, baseMS+5000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a5', 'oc-fail', 'assistant', 7, ?, ?, '{"model":{"id":"claude-sonnet-5-5"},"error":{"name":"APIError","message":"You have hit your usage limit"},"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+10000)+`,"completed":`+jsonInt(baseMS+10000)+`}}')`, baseMS+10000, baseMS+10000)
+	_, _ = db.Exec(`INSERT INTO session_message VALUES ('m_a6', 'oc-fail', 'assistant', 8, ?, ?, '{"model":{"id":"claude-sonnet-5-5"},"tokens":{"input":100000,"output":1000,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":`+jsonInt(baseMS+20000)+`,"completed":`+jsonInt(baseMS+20000)+`}}')`, baseMS+20000, baseMS+20000)
+	_ = db.Close()
+
+	var ocCalls []harnessCall
+	if err := parseOpenCodeDB(dbPath, "oc-fail", 0, func(hc harnessCall) { ocCalls = append(ocCalls, hc) }); err != nil {
+		t.Fatalf("parseOpenCodeDB: %v", err)
+	}
+	var pricedTrigs []string
+	var partialErrFound bool
+	for _, hc := range ocCalls {
+		if hc.Input+hc.Output+hc.CR+hc.CW5+hc.CW1 > 0 {
+			pricedTrigs = append(pricedTrigs, hc.Trigger)
+			if hc.Error != "" && strings.Contains(hc.Error, "usage limit") {
+				partialErrFound = true
+			}
+		}
+	}
+	wantOCTrigs := []string{"typed prompt", "tool result: Bash", "typed prompt", "typed prompt"}
+	if strings.Join(pricedTrigs, "|") != strings.Join(wantOCTrigs, "|") {
+		t.Fatalf("OpenCode triggers = %v, want %v", pricedTrigs, wantOCTrigs)
+	}
+	if !partialErrFound {
+		t.Fatalf("OpenCode partial-token assistant error was dropped: %+v", ocCalls)
+	}
+
+	// Verify window report: 1 limit incident with 2 records, lockout 15s (t+5s -> t+20s,
+	// NOT split or ended by the errored partial-token call at t+10s), and all 4 priced calls counted.
+	var out bytes.Buffer
+	c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+	if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage: %v", err)
+	}
+	var rep whReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Calls != 4 {
+		t.Fatalf("window calls = %d, want 4 (including partial-token errored call)", rep.Calls)
+	}
+	if len(rep.Limits.Incidents) != 1 {
+		t.Fatalf("limit incidents = %+v, want 1 merged incident", rep.Limits.Incidents)
+	}
+	inc := rep.Limits.Incidents[0]
+	if inc.Records != 2 || inc.LockoutSeconds == nil || math.Abs(*inc.LockoutSeconds-15) > 0.1 {
+		t.Fatalf("incident = %+v, want Records=2 and LockoutSeconds=15", inc)
+	}
+	if rep.Limits.OtherErrs["opencode_error"] != 1 {
+		t.Fatalf("other_api_errors = %+v, want opencode_error=1", rep.Limits.OtherErrs)
+	}
+	// Verify --session burn also prices all 4 calls (including partial-token errored call).
+	out.Reset()
+	if err := cmdReportUsage(c, []string{"--session", "oc-fail", "--json"}); err != nil {
+		t.Fatalf("cmdReportUsage --session: %v", err)
+	}
+	var burnRep burnReport
+	if err := json.Unmarshal(out.Bytes(), &burnRep); err != nil {
+		t.Fatal(err)
+	}
+	if burnRep.Calls != 4 {
+		t.Fatalf("--session calls = %d, want 4", burnRep.Calls)
+	}
+
+	// 2. OpenCode JSONL: partial-token error + zero-token error preserves trigger.
+	jsonlPath := filepath.Join(t.TempDir(), "oc-partial.jsonl")
+	whWrite(t, jsonlPath, strings.Join([]string{
+		fmt.Sprintf(`{"type":"opencode_session","id":"oc-j","directory":"/work/app","title":"J","time_created":%d,"time_updated":%d}`, baseMS, baseMS+3000),
+		fmt.Sprintf(`{"type":"opencode_message","id":"u1","time_created":%d,"time_updated":%d,"data":{"role":"user","text":"hello"}}`, baseMS, baseMS),
+		fmt.Sprintf(`{"type":"opencode_message","id":"a1","time_created":%d,"time_updated":%d,"data":{"role":"assistant","modelID":"claude-sonnet-5-5","error":{"name":"APIError","message":"You have hit your usage limit"},"tokens":{"input":1000,"output":50,"reasoning":0,"cache":{"read":0,"write":0}}}}`, baseMS+1000, baseMS+1000),
+		fmt.Sprintf(`{"type":"opencode_message","id":"a2","time_created":%d,"time_updated":%d,"data":{"role":"assistant","modelID":"claude-sonnet-5-5","tokens":{"input":1000,"output":50,"reasoning":0,"cache":{"read":0,"write":0}}}}`, baseMS+2000, baseMS+2000),
+	}, "\n")+"\n")
+	var jCalls []harnessCall
+	if err := parseOpenCodeJSONLFile(usageFile{Path: jsonlPath, Session: "oc-j", Harness: "opencode", Main: true}, func(hc harnessCall) {
+		jCalls = append(jCalls, hc)
+	}); err != nil {
+		t.Fatalf("parseOpenCodeJSONLFile: %v", err)
+	}
+	if len(jCalls) != 2 || !strings.Contains(jCalls[0].Error, "usage limit") || jCalls[1].Trigger != "typed prompt" {
+		t.Fatalf("OpenCode JSONL partial error / trigger failed: %+v", jCalls)
+	}
+
+	// 3. Antigravity PLANNER_RESPONSE with BOTH error and non-zero tokens keeps error and trigger.
+	agyPath := filepath.Join(t.TempDir(), "agy-partial.jsonl")
+	whWrite(t, agyPath, strings.Join([]string{
+		`{"step_index":1,"type":"USER_INPUT","created_at":"` + base.Format(time.RFC3339) + `","content":"fix bug"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"` + base.Add(2*time.Second).Format(time.RFC3339) + `","model":"gemini-4-neon-high","input_tokens":5000,"output_tokens":100,"error":"You have hit your usage limit"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"` + base.Add(10*time.Second).Format(time.RFC3339) + `","model":"gemini-4-neon-high","input_tokens":5000,"output_tokens":200}`,
+	}, "\n")+"\n")
+	var agyCalls []harnessCall
+	if err := parseAntigravityHarnessFile(usageFile{Path: agyPath, Session: "agy-p", Harness: "antigravity", Main: true}, func(hc harnessCall) {
+		agyCalls = append(agyCalls, hc)
+	}); err != nil {
+		t.Fatalf("parseAntigravityHarnessFile: %v", err)
+	}
+	if len(agyCalls) != 2 || !strings.Contains(agyCalls[0].Error, "usage limit") || agyCalls[0].Input != 5000 || agyCalls[1].Trigger != "typed prompt" {
+		t.Fatalf("Antigravity partial error / trigger failed: %+v", agyCalls)
+	}
+
+	// 4. Gemini CLI error and nil-token records preserve trigger (user prompt & tool result).
+	gemPath := filepath.Join(t.TempDir(), "session-gem-trig.json")
+	whWrite(t, gemPath, `{
+		"sessionId":"gem-trig","projectRoot":"/work/app","model":"gemini-4-neon",
+		"messages":[
+			{"id":"g1","type":"user","timestamp":"`+base.Format(time.RFC3339)+`","content":"check status"},
+			{"id":"g2","type":"error","timestamp":"`+base.Add(1*time.Second).Format(time.RFC3339)+`","content":"temporary 503"},
+			{"id":"g3","type":"info","timestamp":"`+base.Add(2*time.Second).Format(time.RFC3339)+`","content":"retrying"},
+			{"id":"g4","type":"gemini","timestamp":"`+base.Add(3*time.Second).Format(time.RFC3339)+`","tokens":{"input":1000,"output":50},"toolCalls":[{"id":"t1","name":"run_shell_command","args":{"command":"ls"},"status":"success"}]},
+			{"id":"g5","type":"error","timestamp":"`+base.Add(4*time.Second).Format(time.RFC3339)+`","content":"rate limit"},
+			{"id":"g6","type":"gemini","timestamp":"`+base.Add(5*time.Second).Format(time.RFC3339)+`","tokens":{"input":1200,"output":60}}
+		]
+	}`)
+	var gemCalls []harnessCall
+	if err := parseGeminiCLIHarnessFile(usageFile{Path: gemPath, Session: "gem-trig", Harness: "gemini-cli", Main: true}, func(hc harnessCall) {
+		gemCalls = append(gemCalls, hc)
+	}); err != nil {
+		t.Fatalf("parseGeminiCLIHarnessFile: %v", err)
+	}
+	var gemTrigs []string
+	for _, hc := range gemCalls {
+		if hc.Input+hc.Output+hc.CR > 0 {
+			gemTrigs = append(gemTrigs, hc.Trigger)
+		}
+	}
+	if strings.Join(gemTrigs, "|") != "typed prompt|tool result: Bash" {
+		t.Fatalf("Gemini triggers after error/nil-token records = %v, want [typed prompt, tool result: Bash]", gemTrigs)
+	}
+}
+
+func TestWhereTextLimitEventsShowHarness(t *testing.T) {
+	sc := &whScan{
+		calls: map[string]*whCall{}, sessions: map[string]*whSession{},
+		limitSeen: map[string]bool{}, apiErrors: map[string]int{},
+		scriptTool: map[string]int{}, shipIDs: map[string]whShip{},
+		since: 1000, end: 100000,
+	}
+	sc.applyHarnessCall(harnessCall{Session: "cx-1", Harness: "codex", Main: true, TS: 2000, Error: "You have hit your usage limit"}, nil)
+	sc.applyHarnessCall(harnessCall{Session: "oc-1", Harness: "opencode", Main: true, TS: 3000, Error: "You have hit your usage limit"}, nil)
+	text := whereText(sc.report(5))
+	if !strings.Contains(text, "[codex] session cx-1:") {
+		t.Errorf("whereText omitted [codex] harness on limit event:\n%s", text)
+	}
+	if !strings.Contains(text, "[opencode] session oc-1:") {
+		t.Errorf("whereText omitted [opencode] harness on limit event:\n%s", text)
+	}
+}
+
+func TestCostHintPartsAttribution(t *testing.T) {
+	// 1. Unlisted model with multiple token buckets (Output + CR) and CostHint=1.5:
+	//    must NOT book everything as Input; goes to Unattributed with total == 1.5.
+	sc := &whScan{
+		calls: map[string]*whCall{}, sessions: map[string]*whSession{},
+		limitSeen: map[string]bool{}, apiErrors: map[string]int{},
+		scriptTool: map[string]int{}, shipIDs: map[string]whShip{},
+		since: 1000, end: 100000,
+	}
+	sc.applyHarnessCall(harnessCall{
+		Key: "oc-hint-1", Session: "oc-s", AgentID: "main", Kind: "main", Main: true,
+		Harness: "opencode", File: "db#oc-s", TS: 2000, Model: "acme-unlisted-v1",
+		Input: 0, Output: 100000, CR: 500000, CostHint: 1.5,
+	}, nil)
+	rep := sc.report(5)
+	if math.Abs(rep.Cost-1.5) > 1e-9 || rep.Parts.Input != 0 || rep.Parts.Output != 0 || rep.Parts.Read != 0 || math.Abs(rep.Parts.Unattributed-1.5) > 1e-9 {
+		t.Fatalf("unlisted CostHint parts = %+v (cost=%.4f), want Unattributed=1.5 and Input/Output/Read=0", rep.Parts, rep.Cost)
+	}
+	txt := whereText(rep)
+	if !strings.Contains(txt, "unattributed $1.50") {
+		t.Fatalf("whereText missing unattributed cost part:\n%s", txt)
+	}
+
+	// 2. Single non-zero token bucket (Output only) attributes 100% to Output.
+	singleParts, assumed, _ := resolveHarnessCost(nil, "acme-unlisted-v1", 0, 100000, 0, 0, 0, 1.5, false)
+	if assumed || math.Abs(singleParts.Output-1.5) > 1e-9 || singleParts.Input != 0 || singleParts.Unattributed != 0 {
+		t.Fatalf("single-bucket CostHint parts = %+v assumed=%v, want Output=1.5", singleParts, assumed)
+	}
+
+	// 3. Unlisted version of a known family scales proportionally across buckets.
+	famParts, famAssumed, _ := resolveHarnessCost(nil, "claude-opus-5-6", 100000, 10000, 0, 0, 500000, 2.0, false)
+	if famAssumed || math.Abs(famParts.total()-2.0) > 1e-9 || famParts.Unattributed != 0 || famParts.Input <= 0 || famParts.Output <= 0 || famParts.Read <= 0 {
+		t.Fatalf("family CostHint parts = %+v assumed=%v, want proportional split summing to 2.0", famParts, famAssumed)
+	}
+}
+
+func TestRunnerWorkTreeUnderCustomCacheDir(t *testing.T) {
+	for _, p := range []string{
+		"/data/wp/runner/work/job1-warm-p2-3",
+		"/data/wpcache/work/job1-2",
+		"/data/wpcache/work/job12-obj-999",
+		"/data/wpcache/work/job42-98765/subdir",
+	} {
+		if got := whLaunch("antigravity", p, "", ""); got != "runner job" {
+			t.Errorf("whLaunch(%q) = %q, want runner job", p, got)
+		}
+		if got := whProject(p, "antigravity"); got != "runner jobs" {
+			t.Errorf("whProject(%q) = %q, want runner jobs", p, got)
+		}
+	}
+	for _, p := range []string{
+		"/home/user/work/job-board",
+		"/home/user/work/job1-notes",
+		"/home/user/projects/app",
+	} {
+		if got := whLaunch("antigravity", p, "", ""); got != "interactive or unknown" {
+			t.Errorf("whLaunch(%q) = %q, want interactive or unknown", p, got)
+		}
+	}
+}

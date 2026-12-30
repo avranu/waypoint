@@ -277,14 +277,23 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
 				}
-				if !slices.Contains([]string{"", "fallback", "never"}, in.GatewayPaid) {
-					return n, "", nil, invalid("gateway paid must be fallback or never")
+				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
+					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
+				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
 				}
 				if in.GatewayArm != "" && !gatewayArmRE.MatchString(in.GatewayArm) {
 					return n, "", nil, invalid("%q isn't an arm label", in.GatewayArm)
@@ -335,8 +344,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -344,11 +356,18 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
+				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
+				in.GatewayFamilies, in.GatewayExcludeFamilies = nil, nil
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
@@ -399,8 +418,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -408,9 +430,16 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
+				}
 				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
+				in.GatewayFamilies, in.GatewayExcludeFamilies = nil, nil
 			}
 		}
 		// The escalation is Waypoint's to write too (EnqueueRunnerJob and

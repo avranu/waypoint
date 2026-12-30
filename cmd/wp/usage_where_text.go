@@ -34,13 +34,21 @@ func whereText(r *whReport) string {
 	var b strings.Builder
 	p := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	p("Spend %s to %s (list price): %s, %d calls, %d sessions", r.Since, r.Until, whMoney(r.Cost), r.Calls, r.Sessions)
-	p("Cost parts: cache read %s, cache write 5m %s, 1h %s, output %s, uncached input %s",
-		whMoney(r.Parts.Read), whMoney(r.Parts.Write5m), whMoney(r.Parts.Write1h), whMoney(r.Parts.Output), whMoney(r.Parts.Input))
+	unattr := ""
+	if r.Parts.Unattributed > 0 {
+		unattr = ", unattributed " + whMoney(r.Parts.Unattributed)
+	}
+	p("Cost parts: cache read %s, cache write 5m %s, 1h %s, output %s, uncached input %s%s",
+		whMoney(r.Parts.Read), whMoney(r.Parts.Write5m), whMoney(r.Parts.Write1h), whMoney(r.Parts.Output), whMoney(r.Parts.Input), unattr)
 
 	p("\nBy model (calls, median context)")
 	for _, m := range r.Models {
-		p("  %-26s %10s %5s  %6d calls  %5s ctx  [read %s, write %s, out %s, in %s]", m.Model, whMoney(m.Cost), whPct(m.Cost, r.Cost), m.Calls, whTokens(m.MedianCtx),
-			whMoney(m.Read), whMoney(m.Write5m+m.Write1h), whMoney(m.Output), whMoney(m.Input))
+		mUnattr := ""
+		if m.Unattributed > 0 {
+			mUnattr = ", unattributed " + whMoney(m.Unattributed)
+		}
+		p("  %-26s %10s %5s  %6d calls  %5s ctx  [read %s, write %s, out %s, in %s%s]", m.Model, whMoney(m.Cost), whPct(m.Cost, r.Cost), m.Calls, whTokens(m.MedianCtx),
+			whMoney(m.Read), whMoney(m.Write5m+m.Write1h), whMoney(m.Output), whMoney(m.Input), mUnattr)
 	}
 
 	if len(r.Harnesses) > 0 {
@@ -116,7 +124,7 @@ func whereText(r *whReport) string {
 		if e.ResetsAt != "" {
 			reset = ", stated reset " + e.ResetsAt
 		}
-		p("  %s session %s: %s limit%s, %d records: %s", e.Time, shortID(e.Session), e.Type, reset, e.Records, e.Text)
+		p("  %s [%s] session %s: %s limit%s, %d records: %s", e.Time, cmpStr(e.Harness, "claude"), shortID(e.Session), e.Type, reset, e.Records, e.Text)
 		p("    %s; %s", e.ExtraUsage, e.Lockout)
 		if e.ResumedEarly {
 			p("    calls resumed before the stated reset; the allowance was reset early or the limit was for another bucket")

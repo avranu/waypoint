@@ -974,11 +974,20 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("opencode warns without hooks", func(t *testing.T) {
+	t.Run("opencode warns without hooks and with real installed hooks does not", func(t *testing.T) {
 		t.Setenv("OPENCODE", "1")
+		p := filepath.Join(t.TempDir(), "index.js")
+		t.Setenv("WP_OPENCODE_PLUGIN", p)
 		out := runHeldShip(t, "--no-wait")
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "omit --no-wait") {
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook opencode") {
 			t.Fatalf("expected opencode warning, got:\n%s", out)
+		}
+		if _, err := harness.ByName("opencode").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatal(err)
+		}
+		out2 := runHeldShip(t, "--no-wait")
+		if strings.Contains(out2, "wp hook opencode") || strings.Contains(out2, "idle session") {
+			t.Fatalf("unexpected opencode warning with hooks installed:\n%s", out2)
 		}
 	})
 

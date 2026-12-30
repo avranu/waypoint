@@ -126,20 +126,23 @@ type CIRun struct {
 // CIRef is what a job or run is of. Hidden: in a project the viewer can't
 // see, so only its timing is shown.
 type CIRef struct {
-	ForgeID   int64     `json:"forge_id"`
-	Repo      string    `json:"repo"`
-	Project   string    `json:"project,omitempty"`
-	Hidden    bool      `json:"hidden,omitempty"`
-	Workflow  string    `json:"workflow"`
-	RunID     int64     `json:"run_id"`
-	RunNumber int64     `json:"run_number"`
-	Title     string    `json:"title"`
-	Ref       string    `json:"ref"`
-	Event     string    `json:"event"`
-	SHA       string    `json:"sha"`
-	URL       string    `json:"url"`
-	Created   time.Time `json:"created"`
-	PR        *CIPRRef  `json:"pr,omitempty"`
+	ForgeID       int64     `json:"forge_id"`
+	Repo          string    `json:"repo"`
+	Project       string    `json:"project,omitempty"`
+	Hidden        bool      `json:"hidden,omitempty"`
+	Workflow      string    `json:"workflow"`
+	RunID         int64     `json:"run_id"`
+	RunNumber     int64     `json:"run_number"`
+	Title         string    `json:"title"`
+	Ref           string    `json:"ref"`
+	Event         string    `json:"event"`
+	SHA           string    `json:"sha"`
+	URL           string    `json:"url"`
+	Created       time.Time `json:"created"`
+	PR            *CIPRRef  `json:"pr,omitempty"`
+	Urgent        bool      `json:"urgent,omitempty"`
+	eventPRKnown  bool
+	eventPRUrgent bool
 }
 
 // CIPRRef is the pull request a run is for.
@@ -147,6 +150,7 @@ type CIPRRef struct {
 	Number int    `json:"number"`
 	URL    string `json:"url"`
 	Title  string `json:"title"`
+	Urgent bool   `json:"urgent,omitempty"`
 }
 
 // CIJob is one job: running, queued or finished.
@@ -236,6 +240,7 @@ type ciBoardCache struct {
 	stall      map[string]ciStall
 	tests      map[string][]string
 	gate       map[string]*ciGate
+	urgentLane map[string]urgentLaneCounts
 	building   *ciBuild
 }
 
@@ -383,6 +388,8 @@ type ciSnapshot struct {
 	runners map[int64]ciRunners
 	pools   map[int64][]CIPoolRunner
 	prs     map[string]CIPRRef
+	// prsUnread: reading prs failed, so a run with none may still have one.
+	prsUnread bool
 }
 
 // CIBoard reads (or reuses) what CI is doing and lays it out for actor.
@@ -491,7 +498,8 @@ func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
 	defer cancel()
 	snap, err = s.readCI(rctx)
 	if err == nil {
-		s.notePoolSaturation(snap) // WP-509
+		s.notePoolSaturation(snap)          // WP-509
+		s.noteUrgentLaneMetrics(rctx, snap) // WP-2851
 	}
 	completed = true
 }
@@ -895,19 +903,28 @@ func ciCarryTasks(read, prev []ActionTask, keep time.Time) []ActionTask {
 // ciPullRequests finds the pull requests the runs are for, by head.
 func (s *Service) ciPullRequests(ctx context.Context, snap *ciSnapshot) {
 	since := s.now().Add(-2 * ciHistoryWindow).UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha FROM pull_requests
+	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, number, url, title, head_sha, labels FROM pull_requests
 		WHERE head_sha != '' AND (state IN ('open','draft') OR updated_at > ?)`, since)
 	if err != nil {
+		snap.prsUnread = true
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var fid int64
-		var repo, sha string
+		var repo, sha, rawLabels string
 		var pr CIPRRef
-		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha) == nil {
+		if rows.Scan(&fid, &repo, &pr.Number, &pr.URL, &pr.Title, &sha, &rawLabels) == nil {
+			var labels []string
+			_ = json.Unmarshal([]byte(rawLabels), &labels)
+			pr.Urgent = hasLabel(labels, CIUrgentLabel)
 			snap.prs[ciPRKey(fid, repo, sha)] = pr
+		} else {
+			snap.prsUnread = true
 		}
+	}
+	if rows.Err() != nil {
+		snap.prsUnread = true
 	}
 }
 
@@ -1187,6 +1204,14 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 			// they are neither waiting nor scheduled.
 			stuck := runTerminalFailed(jobs)
 			ref := s.ciRef(snap, d, v.ok, v.key, run, true, ActionTask{})
+			if !ref.Hidden && !ref.Urgent {
+				for _, j := range jobs {
+					if ciPending(j.Status) && hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+						ref.Urgent = true
+						break
+					}
+				}
+			}
 			runIx := len(b.Runs)
 			cr := CIRun{CIRef: ref, Jobs: len(jobs), Status: run.Status}
 			idx := map[int64]int{}
@@ -1370,6 +1395,9 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 		if c := x.EstStart.Compare(*y.EstStart); c != 0 {
 			return c
 		}
+		if c := ciJobLaneRank(x.RunsOn) - ciJobLaneRank(y.RunsOn); c != 0 {
+			return c
+		}
 		return cmpInt64(x.JobID, y.JobID)
 	})
 	for i := range b.Queued {
@@ -1431,6 +1459,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if haveRun {
 		r.Workflow, r.RunID, r.RunNumber, r.Title, r.Ref, r.Event, r.SHA, r.Created =
 			run.WorkflowID, run.ID, run.Index, run.Title, run.PrettyRef, run.Event, run.CommitSHA, run.Created
+		r.eventPRKnown, r.eventPRUrgent = run.EventHasPR, run.EventUrgent
 		if r.URL == "" {
 			r.URL = run.HTMLURL
 		}
@@ -1438,6 +1467,7 @@ func (s *Service) ciRef(snap *ciSnapshot, d *ciRepoData, ok bool, key string, ru
 	if pr, found := snap.prs[ciPRKey(d.ref.forge.ID, d.ref.repo, r.SHA)]; found {
 		r.PR = &pr
 	}
+	r.Urgent = ciRefWantsUrgent(r)
 	if !ok {
 		return CIRef{ForgeID: r.ForgeID, Hidden: true, Workflow: r.Workflow, Event: r.Event, Created: r.Created}
 	}
@@ -1534,13 +1564,15 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 		for _, r := range p.Forge {
 			if r.Status == "offline" {
 				out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("Runner %s is offline", r.Name),
-					Body: fmt.Sprintf("It offers %s; jobs that only it can take wait until it is back.", strings.Join(r.Labels, ", "))})
+					Body: fmt.Sprintf("It offers %s; jobs that only it can take wait until it is back.", strings.Join(r.Labels, ", ")),
+					key:  fmt.Sprintf("runner_offline:%d:%s", p.ForgeID, strings.ToLower(r.Name))})
 			}
 		}
 	}
 	if b.Summary.Waiting > 0 && b.Summary.Running == 0 && b.Summary.OldestWaiting != nil && now.Sub(*b.Summary.OldestWaiting) > 2*time.Minute {
 		out = append(out, CIAlert{Level: "error", Title: "Nothing is running, but jobs are waiting",
-			Body: fmt.Sprintf("%d job%s wait, the oldest for %s. Are the runners up and connected?", b.Summary.Waiting, plural(b.Summary.Waiting), ShortDuration(now.Sub(*b.Summary.OldestWaiting)))})
+			Body: fmt.Sprintf("%d job%s wait, the oldest for %s. Are the runners up and connected?", b.Summary.Waiting, plural(b.Summary.Waiting), ShortDuration(now.Sub(*b.Summary.OldestWaiting))),
+			key:  "pool_idle_with_queue"})
 	}
 	labels := map[string]int{}
 	for _, j := range b.Queued {
@@ -1550,16 +1582,19 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 	}
 	for l, n := range labels {
 		out = append(out, CIAlert{Level: "error", Title: fmt.Sprintf("%d job%s %s for runs-on %s, which no runner offers", n, plural(n), map[bool]string{true: "asks", false: "ask"}[n == 1], l),
-			Body: "They wait forever. Change the workflow's runs-on, or the pool's labels."})
+			Body: "They wait forever. Change the workflow's runs-on, or the pool's labels.",
+			key:  "no_runner:" + l})
 	}
 	for _, j := range b.Running {
 		if j.Overrun && j.Duration > 300 && float64(j.Duration) > 1.5*float64(max(j.Slow, 1)) {
 			out = append(out, CIAlert{Level: "warn", Title: fmt.Sprintf("%s has run %s; it usually takes %s", ciJobLabel(j), ShortDuration(secs(float64(j.Duration))), ShortDuration(secs(float64(j.Typical)))),
-				Body: "Stuck, or slower than it was? Its log says.", URL: j.URL})
+				Body: "Stuck, or slower than it was? Its log says.", URL: j.URL,
+				key: ciJobOverrunKey(j)})
 		}
 	}
 	if b.Summary.OldestWaiting != nil && now.Sub(*b.Summary.OldestWaiting) > 30*time.Minute {
-		out = append(out, CIAlert{Level: "info", Title: fmt.Sprintf("The oldest waiting job has waited %s", ShortDuration(now.Sub(*b.Summary.OldestWaiting)))})
+		out = append(out, CIAlert{Level: "info", Title: fmt.Sprintf("The oldest waiting job has waited %s", ShortDuration(now.Sub(*b.Summary.OldestWaiting))),
+			key: "oldest_waiting"})
 	}
 	out = append(out, ciHostAlerts(b.Hosts)...)
 	for _, p := range b.Pools {
@@ -1573,13 +1608,29 @@ func ciAlerts(b *CIBoard, snap *ciSnapshot) []CIAlert {
 				}
 			}
 			out = append(out, CIAlert{Level: "info", Title: "ETAs guess the runner pool of " + p.ForgeName,
-				Body: "They model it as " + why + ". Set the pool's runners, labels and capacities for better ETAs."})
+				Body: "They model it as " + why + ". Set the pool's runners, labels and capacities for better ETAs.",
+				key:  fmt.Sprintf("eta_guess:%d:%s", p.ForgeID, strings.ToLower(p.ForgeName))})
 		}
 	}
 	for _, r := range b.Repos {
 		if r.Error != "" && !r.Hidden {
-			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error})
+			out = append(out, CIAlert{Level: "warn", Title: "Couldn't read Actions of " + r.Repo, Body: r.Error,
+				key: fmt.Sprintf("repo_actions_error:%d:%s", r.ForgeID, strings.ToLower(r.Repo))})
 		}
+	}
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
+		what := r.Ref
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+		}
+		out = append(out, CIAlert{
+			Level: "error",
+			Title: fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Body:  "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			URL:   r.URL,
+			key:   urgentLaneMissedKey(r),
+		})
 	}
 	return out
 }
@@ -1589,6 +1640,38 @@ func ciJobLabel(j CIJob) string {
 		return "A job of another project"
 	}
 	return j.Repo + " " + j.Name
+}
+
+// ciJobOverrunKey returns a canonical, collision-free deduplication key for an
+// overrunning job alert without leaking hidden-project repo/run names.
+func ciJobOverrunKey(j CIJob) string {
+	if j.Hidden {
+		if j.JobID > 0 {
+			return fmt.Sprintf("job_overrun:hidden:%d:%d", j.ForgeID, j.JobID)
+		}
+		if j.Started != nil {
+			return fmt.Sprintf("job_overrun:hidden:%d:%d:%s", j.ForgeID, j.Started.UnixMilli(), j.Name)
+		}
+		return fmt.Sprintf("job_overrun:hidden:%d:%s", j.ForgeID, j.Name)
+	}
+	if j.JobID > 0 {
+		return fmt.Sprintf("job_overrun:%d:%s:%s:%d:%d", j.ForgeID, strings.ToLower(j.Repo), j.Workflow, j.RunID, j.JobID)
+	}
+	return fmt.Sprintf("job_overrun:%d:%s:%s:%s", j.ForgeID, strings.ToLower(j.Repo), j.Workflow, j.Name)
+}
+
+// urgentLaneMissedKey keys an urgent-lane workflow misrouting finding by
+// (forge, repo, workflow) rather than ephemeral RunID so repeat urgent runs of
+// the same misconfigured workflow deduplicate as one ongoing condition.
+func urgentLaneMissedKey(r CIRun) string {
+	wf := strings.TrimSpace(r.Workflow)
+	if wf != "" {
+		return fmt.Sprintf("urgent_lane_missed:%d:%s:%s", r.ForgeID, strings.ToLower(r.Repo), wf)
+	}
+	if r.PR != nil && r.PR.Number > 0 {
+		return fmt.Sprintf("urgent_lane_missed:%d:%s:pr:%d", r.ForgeID, strings.ToLower(r.Repo), r.PR.Number)
+	}
+	return fmt.Sprintf("urgent_lane_missed:%d:%s", r.ForgeID, strings.ToLower(r.Repo))
 }
 
 // ShortDuration is 45s, 12m or 1h05m.
