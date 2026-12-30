@@ -166,8 +166,10 @@ func (s *Service) roundStakes(ctx context.Context, roundID int64) (roundStakes, 
 	if r.tier == StakesUnknown {
 		r.tier = ""
 	}
-	if r.bar == "" {
+	if r.bar == "" || isReviewFloorBar(r.bar) {
 		r.bar = reviewFloorBar
+	} else if isTrustedAuditBar(r.bar) {
+		r.bar = trustedAuditBar
 	}
 	return r, nil
 }
@@ -603,14 +605,14 @@ func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, wi
 		if err != nil {
 			return err
 		}
-		if first != nil && first.weakest != "" && first.weakest != reviewFloorBar {
+		if first != nil && first.weakest != "" && !isReviewFloorBar(first.weakest) {
 			t.Barred++
 			x.r.Bar = first.weakest
 			if first.status == AuditFailed || first.status == AuditLimited {
 				t.BarFailed++
 			}
 		}
-		if other != nil && (other.weakest == "" || other.weakest == reviewFloorBar) && first != nil && first.weakest != "" && first.weakest != reviewFloorBar {
+		if other != nil && (other.weakest == "" || isReviewFloorBar(other.weakest)) && first != nil && first.weakest != "" && !isReviewFloorBar(first.weakest) {
 			t.FreeReasks++
 		}
 		slow := strings.HasPrefix(x.r.Note, roundAuditOutwaited)

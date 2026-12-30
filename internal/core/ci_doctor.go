@@ -49,14 +49,15 @@ const (
 
 // CIDoctor is wp ci doctor.
 type CIDoctor struct {
-	GeneratedAt time.Time     `json:"generated_at"`
-	Verdict     string        `json:"verdict"` // ok, warn, problem
-	Bottleneck  CIBottleneck  `json:"bottleneck"`
-	Findings    []CIFinding   `json:"findings"` // problems first
-	Pool        CIDoctorPool  `json:"pool"`
-	Lines       []CILine      `json:"lines"` // longest to drain first
-	Mains       []CIMain      `json:"mains"`
-	Jobs        []CIDoctorJob `json:"jobs"` // unreliable, then each repo's slowest full-tier jobs
+	GeneratedAt time.Time          `json:"generated_at"`
+	Verdict     string             `json:"verdict"` // ok, warn, problem
+	Bottleneck  CIBottleneck       `json:"bottleneck"`
+	Findings    []CIFinding        `json:"findings"` // problems first
+	Pool        CIDoctorPool       `json:"pool"`
+	Lines       []CILine           `json:"lines"` // longest to drain first
+	Mains       []CIMain           `json:"mains"`
+	Jobs        []CIDoctorJob      `json:"jobs"` // unreliable, then each repo's slowest full-tier jobs
+	Pipeline    []CIPipelineHealth `json:"pipeline,omitempty"`
 	// Missing: parts of the answer the doctor couldn't read in time (WP-1851).
 	Missing []string   `json:"missing,omitempty"`
 	CIWork  []CIWorkPR `json:"ci_work"` // armed pull requests that work on CI
@@ -82,6 +83,7 @@ type CIUrgentLane struct {
 // CIBottleneck is what limits how fast work merges.
 type CIBottleneck struct {
 	Kind     string   `json:"kind"` // runner, stalled, runners, line, none
+	ForgeID  int64    `json:"forge_id,omitempty"`
 	Repo     string   `json:"repo,omitempty"`
 	Base     string   `json:"base,omitempty"`
 	Step     string   `json:"step,omitempty"` // a line's: update, before_full, runner_wait, full_run, after_green
@@ -92,14 +94,16 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, duplicate_issue_prs, renumber_duplicate_suffix, unclosed_superseded_pr, stranded_audit, main_red, main_advisories, stacks_failing, stacks_paused, stacks_churning, stacks_base_red, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, verify_audit_exhausted, audit_hold_slow, urgent_lane_missed
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
 	Detail string `json:"detail,omitempty"`
 	Next   string `json:"next,omitempty"` // the command or click that deals with it
 	URL    string `json:"url,omitempty"`
-	key    string
+	// Key is a stable, canonical deduplication identity for this finding across
+	// ticks even as counts, durations, or optional clauses in Title change.
+	Key string `json:"key,omitempty"`
 }
 
 // CIDoctorPool is how the shared runners keep up.
@@ -400,11 +404,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds, Duplicates time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds, Duplicates, Pipeline time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second, Duplicates: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second, Duplicates: 10 * time.Second, Pipeline: 5 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -683,6 +687,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	})
 	var verifyFindings []CIFinding
 	var dupFindings []CIFinding
+	var pipelineFindings []CIFinding
 	side(func() {
 		t.step(s, ctx, "verify_holds", "the stuck pull request audit holds", bud.VerifyHolds, func(c context.Context) error {
 			var err error
@@ -702,6 +707,13 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return firstErr(err1, err2, err3)
 		})
 	})
+	side(func() {
+		t.step(s, ctx, "pipeline", "pipeline stacking, candidate yield, and round efficiency", bud.Pipeline, func(c context.Context) error {
+			var err error
+			d.Pipeline, pipelineFindings, err = s.doctorPipeline(c, now, visibleIn(c))
+			return err
+		})
+	})
 	wg.Wait()
 	d.Findings = append(d.Findings, limits.Findings...)
 
@@ -718,8 +730,10 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	extra = append(extra, churnFindings...)
 	extra = append(extra, verifyFindings...)
 	extra = append(extra, dupFindings...)
+	extra = append(extra, pipelineFindings...)
 	if len(t.missing) > 0 {
-		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
+		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Key: "doctor_partial",
+			Title:  "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})
 	}
 	doctorFindings(d, b, now, extra...)
@@ -814,6 +828,22 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		return err
 	}
 	var firstFixerErr error
+	byKey := map[string]int{}
+	var deferredStacked []struct {
+		ref     lineRef
+		project string
+		line    *CILine
+	}
+	foldStacked := func(dst, src *CILine) {
+		dst.Armed += src.Armed
+		dst.Moving += src.Moving
+		dst.Resting += src.Resting
+		dst.Unwatched += src.Unwatched
+		dst.NeedsPerson = append(dst.NeedsPerson, src.NeedsPerson...)
+		dst.GaveUp = append(dst.GaveUp, src.GaveUp...)
+		dst.NoBabysitter = append(dst.NoBabysitter, src.NoBabysitter...)
+		dst.Drain = int64(dst.Moving) * dst.PerMerge
+	}
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
 		if !ok {
@@ -827,6 +857,38 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		if l.Armed == 0 && l.Merges24h == 0 {
 			continue
 		}
+		// Stacked PRs whose base is another open/draft PR's ephemeral head
+		// branch ride the root base's merge line (WP-ADR153 pt 3, WP-ADR179);
+		// fold their armed counts and parked/babysitter findings into their
+		// root merge line instead of reporting each ephemeral parent branch as
+		// a separate stalled line (7319.4).
+		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
+			if root := s.rootLineOf(ctx, ref.stub()); root.base != "" && root.base != ref.base {
+				deferredStacked = append(deferredStacked, struct {
+					ref     lineRef
+					project string
+					line    *CILine
+				}{ref: root, project: key, line: l})
+				continue
+			}
+		}
+		byKey[ref.key()] = len(d.Lines)
+		d.Lines = append(d.Lines, *l)
+	}
+	for _, st := range deferredStacked {
+		if idx, ok := byKey[st.ref.key()]; ok {
+			foldStacked(&d.Lines[idx], st.line)
+			continue
+		}
+		// Root branch had 0 direct armed PRs and 0 merges in 24h; materialize
+		// it so armed stacked PRs in quiet repos are never dropped (7262.17, 7319.4).
+		l, fixerErr, err := s.doctorLine(ctx, st.ref, st.project, now, hist[ciRepoKey(st.ref.forge, st.ref.repo)])
+		if err != nil {
+			return err
+		}
+		firstFixerErr = firstErr(firstFixerErr, fixerErr)
+		foldStacked(l, st.line)
+		byKey[st.ref.key()] = len(d.Lines)
 		d.Lines = append(d.Lines, *l)
 	}
 	if firstFixerErr != nil {
@@ -873,6 +935,7 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 	}
 	var holdsSince int64
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(first_at), 0) FROM merge_holds`).Scan(&holdsSince)
+	candSHAsByPR := s.mergedCandidateSHAs(ctx, ref, now.Add(-doctorWeek-24*time.Hour))
 	var tot6, tot24, tot7 []float64
 	var timed []CIMergeTiming
 	for i, m := range merges {
@@ -887,7 +950,7 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 		mt := CIMergeTiming{Number: m.number, Title: m.title, MergedAt: merged}
 		var run ciFullRun
 		if repo != nil {
-			run = fullRunOf(repo.hist, m.head)
+			run = fullRunForMerge(repo.hist, m.head, candSHAsByPR[m.id])
 		}
 		headAt := msTime(m.headAt)
 		if m.headAt == 0 {
@@ -1164,7 +1227,7 @@ func (s *Service) doctorLinePositions(ctx context.Context, ref lineRef) (positio
 	return positions, fixerErr, nil
 }
 
-// lineStacks counts the stacked places of a line that started since since.
+// lineStacks counts the merge-queue candidates of a line that started since since.
 func (s *Service) lineStacks(ctx context.Context, ref lineRef, since time.Time) (CIStackStats, error) {
 	var st CIStackStats
 	rows, err := s.db.R.QueryContext(ctx, `SELECT state, ended_at IS NOT NULL, note, run_url, end_reason,
@@ -1237,6 +1300,31 @@ func stacksPausedNote(until, now time.Time) string {
 // and none passed, so stacking buys it nothing.
 func stacksFailing(st CIStackStats) bool {
 	return st.Passed == 0 && stacksBad(st) >= doctorStacksFailing
+}
+
+// stacksChurning reports when a line's merge-train candidate health targets
+// regress (high line_changed/batch_split churn or low candidate pass survival
+// with meaningful churn over at least 6 non-external ended candidates;
+// WP-2589, 7262.25/7278.1/7319.6). External cancellations (base_red,
+// head_moved/head_moved_ahead) are excluded so red-base or author-push episodes
+// never emit false-positive "0% line_changed/batch_split" churning warnings.
+func stacksChurning(st CIStackStats) (lineChanged, batchSplit, ended int, ok bool) {
+	ended = st.Passed + st.Failed + st.Conflicts + st.Cancelled
+	external := st.Reasons[endBaseRed] + st.Reasons[endHeadMoved] + st.Reasons[endHeadMovedAhead]
+	denom := ended - external
+	if denom < 6 {
+		return 0, 0, ended, false
+	}
+	lineChanged = st.Reasons[endLineChanged] + st.Reasons[endHeadAddedAhead] + st.Reasons[endHeadLeftLine] + st.Reasons[endReordered]
+	batchSplit = st.Reasons[endBatchSplit]
+	churn := lineChanged + batchSplit
+	if churn == 0 {
+		return 0, 0, ended, false
+	}
+	if churn*2 >= denom || (churn*4 >= denom && st.Passed*4 < denom) {
+		return lineChanged, batchSplit, ended, true
+	}
+	return lineChanged, batchSplit, ended, false
 }
 
 // baseRedSays counts a line's candidates that ended base_red.
@@ -1352,10 +1440,93 @@ type ciFullRun struct {
 	passed              bool
 }
 
+// isQueuePushRun reports whether task t belongs to a merge-queue candidate
+// push run (wp-queue/* branch). On draft-first repos these push runs carry
+// the actual full-tier CI validation for merged PRs.
+func isQueuePushRun(h *ciHistory, t ActionTask) bool {
+	if t.Event != "push" {
+		return false
+	}
+	if b := strings.TrimPrefix(t.Branch, "refs/heads/"); strings.HasPrefix(b, stackPrefix) {
+		return true
+	}
+	if h == nil {
+		return false
+	}
+	r, ok := h.runs[t.RunNumber]
+	if !ok {
+		return false
+	}
+	ref := strings.TrimPrefix(r.PrettyRef, "refs/heads/")
+	return strings.HasPrefix(ref, stackPrefix)
+}
+
+// mergedCandidateSHAs returns recent merged merge-queue candidate commit SHAs
+// keyed by pull request ID (newest first), so fullRunForMerge can time the
+// actual wp-queue/* full CI run on draft-first repos instead of only the tiny
+// post-ready `current` pull_request job.
+func (s *Service) mergedCandidateSHAs(ctx context.Context, ref lineRef, since time.Time) map[int64][]string {
+	out := map[int64][]string{}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT heads, commit_sha FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ? AND note LIKE ? AND commit_sha != '' AND ended_at >= ?
+		ORDER BY ended_at DESC, id DESC`,
+		ref.forge, ref.repo, ref.base, stackMerged, ciLineMergedPrefix+"%", since.UnixMilli())
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read merged merge-queue candidate SHAs", "repo", ref.repo, "base", ref.base, "err", err)
+		}
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw, sha string
+		if rows.Scan(&raw, &sha) != nil || sha == "" {
+			continue
+		}
+		var heads []stackHead
+		if json.Unmarshal([]byte(raw), &heads) != nil {
+			continue
+		}
+		for _, h := range heads {
+			if h.PRID != 0 {
+				out[h.PRID] = append(out[h.PRID], sha)
+			}
+		}
+	}
+	return out
+}
+
+// fullRunForMerge finds the full-tier CI run for a merged pull request: on
+// draft-first repos that merged on a wp-queue/* candidate, it prefers the
+// candidate's full-tier push run over the post-ready pull_request stub; else
+// it falls back to fullRunOf(h, sha).
+func fullRunForMerge(h *ciHistory, sha string, candSHAs []string) ciFullRun {
+	for _, csha := range candSHAs {
+		if r := queuePushFullRunOf(h, csha); r.ok {
+			return r
+		}
+	}
+	return fullRunOf(h, sha)
+}
+
+// queuePushFullRunOf finds the full-tier CI run of a wp-queue/* merge-queue
+// candidate push commit (Audit #7340.19).
+func queuePushFullRunOf(h *ciHistory, sha string) ciFullRun {
+	return scanFullRun(h, sha, func(t ActionTask) bool {
+		return isQueuePushRun(h, t)
+	})
+}
+
 // fullRunOf finds the full-tier run of a pull request's head: its jobs'
 // first start and last end, when it was made, how many jobs ran again, the
 // job it ended on and whether it passed.
 func fullRunOf(h *ciHistory, sha string) ciFullRun {
+	return scanFullRun(h, sha, func(t ActionTask) bool {
+		return t.Event != "push"
+	})
+}
+
+func scanFullRun(h *ciHistory, sha string, accept func(ActionTask) bool) ciFullRun {
 	var r ciFullRun
 	if h == nil || sha == "" {
 		return r
@@ -1364,7 +1535,7 @@ func fullRunOf(h *ciHistory, sha string) ciFullRun {
 	tries := map[string]int{}
 	latest := map[string]ActionTask{}
 	for _, t := range h.tasks {
-		if !strings.EqualFold(t.SHA, sha) || t.Event == "push" || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
+		if !strings.EqualFold(t.SHA, sha) || !accept(t) || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
 			continue
 		}
 		runs[t.RunNumber] = true
@@ -2429,7 +2600,7 @@ func doctorJobs(d *CIDoctor, b *CIBoard, snap *ciSnapshot, selfStopped, conflict
 			continue
 		}
 		for _, t := range r.hist.tasks {
-			if t.Status != "success" || t.Event == "push" || r.hist.tierOf(t) == ciDraftTier || !validTime(t.Started) || t.Updated.Before(since) {
+			if t.Status != "success" || (t.Event == "push" && !isQueuePushRun(r.hist, t)) || r.hist.tierOf(t) == ciDraftTier || !validTime(t.Started) || t.Updated.Before(since) {
 				continue
 			}
 			k := ciJobKey(r.ref.repo, t.WorkflowID, t.Name)
@@ -2772,18 +2943,20 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			if l.PerMerge7d > 0 {
 				usual = ", a merge usually takes " + dur(l.PerMerge7d)
 			}
-			add(CIFinding{Level: "problem", Kind: "line_stalled", Repo: l.Repo, PR: f.Number, key: "line_stalled:" + l.Repo + ":" + l.Base,
+			add(CIFinding{Level: "problem", Kind: "line_stalled", Repo: l.Repo, PR: f.Number, Key: fmt.Sprintf("line_stalled:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s's merge line is stalled: its front #%d has held it %s with %d waiting behind (%s%s)", where, f.Number, dur(l.AtFront), l.Moving-1, last, usual),
 				Detail: fmt.Sprintf("#%d %s: %s for %s: %s", f.Number, f.Title, strings.ReplaceAll(f.State, "_", " "), dur(f.WaitFor), stdcmp.Or(f.Wait, "no wait recorded")),
 				Next:   fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		} else if f := l.Front; f != nil && f.State != BabysitWorking && f.WaitFor > int64(max(doctorFrontWait, 3*secs(float64(l.PerMerge))/2).Seconds()) {
 			add(CIFinding{Level: "warn", Kind: "front_waiting", Repo: l.Repo, PR: f.Number,
+				Key:    fmt.Sprintf("front_waiting:%d:%s:%d", l.ForgeID, strings.ToLower(l.Repo), f.Number),
 				Title:  fmt.Sprintf("%s's front #%d has waited %s on one thing", where, f.Number, dur(f.WaitFor)),
 				Detail: fmt.Sprintf("%s: %s", strings.ReplaceAll(f.State, "_", " "), stdcmp.Or(f.Wait, "no wait recorded")),
 				Next:   fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		}
 		if f := l.Front; f != nil && f.State == BabysitWorking && f.WaitFor > int64(doctorRoundLong.Seconds()) {
 			add(CIFinding{Level: "warn", Kind: "round_long", Repo: l.Repo, PR: f.Number,
+				Key:    fmt.Sprintf("round_long:%d:%s:%d", l.ForgeID, strings.ToLower(l.Repo), f.Number),
 				Title:  fmt.Sprintf("%s's front #%d has had an agent round at work for %s", where, f.Number, dur(f.WaitFor)),
 				Detail: f.Wait, Next: fmt.Sprintf("wp pr babysit %d -p %s --status", f.Number, l.Repo), URL: f.URL})
 		}
@@ -2793,6 +2966,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				parts = append(parts, fmt.Sprintf("#%d (%s ago) %s", p.Number, dur(p.WaitFor), clipLine(p.Wait, 110)))
 			}
 			add(CIFinding{Level: "warn", Kind: "needs_person", Repo: l.Repo,
+				Key:    fmt.Sprintf("needs_person:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d armed pull request%s wait%s for a person, out of the line", where, n, plural(n), map[bool]string{true: "s", false: ""}[n == 1]),
 				Detail: strings.Join(parts, "\n"), Next: "wp pr todo N, then wp pr ack/reply, or fix it"})
 		}
@@ -2802,6 +2976,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				parts = append(parts, fmt.Sprintf("#%d after %d round%s: %s", p.Number, p.Round, plural(p.Round), clipLine(p.Wait, 110)))
 			}
 			add(CIFinding{Level: "warn", Kind: "gave_up", Repo: l.Repo,
+				Key:    fmt.Sprintf("gave_up:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: Waypoint gave up on %d armed pull request%s in the last day", where, n, plural(n)),
 				Detail: strings.Join(parts, "\n"), Next: "wp pr babysit N -p " + l.Repo + " to start again once the cause is fixed"})
 		}
@@ -2812,6 +2987,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			}
 			proj := stdcmp.Or(l.Project, l.Repo)
 			add(CIFinding{Level: "warn", Kind: "armed_no_babysitter", Repo: l.Repo,
+				Key:    fmt.Sprintf("armed_no_babysitter:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d armed pull request%s %s no eligible babysit member or runner", where, n, plural(n), map[bool]string{true: "has", false: "have"}[n == 1]),
 				Detail: strings.Join(parts, "\n"),
 				Next:   fmt.Sprintf("add the missing member to project %s or register a Claude Code runner for an owner; Waypoint auto-attaches on the next sweep", proj)})
@@ -2822,11 +2998,13 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				nums[i] = "#" + strconv.Itoa(x)
 			}
 			add(CIFinding{Level: "info", Kind: "early_merge", Repo: l.Repo,
+				Key:    fmt.Sprintf("early_merge:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %d merge%s in the last day didn't wait for the full run to pass (%s)", where, n, plural(n), strings.Join(nums, " ")),
 				Detail: "Merged by hand, or with the run cancelled or failed: the base's push run then tests them in full, on the shared runners."})
 		}
 		if st := l.Stacks; stacksFailing(st) {
 			f := CIFinding{Level: "warn", Kind: "stacks_failing", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_failing:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: %s; the line merges one full run at a time", where, stacksFailingSays(st)),
 				Detail: "A candidate is built from the base and the first places of the merge line and gets a full run, so the front can merge on it; when they all fail, each costs a full run of runners and saves no time.",
 				URL:    st.LastRun}
@@ -2845,8 +3023,23 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			add(f)
 		} else if st.PausedUntil != nil {
 			add(CIFinding{Level: "info", Kind: "stacks_paused", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_paused:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s: stacks and batches are paused for %s", where, ShortDuration(st.PausedUntil.Sub(now))),
 				Detail: stacksPausedNote(*st.PausedUntil, now), URL: st.LastRun})
+		} else if lc, bs, ended, churn := stacksChurning(st); churn {
+			proj := stdcmp.Or(l.Project, l.Repo)
+			passPct := 100 * st.Passed / ended
+			churnPct := 100 * (lc + bs) / ended
+			detail := fmt.Sprintf("%d of %d ended candidates passed (%d%% survival); %d%% churn (%d line_changed/reordered/head_added_ahead/head_left_line, %d batch_split).",
+				st.Passed, ended, passPct, churnPct, lc, bs)
+			if l.Merges6h > 0 && st.Tried > 0 {
+				detail += fmt.Sprintf(" %.1f candidates tried per merge in the trend window (%d merges).", float64(st.Tried)/float64(l.Merges6h), l.Merges6h)
+			}
+			add(CIFinding{Level: "warn", Kind: "stacks_churning", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_churning:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
+				Title:  fmt.Sprintf("%s: merge-line candidates are churning (%d/%d passed, %d%% line_changed/batch_split)", where, st.Passed, ended, churnPct),
+				Detail: detail,
+				Next:   "wp report ci line -p " + proj})
 		}
 	}
 	told := map[int]bool{} // the lines whose base_red count a main_red carries
@@ -2857,6 +3050,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				run, url, found = m.SchedAdvRun, m.SchedAdvURL, fmt.Sprintf("Run #%d (%s) found it. ", m.SchedAdvRun, m.SchedAdvEvent)
 			}
 			add(CIFinding{Level: "warn", Kind: "main_advisories", Repo: m.Repo,
+				Key:    fmt.Sprintf("main_advisories:%d:%s:%s", m.ForgeID, strings.ToLower(m.Repo), m.Branch),
 				Title:  fmt.Sprintf("%s %s has known advisories (run #%d)", m.Repo, m.Branch, run),
 				Detail: fmt.Sprintf("%snpm audit or govulncheck found a vulnerability on %s. It is still released and deployed; pull requests fail only for advisories they add. Waypoint files one urgent task for it (%q): upgrade or replace the dependency there.", found, m.Branch, advisoriesTaskTitle(m.Repo, m.Branch)),
 				Next:   fmt.Sprintf("wp ci log --repo %s --run %d --job advisories", m.Repo, run), URL: url})
@@ -2877,6 +3071,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 				}
 			}
 			add(CIFinding{Level: "problem", Kind: "main_red", Repo: m.Repo,
+				Key:    fmt.Sprintf("main_red:%d:%s:%s", m.ForgeID, strings.ToLower(m.Repo), m.Branch),
 				Title:  fmt.Sprintf("%s %s's latest push run #%d (%s) ended %s %s ago", m.Repo, m.Branch, m.Run, short(m.SHA), m.Status, ShortDuration(now.Sub(m.At))),
 				Detail: detail,
 				Next:   fmt.Sprintf("wp ci log --repo %s --run %d", m.Repo, m.Run), URL: m.URL})
@@ -2889,6 +3084,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 	for i, l := range d.Lines {
 		if n := l.Stacks.Reasons[endBaseRed]; n >= doctorStacksFailing && !told[i] {
 			add(CIFinding{Level: "info", Kind: "stacks_base_red", Repo: l.Repo,
+				Key:    fmt.Sprintf("stacks_base_red:%d:%s:%s", l.ForgeID, strings.ToLower(l.Repo), l.Base),
 				Title:  fmt.Sprintf("%s %s: %s", l.Repo, l.Base, baseRedSays(n, l.Base)),
 				Detail: fmt.Sprintf("Each failed only what %s's tip failed: a full run of runners that said nothing about its heads.", l.Base),
 			})
@@ -2901,6 +3097,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		}
 		if j.OnePR > 0 {
 			add(CIFinding{Level: "info", Kind: "job_fails_with_pr", Repo: j.Repo, PR: j.OnePR,
+				Key:   fmt.Sprintf("job_fails_with_pr:%s:%s:%s:%d", strings.ToLower(j.Repo), j.Workflow, j.Name, j.OnePR),
 				Title: fmt.Sprintf("%s %s fails only with #%d in it%s", j.Repo, j.Name, j.OnePR, testsSuffix(j.Tests)),
 				Detail: fmt.Sprintf("Each of its own failures in the last day ran #%d's head: its own run, or merge queue stacks and batches with it. "+
 					"That is the pull request's failure, not a flaky job, so it isn't marked unreliable for them (it passed %d of %d runs: %s).",
@@ -2921,6 +3118,7 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			f.Level, f.Kind = "info", "job_recovered"
 			f.Title += fmt.Sprintf("; it passes again: its last %d runs passed", j.PassStreak)
 		}
+		f.Key = fmt.Sprintf("%s:%s:%s:%s", f.Kind, strings.ToLower(j.Repo), j.Workflow, j.Name)
 		if j.P50 > 0 {
 			f.Detail += fmt.Sprintf(" Its full-tier runs take %s (%s at p90).", dur(j.P50), dur(j.P90))
 		}
@@ -2932,21 +3130,25 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 	}
 	p := d.Pool
 	if p.Saturated {
-		add(CIFinding{Level: "warn", Kind: "runners_busy",
+		add(CIFinding{Level: "warn", Kind: "runners_busy", Key: "runners_busy",
 			Title: fmt.Sprintf("Jobs wait for runners: %s typical wait over the last 3h (%s at p90), %.1f waiting on average, pool %.0f%% busy",
 				dur(p.WaitP50_3h), dur(p.WaitP90_3h), p.AvgWaiting3h, p.Busy3h*100),
 			Next: "more runner capacity, or fewer jobs per run (wp ci lint)"})
 	} else if p.Waiting > 0 && p.OldestWait > int64(doctorQueueLong.Seconds()) {
-		add(CIFinding{Level: "warn", Kind: "queue_long", Title: fmt.Sprintf("A job has waited %s for a runner; %d wait", dur(p.OldestWait), p.Waiting),
+		add(CIFinding{Level: "warn", Kind: "queue_long", Key: "queue_long", Title: fmt.Sprintf("A job has waited %s for a runner; %d wait", dur(p.OldestWait), p.Waiting),
 			Next: "wp ci status"})
 	}
 	for _, a := range b.Alerts {
+		if strings.HasPrefix(a.key, "urgent_lane_missed:") {
+			continue // surfaced as Kind "urgent_lane_missed" by doctorUrgentLaneRouting below
+		}
 		level := map[string]string{"error": "problem", "warn": "warn"}[a.Level]
 		if level == "" {
 			continue
 		}
-		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, key: a.key})
+		add(CIFinding{Level: level, Kind: "pool", Title: a.Title, Detail: a.Body, URL: a.URL, Key: a.key})
 	}
+	doctorUrgentLaneRouting(b, add)
 	d.Findings = append(d.Findings, extra...)
 	rank := map[string]int{"problem": 0, "warn": 1, "info": 2}
 	slices.SortStableFunc(d.Findings, func(x, y CIFinding) int { return stdcmp.Compare(rank[x.Level], rank[y.Level]) })
@@ -2984,7 +3186,7 @@ func doctorBottleneck(d *CIDoctor) {
 		case q.Ahead >= 0:
 			sum += fmt.Sprintf(", %d job%s ahead", q.Ahead, plural(q.Ahead))
 		}
-		bn := CIBottleneck{Kind: kind, Repo: queued.Repo, Base: queued.Base, Summary: sum}
+		bn := CIBottleneck{Kind: kind, ForgeID: queued.ForgeID, Repo: queued.Repo, Base: queued.Base, Summary: sum}
 		verb := "wait"
 		if queued.Moving-1 == 1 {
 			verb = "waits"
@@ -3001,7 +3203,7 @@ func doctorBottleneck(d *CIDoctor) {
 	}
 	if stalled != nil {
 		f := stalled.Front
-		d.Bottleneck = CIBottleneck{Kind: "stalled", Repo: stalled.Repo, Base: stalled.Base,
+		d.Bottleneck = CIBottleneck{Kind: "stalled", ForgeID: stalled.ForgeID, Repo: stalled.Repo, Base: stalled.Base,
 			Summary: fmt.Sprintf("%s's merge line is stalled on #%d, %d waiting behind it: %s", stalled.Repo, f.Number, stalled.Moving-1, stdcmp.Or(f.Wait, strings.ReplaceAll(f.State, "_", " "))),
 			Evidence: []string{fmt.Sprintf("its front has held the line %s; stalled after %s", dur(stalled.AtFront), dur(stalled.StallFrom)),
 				fmt.Sprintf("its babysit has been %s for %s", strings.ReplaceAll(f.State, "_", " "), dur(f.WaitFor))}}
@@ -3030,7 +3232,7 @@ func doctorBottleneck(d *CIDoctor) {
 		d.Bottleneck = CIBottleneck{Kind: "none", Summary: "Nothing: no merge line has work waiting, and the runners keep up"}
 		return
 	}
-	bn := CIBottleneck{Kind: "line", Repo: worst.Repo, Base: worst.Base}
+	bn := CIBottleneck{Kind: "line", ForgeID: worst.ForgeID, Repo: worst.Repo, Base: worst.Base}
 	head := fmt.Sprintf("%s's merge line: %d to merge one at a time", worst.Repo, worst.Moving)
 	if worst.PerMerge > 0 {
 		head += fmt.Sprintf(" at %s a merge, about %s to drain", dur(worst.PerMerge), dur(worst.Drain))
@@ -3065,6 +3267,28 @@ func doctorBottleneck(d *CIDoctor) {
 	bn.Evidence = append(bn.Evidence, fmt.Sprintf("the runners are not it: %.0f%% busy over the last 3h, typical wait %s", p.Busy3h*100, dur(p.WaitP50_3h)))
 	bn.Summary = head
 	d.Bottleneck = bn
+}
+
+// doctorUrgentLaneRouting warns when an active urgent pull request or urgent
+// merge-queue candidate push (wp-queue/...-urgent) is running or waiting on a
+// forge whose pool advertises forgejo-ci-urgent, yet none of its active jobs
+// asks for forgejo-ci-urgent (WP-2851).
+func doctorUrgentLaneRouting(b *CIBoard, add func(CIFinding)) {
+	missed, _ := ciUrgentLaneAudit(b)
+	for _, r := range missed {
+		what := r.Ref
+		prNum := 0
+		if r.PR != nil {
+			what = fmt.Sprintf("#%d", r.PR.Number)
+			prNum = r.PR.Number
+		}
+		add(CIFinding{Level: "problem", Kind: "urgent_lane_missed", Repo: r.Repo, PR: prNum,
+			Title:  fmt.Sprintf("%s run #%d (%s) is urgent but its jobs are not on %s", r.Repo, r.RunNumber, what, ciUrgentRunnerLabel),
+			Detail: "Urgent pull requests and merge-queue candidates (`wp-queue/...-urgent`) should route `runs-on` to `forgejo-ci-urgent` so they skip the regular runner queue.",
+			Next:   "update the repo's workflow runs-on expression to check both pull_request ci-urgent labels and refs/heads/wp-queue/*-urgent",
+			URL:    r.URL,
+			Key:    urgentLaneMissedKey(r)})
+	}
 }
 
 // doctorUrgentLane says, for each place CI is stuck, how a fix there can
@@ -3194,7 +3418,7 @@ func repeatTestsDetail(tests []CIDoctorTest, project string) string {
 	return line + "."
 }
 
-// StackFates says how a line's stacked places that didn't pass ended:
+// StackFates says how a line's merge-queue candidates that didn't pass ended:
 // "7 conflicts, 2 failed (1 refused), 4 cancelled (3 base moved, 1 base red)".
 func StackFates(st CIStackStats) string {
 	var parts []string

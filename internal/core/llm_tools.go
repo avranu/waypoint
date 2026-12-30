@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // ToolDef describes one read-only function tool exposed to a model in an
@@ -109,6 +110,15 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 		{"role": "user", "content": prompt},
 	}
 
+	var weakestVal any
+	if a := gatewayAskOf(ctx); a != nil {
+		var err error
+		weakestVal, err = opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+
 	buildBody := func(withTools, withRespFormat, plainJSON, withStreamOpts bool) map[string]any {
 		body := map[string]any{
 			"model":      model,
@@ -145,8 +155,8 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			if a.priority != "" {
 				routing["priority"] = a.priority
 			}
-			if a.weakest != "" {
-				routing["weakest"] = a.weakest
+			if weakestVal != nil {
+				routing["weakest"] = weakestVal
 			}
 			if len(routing) > 0 {
 				body["routing"] = routing

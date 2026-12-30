@@ -19,6 +19,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -128,6 +129,10 @@ const (
 // quality bar can take.
 const gatewayNoModelAtBar = "no_model_at_bar"
 
+// gatewayNoMatchingFamily is the gateway's code (OPEN-966) for a task whose
+// routing.families / routing.exclude_families filter leaves no candidate.
+const gatewayNoMatchingFamily = "no_matching_family"
+
 // gatewayExcludedModel is the relay's kind for a task the gateway ran on a
 // model the job's exclude list kept out (or outside its council family): the
 // gateway answered, so it is no sign that its other models are out, and
@@ -155,6 +160,11 @@ type gatewayTaskSpec struct {
 	PriorFamilies []string
 	WarmKey       string
 	WarmSession   string
+	// Families and ExcludeFamilies pass first-class model family selection and
+	// hard family exclusion under routing.families and routing.exclude_families
+	// so OpenLLMs owns family/quota routing (WP-3004, OPEN-966).
+	Families        []string
+	ExcludeFamilies []string
 }
 
 // gatewayTask is a task as the gateway describes it.
@@ -218,8 +228,12 @@ func (r readerCloser) Close() error { return r.close() }
 func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTaskSpec, archive io.Reader, size int64) (*gatewayTask, error) {
 	routing := map[string]any{"paid": cmp(spec.Paid, "fallback")}
 	task := map[string]any{"model": spec.Model, "prompt": spec.Prompt, "profile": "readonly", "timeout_seconds": spec.Timeout, "routing": routing}
-	if spec.Weakest != "" {
-		routing["weakest"] = spec.Weakest
+	w, err := opencode.WeakestJSONValue(spec.Weakest)
+	if err != nil {
+		return nil, err
+	}
+	if w != nil {
+		routing["weakest"] = w
 	}
 	if spec.Priority != "" {
 		routing["priority"] = spec.Priority
@@ -235,6 +249,12 @@ func (c *httpLLM) CreateTask(ctx context.Context, p *AIProvider, spec gatewayTas
 	}
 	if spec.WarmSession != "" {
 		routing["warm_session"] = spec.WarmSession
+	}
+	if len(spec.Families) > 0 {
+		routing["families"] = spec.Families
+	}
+	if len(spec.ExcludeFamilies) > 0 {
+		routing["exclude_families"] = spec.ExcludeFamilies
 	}
 	if spec.Arm != "" {
 		task["arm"] = spec.Arm
@@ -428,11 +448,12 @@ var gatewayFamilies = []struct {
 }{
 	{"claude", []string{"claude", "opus", "sonnet", "haiku", "fable", "mythos"}, []string{"*claude*"}},
 	{"gpt", []string{"gpt", "codex", "o1", "o3", "o4"}, []string{"*gpt*", "*codex*"}},
-	{"gemini", []string{"gemini"}, []string{"*gemini*"}},
+	{"gemini", []string{"gemini", "neon", "helium", "hydrogen", "carbon", "argon"}, []string{"*gemini*"}},
 	{"grok", []string{"grok"}, []string{"*grok*"}},
 	{"mistral", []string{"mistral", "codestral", "devstral", "mixtral", "magistral", "ministral", "pixtral"}, []string{"*mistral*", "*codestral*", "*devstral*", "*mixtral*", "*magistral*", "*ministral*", "*pixtral*"}},
 	{"deepseek", []string{"deepseek"}, []string{"*deepseek*"}},
 	{"muse", []string{"muse"}, []string{"*muse*"}},
+	{"qwen", []string{"qwen", "qwq", "qvq"}, []string{"*qwen*"}},
 }
 
 // isKnownGatewayFamily reports whether fam matches a canonical gatewayFamilies name.
@@ -458,15 +479,18 @@ func modelFamilyOf(model string) string {
 	return ""
 }
 
-// familyWordIn says whether a lowercased model name holds a family's word. An
-// o-series word is too short to match anywhere: it must stand alone, between
-// separators or the name's ends (openai/o3-mini, not nemo3).
+// familyWordIn says whether a lowercased model name holds a family's word.
+// Short o-series words and Gemini codenames must stand alone between
+// separators or the name's ends (openai/o3-mini, not nemo3; gemini-helium, not
+// unrelated substrings).
 func familyWordIn(name, word string) bool {
-	if len(word) != 2 || word[0] != 'o' {
+	switch word {
+	case "o1", "o3", "o4", "qwq", "qvq", "neon", "helium", "hydrogen", "carbon", "argon":
+		parts := strings.FieldsFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+		return slices.Contains(parts, word)
+	default:
 		return strings.Contains(name, word)
 	}
-	parts := strings.FieldsFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
-	return slices.Contains(parts, word)
 }
 
 // gatewayExcludeForFamilies returns deduplicated exclude globs for every named family.
@@ -490,14 +514,14 @@ func gatewayExcludeForFamilies(families []string) []string {
 // gatewayExtraNonCouncilGlobs excludes common non-council model families at
 // OpenLLMs when steering a targeted family audit so tokens aren't spent on an
 // unrequested family that gatewayView would then reject (WP-2067, 2459.3).
-// Combined with up to 13 excluded globs from gatewayFamilies (14 total across
-// all 7 families minus the kept family's globs) plus up to 3 OpenAI o-series
-// globs when keepFamily != "gpt", 13 + 16 + 3 = 32 stays within the gateway's
+// Combined with up to 14 excluded globs from gatewayFamilies (15 total across
+// all 8 families minus the kept family's globs) plus up to 3 OpenAI o-series
+// globs when keepFamily != "gpt", 14 + 15 + 3 = 32 stays within the gateway's
 // 32-glob limit (Audit #2493.40, #2518.8).
 var gatewayExtraNonCouncilGlobs = []string{
-	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*kimi*", "*glm*", "*llama*", "*minimax*", "*mimo*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
-	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
+	"*inkling*", "*step-*", "*solar*", "*flint*", "*sealion*",
 }
 
 var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
@@ -588,7 +612,7 @@ func gatewayExcludeFor(author string) []string {
 // except at trustedAuditBar, where the bar is what trusts the reviewer and
 // any family may answer (WP-1752, WP-ADR102).
 func auditFamilyExclude(weakest, author string) []string {
-	if weakest == trustedAuditBar {
+	if isTrustedAuditBar(weakest) {
 		return nil
 	}
 	return gatewayExcludeFor(author)
@@ -596,12 +620,34 @@ func auditFamilyExclude(weakest, author string) []string {
 
 var gatewayGlobRE = lazyre.New(`^[A-Za-z0-9*][A-Za-z0-9._:/@+*-]{0,99}$`)
 
-// gatewayWeakestRE is a model name as a task's quality bar takes it: an id
-// or a loose name, never a pattern.
-var gatewayWeakestRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:/@+ -]{0,99}$`)
-
 // gatewayArmRE: an arm label a task is compared under at the gateway.
 var gatewayArmRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// gatewayFamilyRE: a canonical model family name passed under routing.families
+// or routing.exclude_families (WP-3004, OPEN-966).
+var gatewayFamilyRE = lazyre.New(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// cleanGatewayFamilies validates and normalizes a list of model family names
+// for OpenLLMs routing.families / routing.exclude_families (max 32).
+func cleanGatewayFamilies(families []string) ([]string, error) {
+	if len(families) > 32 {
+		return nil, invalid("at most 32 model families can be listed")
+	}
+	var out []string
+	for _, raw := range families {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "" {
+			continue
+		}
+		if !gatewayFamilyRE.MatchString(fam) {
+			return nil, invalid("%q isn't a model family name", raw)
+		}
+		if !slices.Contains(out, fam) {
+			out = append(out, fam)
+		}
+	}
+	return out, nil
+}
 
 // cleanGatewayExclude checks a job's exclude globs (the gateway takes 32).
 func cleanGatewayExclude(globs []string) ([]string, error) {
@@ -1045,7 +1091,8 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 	defer cancel()
 	spec := gatewayTaskSpec{Model: j.in.Model, Prompt: prompt, Schema: j.in.JSONSchema, Timeout: run, Exclude: j.in.GatewayExclude, Weakest: j.in.GatewayWeakest,
 		Priority: j.in.GatewayPriority, Paid: j.in.GatewayPaid, Arm: j.in.GatewayArm,
-		Purpose: j.in.GatewayPurpose, PriorFamilies: j.in.GatewayPriorFamilies, WarmKey: j.in.GatewayWarmKey, WarmSession: j.in.GatewayWarmSession}
+		Purpose: j.in.GatewayPurpose, PriorFamilies: j.in.GatewayPriorFamilies, WarmKey: j.in.GatewayWarmKey, WarmSession: j.in.GatewayWarmSession,
+		Families: j.in.GatewayFamilies, ExcludeFamilies: j.in.GatewayExcludeFamilies}
 	if j.issueID != 0 {
 		spec.Name = "prep"
 	}
@@ -1238,6 +1285,43 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 				v.Text, v.JSON = "", nil
 			}
 		}
+		if v.Status == GatewayTaskSucceeded && len(j.in.GatewayFamilies) > 0 {
+			gotFam := modelFamilyOf(v.Model)
+			matched := gotFam != "" && slices.Contains(j.in.GatewayFamilies, gotFam)
+			if !matched && gotFam == "" && v.Model != "" {
+				lowModel := strings.ToLower(v.Model)
+				for _, reqFam := range j.in.GatewayFamilies {
+					if !isKnownGatewayFamily(reqFam) && familyWordIn(lowModel, reqFam) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), outside requested families %v.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayFamilies)
+				v.Text, v.JSON = "", nil
+			}
+		}
+		if v.Status == GatewayTaskSucceeded && len(j.in.GatewayExcludeFamilies) > 0 {
+			gotFam := modelFamilyOf(v.Model)
+			excluded := gotFam != "" && slices.Contains(j.in.GatewayExcludeFamilies, gotFam)
+			if !excluded && gotFam == "" && v.Model != "" {
+				lowModel := strings.ToLower(v.Model)
+				for _, exFam := range j.in.GatewayExcludeFamilies {
+					if !isKnownGatewayFamily(exFam) && familyWordIn(lowModel, exFam) {
+						excluded = true
+						gotFam = exFam
+						break
+					}
+				}
+			}
+			if excluded {
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), which the job excluded.", v.Model, gotFam)
+				v.Text, v.JSON = "", nil
+			}
+		}
 	}
 	s.noteGatewayProgress(ctx, v)
 	recordServedBy := func() {
@@ -1344,6 +1428,11 @@ func gatewayRefusedView(err error) *GatewayTaskView {
 	switch {
 	case r.code == gatewayNoModelAtBar:
 		v.ErrorKind = gatewayNoModelAtBar
+		if r.retryAfter > 0 {
+			v.RetryAfter = wait
+		}
+	case r.code == gatewayNoMatchingFamily:
+		v.ErrorKind = gatewayNoMatchingFamily
 		if r.retryAfter > 0 {
 			v.RetryAfter = wait
 		}

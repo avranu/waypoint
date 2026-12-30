@@ -347,6 +347,10 @@ func (s *Service) readinessFor(ctx context.Context, pr *PullRequest, settle bool
 // them can still move the head. It notes on r what it learns besides (an
 // audit's note, when to look again).
 func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool, r *PRReadiness) ([]string, error) {
+	return s.reviewHoldsForLine(ctx, pr, settle, false, r)
+}
+
+func (s *Service) reviewHoldsForLine(ctx context.Context, pr *PullRequest, settle, skipAuditGoing bool, r *PRReadiness) ([]string, error) {
 	var reasons []string
 	no := func(format string, args ...any) { reasons = append(reasons, fmt.Sprintf(format, args...)) }
 	retry := func() {
@@ -395,13 +399,17 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	if n := len(undealt); n > 0 {
 		no("%d review comment%s not dealt with", n, plural(n))
 	}
-	going, _, auditErr := s.auditGoingErr(ctx, pr.ID)
-	if auditErr != nil {
-		if readFault(auditErr) {
-			s.log.WarnContext(ctx, "read a pull request's running audits for its merge", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", auditErr)
+	var going int64
+	var auditErr error
+	if !skipAuditGoing {
+		going, _, auditErr = s.auditGoingErr(ctx, pr.ID)
+		if auditErr != nil {
+			if readFault(auditErr) {
+				s.log.WarnContext(ctx, "read a pull request's running audits for its merge", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", auditErr)
+			}
+			no("the running audits couldn't be read")
+			retry()
 		}
-		no("the running audits couldn't be read")
-		retry()
 	}
 	holds, note, err := s.auditHolds(ctx, pr.ID, going)
 	if err != nil {

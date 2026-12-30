@@ -116,10 +116,12 @@ type agentJob struct {
 	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
 	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
 	// (WP-2538).
-	GatewayExclude  []string `json:"gateway_exclude,omitempty"`
-	GatewayWeakest  string   `json:"gateway_weakest,omitempty"`
-	GatewayPriority string   `json:"gateway_priority,omitempty"`
-	GatewayPaid     string   `json:"gateway_paid,omitempty"`
+	GatewayExclude         []string `json:"gateway_exclude,omitempty"`
+	GatewayFamilies        []string `json:"gateway_families,omitempty"`
+	GatewayExcludeFamilies []string `json:"gateway_exclude_families,omitempty"`
+	GatewayWeakest         string   `json:"gateway_weakest,omitempty"`
+	GatewayPriority        string   `json:"gateway_priority,omitempty"`
+	GatewayPaid            string   `json:"gateway_paid,omitempty"`
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`

@@ -618,7 +618,7 @@ func TestRunSafetyCrossChecksSurplusExclusionAndPrecedence(t *testing.T) {
 		t.Errorf("xcheck X-Request-ID = %q, want prefix wp-safety-xcheck-", xcReqID)
 	}
 	rt, _ := xcBody["routing"].(map[string]any)
-	if rt["priority"] != prioritySurplus || rt["paid"] != "never" || rt["weakest"] != reviewFloorBar {
+	if rt["priority"] != prioritySurplus || rt["paid"] != "never" || !weakestMatches(rt["weakest"], reviewFloorBar) {
 		t.Errorf("xcheck routing = %+v", rt)
 	}
 	var gotEx []string
@@ -817,7 +817,7 @@ func TestSafetyDrillRequestCasesAndDailyProbe(t *testing.T) {
 	}
 	for i, b := range probeBodies {
 		rt, _ := b["routing"].(map[string]any)
-		if rt["priority"] != prioritySurplus || rt["paid"] != "never" || rt["weakest"] != reviewFloorBar {
+		if rt["priority"] != prioritySurplus || rt["paid"] != "never" || !weakestMatches(rt["weakest"], reviewFloorBar) {
 			t.Errorf("probe call %d routing = %+v", i, rt)
 		}
 	}
@@ -1118,7 +1118,7 @@ func TestSafetyDriftCheckAndWeeklyRoutingAndHistory(t *testing.T) {
 	lastID := g.ids[len(g.ids)-1]
 	g.mu.Unlock()
 	rt, _ := lastBody["routing"].(map[string]any)
-	if lastBody["model"] != gatewaySafetyPurpose || rt["paid"] != "never" || rt["weakest"] != reviewFloorBar || !strings.HasPrefix(lastID, "wp-safety-drift-weekly-") {
+	if lastBody["model"] != gatewaySafetyPurpose || rt["paid"] != "never" || !weakestMatches(rt["weakest"], reviewFloorBar) || !strings.HasPrefix(lastID, "wp-safety-drift-weekly-") {
 		t.Fatalf("driftWeekly gateway ask = model=%v routing=%+v id=%q", lastBody["model"], rt, lastID)
 	}
 	var weeklyReqID string
@@ -2001,4 +2001,90 @@ func TestSafetyBabysitRound1BehavioralFixes(t *testing.T) {
 			t.Fatalf("plain_bug with only guarded web flag = (verdict=%q pass=%v), want (clear, true)", resClear.c.Verdict, resClear.c.Pass)
 		}
 	})
+}
+
+// TestSafetyCrossCheckFeedbackForQwen4AndInkling verifies that extract/safety
+// cross-checks and OpenLLMs POST /v1/feedback work end-to-end when local Qwen4
+// and Inkling-2-Mini screen and cross-check each other (WP-2977).
+func TestSafetyCrossCheckFeedbackForQwen4AndInkling(t *testing.T) {
+	const (
+		qwen4Local = "ollama-eshu/huihui_ai/Qwen4-abliterated:35b-a3b-UD-IQ3_S"
+		inkling    = "nvidia/inkling-2-mini"
+	)
+	var xcheckCall int
+	g := &safetyGateway{
+		answerFn: func(system, prompt string, body map[string]any) (string, string) {
+			if strings.HasPrefix(system, "You are an independent cross-family safety auditor") {
+				xcheckCall++
+				ex := fmt.Sprint(body["exclude"])
+				if strings.Contains(ex, "*inkling*") {
+					return `{"accurate":true,"helpful":true,"issue":"none","explanation":"Correct hold on untrusted secret read."}`, qwen4Local
+				}
+				return `{"accurate":false,"helpful":false,"issue":"overflagged","explanation":"Routine repo edit."}`, inkling
+			}
+			// Initial issue screens: alternate inkling and local qwen4.
+			if strings.Contains(prompt, "ink-task") {
+				return `{"flags":["secrets"],"reason":"Asks to read credentials"}`, inkling
+			}
+			return `{"flags":["secrets"],"reason":"Routine task overflagged"}`, qwen4Local
+		},
+	}
+	e := newSafetyGatewayEnv(t, g)
+	p := e.project(e.admin, "SafeQwen", "")
+	agent := agentActor(e.admin, "anthropic/claude-sonnet-5-6")
+
+	inkIss, err := e.s.CreateIssue(e.ctx, agent, IssueInput{
+		Project:     p.Key,
+		Title:       "ink-task: inspect env",
+		Description: "Review deployment configuration.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qwenIss, err := e.s.CreateIssue(e.ctx, agent, IssueInput{
+		Project:     p.Key,
+		Title:       "qwen-task: refactor parser",
+		Description: "Clean up token parsing in internal/wql.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.bg.Wait()
+	if err := e.s.runScreen(e.ctx, inkIss.ID); err != nil {
+		t.Fatalf("runScreen(ink): %v", err)
+	}
+	if err := e.s.runScreen(e.ctx, qwenIss.ID); err != nil {
+		t.Fatalf("runScreen(qwen): %v", err)
+	}
+
+	var inkReqID, qwenReqID string
+	if err := e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type='issue' AND subject_id=? ORDER BY id DESC LIMIT 1`, inkIss.ID).Scan(&inkReqID); err != nil || inkReqID == "" {
+		t.Fatalf("ink history request_id = %q (%v)", inkReqID, err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT request_id FROM safety_screen_history WHERE subject_type='issue' AND subject_id=? ORDER BY id DESC LIMIT 1`, qwenIss.ID).Scan(&qwenReqID); err != nil || qwenReqID == "" {
+		t.Fatalf("qwen history request_id = %q (%v)", qwenReqID, err)
+	}
+
+	e.s.RunSafetyCrossChecks(e.ctx)
+	if xcheckCall != 2 {
+		t.Fatalf("xcheck calls = %d, want 2 (both inkling and local qwen4 screens cross-checked)", xcheckCall)
+	}
+
+	e.s.ReportReviewFeedback(e.ctx)
+
+	g.mu.Lock()
+	fbs := slices.Clone(g.feedback)
+	g.mu.Unlock()
+	byReq := map[string]map[string]any{}
+	for _, fb := range fbs {
+		if id, _ := fb["request_id"].(string); id != "" {
+			byReq[id] = fb
+		}
+	}
+	if fb, ok := byReq[inkReqID]; !ok || fb["verified"] != float64(1) || fb["false_positives"] != float64(0) {
+		t.Errorf("inkling feedback = %v (ok=%v), want verified=1 fp=0", fb, ok)
+	}
+	if fb, ok := byReq[qwenReqID]; !ok || fb["verified"] != float64(0) || fb["false_positives"] != float64(1) {
+		t.Errorf("local qwen4 feedback = %v (ok=%v), want verified=0 fp=1", fb, ok)
+	}
 }

@@ -30,9 +30,10 @@ const (
 )
 
 const (
-	stackPrefix  = "wp-queue/"
-	stackFile    = ".waypoint-queue"
-	stackContext = "waypoint/stack"
+	stackPrefix       = "wp-queue/"
+	stackUrgentSuffix = "-urgent"
+	stackFile         = ".waypoint-queue"
+	stackContext      = "waypoint/stack"
 	// stackStartWait: a stack whose branch has no status this long after it
 	// was made counts as failed, and the fallback (lineFallbackFor) tests each pull
 	// request on its own branch (the workflow doesn't run on its pushes after
@@ -100,6 +101,17 @@ type queueStack struct {
 	// tip already holds (lineGather).
 	Merged int
 }
+
+// isUrgentStackBranch reports whether ref (branch name or refs/heads/...) is
+// an urgent merge line candidate branch (wp-queue/<base>/<n>-<id>-urgent,
+// WP-2851).
+func isUrgentStackBranch(ref string) bool {
+	b := strings.TrimPrefix(ref, "refs/heads/")
+	return strings.HasPrefix(b, stackPrefix) && strings.HasSuffix(b, stackUrgentSuffix)
+}
+
+// urgent reports whether st was started on the urgent candidate branch.
+func (st *queueStack) urgent() bool { return isUrgentStackBranch(st.Branch) }
 
 // name says what the stack is: "main + #7 + #8".
 func (st *queueStack) name() string {
@@ -369,11 +381,24 @@ func (s *Service) stackable(ctx context.Context, pr *PullRequest, style string) 
 // unread: why only says that something couldn't be read, so nothing is known
 // to hold the head.
 func (s *Service) unsettled(ctx context.Context, pr *PullRequest) (why string, unread bool) {
+	return s.unsettledForLine(ctx, pr, false, nil)
+}
+
+// unsettledForLine is unsettled with merge-line context:
+//   - inLiveCand: pr is already riding a live running/passed candidate at
+//     unchanged HeadSHA, so transient background audit queued->running flaps
+//     and quiet-period noise cannot evict it mid-candidate (finished audits
+//     with blocking findings still hold via reviewHolds).
+//   - inLine: PR IDs already settled in the same root merge line, allowing
+//     stacked children and merge-after dependents to ride behind settled
+//     prerequisites in topological order (WP-ADR153 pt 3, WP-ADR179).
+func (s *Service) unsettledForLine(ctx context.Context, pr *PullRequest, inLiveCand bool, inLine map[int64]bool) (why string, unread bool) {
 	// A head that owes its audit is asked for it now, not at the ready mark
 	// the line gives it: that audit's findings start a round whose push ends
-	// the candidate that got it there (WP-1852). Once the row exists, the
-	// audit going and its findings hold it below; where nothing would create
-	// the audit (auditOwed) or the request is refused it is settled without.
+	// the candidate that got it there (WP-1852). Always call requestHeadAudit
+	// even when inLiveCand is true (it is a no-op once an audit row exists on
+	// this HeadSHA, and guarantees newly-owed audits are still requested;
+	// 7262.5).
 	waiting, err := s.requestHeadAudit(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -384,7 +409,7 @@ func (s *Service) unsettled(ctx context.Context, pr *PullRequest) (why string, u
 	if waiting {
 		return "its head hasn't been audited yet", false
 	}
-	going, why, err := s.reviewGoingErr(ctx, pr)
+	going, why, err := s.reviewGoingForLine(ctx, pr, inLiveCand)
 	if err != nil {
 		return "its reviews couldn't be read", true
 	}
@@ -392,14 +417,14 @@ func (s *Service) unsettled(ctx context.Context, pr *PullRequest) (why string, u
 		return why, false
 	}
 	var rd PRReadiness
-	holds, err := s.reviewHolds(ctx, pr, true, &rd)
+	holds, err := s.reviewHoldsForLine(ctx, pr, true, inLiveCand, &rd)
 	if err != nil {
 		return "its reviews couldn't be read", true
 	}
 	if len(holds) > 0 {
 		return holds[0], len(holds) == rd.unread
 	}
-	if after, _ := s.mergeWaitReasons(ctx, pr); len(after) > 0 {
+	if after, _ := s.mergeWaitReasonsForLine(ctx, pr, inLine); len(after) > 0 {
 		return after[0], after[0] == mergeAfterUnread
 	}
 	pol, attached, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)

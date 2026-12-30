@@ -97,7 +97,7 @@ var claudeHooks = []claudeHook{
 	{event: "ConfigChange", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "InstructionsLoaded", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{async: true}},
-	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: "Bash|Read|Monitor", timeout: hookNudgeTimeout}},
+	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: nudgeToolMatcher, timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},
 	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: hookGuardTimeout}},
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},
@@ -119,9 +119,9 @@ func isOurClaudeHookCommand(cmd string) bool {
 }
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|codex|opencode|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook codex", "wp hook opencode", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -232,6 +232,17 @@ newly installed or updated hooks with /hooks before they run, so wp does not
 rewrite Codex hooks automatically in the background.`,
 			examples: []string{"wp hook codex", "wp hook codex --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "codex", args) }},
+		{name: "opencode", aliases: []string{"open-code"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install OpenCode hooks (v2 plugin) in ~/.config/opencode/plugins/waypoint/",
+			about: `Adds a Waypoint plugin to ~/.config/opencode/plugins/waypoint/index.js
+(preserving your other plugins, with a backup); wp setup does this too. The
+plugin bridges OpenCode's tool and permission hooks into wp hook run: tool
+calls Waypoint's guard refuses are blocked, and permission requests the
+custom safety classifier approves (the Antigravity pre_tool_guard.py, when
+present) run without prompting instead of asking for every command. Requires
+OpenCode v2+.`,
+			examples: []string{"wp hook opencode", "wp hook opencode --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "opencode", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},
@@ -351,7 +362,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 21
+const hookSchema = 22
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -737,31 +748,55 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 		return false, fmt.Errorf(`"hooks.%s" isn't a list`, event)
 	}
 	found, changed := false, false
-	for _, g := range groups {
+	var detached []any
+	for gi, g := range groups {
 		gm, _ := g.(map[string]any)
 		list, _ := gm["hooks"].([]any)
+		var kept []any
+		var moved []any
 		for _, h := range list {
-			if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
-				found = true
-				if hm["command"] != command {
-					hm["command"], changed = command, true
+			hm, ok := h.(map[string]any)
+			if !ok || !strings.Contains(fmt.Sprint(hm["command"]), marker) {
+				kept = append(kept, h)
+				continue
+			}
+			found = true
+			if hm["command"] != command {
+				hm["command"], changed = command, true
+			}
+			if o.async != (hm["async"] == true) {
+				if o.async {
+					hm["async"] = true
+				} else {
+					delete(hm, "async")
 				}
-				if o.async != (hm["async"] == true) {
-					if o.async {
-						hm["async"] = true
-					} else {
-						delete(hm, "async")
-					}
-					changed = true
-				}
-				if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
-					hm["timeout"], changed = o.timeout, true
-				}
-				if o.matcher != "" && gm["matcher"] != o.matcher {
-					gm["matcher"], changed = o.matcher, true
-				}
+				changed = true
+			}
+			if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
+				hm["timeout"], changed = o.timeout, true
+			}
+			if o.matcher != "" && gm["matcher"] != o.matcher {
+				moved = append(moved, hm)
+			} else {
+				kept = append(kept, hm)
 			}
 		}
+		if len(moved) > 0 {
+			if len(kept) > 0 {
+				// Preserve the shared group's original matcher for non-Waypoint hooks
+				// and move our hook into its own group with the updated matcher.
+				gm["hooks"] = kept
+				groups[gi] = gm
+				detached = append(detached, moved...)
+				changed = true
+			} else {
+				gm["matcher"], changed = o.matcher, true
+			}
+		}
+	}
+	if len(detached) > 0 {
+		group := map[string]any{"hooks": detached, "matcher": o.matcher}
+		hooks[event] = append(groups, group)
 	}
 	if found {
 		return changed, nil

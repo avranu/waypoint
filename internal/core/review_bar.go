@@ -2,24 +2,126 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// reviewFloorBar is the minimum of every code-review request that has no
-// higher one (WP-1440). It is a model name the gateway rates, not a route
-// (see the trustedAuditBar comment about routes getting a 400).
-const reviewFloorBar = "deepseek-v4.1-flash"
+// legacyReviewFloorBar is the single-model floor bar stored on historical
+// audits and review_stakes rows before qwen4-35b-a3b joined reviewFloorBar
+// (WP-2977).
+const legacyReviewFloorBar = "deepseek-v4.1-flash"
 
-// trustedAuditBar is the weakest model a high-stakes change's audit accepts:
-// Grok 4.7 (WP-1752), by the upstream id of Cursor's cursor/grok-4.7-medium,
-// which the gateway resolves exactly. The bar, not the author's family, is
-// what makes the reviewer trusted, so an audit held to it sends no
-// exclude (auditFamilyExclude); few models outside Claude rated at Sonnet's
-// level, so with that bar and the family exclusion these audits mostly failed.
+// qwen4FloorModel is the Qwen4 35B-A3B model included in reviewFloorBar so
+// OpenLLMs can use local ollama-eshu Qwen4 and peer free cloud models
+// (glm-5.3-flash, minimax-m3.1-flash, qwen3.8-flash-next, mimo-v2.6-flash,
+// inkling-2-mini, qwen4-35b-a3b) when higher-bar cloud pools are rate-limited
+// (WP-2977). Using the concrete 35b-a3b model name (rather than bare "qwen4")
+// prevents OpenLLMs's weakest-of-matches rule from dropping the bar to tiny
+// Qwen4 variants while still matching both hosted qwen4-35b-a3b and local
+// Qwen4-abliterated:35b-a3b-UD-IQ3_S.
+const qwen4FloorModel = "qwen4-35b-a3b"
+
+// reviewFloorBar is the minimum of every code-review, audit, and safety-screen
+// request that has no higher one (WP-1440, WP-2977). It is a comma-separated
+// list of concrete model names the gateway rates (serialized to OpenLLMs as a
+// JSON array in routing.weakest), not a route.
 //
-// Not "grok": that is one of the gateway's routes, and routing.weakest
-// refuses a route with a 400 (the same failure "sonnet" gave, WP-1134).
-const trustedAuditBar = "grok-4.7-medium"
+// Purposes intentionally left without a weakest bar (assessed in WP-2977):
+// prep/prep_trial (surplus exploration ranked by merged-diff hit feedback),
+// extract/judge (fast 0-3 similarity scoring ranked by label feedback),
+// alignment, periodic_triage, review_again_fallback, and lightweight free-route
+// tasks (title, pr_body, work_log, story, breakdown, estimate, automation) —
+// leaving them unbarred keeps both local Qwen4 and fast small free models
+// eligible without introducing unnecessary no_model_at_bar 503s.
+const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
+
+// canonicalWeakestKey returns an order-, case-, and whitespace-insensitive
+// canonical key for a weakest model bar (deduplicating repeated entries).
+// Falls back to lowercased trimmed text when bar is empty or invalid.
+func canonicalWeakestKey(bar string) string {
+	models, ok := opencode.ParseWeakest(bar)
+	if !ok || len(models) == 0 {
+		return strings.ToLower(strings.TrimSpace(bar))
+	}
+	norm := make([]string, len(models))
+	for i, m := range models {
+		norm[i] = strings.ToLower(m)
+	}
+	slices.Sort(norm)
+	norm = slices.Compact(norm)
+	return strings.Join(norm, ", ")
+}
+
+var (
+	canonicalReviewFloorBar        = canonicalWeakestKey(reviewFloorBar)
+	canonicalLegacyReviewFloorBar  = canonicalWeakestKey(legacyReviewFloorBar)
+	canonicalTrustedAuditBar       = canonicalWeakestKey(trustedAuditBar)
+	canonicalLegacyTrustedAuditBar = canonicalWeakestKey(legacyTrustedAuditBar)
+)
+
+// isReviewFloorBar reports whether weakest is the current reviewFloorBar or
+// its historical single-model predecessor (legacyReviewFloorBar), regardless
+// of entry order or whitespace, so existing DB rows and equivalent bar lists
+// keep their floor classification across deploys.
+func isReviewFloorBar(weakest string) bool {
+	w := canonicalWeakestKey(weakest)
+	return w == canonicalReviewFloorBar || w == canonicalLegacyReviewFloorBar
+}
+
+// isTrustedAuditBar reports whether weakest is the current trustedAuditBar or
+// its historical single-model predecessor (legacyTrustedAuditBar), regardless
+// of entry order, case, or whitespace, so existing DB rows and equivalent bar
+// lists keep their high-stakes classification across deploys (WP-3053).
+func isTrustedAuditBar(weakest string) bool {
+	w := canonicalWeakestKey(weakest)
+	return w == canonicalTrustedAuditBar || w == canonicalLegacyTrustedAuditBar
+}
+
+// currentAuditBar upgrades a stored floor or trusted bar (including
+// legacyReviewFloorBar and legacyTrustedAuditBar) to the current bar so reruns
+// and retries of older audits include newly added models.
+func currentAuditBar(weakest string) string {
+	if isReviewFloorBar(weakest) {
+		return reviewFloorBar
+	}
+	if isTrustedAuditBar(weakest) {
+		return trustedAuditBar
+	}
+	return weakest
+}
+
+// sameAuditBar reports whether two stored or computed audit bars represent the
+// same quality tier (order- and whitespace-insensitive), treating
+// legacyReviewFloorBar/reviewFloorBar and legacyTrustedAuditBar/trustedAuditBar
+// as equal.
+func sameAuditBar(a, b string) bool {
+	if canonicalWeakestKey(a) == canonicalWeakestKey(b) {
+		return true
+	}
+	return (isReviewFloorBar(a) && isReviewFloorBar(b)) ||
+		(isTrustedAuditBar(a) && isTrustedAuditBar(b))
+}
+
+// legacyTrustedAuditBar is the single-model trusted bar stored on historical
+// audits and review_stakes rows before trustedAuditBar expanded to a
+// multi-model list (WP-1752, WP-3053).
+const legacyTrustedAuditBar = "grok-4.7-medium"
+
+// trustedAuditBar is the weakest model bar a high-stakes change's audit (and
+// Tier-2 cross-family verification) accepts (WP-1752, WP-3053): a
+// comma-separated list of concrete Tier-2 model IDs across distinct families
+// (serialized to OpenLLMs as a JSON array in routing.weakest) so OpenLLMs can
+// route across available pools when Cursor/Grok 4.7 candidates are cooling
+// down or at limit without dropping below trusted Tier-2 quality.
+//
+// The bar, not the author's family, is what makes the reviewer trusted, so an
+// audit held to it sends no exclude (auditFamilyExclude).
+//
+// Never use gateway route names ("sonnet", "haiku", "opus", "grok", "claude",
+// "audit"): routing.weakest refuses a route with HTTP 400 (WP-1134).
+const trustedAuditBar = legacyTrustedAuditBar + ", claude-sonnet-5-5, gemini-helium"
 
 // elevatedAuditBar is the bar of an elevated change's audit (WP-1248): a
 // medium-sized or medium-risk change asks for Claude Haiku or better, which
