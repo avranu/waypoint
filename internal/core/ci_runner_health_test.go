@@ -271,11 +271,23 @@ func TestSlowHostFindings(t *testing.T) {
 	if len(got) != 1 || got[0].Kind != "host_slow" || got[0].Level != "info" || !strings.Contains(got[0].Title, "runner2") || !strings.Contains(got[0].Detail, "me/app ci / backend") {
 		t.Fatalf("slow: %+v", got)
 	}
+	if strings.Contains(got[0].Title, "up to") {
+		t.Fatalf("single-job host_slow title must not include 'up to' suffix: %q", got[0].Title)
+	}
 	if got[0].Next != "" {
 		t.Fatalf("host_slow should not prescribe filing a task by default, got next=%q", got[0].Next)
 	}
 	if !strings.Contains(got[0].Detail, "Host speed differences are secondary") {
 		t.Fatalf("expected secondary-telemetry guidance in detail: %q", got[0].Detail)
+	}
+	// Multi-job ratio with similar ratios (max < median*1.25) omits the 'up to' suffix.
+	nearMax := append([]ciHostRun{}, runs...)
+	for range 5 {
+		nearMax = append(nearMax, run("runner2", "ci / lint", 840), run("runner1", "ci / lint", 400)) // 2.1x vs 2.0x
+	}
+	gotNear := slowHostFindings(nearMax, allVisible)
+	if len(gotNear) != 1 || strings.Contains(gotNear[0].Title, "up to") {
+		t.Fatalf("median-near-max multi-job title must not include 'up to': %+v", gotNear)
 	}
 	// Multi-job ratio reports median rather than exaggerating with a single outlier max.
 	multi := append([]ciHostRun{}, runs...)

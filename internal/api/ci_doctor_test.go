@@ -41,7 +41,7 @@ func TestCIDoctorText(t *testing.T) {
 	for _, want := range []string{"PROBLEM", "Bottleneck (stalled)", "next: wp pr babysit 117", "front #117", "STALLED", "full run 25m", "2 job re-runs", "#3 in line", "merge-queue candidates 6h: 6, 2 passed, 3 failed (2 refused), 1 cancelled; 3 re-run, 1 of them passed", "JUNO-313",
 		"full run ends on: juno-browser in 3 (takes 40m)", "held by (of 3 merges): waiting for forge-checks/codeql 18m in 2",
 		"merged before its full run passed", "after green: quiet 10m", "slowest #2", "2 stopped when e2e failed", "e2e shard 2: 17 runs, 7 passed, 4 failed, 0 cancelled [fails only with #272]",
-		"Pipeline health (7d; open PR stacking, candidate yield, babysit rounds):",
+		"Pipeline health (open PR stacking [all open], candidate yield & babysit rounds [7d]):",
 		"6/10 open PRs git-stacked (max depth 3, 75% open hours, 80% pushes, 4 behind unsettled parent)",
 		"merge-queue candidates 2/20 merged on (10%) [batches 1/10], top cancel: head left line (12)",
 		"40 babysit rounds (50% nothing pushed, 20% repeat, 10% caused by last)",

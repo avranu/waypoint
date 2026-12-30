@@ -1179,7 +1179,7 @@ func (s *Service) doctorLinePositions(ctx context.Context, ref lineRef) (positio
 	return positions, fixerErr, nil
 }
 
-// lineStacks counts the stacked places of a line that started since since.
+// lineStacks counts the merge-queue candidates of a line that started since since.
 func (s *Service) lineStacks(ctx context.Context, ref lineRef, since time.Time) (CIStackStats, error) {
 	var st CIStackStats
 	rows, err := s.db.R.QueryContext(ctx, `SELECT state, ended_at IS NOT NULL, note, run_url, end_reason,
@@ -1420,21 +1420,31 @@ func (s *Service) mergedCandidateSHAs(ctx context.Context, ref lineRef, since ti
 // it falls back to fullRunOf(h, sha).
 func fullRunForMerge(h *ciHistory, sha string, candSHAs []string) ciFullRun {
 	for _, csha := range candSHAs {
-		if r := fullRunOfWithQueuePush(h, csha, true); r.ok {
+		if r := queuePushFullRunOf(h, csha); r.ok {
 			return r
 		}
 	}
 	return fullRunOf(h, sha)
 }
 
+// queuePushFullRunOf finds the full-tier CI run of a wp-queue/* merge-queue
+// candidate push commit (Audit #7340.19).
+func queuePushFullRunOf(h *ciHistory, sha string) ciFullRun {
+	return scanFullRun(h, sha, func(t ActionTask) bool {
+		return isQueuePushRun(h, t)
+	})
+}
+
 // fullRunOf finds the full-tier run of a pull request's head: its jobs'
 // first start and last end, when it was made, how many jobs ran again, the
 // job it ended on and whether it passed.
 func fullRunOf(h *ciHistory, sha string) ciFullRun {
-	return fullRunOfWithQueuePush(h, sha, false)
+	return scanFullRun(h, sha, func(t ActionTask) bool {
+		return t.Event != "push"
+	})
 }
 
-func fullRunOfWithQueuePush(h *ciHistory, sha string, allowQueuePush bool) ciFullRun {
+func scanFullRun(h *ciHistory, sha string, accept func(ActionTask) bool) ciFullRun {
 	var r ciFullRun
 	if h == nil || sha == "" {
 		return r
@@ -1443,13 +1453,7 @@ func fullRunOfWithQueuePush(h *ciHistory, sha string, allowQueuePush bool) ciFul
 	tries := map[string]int{}
 	latest := map[string]ActionTask{}
 	for _, t := range h.tasks {
-		if !strings.EqualFold(t.SHA, sha) || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
-			continue
-		}
-		if t.Event == "push" && (!allowQueuePush || !isQueuePushRun(h, t)) {
-			continue
-		}
-		if allowQueuePush && t.Event != "push" {
+		if !strings.EqualFold(t.SHA, sha) || !accept(t) || h.tierOf(t) == ciDraftTier || !validTime(t.Started) || ciPending(t.Status) {
 			continue
 		}
 		runs[t.RunNumber] = true
@@ -3318,7 +3322,7 @@ func repeatTestsDetail(tests []CIDoctorTest, project string) string {
 	return line + "."
 }
 
-// StackFates says how a line's stacked places that didn't pass ended:
+// StackFates says how a line's merge-queue candidates that didn't pass ended:
 // "7 conflicts, 2 failed (1 refused), 4 cancelled (3 base moved, 1 base red)".
 func StackFates(st CIStackStats) string {
 	var parts []string

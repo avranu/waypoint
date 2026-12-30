@@ -195,7 +195,161 @@ func TestCIDoctorFullRunIncludesQueuePushCandidates(t *testing.T) {
 	if _, ok := byName["release"]; ok {
 		t.Fatalf("main push run release should not be timed as a PR full-tier job: %+v", byName["release"])
 	}
-	if !strings.Contains(byName["backend"].Name, "backend") {
-		t.Fatal("unreachable sanity check")
+	// Verify explicit queue-push helper vs PR-head helper separation (7340.19).
+	if qr := queuePushFullRunOf(h, "prhead"); qr.ok {
+		t.Fatalf("queuePushFullRunOf must not match pull_request runs: %+v", qr)
+	}
+}
+
+func TestCIDoctorPipelineIgnoresForksAndKeptBranches(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := be.clockNow()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, be.p.ID, be.f.ID, "me/app"); err != nil {
+		t.Fatal(err)
+	}
+	opened := now.Add(-10 * time.Hour).UnixMilli()
+	// 1. A kept integration branch `develop` (recorded via keptBranchKey) has an open PR into `main`,
+	// and a PR into `develop`. Because `develop` is kept, the PR into `develop` is NOT git-stacked.
+	be.s.putSetting(be.ctx, keptBranchKey(be.f.ID, "me/app", "develop"), "1")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, head_repo, url, author, ci_state, armed_at, opened_at, created_at, updated_at)
+		VALUES
+		(?, 'me/app', 1, 'Promote develop', 'open', 'main', 'develop', 'sha1', '', 'https://forge/me/app/pulls/1', 'alice', 'passed', ?, ?, ?, ?),
+		(?, 'me/app', 2, 'Feature on develop', 'draft', 'develop', 'feat/x', 'sha2', '', 'https://forge/me/app/pulls/2', 'alice', 'passed', ?, ?, ?, ?),
+		(?, 'me/app', 3, 'Fork PR with colliding head', 'open', 'main', 'feat/fork', 'sha3', 'other/app', 'https://forge/me/app/pulls/3', 'bob', 'passed', ?, ?, ?, ?),
+		(?, 'me/app', 4, 'PR targeting fork branch name', 'draft', 'feat/fork', 'feat/child', 'sha4', '', 'https://forge/me/app/pulls/4', 'alice', 'passed', ?, ?, ?, ?)`,
+		be.f.ID, opened, opened, opened, opened,
+		be.f.ID, opened, opened, opened, opened,
+		be.f.ID, opened, opened, opened, opened,
+		be.f.ID, opened, opened, opened, opened); err != nil {
+		t.Fatal(err)
+	}
+	d, err := be.s.CIDoctor(be.ctx, be.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(d.Pipeline) != 1 {
+		t.Fatalf("pipeline = %+v, want 1", d.Pipeline)
+	}
+	if d.Pipeline[0].StackedPRs != 0 {
+		t.Fatalf("fork PRs and kept branches must not be counted as git-stacked: %+v", d.Pipeline[0])
+	}
+}
+
+func TestCIDoctorPipelineFindingsBoundaries(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        CIPipelineHealth
+		wantKinds map[string]string // kind -> level
+	}{
+		{
+			name: "below all floors produces no findings",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				OpenPRs: 4, StackedPRs: 2, OpenHoursTotal: 100, OpenHoursStacked: 90, // StackedPRs < 3
+				CandEnded: 5, CandMergedOn: 0, // CandEnded < 6
+				RoundsClassed: 9, RoundsNothingPushed: 9, // RoundsClassed < 10
+			},
+			wantKinds: map[string]string{},
+		},
+		{
+			name: "healthy rates produce no findings",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				OpenPRs: 10, StackedPRs: 3, OpenHoursTotal: 100, OpenHoursStacked: 39, // 30% count < 50% and 39% hrs < 40%
+				CandEnded: 10, CandMergedOn: 2, // 20% == floor -> ok
+				RoundsClassed: 10, RoundsNothingPushed: 2, RoundsRepeat: 2, // 40% < 50%
+			},
+			wantKinds: map[string]string{},
+		},
+		{
+			name: "rounds 50-64% emits info; hours>=40% triggers stacking_drag; yield<20% triggers speculative_low_yield",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				OpenPRs: 10, StackedPRs: 3, MaxStackDepth: 2, OpenHoursTotal: 100, OpenHoursStacked: 40,
+				CandEnded: 6, CandMergedOn: 1, CandBatchEnded: 4, CandBatchMergedOn: 0, CandCancelled: 5, TopCancelReason: "head left line", TopCancelCount: 5,
+				RoundsTotal: 12, RoundsClassed: 10, RoundsNothingPushed: 3, RoundsRepeat: 2, // 50% -> info
+			},
+			wantKinds: map[string]string{
+				"stacking_drag":         "warn",
+				"speculative_low_yield": "warn",
+				"babysit_round_churn":   "info",
+			},
+		},
+		{
+			name: "rounds >= 65% escalates babysit_round_churn to warn",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				RoundsTotal: 20, RoundsClassed: 20, RoundsNothingPushed: 10, RoundsRepeat: 3, // 65% -> warn
+			},
+			wantKinds: map[string]string{
+				"babysit_round_churn": "warn",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := doctorPipelineFindings([]CIPipelineHealth{tc.in})
+			if len(got) != len(tc.wantKinds) {
+				t.Fatalf("got %d findings (%+v), want %d (%+v)", len(got), got, len(tc.wantKinds), tc.wantKinds)
+			}
+			for _, f := range got {
+				wantLvl, ok := tc.wantKinds[f.Kind]
+				if !ok || f.Level != wantLvl {
+					t.Errorf("finding %q level=%q, want %q (ok=%v)", f.Kind, f.Level, wantLvl, ok)
+				}
+				if f.Kind == "speculative_low_yield" && tc.in.CandBatchEnded > 0 && !strings.Contains(f.Detail, "multi-PR batches: 0/4") {
+					t.Errorf("expected multi-PR batch detail, got %q", f.Detail)
+				}
+			}
+		})
+	}
+}
+
+func TestCIDoctorMergedCandidateSHAsEndToEnd(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := be.clockNow()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, be.p.ID, be.f.ID, "me/app"); err != nil {
+		t.Fatal(err)
+	}
+	mergedAt := now.Add(-30 * time.Minute).UnixMilli()
+	openedAt := now.Add(-2 * time.Hour).UnixMilli()
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, merged_at, head_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 77, 'Merged on candidate', 'merged', 'main', 'feat/77', 'prhead77', 'https://forge/me/app/pulls/77', 'alice', 'passed', ?, ?, ?, ?, ?)`,
+		be.f.ID, mergedAt, openedAt, openedAt, openedAt, mergedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, _ := res.LastInsertId()
+	headsRaw, _ := json.Marshal([]stackHead{{PRID: prID, Number: 77, SHA: "prhead77"}})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO queue_stacks
+		(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, note, end_reason, created_at, ended_at)
+		VALUES (?, 'me/app', 'main', ?, 'base0', ?, 0, 'wp-queue/main/77-xyz', 'candsha77', ?, ?, ?, ?, ?)`,
+		be.f.ID, prID, string(headsRaw), stackMerged, ciLineMergedPrefix+"m77", endMerged, now.Add(-60*time.Minute).UnixMilli(), mergedAt); err != nil {
+		t.Fatal(err)
+	}
+	ref := lineRef{forge: be.f.ID, repo: "me/app", base: "main"}
+	got := be.s.mergedCandidateSHAs(be.ctx, ref, now.Add(-24*time.Hour))
+	if len(got[prID]) != 1 || got[prID][0] != "candsha77" {
+		t.Fatalf("mergedCandidateSHAs = %+v, want [%q] for pr %d", got, "candsha77", prID)
+	}
+	// Verify doctorLine wires mergedCandidateSHAs -> fullRunForMerge so the 20m candidate run wins over the 4s stub.
+	hist := &ciHistory{
+		runs: map[int64]ActionRun{
+			50: {Index: 50, Event: "push", PrettyRef: "wp-queue/main/77-xyz", Created: now.Add(-55 * time.Minute)},
+			51: {Index: 51, Event: "pull_request", PrettyRef: "feat/77", Created: now.Add(-31 * time.Minute)},
+		},
+		tasks: []ActionTask{
+			{Name: "backend", RunNumber: 50, WorkflowID: "ci.yml", Event: "push", SHA: "candsha77", Status: "success", Started: now.Add(-54 * time.Minute), Updated: now.Add(-34 * time.Minute)},
+			{Name: "current", RunNumber: 51, WorkflowID: "ci.yml", Event: "pull_request", SHA: "prhead77", Status: "success", Started: now.Add(-31 * time.Minute), Updated: now.Add(-31*time.Minute + 4*time.Second)},
+		},
+	}
+	line, _, err := be.s.doctorLine(be.ctx, ref, be.p.Key, now, &ciRepoData{hist: hist})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line.Merged) != 1 || line.Merged[0].EndedBy != "backend" || line.Merged[0].FullRun != 1200 {
+		t.Fatalf("expected doctorLine to time 20m candidate backend run, got %+v", line.Merged)
 	}
 }

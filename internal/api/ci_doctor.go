@@ -270,7 +270,7 @@ func ciDoctorText(d *core.CIDoctor, repo string, verbose bool) string {
 		}
 	}
 	if len(pipe) > 0 {
-		o.WriteString("\nPipeline health (7d; open PR stacking, candidate yield, babysit rounds):\n")
+		o.WriteString("\nPipeline health (open PR stacking [all open], candidate yield & babysit rounds [7d]):\n")
 		for _, p := range pipe {
 			fmt.Fprintf(&o, "  %s:", p.Repo)
 			var parts []string

@@ -13,15 +13,37 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
-// CIPipelineHealth summarizes end-to-end PR pipeline health per repo over the
-// last 7 days alongside live open-PR stacking load so wp ci doctor surfaces
+const (
+	// doctorPipelineWindowDays matches doctorWeek (7 days) for merge-queue
+	// candidate yield and babysitter round efficiency windows.
+	doctorPipelineWindowDays = 7
+	// doctorStackDragMinPRs avoids firing stacking_drag on tiny backlogs of
+	// 1-2 stacked PRs; 3+ stacked PRs representing >=50% of open PRs or
+	// >=40% of open PR hours indicates systemic serialization pressure.
+	doctorStackDragMinPRs   = 3
+	doctorStackDragHoursPct = 40
+	// doctorSpeculativeMinEnded requires at least 6 non-base_red ended
+	// candidates over the 7d window (matching stacksChurning's floor) before
+	// flagging speculative_low_yield when <20% were merged on.
+	doctorSpeculativeMinEnded    = 6
+	doctorSpeculativeMinYieldPct = 20
+	// doctorRoundChurnMinClassed requires at least 10 classified babysit
+	// rounds over 7d; >=50% nothing_pushed+repeat surfaces info, >=65% warns.
+	doctorRoundChurnMinClassed = 10
+	doctorRoundChurnInfoPct    = 50
+	doctorRoundChurnWarnPct    = 65
+)
+
+// CIPipelineHealth summarizes end-to-end PR pipeline health per repo: live
+// open-PR stacking load (all currently open PRs) alongside 7-day merge-queue
+// candidate yield and babysitter round efficiency so wp ci doctor surfaces
 // converging-stage and architectural bottlenecks, not only merge-line front
 // stalls and runner host variance.
 type CIPipelineHealth struct {
 	Repo       string `json:"repo"`
 	WindowDays int    `json:"window_days"`
 
-	// Live open-PR stacking pressure.
+	// Live open-PR stacking pressure (across all currently open PRs).
 	OpenPRs                int     `json:"open_prs"`
 	StackedPRs             int     `json:"stacked_prs"`
 	MaxStackDepth          int     `json:"max_stack_depth,omitempty"`
@@ -67,30 +89,33 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		if h, ok := byRepo[k]; ok {
 			return h
 		}
-		h := &CIPipelineHealth{Repo: repo, WindowDays: 7}
+		h := &CIPipelineHealth{Repo: repo, WindowDays: doctorPipelineWindowDays}
 		byRepo[k] = h
 		return h
 	}
 
 	// 1. Open/draft non-superseded PRs: stacking depth, open hours, pushes,
-	// and blocked-parent count.
+	// and blocked-parent count. Parent matching mirrors stackParent
+	// (same repo head_repo, newest PR ID wins, skipping kept branches;
+	// Audit #7340.8).
 	type openPRInfo struct {
 		id, forgeID  int64
 		repo         string
 		number       int
 		base, head   string
+		headRepo     string
 		armed        bool
 		ciState      string
 		mergeable    *bool
 		openedAt     int64
 		babysitState string
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.forge_id, p.repo, p.number, p.base_ref, p.head_ref,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id, p.forge_id, p.repo, p.number, p.base_ref, p.head_ref, coalesce(p.head_repo, ''),
 		p.armed_at IS NOT NULL, coalesce(p.ci_state, ''), p.mergeable, coalesce(p.opened_at, p.created_at),
 		coalesce((SELECT b.state FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL ORDER BY b.id DESC LIMIT 1), '')
 		FROM pull_requests p
 		WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
-		ORDER BY p.forge_id, lower(p.repo), p.number`)
+		ORDER BY p.forge_id, lower(p.repo), p.id ASC`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read open pull requests for pipeline health: %w", err)
 	}
@@ -99,7 +124,7 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 	for rows.Next() {
 		var p openPRInfo
 		var mergeableVal *int
-		if err := rows.Scan(&p.id, &p.forgeID, &p.repo, &p.number, &p.base, &p.head, &p.armed, &p.ciState, &mergeableVal, &p.openedAt, &p.babysitState); err != nil {
+		if err := rows.Scan(&p.id, &p.forgeID, &p.repo, &p.number, &p.base, &p.head, &p.headRepo, &p.armed, &p.ciState, &mergeableVal, &p.openedAt, &p.babysitState); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
@@ -149,22 +174,30 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		repo  string
 		head  string
 	}
+	// Because openPRs is ordered by p.id ASC, later overwrites select the
+	// newest open/draft PR per head_ref, matching stackParent. Only non-fork
+	// PRs (head_repo == "" or same repo) qualify as stack parents.
 	byHead := make(map[headKey]*openPRInfo, len(openPRs))
 	for i := range openPRs {
 		p := &openPRs[i]
-		if p.head != "" {
+		if p.head != "" && (p.headRepo == "" || strings.EqualFold(p.headRepo, p.repo)) {
 			byHead[headKey{forge: p.forgeID, repo: strings.ToLower(p.repo), head: p.head}] = p
 		}
 	}
-	parentUnstable := func(p *openPRInfo) bool {
-		if !p.armed || p.ciState == CIFailed || (p.mergeable != nil && !*p.mergeable) {
+	keptCache := map[headKey]bool{}
+	isKept := func(forgeID int64, repo, branch string) bool {
+		k := headKey{forge: forgeID, repo: strings.ToLower(repo), head: branch}
+		if v, ok := keptCache[k]; ok {
+			return v
+		}
+		v, err := s.branchKept(ctx, s.db.R, forgeID, repo, branch)
+		if err != nil {
+			// Conservative: treat unreadable branchKept as kept so we don't
+			// invent false stacking findings during a transient DB error.
 			return true
 		}
-		switch p.babysitState {
-		case BabysitNeedsPerson, BabysitResting, BabysitWorking, BabysitGaveUp:
-			return true
-		}
-		return false
+		keptCache[k] = v
+		return v
 	}
 
 	for i := range openPRs {
@@ -176,19 +209,22 @@ func (s *Service) doctorPipeline(ctx context.Context, now time.Time, visible fun
 		h.OpenHoursTotal += hrs
 		h.OpenPushesTotal += pushes
 
-		// Walk open parent chain (cycle-guarded).
+		// Walk open parent chain (cycle-guarded, stopping at kept branches).
 		depth := 0
 		blocked := false
 		seen := map[int64]bool{p.id: true}
 		cur := p
 		for depth < 16 {
+			if cur.base == "" || isKept(cur.forgeID, cur.repo, cur.base) {
+				break
+			}
 			par := byHead[headKey{forge: cur.forgeID, repo: strings.ToLower(cur.repo), head: cur.base}]
 			if par == nil || seen[par.id] {
 				break
 			}
 			seen[par.id] = true
 			depth++
-			if parentUnstable(par) {
+			if unstableParentReason(par.armed, false, par.mergeable, par.ciState, par.babysitState) != "" {
 				blocked = true
 			}
 			cur = par
@@ -381,13 +417,13 @@ func doctorPipelineFindings(ps []CIPipelineHealth) []CIFinding {
 	var out []CIFinding
 	for _, h := range ps {
 		repoLower := strings.ToLower(h.Repo)
-		if h.OpenPRs > 0 && h.StackedPRs >= 3 {
+		if h.OpenPRs > 0 && h.StackedPRs >= doctorStackDragMinPRs {
 			pctOpen := 100 * h.StackedPRs / h.OpenPRs
 			pctHours := 0
 			if h.OpenHoursTotal > 0 {
 				pctHours = int(math.Round(100 * h.OpenHoursStacked / h.OpenHoursTotal))
 			}
-			if h.StackedPRs*2 >= h.OpenPRs || pctHours >= 40 {
+			if h.StackedPRs*2 >= h.OpenPRs || pctHours >= doctorStackDragHoursPct {
 				detail := fmt.Sprintf("%d of %d open PRs (%d%%) are git-stacked (max depth %d), holding %.0fh of %.0fh open time (%d%%)",
 					h.StackedPRs, h.OpenPRs, pctOpen, h.MaxStackDepth, h.OpenHoursStacked, h.OpenHoursTotal, pctHours)
 				if h.OpenPushesTotal > 0 {
@@ -409,7 +445,7 @@ func doctorPipelineFindings(ps []CIPipelineHealth) []CIFinding {
 				})
 			}
 		}
-		if h.CandEnded >= 6 && h.CandMergedOn*5 < h.CandEnded {
+		if h.CandEnded >= doctorSpeculativeMinEnded && 100*h.CandMergedOn < doctorSpeculativeMinYieldPct*h.CandEnded {
 			yieldPct := 100 * h.CandMergedOn / h.CandEnded
 			detail := fmt.Sprintf("%d of %d ended merge-queue candidates (%d%%) were merged on in the last %dd (%d cancelled, %d failed, %d conflict",
 				h.CandMergedOn, h.CandEnded, yieldPct, h.WindowDays, h.CandCancelled, h.CandFailed, h.CandConflict)
@@ -431,12 +467,12 @@ func doctorPipelineFindings(ps []CIPipelineHealth) []CIFinding {
 				Next:   "wp report ci line --repo " + h.Repo,
 			})
 		}
-		if h.RoundsClassed >= 10 {
+		if h.RoundsClassed >= doctorRoundChurnMinClassed {
 			waste := h.RoundsNothingPushed + h.RoundsRepeat
 			wastePct := 100 * waste / h.RoundsClassed
-			if wastePct >= 50 {
+			if wastePct >= doctorRoundChurnInfoPct {
 				level := "info"
-				if wastePct >= 65 {
+				if wastePct >= doctorRoundChurnWarnPct {
 					level = "warn"
 				}
 				npPct := 100 * h.RoundsNothingPushed / h.RoundsClassed
