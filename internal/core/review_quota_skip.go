@@ -311,6 +311,10 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if !p.Known() || p.Effort == "minimal" || p.Effort == "low" {
 		return false
 	}
+	// Every entry in trustedAuditBar is a Tier-2 peer. Because strength.Compare
+	// only enforces version ordering within the same lineage, check every entry
+	// so older same-lineage models (e.g. grok-4.6-*, claude-sonnet-5-4) cannot
+	// bypass their family's minimum version bar via a cross-lineage peer.
 	if models, ok := opencode.ParseWeakest(bar); ok && len(models) > 0 {
 		for _, bm := range models {
 			if v, _ := strength.Compare(p, strength.Parse(bm, "")); v == strength.Weaker {

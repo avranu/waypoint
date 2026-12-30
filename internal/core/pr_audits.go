@@ -660,6 +660,8 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 		}
 	} else if isReviewFloorBar(aCopy.Weakest) {
 		aCopy.Weakest = ""
+	} else if isTrustedAuditBar(aCopy.Weakest) {
+		aCopy.Weakest = trustedAuditBar
 	}
 	models, _ := json.Marshal(aCopy.chain)
 	p2 := *prep1

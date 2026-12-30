@@ -506,6 +506,9 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 // parseBarModels splits a single model name or comma-separated weakest bar
 // list into individually parsed Models so family-match precedence and trailing
 // effort suffixes never bleed across comma-separated entries (WP-3053).
+// Splits directly rather than importing internal/opencode so package strength
+// stays decoupled from gateway wire syntax and continues accepting Parse inputs
+// such as context-window brackets; wire encoders enforce opencode.ParseWeakest.
 func parseBarModels(bar string) []Model {
 	trimmed := strings.TrimSpace(bar)
 	if trimmed == "" {
@@ -587,6 +590,10 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 			return trustedBar
 		}
 		if targetWeakerThanBar(finder, trustedModels) {
+			// A finder weaker than every bar entry only by effort/version while
+			// still in the lowest bar entry's tier (e.g. sonnet at low effort
+			// against a Tier-2 trustedBar) stays at trustedBar rather than
+			// dropping to a lower-tier floorBar.
 			if minTier := minBarTier(trustedModels); minTier > TierUnknown && finder.Tier() >= minTier {
 				return trustedBar
 			}

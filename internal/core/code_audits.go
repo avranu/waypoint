@@ -984,6 +984,8 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
+	} else if isTrustedAuditBar(a.Weakest) {
+		a.Weakest = trustedAuditBar
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
 	if a.Purpose == AuditObjective {
@@ -2333,9 +2335,10 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
 // bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
-// elevatedAuditBar, trustedAuditBar), any individual model listed in
-// reviewFloorBar, and any weakest list containing a model satisfied by Sonnet,
-// but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
+// elevatedAuditBar, trustedAuditBar, legacyTrustedAuditBar), any individual
+// model listed in reviewFloorBar or trustedAuditBar, and any weakest list
+// containing a model satisfied by Sonnet, but NOT custom bars explicitly
+// demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
 	if isReviewFloorBar(weakest) || isTrustedAuditBar(weakest) {
 		return true

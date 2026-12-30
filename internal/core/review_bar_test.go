@@ -1,10 +1,13 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -78,7 +81,20 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		}
 	}
 
-	for _, nonTrusted := range []string{"", reviewFloorBar, legacyReviewFloorBar, elevatedAuditBar, "claude-opus-5-5", "gemini-4-neon"} {
+	for _, nonTrusted := range []string{
+		"",
+		reviewFloorBar,
+		legacyReviewFloorBar,
+		elevatedAuditBar,
+		"claude-opus-5-5",
+		"gemini-4-neon",
+		// Partial subsets and single non-legacy members must not match trustedAuditBar (7364.5).
+		"grok-4.7-medium, claude-sonnet-5-5",
+		"claude-sonnet-5-5, gemini-helium",
+		"grok-4.7-medium, gemini-helium",
+		"claude-sonnet-5-5",
+		"gemini-helium",
+	} {
 		if isTrustedAuditBar(nonTrusted) {
 			t.Errorf("isTrustedAuditBar(%q) = true, want false", nonTrusted)
 		}
@@ -87,15 +103,21 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		}
 	}
 
-	// Individual members of trustedAuditBar are still satisfied by Sonnet.
-	models, _ := opencode.ParseWeakest(trustedAuditBar)
-	for _, m := range models {
+	// Individual members of trustedAuditBar (including bare gemini-helium and
+	// claude-sonnet-5-5) are satisfied by Sonnet; stronger Tier-3 models are not (7364.12).
+	for _, m := range []string{"grok-4.7-medium", "claude-sonnet-5-5", "gemini-helium"} {
 		if !sonnetMeetsBar(m) {
 			t.Errorf("sonnetMeetsBar(%q) = false, want true", m)
 		}
 	}
+	for _, m := range []string{"claude-opus-5-5", "gemini-4-neon"} {
+		if sonnetMeetsBar(m) {
+			t.Errorf("sonnetMeetsBar(%q) = true, want false", m)
+		}
+	}
 
-	// nonGatewayModelMeetsBar enforces Tier-2 discipline for both current and legacy trusted bars.
+	// nonGatewayModelMeetsBar enforces Tier-2 discipline and per-lineage minimum
+	// versions for both current and legacy trusted bars.
 	for _, bar := range []string{trustedAuditBar, legacyTrustedAuditBar} {
 		for _, good := range []AgentModel{
 			{CLI: "cursor", Model: "grok-4.7-medium"},
@@ -110,6 +132,7 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		}
 		for _, bad := range []AgentModel{
 			{CLI: "claude", Model: "claude-haiku-5-5"},
+			{CLI: "cursor", Model: "grok-4.6-medium"},
 			{CLI: assessorCLI, Model: "gemini-helium-low"},
 			{CLI: "opencode", Model: "openrouter/meta/muse-ember-1.1:free"},
 		} {
@@ -117,6 +140,11 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 				t.Errorf("nonGatewayModelMeetsBar(%+v, %q) = true, want false", bad, bar)
 			}
 		}
+	}
+	// Exercises entries after the first in trustedAuditBar: claude-sonnet-5-4
+	// clears grok-4.7-medium (cross-lineage Tier 2) but fails claude-sonnet-5-5 (7364.4).
+	if nonGatewayModelMeetsBar(AgentModel{CLI: "claude", Model: "claude-sonnet-5-4"}, trustedAuditBar) {
+		t.Errorf("nonGatewayModelMeetsBar(claude-sonnet-5-4, trustedAuditBar) = true, want false")
 	}
 
 	// Behavioral DB checks: historical legacyTrustedAuditBar rows in review_stakes
@@ -141,7 +169,7 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacyAuditID, _ := res.LastInsertId()
-	pr := &PullRequest{ID: prID, HeadSHA: "sha902"}
+	pr := &PullRequest{ID: prID, ForgeID: forgeID, Repo: "acme/app", Number: 902, HeadSHA: "sha902"}
 
 	gotTrusted, err := a.s.prAuditAtHead(a.ctx, pr, "claude-opus-5-5", trustedAuditBar, nil)
 	if err != nil || gotTrusted != legacyAuditID {
@@ -166,8 +194,131 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		t.Fatalf("roundStakes upgraded legacy bar = %q, want %q", st.bar, trustedAuditBar)
 	}
 
+	// prepareAudit and preparePairedSecondAudit upgrade legacyTrustedAuditBar and
+	// non-canonical trusted spellings to canonical trustedAuditBar on both gateway
+	// and non-gateway chains (7364.3, 7364.9).
+	for _, rawBar := range []string{legacyTrustedAuditBar, "gemini-helium, claude-sonnet-5-5, grok-4.7-medium"} {
+		for _, ch := range [][]AgentModel{
+			{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			{{CLI: "claude", Model: "opus"}},
+		} {
+			prep, _, err := a.s.prepareAudit(a.ctx, a.admin, AuditInput{
+				Project: a.p.Key,
+				Repo:    "acme/app",
+				Target:  "pr",
+				PR:      902,
+				chain:   ch,
+				weakest: rawBar,
+			})
+			if err != nil {
+				t.Fatalf("prepareAudit(%q, %v): %v", rawBar, ch, err)
+			}
+			if prep.audit.Weakest != trustedAuditBar {
+				t.Fatalf("prepareAudit(%q, %v) weakest = %q, want %q", rawBar, ch, prep.audit.Weakest, trustedAuditBar)
+			}
+			p2 := preparePairedSecondAudit(prep, AuditInput{chain: ch, weakest: rawBar})
+			if p2 == nil || p2.audit.Weakest != trustedAuditBar {
+				t.Fatalf("preparePairedSecondAudit(%q, %v) weakest = %v, want %q", rawBar, ch, p2, trustedAuditBar)
+			}
+		}
+	}
+
 	// complexAuditJob still recognizes legacyTrustedAuditBar on stored audits.
 	if why := a.s.complexAuditJob(a.ctx, &CodeAudit{Weakest: legacyTrustedAuditBar}, AgentModel{CLI: "claude", Model: "sonnet"}); why != complexAudit {
 		t.Fatalf("complexAuditJob(legacyTrustedAuditBar) = %q, want %q", why, complexAudit)
+	}
+
+	// Legacy trusted bar reaches highStakesFirst (routeAuditChain, cursorYieldPolicyFor)
+	// and cursor-pace gate (planFirstHeadPRAudits) under PoolPaceAhead (7364.6).
+	now := a.s.now()
+	seedCursorQuotaSample(t, a.s, a.admin, now.Add(24*24*time.Hour), 60.0)
+	if pace := a.s.CursorQuotaPace(a.ctx, a.admin.User.ID, now); pace.Kind != PoolPaceAhead {
+		t.Fatalf("cursor pace = %s, want ahead", pace.Kind)
+	}
+	baseChain := []AgentModel{{CLI: "cursor", Model: "grok-4.7-medium"}, {CLI: GatewayCLI, Model: gatewayAuditModel}}
+	routedFloor := a.s.routeAuditChain(a.ctx, baseChain, auditRoutingContext{
+		ownerID:   a.admin.User.ID,
+		projectID: a.p.ID,
+		repo:      "acme/app",
+		target:    "pr",
+		ref:       "sha902-fresh",
+		prID:      prID + 999,
+		weakest:   reviewFloorBar,
+	})
+	if len(routedFloor) == 0 || routedFloor[0].CLI == "cursor" {
+		t.Fatalf("routeAuditChain(reviewFloorBar) under PoolPaceAhead = %v, want cursor demoted", routedFloor)
+	}
+	routed := a.s.routeAuditChain(a.ctx, baseChain, auditRoutingContext{
+		ownerID:   a.admin.User.ID,
+		projectID: a.p.ID,
+		repo:      "acme/app",
+		target:    "pr",
+		ref:       "sha902-fresh",
+		prID:      prID + 999, // fresh PR with no prior passes
+		weakest:   legacyTrustedAuditBar,
+	})
+	if len(routed) == 0 || routed[0].CLI != "cursor" {
+		t.Fatalf("routeAuditChain(legacyTrustedAuditBar) under PoolPaceAhead = %v, want cursor first", routed)
+	}
+	sr := &stepRepo{Forge: &Forge{BaseURL: "https://git.example.com"}, Repo: "acme/app"}
+	if _, shouldYield := a.s.cursorYieldPolicyFor(a.ctx, &CodeAudit{
+		ownerID:   a.admin.User.ID,
+		projectID: a.p.ID,
+		Repo:      "acme/app",
+		Target:    "pr",
+		Ref:       "sha902-fresh",
+		chain:     baseChain,
+		Weakest:   reviewFloorBar,
+	}, sr, baseChain[0], now); !shouldYield {
+		t.Fatalf("cursorYieldPolicyFor(reviewFloorBar) under PoolPaceAhead did not yield")
+	}
+	if _, shouldYield := a.s.cursorYieldPolicyFor(a.ctx, &CodeAudit{
+		ownerID:   a.admin.User.ID,
+		projectID: a.p.ID,
+		Repo:      "acme/app",
+		Target:    "pr",
+		Ref:       "sha902-fresh",
+		chain:     baseChain,
+		Weakest:   legacyTrustedAuditBar,
+	}, sr, baseChain[0], now); shouldYield {
+		t.Fatalf("cursorYieldPolicyFor(legacyTrustedAuditBar) under PoolPaceAhead yielded on high-stakes first pass")
+	}
+	freshPR := &PullRequest{ID: prID + 999, ForgeID: forgeID, Repo: "acme/app", Number: 903, HeadSHA: "sha903"}
+	_, secondLegacy := a.s.planFirstHeadPRAudits(a.ctx, freshPR, a.admin.User.ID, AuditInput{weakest: legacyTrustedAuditBar}, pipeline.MultiModelConfig{}, false)
+	_, secondCurrent := a.s.planFirstHeadPRAudits(a.ctx, freshPR, a.admin.User.ID, AuditInput{weakest: trustedAuditBar}, pipeline.MultiModelConfig{}, false)
+	if (secondLegacy == nil) != (secondCurrent == nil) {
+		t.Fatalf("planFirstHeadPRAudits mismatch: legacy second=%v vs current second=%v", secondLegacy, secondCurrent)
+	}
+
+	// Council sibling promotion treats legacyTrustedAuditBar siblings as trusted
+	// on high-stakes rounds and refuses floor-bar siblings (7364.6).
+	sibKeyFloor := fmt.Sprintf(familyAuditKey, roundID, "deepseek")
+	sibKeyLegacy := fmt.Sprintf(familyAuditKey, roundID, "gemini")
+	resFloor, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, pr_id, pr_number, repo, target, ref, status, model, models, weakest, request_key, owner_id, created_at)
+		VALUES (?, ?, ?, 902, 'acme/app', 'pr', 'sha902', 'done', 'deepseek-v4.1-flash', '[{"cli":"gateway","model":"audit"}]', ?, ?, ?, 0)`,
+		a.p.ID, forgeID, prID, reviewFloorBar, sibKeyFloor, a.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floorSibID, _ := resFloor.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem) VALUES (?, 1, 'Floor finding', 'a.go', 1, 'high', 'bug')`, floorSibID); err != nil {
+		t.Fatal(err)
+	}
+	resLegSib, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, pr_id, pr_number, repo, target, ref, status, model, models, weakest, request_key, owner_id, created_at)
+		VALUES (?, ?, ?, 902, 'acme/app', 'pr', 'sha902', 'done', 'gemini-helium', '[{"cli":"gateway","model":"audit"}]', ?, ?, ?, 0)`,
+		a.p.ID, forgeID, prID, legacyTrustedAuditBar, sibKeyLegacy, a.admin.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySibID, _ := resLegSib.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem) VALUES (?, 1, 'Trusted finding', 'a.go', 2, 'high', 'bug')`, legacySibID); err != nil {
+		t.Fatal(err)
+	}
+	promoted, _, err := a.s.promoteFinishedCouncilSibling(a.ctx, a.step(), &roundRow{id: roundID, key: iss.Key, createdAt: 0}, nil, 0, a.s.nowMS())
+	if err != nil {
+		t.Fatalf("promoteFinishedCouncilSibling: %v", err)
+	}
+	if promoted == nil || promoted.ID != legacySibID {
+		t.Fatalf("promoteFinishedCouncilSibling promoted = %v, want legacy trusted sibling %d (skipping floor sibling %d)", promoted, legacySibID, floorSibID)
 	}
 }
