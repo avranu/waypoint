@@ -575,6 +575,8 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 	if f.token == "" {
 		return invalid("the forge has no API token; add one in Admin → Forges")
 	}
+	// An overlap action checking this label finishes first, or sees the change.
+	defer s.prUrgencyLocks.lock(pr.ID)()
 	add, remove := []string{CIUrgentLabel}, []string(nil)
 	if !on {
 		add, remove = nil, add

@@ -339,12 +339,15 @@ type Service struct {
 	ranker  rankerState
 	goals   goalState
 
-	sessCache                       sessionCache
-	stopWaits                       stopWaits
-	shipWaits                       shipWaits
-	babysitLocks                    keyedLocks
-	overlapLocks                    keyedLocks
-	overlapPRDispatchLocks          keyedLocks
+	sessCache              sessionCache
+	stopWaits              stopWaits
+	shipWaits              shipWaits
+	babysitLocks           keyedLocks
+	overlapLocks           keyedLocks
+	overlapPRDispatchLocks keyedLocks
+	// prUrgencyLocks orders a ci-urgent label change (labelPRUrgent) with the
+	// overlap actions that depend on it (lockUrgency).
+	prUrgencyLocks                  keyedLocks
 	overlapClean                    overlapCleanCache
 	overlapBeforeDispatchCommitHook func(overlapID, jobID int64)                                                               // tests: runs after EnqueueRunnerJob and before the dispatch CAS UPDATE
 	heldBeforeHook                  func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads

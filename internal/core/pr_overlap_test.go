@@ -3417,4 +3417,140 @@ func TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent(t *testing.T) {
 				p51.ID, rctx.Signal.SuggestedParentID, rctx.Signal.SuggestedChildID, rctx.Signal.SuggestedOrderNote)
 		}
 	})
+
+	// Races: ci-urgent lands on #51 after the overlap step has read it.
+	unlabel := func(t *testing.T, be *bsEnv, pr *PullRequest) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '[]' WHERE id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertKeptSeparate := func(t *testing.T, be *bsEnv, ovID int64) {
+		t.Helper()
+		be.s.Wait()
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusResolved || ov.Action != PROverlapActionKeepSeparate {
+			t.Fatalf("expected resolved/keep_separate, got status=%q action=%q note=%q", ov.Status, ov.Action, ov.OutcomeNote)
+		}
+		if len(be.sg.baseEdits) != 0 || be.pr(51).BaseRef != "main" {
+			t.Fatalf("ci-urgent #51 must not be retargeted, edits=%v base=%q", be.sg.baseEdits, be.pr(51).BaseRef)
+		}
+	}
+	toApply := func(t *testing.T, be *bsEnv, ovID int64, action string, parent, child, keep, closing, target int64) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pr_overlaps
+			SET status = ?, stage = ?, action = ?, parent_pr_id = ?, child_pr_id = ?, keep_pr_id = ?, close_pr_id = ?,
+			    target_pr_id = ?, runner_job_id = NULL
+			WHERE id = ?`,
+			PROverlapStatusApplying, "apply", action, nullID(parent), nullID(child), nullID(keep), nullID(closing), target, ovID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("stage1_urgent_label_between_guard_and_retarget", func(t *testing.T) {
+		be, _, p51, ovID, jobID := setupPair(t, false)
+		unlabel(t, be, p51)
+		// The label commits with the Stage-2 transition: after the first guard,
+		// before the base change.
+		if _, err := be.s.db.W.ExecContext(be.ctx, fmt.Sprintf(`CREATE TRIGGER urgent_late AFTER UPDATE OF status ON pr_overlaps
+			WHEN NEW.status = 'applying'
+			BEGIN UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = %d; END`, p51.ID)); err != nil {
+			t.Fatal(err)
+		}
+		be.endRound(jobID, "done", "", map[string]any{
+			"structured": PROverlapDecision{Action: PROverlapActionStack, ParentPRNumber: 50, ChildPRNumber: 51, Summary: "stack"},
+			"pushed":     false,
+		})
+		assertKeptSeparate(t, be, ovID)
+	})
+
+	t.Run("stage2_urgent_label_between_load_and_guard", func(t *testing.T) {
+		be, p50, p51, ovID, _ := setupPair(t, false)
+		unlabel(t, be, p51)
+		toApply(t, be, ovID, PROverlapActionStack, p50.ID, p51.ID, 0, 0, p51.ID)
+		// The dispatch reads the clock after loading both PRs and before the guard.
+		now := be.clockNow()
+		var once sync.Once
+		be.s.SetClock(func() time.Time {
+			once.Do(func() {
+				if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = ?`, p51.ID); err != nil {
+					t.Error(err)
+				}
+			})
+			return now
+		})
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatal(err)
+		}
+		assertKeptSeparate(t, be, ovID)
+	})
+
+	t.Run("stage2_consolidate_not_dispatched_once_close_is_urgent", func(t *testing.T) {
+		be, p50, p51, ovID, _ := setupPair(t, false)
+		toApply(t, be, ovID, PROverlapActionConsolidate, 0, 0, p50.ID, p51.ID, p50.ID)
+		before := len(overlapReconcileJobs(t, be))
+		if err := be.s.dispatchPROverlapReconcile(be.ctx, ovID); err != nil {
+			t.Fatal(err)
+		}
+		assertKeptSeparate(t, be, ovID)
+		if after := len(overlapReconcileJobs(t, be)); after != before {
+			t.Fatalf("expected no Stage-2 job, before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("stage2_consolidate_pushed_leaves_urgent_pr_open", func(t *testing.T) {
+		be, _, p51, ovID, jobID := setupPair(t, false)
+		unlabel(t, be, p51)
+		be.sharedLogins() // lets an agent supersede #51
+		dec := PROverlapDecision{Action: PROverlapActionConsolidate, KeepPRNumber: 50, ClosePRNumber: 51, Summary: "consolidate"}
+		be.endRound(jobID, "done", "", map[string]any{"structured": dec, "pushed": false})
+		be.s.Wait()
+		jobs := overlapReconcileJobs(t, be)
+		if len(jobs) != 2 {
+			t.Fatalf("expected a Stage-2 job, got %d jobs", len(jobs))
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = ?`, p51.ID); err != nil {
+			t.Fatal(err)
+		}
+		dec.ImplementedOnBranch, dec.ConflictsResolved = "feat-50", true
+		be.endRound(jobs[1], "done", "", map[string]any{"structured": dec, "pushed": true, "commit": "50combined", "commits": []string{"50combined"}})
+		be.s.Wait()
+		ov, err := be.s.GetPROverlap(be.ctx, be.admin, ovID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ov.Status != PROverlapStatusNeedsPerson || !strings.Contains(ov.OutcomeNote, "ci-urgent #51 was left open") {
+			t.Fatalf("expected needs_person with #51 left open, got status=%q note=%q", ov.Status, ov.OutcomeNote)
+		}
+		if got := be.pr(51); got.SupersededAt != nil {
+			t.Fatalf("ci-urgent #51 must not be superseded: %+v", got)
+		}
+	})
+
+	t.Run("urgent_label_write_waits_for_overlap_action", func(t *testing.T) {
+		be, p50, p51, _, _ := setupPair(t, false)
+		unlabel(t, be, p51)
+		unlock := be.s.lockUrgency(p50.ID, p51.ID)
+		done := make(chan error, 1)
+		go func() {
+			_, err := be.s.SetPRUrgent(be.ctx, be.admin, p51.ID, true)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			unlock()
+			t.Fatalf("label written during a locked overlap action (err=%v)", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		unlock()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if !be.pr(51).urgent() {
+			t.Fatal("expected #51 to be ci-urgent after unlock")
+		}
+	})
 }
