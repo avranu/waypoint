@@ -78,29 +78,32 @@ func (w *prWaitResult) at() string {
 	return fmt.Sprintf("%s#%d at %s", w.Repo, w.Number, shortSHA(w.HeadSHA))
 }
 
+// prLogCheck is one check entry in prLogs.
+type prLogCheck struct {
+	Name        string `json:"name"`
+	State       string `json:"state"`
+	Description string `json:"description"`
+	URL         string `json:"url"`
+	Excerpt     string `json:"excerpt"`
+	Log         string `json:"log"`
+	Lines       int    `json:"lines"`
+	Shown       int    `json:"shown"`
+	Cut         bool   `json:"cut"`
+	Found       bool   `json:"found"`
+	From        string `json:"from"`
+	Error       string `json:"error"`
+	Fault       *struct {
+		What   string `json:"what"`
+		Kind   string `json:"kind"`
+		Runner string `json:"runner"`
+	} `json:"runner_fault"`
+}
+
 // prLogs is the server's answer to wp pr log.
 type prLogs struct {
-	Number  int    `json:"number"`
-	HeadSHA string `json:"head_sha"`
-	Checks  []struct {
-		Name        string `json:"name"`
-		State       string `json:"state"`
-		Description string `json:"description"`
-		URL         string `json:"url"`
-		Excerpt     string `json:"excerpt"`
-		Log         string `json:"log"`
-		Lines       int    `json:"lines"`
-		Shown       int    `json:"shown"`
-		Cut         bool   `json:"cut"`
-		Found       bool   `json:"found"`
-		From        string `json:"from"`
-		Error       string `json:"error"`
-		Fault       *struct {
-			What   string `json:"what"`
-			Kind   string `json:"kind"`
-			Runner string `json:"runner"`
-		} `json:"runner_fault"`
-	} `json:"checks"`
+	Number  int          `json:"number"`
+	HeadSHA string       `json:"head_sha"`
+	Checks  []prLogCheck `json:"checks"`
 }
 
 func (l *prLogs) text(full bool) string {
@@ -136,7 +139,7 @@ func (l *prLogs) text(full bool) string {
 		}
 		b.WriteString(head + "\n")
 		if c.Description != "" {
-			b.WriteString(c.Description + "\n")
+			b.WriteString(kernel.Untrusted(c.Description) + "\n")
 		}
 		if c.Error != "" {
 			b.WriteString("(<untrusted>" + kernel.Untrusted(c.Error) + "</untrusted>)\n")
