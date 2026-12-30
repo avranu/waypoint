@@ -101,6 +101,9 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		if sameAuditBar(nonTrusted, trustedAuditBar) || sameAuditBar(nonTrusted, legacyTrustedAuditBar) {
 			t.Errorf("sameAuditBar(%q, trusted) = true, want false", nonTrusted)
 		}
+		if ex := auditFamilyExclude(nonTrusted, "claude-opus-5-5"); !slices.Contains(ex, "*claude*") {
+			t.Errorf("auditFamilyExclude(%q, claude-opus-5-5) = %v, want *claude* exclude", nonTrusted, ex)
+		}
 	}
 
 	// Individual members of trustedAuditBar (including bare gemini-helium and
@@ -199,16 +202,18 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 
 	a.stopWith("Shipped as #902.")
 	roundID := a.step().reviewID.Int64
-	if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO review_stakes(round_id, rule, tier, why, bar, created_at) VALUES (?, ?, ?, 'high risk', ?, 0)`,
-		roundID, StakesRule, StakesHigh, legacyTrustedAuditBar); err != nil {
-		t.Fatal(err)
-	}
-	st, err := a.s.roundStakes(a.ctx, roundID)
-	if err != nil {
-		t.Fatalf("roundStakes(%d): %v", roundID, err)
-	}
-	if st.bar != trustedAuditBar {
-		t.Fatalf("roundStakes upgraded legacy bar = %q, want %q", st.bar, trustedAuditBar)
+	for _, storedBar := range []string{legacyTrustedAuditBar, trustedAuditBar} {
+		if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO review_stakes(round_id, rule, tier, why, bar, created_at) VALUES (?, ?, ?, 'high risk', ?, 0)`,
+			roundID, StakesRule, StakesHigh, storedBar); err != nil {
+			t.Fatal(err)
+		}
+		st, err := a.s.roundStakes(a.ctx, roundID)
+		if err != nil {
+			t.Fatalf("roundStakes(%d, %q): %v", roundID, storedBar, err)
+		}
+		if st.bar != trustedAuditBar {
+			t.Fatalf("roundStakes(%q) = %q, want %q", storedBar, st.bar, trustedAuditBar)
+		}
 	}
 
 	// prepareAudit and preparePairedSecondAudit upgrade legacyTrustedAuditBar and
@@ -240,13 +245,16 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 		}
 	}
 
-	// complexAuditJob still recognizes legacyTrustedAuditBar on stored audits.
-	if why := a.s.complexAuditJob(a.ctx, &CodeAudit{Weakest: legacyTrustedAuditBar}, AgentModel{CLI: "claude", Model: "sonnet"}); why != complexAudit {
-		t.Fatalf("complexAuditJob(legacyTrustedAuditBar) = %q, want %q", why, complexAudit)
+	// complexAuditJob recognizes both current and legacy trustedAuditBar (7428.2).
+	for _, bar := range []string{trustedAuditBar, legacyTrustedAuditBar} {
+		if why := a.s.complexAuditJob(a.ctx, &CodeAudit{Weakest: bar}, AgentModel{CLI: "claude", Model: "sonnet"}); why != complexAudit {
+			t.Fatalf("complexAuditJob(%q) = %q, want %q", bar, why, complexAudit)
+		}
 	}
 
-	// Legacy trusted bar reaches highStakesFirst (routeAuditChain, cursorYieldPolicyFor)
-	// and cursor-pace gate (planFirstHeadPRAudits) under PoolPaceAhead (7364.6).
+	// Both current and legacy trusted bars reach highStakesFirst (routeAuditChain,
+	// cursorYieldPolicyFor) and cursor-pace gate (planFirstHeadPRAudits) under
+	// PoolPaceAhead (7364.6, 7428.2).
 	now := a.s.now()
 	seedCursorQuotaSample(t, a.s, a.admin, now.Add(24*24*time.Hour), 60.0)
 	if pace := a.s.CursorQuotaPace(a.ctx, a.admin.User.ID, now); pace.Kind != PoolPaceAhead {
@@ -265,18 +273,6 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 	if len(routedFloor) == 0 || routedFloor[0].CLI == "cursor" {
 		t.Fatalf("routeAuditChain(reviewFloorBar) under PoolPaceAhead = %v, want cursor demoted", routedFloor)
 	}
-	routed := a.s.routeAuditChain(a.ctx, baseChain, auditRoutingContext{
-		ownerID:   a.admin.User.ID,
-		projectID: a.p.ID,
-		repo:      "acme/app",
-		target:    "pr",
-		ref:       "sha902-fresh",
-		prID:      prID + 999, // fresh PR with no prior passes
-		weakest:   legacyTrustedAuditBar,
-	})
-	if len(routed) == 0 || routed[0].CLI != "cursor" {
-		t.Fatalf("routeAuditChain(legacyTrustedAuditBar) under PoolPaceAhead = %v, want cursor first", routed)
-	}
 	sr := &stepRepo{Forge: &Forge{BaseURL: "https://git.example.com"}, Repo: "acme/app"}
 	if _, shouldYield := a.s.cursorYieldPolicyFor(a.ctx, &CodeAudit{
 		ownerID:   a.admin.User.ID,
@@ -289,16 +285,30 @@ func TestTrustedAuditBarLegacyCompatibility(t *testing.T) {
 	}, sr, baseChain[0], now); !shouldYield {
 		t.Fatalf("cursorYieldPolicyFor(reviewFloorBar) under PoolPaceAhead did not yield")
 	}
-	if _, shouldYield := a.s.cursorYieldPolicyFor(a.ctx, &CodeAudit{
-		ownerID:   a.admin.User.ID,
-		projectID: a.p.ID,
-		Repo:      "acme/app",
-		Target:    "pr",
-		Ref:       "sha902-fresh",
-		chain:     baseChain,
-		Weakest:   legacyTrustedAuditBar,
-	}, sr, baseChain[0], now); shouldYield {
-		t.Fatalf("cursorYieldPolicyFor(legacyTrustedAuditBar) under PoolPaceAhead yielded on high-stakes first pass")
+	for _, bar := range []string{trustedAuditBar, legacyTrustedAuditBar} {
+		routed := a.s.routeAuditChain(a.ctx, baseChain, auditRoutingContext{
+			ownerID:   a.admin.User.ID,
+			projectID: a.p.ID,
+			repo:      "acme/app",
+			target:    "pr",
+			ref:       "sha902-fresh",
+			prID:      prID + 999, // fresh PR with no prior passes
+			weakest:   bar,
+		})
+		if len(routed) == 0 || routed[0].CLI != "cursor" {
+			t.Fatalf("routeAuditChain(%q) under PoolPaceAhead = %v, want cursor first", bar, routed)
+		}
+		if _, shouldYield := a.s.cursorYieldPolicyFor(a.ctx, &CodeAudit{
+			ownerID:   a.admin.User.ID,
+			projectID: a.p.ID,
+			Repo:      "acme/app",
+			Target:    "pr",
+			Ref:       "sha902-fresh",
+			chain:     baseChain,
+			Weakest:   bar,
+		}, sr, baseChain[0], now); shouldYield {
+			t.Fatalf("cursorYieldPolicyFor(%q) under PoolPaceAhead yielded on high-stakes first pass", bar)
+		}
 	}
 	freshPR := &PullRequest{ID: prID + 999, ForgeID: forgeID, Repo: "acme/app", Number: 903, HeadSHA: "sha903"}
 	_, secondLegacy := a.s.planFirstHeadPRAudits(a.ctx, freshPR, a.admin.User.ID, AuditInput{weakest: legacyTrustedAuditBar}, pipeline.MultiModelConfig{}, false)

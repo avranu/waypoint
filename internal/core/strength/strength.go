@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // Efforts are the reasoning levels, weakest first.
@@ -503,23 +504,20 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
 }
 
-// parseBarModels splits a single model name or comma-separated weakest bar
-// list into individually parsed Models so family-match precedence and trailing
-// effort suffixes never bleed across comma-separated entries (WP-3053).
-// Splits directly rather than importing internal/opencode so package strength
-// stays decoupled from gateway wire syntax and continues accepting Parse inputs
-// such as context-window brackets; wire encoders enforce opencode.ParseWeakest.
+// parseBarModels parses a single model name or comma-separated weakest bar list
+// via opencode.ParseWeakest (the single weakest-list syntax parser) and parses
+// each entry individually so family-match precedence and trailing effort
+// suffixes never bleed across entries (WP-3053). Empty or malformed specs
+// return nil so VerifierBar fails closed instead of diverging from wire
+// validation.
 func parseBarModels(bar string) []Model {
-	trimmed := strings.TrimSpace(bar)
-	if trimmed == "" {
+	names, ok := opencode.ParseWeakest(bar)
+	if !ok || len(names) == 0 {
 		return nil
 	}
-	parts := strings.Split(trimmed, ",")
-	out := make([]Model, 0, len(parts))
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
-			out = append(out, Parse(s, ""))
-		}
+	out := make([]Model, 0, len(names))
+	for _, name := range names {
+		out = append(out, Parse(name, ""))
 	}
 	return out
 }
