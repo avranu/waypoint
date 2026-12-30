@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -191,8 +192,12 @@ func TestCursorReadRulesRefuseANameWithAStar(t *testing.T) {
 }
 
 func TestConfinedJobsRefuseCLIsThatCannotBeConfined(t *testing.T) {
+	oldGuard := agyReadGuard
+	agyReadGuard = func() error { return nil }
+	t.Cleanup(func() { agyReadGuard = oldGuard })
+
 	p := &runnerProc{ocFormatKnown: true}
-	for _, cli := range []string{"codex", "cursor", "antigravity"} {
+	for _, cli := range []string{"codex", "cursor"} {
 		_, err := p.buildDriver(context.Background(), agentJob{CLI: cli, ReadOnly: true, Permission: "read", Confine: true}, "/bin/x", t.TempDir())
 		if err == nil || !strings.Contains(err.Error(), "can't be confined") {
 			t.Errorf("%s: %v", cli, err)
@@ -201,18 +206,27 @@ func TestConfinedJobsRefuseCLIsThatCannotBeConfined(t *testing.T) {
 	if _, err := p.buildDriver(context.Background(), agentJob{CLI: "codex", ReadOnly: true, Permission: "read"}, "/bin/x", t.TempDir()); err != nil {
 		t.Errorf("an unmarked read job was refused: %v", err)
 	}
-	for _, cli := range []string{"claude", "opencode"} {
+	for _, cli := range []string{"claude", "opencode", "antigravity"} {
 		if _, err := p.buildDriver(context.Background(), agentJob{CLI: cli, ReadOnly: true, Permission: "read", Confine: true}, "/bin/x", t.TempDir()); err != nil {
 			t.Errorf("%s was refused: %v", cli, err)
 		}
+	}
+	// Antigravity confined read jobs must still fail closed when its hooks guard fails.
+	agyReadGuard = func() error { return errors.New("hooks missing") }
+	if _, err := p.buildDriver(context.Background(), agentJob{CLI: "antigravity", ReadOnly: true, Permission: "read", Confine: true}, "/bin/x", t.TempDir()); err == nil {
+		t.Errorf("antigravity confined read job succeeded despite failed agyReadGuard")
 	}
 }
 
 // TestJobReviewConfinementMatchesBuildDriver proves server JobReview validation
 // (EnqueueRunnerJob / RunnerPoll) and runner driver confinement (buildDriver)
 // agree for every supported CLI so an unconfined CLI can never be queued for a
-// confined JobReview and fail immediately at buildDriver (WP-2865).
+// confined JobReview and fail immediately at buildDriver (WP-2865, WP-2999).
 func TestJobReviewConfinementMatchesBuildDriver(t *testing.T) {
+	oldGuard := agyReadGuard
+	agyReadGuard = func() error { return nil }
+	t.Cleanup(func() { agyReadGuard = oldGuard })
+
 	s := newSessionEnv(t)
 	ctx := context.Background()
 	allCLIs := []string{"claude", "opencode", "codex", "cursor", "antigravity"}
@@ -224,7 +238,7 @@ func TestJobReviewConfinementMatchesBuildDriver(t *testing.T) {
 		Name:     "all-clis-box",
 		Version:  "test",
 		CLIs:     regCLIs,
-		Features: []string{core.FeatureConfine},
+		Features: []string{core.FeatureConfine, core.FeatureConfineAntigravity},
 	})
 	if err != nil {
 		t.Fatal(err)

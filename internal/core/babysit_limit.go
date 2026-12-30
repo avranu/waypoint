@@ -27,6 +27,12 @@ const limitRetry = 30 * time.Minute
 // like any failed round and the pull request still reaches a person.
 const limitTries = 4
 
+// opencodeNoBarLimitTries caps unknown-reset OpenLLMs no_model_at_bar drops
+// (6 × 5m fleet cooldown = 30m window matching limitRetry) so transient fleet
+// outages ride through short cooldowns while persistent outages still escalate
+// to needs_person (Audit 7287.1, 7296.12).
+const opencodeNoBarLimitTries = 6
+
 // cliLimit is a usage limit a round stopped on, kept per CLI in
 // babysits.cli_limits.
 type cliLimit struct {
@@ -129,9 +135,22 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		// round's limit is never read off Claude's quota (WP-2394, WP-2514, WP-2538).
 		until, known = s.limitLiftsPool(ctx, b.ownerID, msg, limitPool)
 	}
+	lowMsg := strings.ToLower(msg)
+	isOpencodeNoBar := jobCLI == "opencode" && limitKey != modelselect.PoolOpenCodeGo &&
+		(strings.Contains(lowMsg, "no_model_at_bar") || strings.Contains(lowMsg, "nothing at the quality bar") || strings.Contains(lowMsg, "no model at the"))
+	if isOpencodeNoBar {
+		// Record a fleet-wide short cooldown so every sibling babysitter skips
+		// straight to Tier 2 Antigravity instead of each burning rounds into
+		// the same OpenLLMs outage (WP-2999).
+		s.noteOpencodeNoBar(until)
+	}
 	tries := b.limits[limitKey].Tries
 	if !known {
-		if tries >= limitTries {
+		capTries := limitTries
+		if isOpencodeNoBar {
+			capTries = opencodeNoBarLimitTries
+		}
+		if tries >= capTries {
 			s.log.Info("babysit round hit a limit again with no reset known; counted", "babysit", b.ID, "round", b.Rounds[i].N, "job", jobID, "err", excerpt(msg, 200))
 			return false
 		}

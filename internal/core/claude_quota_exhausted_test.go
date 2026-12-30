@@ -24,7 +24,7 @@ func TestAuditFallsBackToAntigravityWhenClaudeQuotaExhausted(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	// Record 100% seven_day Claude Code quota.
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
@@ -251,7 +251,7 @@ func TestClaudeExhaustedAuditEdgeCases(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 
 	// 1. auditSpent on claude/sonnet alone (no quota_samples) marks claude/haiku spent too.
@@ -339,7 +339,7 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 		yes := true
 		e.runner(e.admin, "agonly-audit", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		e.s.auditSpent.note(e.clockNow(), e.admin.User.ID, claudeCLI, "haiku")
 		chain, err := e.s.checkChainFor(e.ctx, e.admin.User.ID)
@@ -380,7 +380,7 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		e.s.auditSpent.note(e.clockNow(), e.admin.User.ID, claudeCLI, "sonnet")
 		a, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
@@ -417,7 +417,7 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		a1, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
 			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-h1", Base: "main",
@@ -524,7 +524,7 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, claudeCLI, "sonnet")
 		a := &CodeAudit{
@@ -564,7 +564,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		now := ae.s.now()
 		ae.s.auditSpent.note(now, ae.admin.User.ID, claudeCLI, "sonnet")
@@ -616,7 +616,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		now := a.clockNow()
 		chain := a.s.defaultAuditChain(a.ctx)
@@ -655,7 +655,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, claudeCLI, "sonnet")
 		// Insert an active running sibling on antigravity/claude-sonnet-5-5-high.
@@ -689,7 +689,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 		yes := true
 		e.runner(e.admin, "ag-chk", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: assessorCLI, Version: "1.0", SignedIn: &yes}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		now := e.clockNow()
 		e.s.auditSpent.note(now, e.admin.User.ID, claudeCLI, "haiku")
@@ -714,7 +714,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 		})
 		now := a.clockNow()
 		repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example"}, Repo: "acme/app"}
@@ -775,7 +775,7 @@ func TestClaudeExhaustedRound2AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		now := e.clockNow()
 		// Mark Claude and antigravity:3p spent before advancing a [claude/haiku] check.
@@ -825,7 +825,7 @@ func TestUnreadableLocalFallbackNotReRunAcrossBusyGatewayRetries(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	// Exhaust Claude Code and antigravity:3p so antigravity/gemini-4-neon-high is the only local fallback.
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
@@ -981,7 +981,7 @@ func TestLocalAuditFallbackRespectsAntigravityGeminiQuotaHold(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	chain := e.s.defaultAuditChain(e.ctx)
 	repo := &stepRepo{Forge: e.f, Repo: "me/app"}
@@ -1153,7 +1153,7 @@ func TestAdvanceAuditSkipsHeldAppendedAntigravityFallback(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-held-advance-box"); err != nil {

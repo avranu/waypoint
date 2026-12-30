@@ -19,6 +19,9 @@ type OpenPRInput struct {
 	Title   string
 	Body    string
 	Draft   bool
+	// NoArm records that the caller explicitly passed --no-arm so server-side
+	// automation (including Layer 2 recovery) never auto-arms the PR (Audit 7213.3).
+	NoArm bool
 	// Ready opens an agent's pull request ready; by default it opens as a
 	// draft ("WIP: ") that Waypoint marks ready (WP-158).
 	Ready bool
@@ -282,6 +285,49 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		return nil, invalid("pre-ship quality gate blocked: %s%s", strings.Join(detRep.Failures, "; "), note)
 	}
+	// Headless RunnerJob actors (Session == 0) cannot hold an interactive
+	// pre-PR review round via gateForBranch. If this branch has an unresolved
+	// quota-deferred pre-PR review on the current head, require a completed
+	// post-reset adversarial branch audit before opening a PR so headless
+	// continuations never bypass pre-PR review (Audit 7269.1).
+	var carriedPostResetAuditID int64
+	if existing == 0 && actor != nil && actor.RunnerJob != 0 && actor.Session == 0 && !in.byWaypoint && in.Review != ShipSkip {
+		var deferSHA string
+		var deferAt int64
+		qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(e.head_sha, ''), coalesce(e.created_at, 0)
+			FROM review_quota_events e
+			JOIN issues i ON i.id = e.retro_issue_id
+			JOIN statuses st ON st.id = i.status_id
+			WHERE e.retro_issue_id IS NOT NULL
+				AND e.id = (SELECT MAX(e2.id) FROM review_quota_events e2 WHERE e2.retro_issue_id = e.retro_issue_id)
+				AND e.strategy = ?
+				AND i.title LIKE ?
+				AND st.category NOT IN (?, ?)
+				AND lower(e.repo) = lower(?)
+				AND e.branch = ?
+			ORDER BY e.id DESC LIMIT 1`,
+			QuotaStrategySkipped, quotaFollowupTitlePrefix+"%", CatDone, CatCanceled, pick.Repo, in.Head).Scan(&deferSHA, &deferAt)
+		if qerr == nil {
+			checkSHA := cmp(strings.TrimSpace(in.HeadSHA), strings.TrimSpace(deferSHA))
+			if checkSHA == "" {
+				return nil, invalid("cannot open pull request for quota-deferred branch %s without a known head commit and completed post-reset adversarial audit; run wp audit --branch %s --wait first", in.Head, in.Head)
+			}
+			var auditID int64
+			aerr := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a
+				WHERE lower(a.repo) = lower(?) AND a.status = ?
+					AND coalesce(a.commit_count, -1) != 0
+					AND coalesce(a.attempts, '') NOT LIKE '%"outcome":"nothing"%'
+					AND a.created_at >= ?
+					AND (lower(a.to_sha) = lower(?) OR lower(a.ref) = lower(?))
+					AND NOT EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND f.state = 'open' AND f.severity IN ('critical', 'high'))
+				ORDER BY a.id DESC LIMIT 1`,
+				pick.Repo, AuditDone, deferAt, checkSHA, checkSHA).Scan(&auditID)
+			if aerr != nil || auditID == 0 {
+				return nil, invalid("cannot open pull request for quota-deferred branch %s without a completed post-reset adversarial audit on %s; run wp audit --branch %s --wait first", in.Head, short(checkSHA), in.Head)
+			}
+			carriedPostResetAuditID = auditID
+		}
+	}
 	res := &OpenPRResult{}
 	if detRep != nil {
 		res.QualityWarnings = detRep.Warnings
@@ -505,8 +551,16 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			// recorded before (WP-1908, WP-2546).
 			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
 			headMismatch := in.expectedHeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch || in.NoArm); err != nil {
 				return nil, err
+			}
+			if carriedPostResetAuditID != 0 && existing != 0 {
+				if cerr := s.write(ctx, SystemActor(), func(t *tx) error {
+					_, err := t.ExecContext(ctx, `UPDATE code_audits SET pr_id = ? WHERE id = ? AND pr_id IS NULL`, existing, carriedPostResetAuditID)
+					return err
+				}); cerr != nil {
+					s.log.WarnContext(ctx, "link post-reset branch audit onto opened pull request", "audit", carriedPostResetAuditID, "pr", existing, "err", cerr)
+				}
 			}
 			res.HeadUnverified, headAsked = headMismatch, true
 			if !res.Existing {
@@ -651,8 +705,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 			s.log.WarnContext(ctx, "decline auto-merge on an unreviewed release", "pr", existing, "err", derr)
 		}
+	} else if in.NoArm && len(res.OtherTasks) == 0 {
+		// Persist explicit --no-arm even when reusing an existing draft PR or
+		// retrying after a CreatePR error so Layer 2 never auto-arms it (Audit 7213.3).
+		if err := s.write(ctx, actor, func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, existing)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "record --no-arm on existing pull request", "pr", existing, "err", err)
+		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
+	if res.Notice != "" {
+		res.NoticeNeedsAgent = true
+	}
 	for _, id := range shipIssueIDs {
 		s.recordShippedOutcome(ctx, id)
 	}

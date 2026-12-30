@@ -21,7 +21,7 @@ func auditAPEnv(t *testing.T) (*apEnv, *Runner) {
 	taskGateway(t, a.s)
 	box := a.runner(a.admin, "auditbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit, FeatureGatewayAudit}
 	})
 	a.s.Forges = newPRForge()
 	return a, box

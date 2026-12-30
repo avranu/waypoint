@@ -3193,7 +3193,8 @@ func isPersonalReason(pr *PullRequest, r string) bool {
 		auditHoldReason(r) ||
 		strings.HasPrefix(r, driftStopReason) ||
 		strings.HasPrefix(r, stackClosedPrefix) ||
-		(r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto)
+		(r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto) ||
+		(r == reasonDraft && pr.ArmedAt == nil && pr.WipAuto && pr.armDeclined != 0)
 }
 
 // onlyAuditPersonal reports whether every personal reason in reasons is an
@@ -3389,7 +3390,7 @@ type dispatched struct {
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
 	fb := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
-	cli, fallbackModel, fbWait, fellBack := fb.cli, fb.model, fb.fallbackWait, fb.fellBack
+	cli, fallbackModel, fbWait, fbWhy, fellBack := fb.cli, fb.model, fb.fallbackWait, fb.fallbackWhy, fb.fellBack
 	if fbWait != "" {
 		return dispatched{why: fbWait, wait: fbWait, cli: cli}
 	}
@@ -3460,7 +3461,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			// were made for Claude Code: Antigravity (or OpenLLMs fallback) has
 			// its own limit and its own runners.
 			fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, rungAssessor)
-			cli, fallbackModel, fbWait, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
+			cli, fallbackModel, fbWait, fbWhy, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fallbackWhy, fb2.fellBack
 			if fb2.hasRunners {
 				runners = fb2.runners
 			}
@@ -3484,7 +3485,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	if plan.rung != planned && plan.rung != rungAssessor {
 		fb2 := s.resolveRoundFallbackInfo(ctx, b, pr, plan.rung)
-		cli, fallbackModel, fbWait, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fellBack
+		cli, fallbackModel, fbWait, fbWhy, fellBack = fb2.cli, fb2.model, fb2.fallbackWait, fb2.fallbackWhy, fb2.fellBack
 		if fbWait != "" {
 			return dispatched{why: fbWait, wait: fbWait, cli: cli}
 		}
@@ -3569,6 +3570,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	// Mutate round metadata only after EnqueueRunnerJob succeeds so a failed
 	// enqueue never hands a session round tagged with a model that never ran.
+	s.fleetRecoveryOverrides.Delete(pr.ID)
 	round.CLI, round.Effort = cli, effort
 	switch plan.rung {
 	case rungAssessor:
@@ -3586,7 +3588,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		s.log.InfoContext(ctx, "babysit round fell back to OpenLLMs capability bar", "repo", pr.Repo, "number", pr.Number, "round", round.N, "bar", gatewayWeakest)
 	case isAntigravityFallback:
 		round.Ran, round.Fallback = fallbackModel, true
-		s.log.InfoContext(ctx, "babysit round fell back to Antigravity: Claude quota exhausted", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel)
+		s.log.InfoContext(ctx, "babysit round fell back to Antigravity", "repo", pr.Repo, "number", pr.Number, "round", round.N, "model", fallbackModel, "reason", cmp(fbWhy, "quota_exhausted"))
 	}
 	return dispatched{job: job.ID}
 }

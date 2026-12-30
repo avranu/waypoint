@@ -2265,7 +2265,32 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	switch {
 	case key == reviewerAuditKey:
-		in.chain, in.weakest = []AgentModel{stakes.reviewer()}, ""
+		// Never trap a pre-PR fallback reviewer in a single-model claude/sonnet
+		// chain while Claude is pace-held and healthy cross-pool Antigravity
+		// runners have headroom (WP-2964, WP-2999).
+		primary := stakes.reviewer()
+		agFallbacks := s.antigravityFallbackAuditModels(ctx, st.userID, st.projectID, model, s.now())
+		claudeHeld := false
+		pauseGuarded := false
+		if primary.CLI == claudeCLI {
+			if hold, herr := s.claudeQuotaHoldFor(ctx, s.db.R, st.userID, st.projectID); herr == nil && hold != nil {
+				if hold.Kind == PauseGuard {
+					pauseGuarded = true
+				} else {
+					claudeHeld = true
+				}
+			}
+		}
+		if pauseGuarded {
+			// Live runaway-spend PauseGuard halts failover to paid/Antigravity pools (Audit 7269.2).
+			in.chain, in.weakest = []AgentModel{primary}, ""
+		} else if claudeHeld && len(agFallbacks) > 0 {
+			in.chain, in.weakest = append(agFallbacks, primary), ""
+		} else if len(agFallbacks) > 0 {
+			in.chain, in.weakest = append([]AgentModel{primary}, agFallbacks...), ""
+		} else {
+			in.chain, in.weakest = []AgentModel{primary}, ""
+		}
 	case key == reviewAuditKey && isNamed:
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))

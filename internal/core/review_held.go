@@ -758,7 +758,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
-		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent, AllowDuplicate: bp.AllowDuplicate,
+		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent, AllowDuplicate: bp.AllowDuplicate, NoArm: bp.NoArm,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed && !sh.holdOnly && sh.pin != "" {
@@ -1032,6 +1032,8 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
+			} else if bp.NoArm {
+				notes = append(notes, "wasn't armed because --no-arm was requested")
 			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin, AllowDuplicate: bp.AllowDuplicate}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())
 			} else if mr != nil && mr.ByHand {

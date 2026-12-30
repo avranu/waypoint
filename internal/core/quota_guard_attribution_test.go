@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -882,7 +883,7 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 		},
 		"guardJobs": {
 			sql:  sqlGuardJobsQuery,
-			args: []any{hourAgo, uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
+			args: []any{hourAgo, now.Add(24 * time.Hour).UnixMilli(), uid, JobAgent, JobReview, JobAudit, now.UnixMilli()},
 		},
 		"escalationRefusedUntil_claude": {
 			sql:  sqlEscalationRefusedQuery,
@@ -912,10 +913,192 @@ func TestGuardQueriesUseFinishedIndex(t *testing.T) {
 			}
 			joined := strings.Join(plans, "\n")
 			usesPrune := strings.Contains(joined, "SEARCH runner_jobs USING INDEX runner_jobs_prune") ||
-				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_prune")
+				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_prune") ||
+				strings.Contains(joined, "SEARCH runner_jobs USING INDEX runner_jobs_guard_window") ||
+				strings.Contains(joined, "SEARCH runner_jobs USING COVERING INDEX runner_jobs_guard_window")
 			if strings.Contains(joined, "SCAN runner_jobs") || strings.Contains(joined, "runner_jobs_owner") || !usesPrune {
-				t.Fatalf("%s did not search runner_jobs via runner_jobs_prune:\n%s", name, joined)
+				t.Fatalf("%s did not search runner_jobs via runner_jobs_prune/runner_jobs_guard_window:\n%s", name, joined)
 			}
 		})
+	}
+}
+
+// TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset verifies that all five
+// 0421 covering indexes are selected by SQLite's query planner for the
+// GET /api/v1/usage/guard hot paths and that QuotaGuard(days=14) completes fast
+// on a realistic multi-month dataset without O(days^2) blowup (WP-2999).
+func TestQuotaGuardUsesAllFiveIndexesAndFastOnLargeDataset(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	now := e.clockNow()
+	uid := e.me.User.ID
+	histStartMS := now.Add(-180 * 24 * time.Hour).UnixMilli()
+	recentFromMS := now.Add(-14 * 24 * time.Hour).UnixMilli()
+	toMS := now.UnixMilli()
+
+	// Seed a realistic 180-day dataset (600 finished runner jobs + 400 usage & agent sessions + 300 quota samples).
+	tx, err := e.s.db.W.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 600 {
+		ts := histStartMS + int64(i)*7*3600*1000
+		if ts > toMS {
+			ts = recentFromMS + int64(i%200)*3600*1000
+		}
+		if _, err := tx.Exec(`INSERT INTO runner_jobs(owner_id, kind, source, cli, state, input, result, timeout, created_at, started_at, finished_at)
+			VALUES (?, ?, 'babysit', 'claude', 'done', '{}', '{}', 600, ?, ?, ?)`,
+			uid, JobAgent, ts-60000, ts-30000, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 400 {
+		ts := histStartMS + int64(i)*10*3600*1000
+		if ts > toMS {
+			ts = recentFromMS + int64(i%100)*3600*1000
+		}
+		sess := fmt.Sprintf("sess-%d", i)
+		var lastAt any = ts
+		var endedAt any = ts
+		if i < 5 {
+			lastAt = nil
+			endedAt = nil
+		}
+		cliName := "claude"
+		if i%3 == 0 {
+			cliName = "antigravity"
+		}
+		if _, err := tx.Exec(`INSERT INTO usage_sessions(user_id, session, machine, repo, first_at, last_at) VALUES (?, ?, 'box', 'org/app', ?, ?)`,
+			uid, sess, ts-60000, lastAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, repo, started_at, last_seen_at, ended_at) VALUES (?, 'box', ?, ?, 'org/app', ?, ?, ?)`,
+			uid, cliName, sess, ts-60000, ts, endedAt); err != nil {
+			t.Fatal(err)
+		}
+		if i < 300 {
+			qts := recentFromMS + int64(i)*3600*1000
+			if _, err := tx.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?, ?, ?, 'seven_day', ?, ?, 'box')`,
+				uid, qts, QuotaPoolClaude, float64(i%90), qts+4*24*3600*1000); err != nil {
+				t.Fatal(err)
+			}
+			hourTS := (qts / 3600000) * 3600000
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?, ?, 'box', ?, 'org/app', 'claude-sonnet-5-5', 100000)`,
+				uid, hourTS, sess); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Seed 14 stored quota_guard_checks rows so QuotaGuard(days=14, fresh=true)
+	// genuinely exercises batched guardSpending across all 14 days plus Now.
+	for d := range 14 {
+		dayTo := now.Truncate(time.Hour).Add(-time.Duration(d) * 24 * time.Hour)
+		dayFrom := dayTo.Add(-24 * time.Hour)
+		chk := QuotaGuardCheck{
+			At:      dayTo,
+			From:    dayFrom,
+			To:      dayTo,
+			CostUSD: 1.5,
+			Hours:   []QuotaGuardHour{{Hour: dayFrom, CostUSD: 1.5}},
+		}
+		repJSON, err := json.Marshal(chk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO quota_guard_checks(user_id, at, from_at, to_at, breach, report) VALUES (?, ?, ?, ?, 0, ?)`,
+			uid, dayTo.UnixMilli(), dayFrom.UnixMilli(), dayTo.UnixMilli(), string(repJSON)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = e.s.db.W.Exec(`ANALYZE`)
+
+	// Verify all 5 hot-path queries (using exact production SQL predicates) use
+	// covering/selective index SEARCH (never SCAN).
+	planChecks := []struct {
+		name        string
+		sql         string
+		args        []any
+		wantIndexes []string
+	}{
+		{
+			name:        "usage_sessions_user_session",
+			sql:         `SELECT DISTINCT session, machine FROM usage_sessions WHERE user_id = ? AND machine != '' AND session IN (?, ?)`,
+			args:        []any{uid, "sess-1", "sess-2"},
+			wantIndexes: []string{"usage_sessions_user_session"},
+		},
+		{
+			name:        "usage_sessions_user_null_last",
+			sql:         `SELECT session FROM usage_sessions WHERE user_id = ? AND last_at IS NULL`,
+			args:        []any{uid},
+			wantIndexes: []string{"usage_sessions_user_null_last", "usage_sessions_last"},
+		},
+		{
+			name:        "agent_sessions_user_nonclaude_seen",
+			sql:         `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND last_seen_at >= ?`,
+			args:        []any{uid, recentFromMS},
+			wantIndexes: []string{"agent_sessions_user_nonclaude_seen"},
+		},
+		{
+			name:        "agent_sessions_user_nonclaude_open",
+			sql:         `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND ended_at IS NULL`,
+			args:        []any{uid},
+			wantIndexes: []string{"agent_sessions_user_nonclaude_open"},
+		},
+		{
+			name:        "runner_jobs_guard_window",
+			sql:         `SELECT id FROM runner_jobs WHERE owner_id = ? AND state NOT IN ('queued', 'running') AND finished_at IS NOT NULL AND finished_at >= ? AND finished_at <= ?`,
+			args:        []any{uid, recentFromMS, toMS},
+			wantIndexes: []string{"runner_jobs_guard_window", "runner_jobs_prune"},
+		},
+	}
+	for _, tc := range planChecks {
+		rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+tc.sql, tc.args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN %s: %v", tc.name, err)
+		}
+		var plans []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plans = append(plans, detail)
+		}
+		_ = rows.Close()
+		joined := strings.Join(plans, "\n")
+		if strings.Contains(joined, "SCAN ") {
+			t.Errorf("%s fell back to full table SCAN:\n%s", tc.name, joined)
+		}
+		matched := false
+		for _, want := range tc.wantIndexes {
+			if strings.Contains(joined, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("%s did not use any expected index %v:\n%s", tc.name, tc.wantIndexes, joined)
+		}
+	}
+
+	// Benchmark QuotaGuard(days=14, fresh=true) with 14 stored checks so
+	// batched guardSpending genuinely runs across the full 14-day window + Now.
+	start := time.Now()
+	got, err := e.s.QuotaGuard(e.ctx, e.me, UsageQuery{Days: 14}, true)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("QuotaGuard(14, fresh=true): %v", err)
+	}
+	if got == nil || len(got.Checks) < 14 {
+		t.Fatalf("QuotaGuard(14, fresh=true) returned %+v, want >=14 checks", got)
+	}
+	if got.Checks[0].Split == nil {
+		t.Fatalf("QuotaGuard(14, fresh=true) did not populate Split via guardSpending")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("QuotaGuard(14, fresh=true) took %s on 14-day/600-job/400-session dataset, want <500ms", elapsed)
 	}
 }

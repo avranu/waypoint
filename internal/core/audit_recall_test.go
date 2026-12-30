@@ -14,7 +14,7 @@ func recallAudit(t *testing.T) (*bsEnv, int64, *Runner) {
 	be := newBabysitEnv(t)
 	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine()
 	seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
@@ -108,7 +108,7 @@ func TestUntakenSubstituteBeforeCursorRecall(t *testing.T) {
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		seedCursorQuotaSample(t, be.s, be.admin, be.clockNow().Add(24*24*time.Hour), 60.0)
@@ -143,7 +143,7 @@ func TestUntakenSubstituteBeforeCursorRecall(t *testing.T) {
 		be, _, box := setup(t)
 		agy := be.runner(be.admin, "agybox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		seedMeteredPoolSample(t, be.s, be.admin, QuotaPoolAntigravityGemini, be.clockNow(), 0.50, 10.0)
 		leaveUntaken(be, box, agy)
@@ -162,7 +162,7 @@ func TestRecallHoldsOnPaceSubstituteToNoWaiver(t *testing.T) {
 	})
 	box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-		r.Features = []string{FeatureConfine, FeatureAudit}
+		r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 	})
 	pr := be.openMine() // Claude-authored
 	now := be.clockNow()
@@ -199,7 +199,7 @@ func TestSkippedSubstituteLeavesCursorAsLastSlot(t *testing.T) {
 		be := newBabysitEnv(t)
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -295,7 +295,7 @@ func TestClaudeSubstituteFailureChainsToAntigravityAndRetriesBusyGateway(t *test
 			})
 			box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 				r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-				r.Features = []string{FeatureConfine, FeatureAudit}
+				r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 			})
 			pr := be.openMine()
 			now := be.clockNow()
@@ -335,7 +335,7 @@ func TestClaudeSubstituteFailureChainsToAntigravityAndRetriesBusyGateway(t *test
 		})
 		box := be.runner(be.admin, "curclaude", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -396,7 +396,7 @@ func TestCursorAfterNonFallbackGatewayFailureDoesNotFallBackLocally(t *testing.T
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()
@@ -440,7 +440,7 @@ func TestCursorAfterNonFallbackGatewayFailureDoesNotFallBackLocally(t *testing.T
 		})
 		box := be.runner(be.admin, "allbox", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}, {Name: "antigravity"}}
-			r.Features = []string{FeatureConfine, FeatureAudit}
+			r.Features = []string{FeatureConfine, FeatureConfineAntigravity, FeatureAudit}
 		})
 		pr := be.openMine()
 		now := be.clockNow()

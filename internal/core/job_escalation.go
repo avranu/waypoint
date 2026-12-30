@@ -500,22 +500,26 @@ type escalationTarget struct {
 	until  time.Time // optional window end (zero when no expiry)
 }
 
-func runnerReadyForEscalation(r *Runner, cli, model string) bool {
+func runnerReadyForEscalation(r *Runner, cli, model string, confine bool) bool {
 	if cli == "opencode" && opencode.IsOpenLLMs(model) {
 		return opencodeOpenLLMsReady(r)
+	}
+	if cli == assessorCLI && confine && !slices.Contains(r.Features, FeatureConfineAntigravity) {
+		return false
 	}
 	return runnerCLIReady(r, cli)
 }
 
 func canEscalateCLI(targetCLI, jobKind string, confine bool) bool {
-	if slices.Contains(reviewCLIs, targetCLI) {
+	if targetCLI == claudeCLI || targetCLI == "opencode" {
 		return true
 	}
 	if jobKind == JobAudit {
 		return true
 	}
 	// Non-audit confined jobs (such as JobReview or confined JobAgent) require
-	// checkout confinement, which only reviewCLIs support (runner_jobs.go:263-270).
+	// full checkout confinement (including write confinement for JobAgent).
+	// Antigravity only enforces read-only confinement via FeatureConfineAntigravity.
 	return jobKind != JobReview && !confine
 }
 
@@ -605,7 +609,7 @@ func (s *Service) escalateClaim(ctx context.Context, t *tx, r *Runner, j *claime
 		if !canEscalateCLI(target.cli, j.kind, in.Confine) {
 			return j.input, j.cli, nil
 		}
-		if !runnerReadyForEscalation(r, target.cli, target.model) {
+		if !runnerReadyForEscalation(r, target.cli, target.model, in.Confine) {
 			s.log.InfoContext(ctx, "job escalation skipped: runner lacks target cli", "cli", target.cli, "model", target.model, "job", j.id, "runner", r.ID, "from", in.Model)
 			return j.input, j.cli, nil
 		}

@@ -502,6 +502,36 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				writeAdapterReply(stdout, adapter, rep)
 				return
 			}
+			if root := os.Getenv(runnerConfineRootEnv); root != "" {
+				// Validate the raw harness payload (ev.RawToolInput) first so
+				// lossy tool normalization (e.g. view_file keeping only Path
+				// when both Path and AbsolutePath are supplied) can never
+				// smuggle an out-of-checkout path past confinement (WP-2999).
+				rawArgs := ev.RawToolInput
+				if len(bytes.TrimSpace(rawArgs)) == 0 {
+					rawArgs = in.ToolInput
+				}
+				if ok, why := confineReadPathAllowed(root, in.ToolName, rawArgs); !ok {
+					if c.err != nil {
+						_, _ = fmt.Fprintf(c.err, "wp: confined read denied (%s): %s\n", cmpStr(ev.RawToolName, in.ToolName), why)
+					}
+					rep.Decision = "deny"
+					rep.Reason = why
+					writeAdapterReply(stdout, adapter, rep)
+					return
+				}
+				if len(bytes.TrimSpace(in.ToolInput)) > 0 && !bytes.Equal(bytes.TrimSpace(in.ToolInput), bytes.TrimSpace(rawArgs)) {
+					if ok, why := confineReadPathAllowed(root, in.ToolName, in.ToolInput); !ok {
+						if c.err != nil {
+							_, _ = fmt.Fprintf(c.err, "wp: confined read denied (%s): %s\n", cmpStr(ev.RawToolName, in.ToolName), why)
+						}
+						rep.Decision = "deny"
+						rep.Reason = why
+						writeAdapterReply(stdout, adapter, rep)
+						return
+					}
+				}
+			}
 		}
 		// PreToolUse matches "*" on Antigravity/Codex/Gemini so read-only jobs
 		// and PreToolClassifier harnesses reach every tool. Unwatched tools

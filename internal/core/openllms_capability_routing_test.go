@@ -194,7 +194,7 @@ func TestBabysitFallsBackToOpenLLMsWhenClaudeExhaustedOrUnavailable(t *testing.T
 		be := newBabysitEnv(t)
 		now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 		be.setClock(now)
-		be.runnerOnline()
+		be.claudeOnlyRunnerOnline()
 		registerOpencodeOpenLLMsRunner(t, be.s, be.admin, "openllms-box")
 		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
 

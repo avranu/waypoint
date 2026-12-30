@@ -42,6 +42,14 @@ func seedGuardHold(t *testing.T, s *Service, uid int64, now, until time.Time, re
 	}
 }
 
+func (be *bsEnv) claudeOnlyRunnerOnline() {
+	yes := true
+	be.online = false
+	be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+}
+
 // TestBabysitClaudeQuotaOverPaceHoldsAndResumesOnClear proves that when weekly
 // Claude quota is in phase=over (quotaPaused), an automated Claude babysit
 // round is NOT dispatched, rests cleanly with human-readable status across
@@ -52,7 +60,7 @@ func TestBabysitClaudeQuotaOverPaceHoldsAndResumesOnClear(t *testing.T) {
 	be := newBabysitEnvOn(t, "forgejo")
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 	be.setClock(now)
-	be.runnerOnline()
+	be.claudeOnlyRunnerOnline()
 	seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
 
 	pr := be.open()
@@ -203,7 +211,7 @@ func TestBabysitQuotaOffUntilOverridesQuotaPaused(t *testing.T) {
 	be := newBabysitEnv(t)
 	now := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
 	be.setClock(now)
-	be.runnerOnline()
+	be.claudeOnlyRunnerOnline()
 	seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
 
 	pr := be.open()
@@ -233,7 +241,7 @@ func TestWatchdogUnderQuotaHold(t *testing.T) {
 		be := newBabysitEnv(t)
 		now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
 		be.setClock(now)
-		be.runnerOnline()
+		be.claudeOnlyRunnerOnline()
 		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
 
 		pr := be.open()
@@ -597,7 +605,7 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		be := newBabysitEnv(t)
 		now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
 		be.setClock(now)
-		be.runnerOnline()
+		be.claudeOnlyRunnerOnline()
 		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
 
 		pr := be.open()
@@ -854,11 +862,11 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		}
 
 		// 5. A held round isn't handed over for want of a runner with Claude
-		// Code: it waits for the quota.
+		// Code when no healthy alternate pool is available: it waits for the quota.
 		beNC := newBabysitEnv(t)
 		beNC.setClock(bNow)
 		beNC.runner(beNC.admin, "laptop", func(r *RunnerRegistration) {
-			r.CLIs = []RunnerCLI{{Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+			r.CLIs = []RunnerCLI{{Name: "codex", Version: "1.0", SignedIn: &yes}}
 		})
 		seedClaudeOverPace(t, beNC.s, beNC.admin.User.ID, bNow)
 		prNC := beNC.open()

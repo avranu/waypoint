@@ -721,10 +721,9 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 			continue
 		}
 		checked[m.CLI] = true
-		if confinedCLIs[m.CLI] {
-			continue
+		if err := cliCanConfineHere(m.CLI); err != nil {
+			return err
 		}
-		return fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", m.CLI)
 	}
 	return nil
 }
@@ -783,8 +782,10 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	if !ok {
 		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unknown scout CLI %q", req.Model.CLI)
 	}
-	if r.confine && !confinedCLIs[req.Model.CLI] {
-		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
+	if r.confine {
+		if err := cliCanConfineHere(req.Model.CLI); err != nil {
+			return scout.WorkerResponse{NotStarted: true}, err
+		}
 	}
 	binPath, err := exec.LookPath(bin)
 	if err != nil {
@@ -1163,7 +1164,7 @@ type scoutRouteCacheEntry struct {
 var scoutLocalReadyFn = scoutLocalReady
 
 func scoutLocalReady(ctx context.Context, m scout.ModelSpec, confine bool) bool {
-	if scout.CheckCheapModel(m) != nil || (confine && !confinedCLIs[m.CLI]) {
+	if scout.CheckCheapModel(m) != nil || (confine && cliCanConfineHere(m.CLI) != nil) {
 		return false
 	}
 	bin, ok := cliBinaries[m.CLI]

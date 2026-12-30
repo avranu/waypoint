@@ -12,17 +12,19 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // reviewCLIs are the coding-agent CLIs a review may run, because they are the
 // ones the runner can confine to the checkout (tested with a planted file:
 // claude with --tools Read,Grep,Glob and path rules, opencode with a deny
-// permission for outside directories). A pull request's text goes into the
-// prompt, so a CLI that can read the whole disk (codex's read-only sandbox)
-// or can't be limited to one folder (cursor-agent's rules only deny paths)
-// stays out until it can be confined.
-var reviewCLIs = []string{"claude", "opencode"}
+// permission for outside directories, antigravity with WAYPOINT_RUNNER_READ_ONLY
+// + WAYPOINT_RUNNER_CONFINE_ROOT after removeEscapingLinks; WP-2999). A pull
+// request's text goes into the prompt, so a CLI that can read the whole disk
+// (codex's read-only sandbox) or can't be limited to one folder (cursor-agent's
+// rules only deny paths) stays out until it can be confined.
+var reviewCLIs = []string{"claude", "opencode", "antigravity"}
 
 func reviewCLIError(cli string) string {
 	return fmt.Sprintf("%s can't be confined to the checkout yet, so it isn't used to read pull requests; use one of %s or a provider model", cli, strings.Join(reviewCLIs, ", "))
@@ -208,10 +210,19 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		}
 		return nil, 0, false
 	}
-	for _, candidate := range localReviewFallbackCLIs {
-		if candidate.CLI == claudeCLI && s.auditModelSpent(ctx, owner, AgentModel{CLI: claudeCLI}, s.now()) {
-			continue
-		}
+	now := s.now()
+	agSonnet := s.antigravitySonnetAuditModelFor(ctx, owner)
+	fallbacks := make([]ChainModel, 0, len(localReviewFallbackCLIs)+2)
+	fallbacks = append(fallbacks, localReviewFallbackCLIs...)
+	fallbacks = append(fallbacks,
+		ChainModel{CLI: assessorCLI, Model: assessorModel},
+		ChainModel{CLI: assessorCLI, Model: agSonnet.Model},
+	)
+	avail := make(map[string]quota.PoolAvailability, len(fallbacks))
+	var poolCands []quota.PoolCandidate
+	candByPool := make(map[string]ChainModel, len(fallbacks))
+	var claudeHeldFallback *ChainModel
+	for _, candidate := range fallbacks {
 		needs := jobNeeds{kind: JobReview, cli: candidate.CLI}
 		if candidate.CLI == "opencode" && opencode.IsOpenLLMs(candidate.Model) {
 			needs.feature = FeatureOpenLLMs
@@ -228,11 +239,48 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 			ready = true
 			break
 		}
-		if ready {
-			candidates = append(candidates, candidate)
-		} else if sawDraining {
-			draining = true
+		if !ready {
+			if sawDraining {
+				draining = true
+			}
+			continue
 		}
+		pool := quotaPoolForCLI(candidate.CLI, candidate.Model)
+		if pool == "" {
+			pool = candidate.CLI
+		}
+		pa := s.poolAvailabilityAt(ctx, s.db.R, owner, sc.projectID, pool, candidate.CLI, candidate.Model, nil, runners, true, now)
+		if candidate.CLI == claudeCLI && pa.State == quota.PoolPaceHeld {
+			cp := candidate
+			claudeHeldFallback = &cp
+		}
+		if _, exists := avail[pool]; !exists {
+			avail[pool] = pa
+			candByPool[pool] = candidate
+			poolCands = append(poolCands, quota.PoolCandidate{CLI: candidate.CLI, Model: candidate.Model, Pool: pool})
+		}
+	}
+	// Select usable candidates in canonical priority order via
+	// quota.SelectAvailablePool so pace-held Claude is automatically demoted
+	// behind healthy confined non-Claude runners (WP-2999, WP-ADR151).
+	remaining := poolCands
+	for len(remaining) > 0 {
+		dec := quota.SelectAvailablePool(now, remaining[0], remaining[1:], avail, quota.FallbackOptions{})
+		if dec.Chosen == nil {
+			break
+		}
+		candidates = append(candidates, candByPool[dec.Chosen.Pool])
+		var next []quota.PoolCandidate
+		for _, c := range remaining {
+			if c.Pool == dec.Chosen.Pool {
+				continue
+			}
+			next = append(next, c)
+		}
+		remaining = next
+	}
+	if len(candidates) == 0 && claudeHeldFallback != nil {
+		candidates = append(candidates, *claudeHeldFallback)
 	}
 	if len(candidates) == 0 {
 		return nil, owner, draining

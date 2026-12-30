@@ -30,7 +30,7 @@ const (
 	runnerInputMax        = 4 << 20
 )
 
-var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource}
+var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource, "periodic_review", "periodic_review_verify", prReconcileSource, "quota_followup_resume", "fleet_recovery"}
 
 // default timeouts, seconds (JobAutopilot / JobAutopilotStart = 1500s + 5m runnerExpireAfter = 30m, matching autopilotRunningJobMax; audit 2541.1)
 var runnerTimeouts = map[string]int{JobCommand: 600, JobApply: 300, JobAgent: 1800, JobReview: 900, JobSession: 120, JobMessage: 60, JobAutopilot: 1500, JobAutopilotStart: 1500, JobAudit: 2700, JobObjective: objectiveJobTimeout}
@@ -271,7 +271,16 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		openllmsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if kind == JobAudit {
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
+			// Confine every reviewCLI (claude, opencode, antigravity) on JobAudit
+			// so PR-text audits can never read outside the checkout; Antigravity
+			// confinement is feature-gated on FeatureConfineAntigravity below
+			// (Audit 7213.4).
 			in.Confine = slices.Contains(reviewCLIs, in.CLI)
+		}
+		if in.Confine && in.CLI == assessorCLI {
+			addJobFeature(&n.feature, FeatureConfineAntigravity)
+		}
+		if kind == JobAudit {
 			if gateway {
 				var err error
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {

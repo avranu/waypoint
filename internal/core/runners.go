@@ -95,6 +95,11 @@ type RunnerRegistration struct {
 // Features a runner's wp may report at registration.
 const FeatureConfine = "confine"
 
+// FeatureConfineAntigravity: the runner's wp enforces checkout-path confinement
+// for read-only Antigravity jobs via WAYPOINT_RUNNER_CONFINE_ROOT and has
+// up-to-date Antigravity hooks installed (WP-2999).
+const FeatureConfineAntigravity = "confine-antigravity"
+
 // FeatureAutopilot: the runner's wp runs autopilot jobs (WP-ADR9).
 const FeatureAutopilot = "autopilot"
 
@@ -190,7 +195,7 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureConfineAntigravity, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1080,6 +1085,9 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 		if !slices.Contains(reviewCLIs, n.cli) {
 			return false
 		}
+		if n.cli == assessorCLI && !slices.Contains(r.Features, FeatureConfineAntigravity) {
+			return false
+		}
 	}
 	if n.kind == JobAutopilotStart {
 		req := FeatureAutopilotStart
@@ -1093,8 +1101,13 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	if n.kind == JobAutopilot && !slices.Contains(r.Features, FeatureAutopilot) {
 		return false
 	}
-	if n.kind == JobAudit && !slices.Contains(r.Features, FeatureAudit) {
-		return false
+	if n.kind == JobAudit {
+		if !slices.Contains(r.Features, FeatureAudit) {
+			return false
+		}
+		if n.cli == assessorCLI && !slices.Contains(r.Features, FeatureConfineAntigravity) {
+			return false
+		}
 	}
 	if n.kind == JobObjective && !slices.Contains(r.Features, FeatureObjective) {
 		return false
@@ -1160,6 +1173,8 @@ const jobFeatureCol = `trim(` +
 	`WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = '` + assessorCLI + `' AND coalesce(json_extract(input, '$.confine'), 0) != 0 ` +
+	`THEN '` + FeatureConfineAntigravity + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`
 
@@ -1171,6 +1186,8 @@ const jobFeatureColJ = `trim(` +
 	`WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
 	`THEN '` + FeatureOpenLLMs + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = '` + assessorCLI + `' AND coalesce(json_extract(j.input, '$.confine'), 0) != 0 ` +
+	`THEN '` + FeatureConfineAntigravity + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND coalesce(json_extract(j.input, '$.unreported'), 0) != 0 THEN '` + FeatureUnreported + `,' ELSE '' END, ` +
 	`',')`
 

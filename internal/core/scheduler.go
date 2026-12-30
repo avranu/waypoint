@@ -266,6 +266,7 @@ func (s *Service) RunScheduler(ctx context.Context) {
 	context.AfterFunc(ctx, s.jobs.stop)
 	s.goBG(func() { s.watchJobHealth(ctx) })
 	s.goBG(func() { s.runHealthWatchdog(ctx) })
+	s.goBG(func() { s.runFleetRecovery(ctx) })
 	r.fire(ctx, func(j scheduled) bool { return j.every == 0 || j.atStart }, startPatience, true)
 	s.goBG(func() { s.RunEnvChecks(ctx) })
 	s.goBG(func() { s.WatchAssistants(ctx) })

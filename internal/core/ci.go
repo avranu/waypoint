@@ -197,6 +197,7 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 		}
 	}
 	checks = dropSuperseded(checks)
+	checks = s.dropObsoleteCandidateChecks(ctx, f.ID, repo, sha, checks)
 	state := ciState(checks, seen, now)
 	if state == CIPassed && s.fullRunOutstanding(ctx, f, repo, sha, checks) {
 		state = CIPending

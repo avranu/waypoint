@@ -88,7 +88,7 @@ bot: bot.go bot_*.go
 line: line.go line_*.go
 autopilot: autopilot*.go
 followups: followups.go followups_*.go
-ci: ci.go ci_*.go
+ci: ci.go ci_*.go candidate_hygiene.go
 env: env*.go
 base: base.go base_*.go
 refs: refs.go refs_*.go
@@ -119,7 +119,7 @@ cache: cache.go cache_*.go
 quota: quota*.go cursor_quota.go model_select.go
 delegation: delegation.go delegation_*.go
 branch: branch.go branch_*.go
-babysit: babysit*.go
+babysit: babysit*.go pool_policy.go
 escalation: job_escalation.go
 late: late.go late_*.go
 front: front.go front_*.go
@@ -127,7 +127,7 @@ drift: drift.go drift_*.go
 relation: relation*.go related.go
 goal: goal*.go
 deferred: deferred.go deferred_*.go
-scheduler: scheduler.go scheduler_*.go
+scheduler: scheduler.go scheduler_*.go fleet_recovery.go
 landed: landed.go landed_*.go
 nitpicks: nitpicks.go nitpicks_*.go
 round: round.go round_*.go

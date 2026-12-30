@@ -188,7 +188,9 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 		}
 		rep.Now.Path = GuardPathNow
 	}
-	for _, c := range append(append([]*QuotaGuardCheck{}, rep.Checks...), rep.Now) {
+	allChecks := append(append([]*QuotaGuardCheck{}, rep.Checks...), rep.Now)
+	var minFrom, maxTo int64
+	for _, c := range allChecks {
 		if c == nil {
 			continue
 		}
@@ -197,8 +199,27 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 				return nil, err
 			}
 		}
-		if err := s.guardSplitInto(ctx, uid, c); err != nil {
+		from, to := c.From.UnixMilli(), c.To.UnixMilli()
+		if minFrom == 0 || from < minFrom {
+			minFrom = from
+		}
+		if to > maxTo {
+			maxTo = to
+		}
+	}
+	// Batch guardSpending once over [minFrom, maxTo) across all returned checks
+	// instead of repeating O(days^2) runner_jobs/usage_sessions scans per check
+	// (WP-2999).
+	if maxTo > minFrom {
+		hours, err := s.guardSpending(ctx, uid, minFrom, maxTo, 0, 0)
+		if err != nil {
 			return nil, err
+		}
+		for _, c := range allChecks {
+			if c == nil {
+				continue
+			}
+			guardSplitFromHours(c, hours)
 		}
 	}
 	return rep, nil
@@ -1158,8 +1179,8 @@ const sqlGuardJobsQuery = `SELECT id, coalesce(runner_id, 0), cli, started_at, f
 	CASE WHEN cli = 'claude' AND json_valid(input) THEN coalesce(CAST(json_extract(input, '$.model') AS TEXT), '') ELSE '' END,
 	CASE WHEN cli = 'claude' AND json_valid(input) AND coalesce(json_extract(input, '$.escalated_reason'), '') != '' THEN coalesce(CAST(json_extract(input, '$.model') AS TEXT), '') ELSE '' END
 	FROM runner_jobs
-	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ?
-	AND +owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+	WHERE ` + sqlGuardFinishedRunnerJob + ` AND finished_at >= ? AND finished_at <= ?
+	AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 	AND ` + sqlGuardClaudeRunnerJob + `
 	AND started_at IS NOT NULL AND started_at < ?`
 
@@ -1291,7 +1312,13 @@ func (s *Service) guardSessionMachines(ctx context.Context, uid int64, sessions 
 // that do not draw from the Claude Code quota pool, bounded to sessions still
 // open or seen at or after since.
 func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64) (map[[2]string]bool, error) {
-	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND (ended_at IS NULL OR last_seen_at >= ?)`, uid, since)
+	// Split open vs recently-seen branches via UNION so SQLite uses covering
+	// partial indexes agent_sessions_user_nonclaude_open and
+	// agent_sessions_user_nonclaude_seen instead of scanning every historical
+	// session row for uid (WP-2999).
+	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND ended_at IS NULL
+		UNION
+		SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND last_seen_at >= ?`, uid, uid, since)
 	if err != nil {
 		return nil, err
 	}
@@ -1311,8 +1338,12 @@ func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64
 // helpers) overlapping [first, before), with all linked Claude session IDs
 // (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
+	// Bound finished_at to before + 24h (no runner job exceeds 24h) so SQLite
+	// performs a tight range scan on runner_jobs_guard_window instead of
+	// scanning all subsequent days up to now (WP-2999).
+	finishedCap := before + 24*time.Hour.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, sqlGuardJobsQuery,
-		first, uid, JobAgent, JobReview, JobAudit, before)
+		first, finishedCap, uid, JobAgent, JobReview, JobAudit, before)
 	if err != nil {
 		return nil, err
 	}
@@ -1378,9 +1409,16 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		}
 		return ms
 	}
+	// Split NULL vs bounded last_at via UNION so SQLite uses
+	// usage_sessions_user_null_last and usage_sessions_last instead of
+	// scanning every historical usage_sessions row for uid (WP-2999).
+	sinceUsage := first - 24*time.Hour.Milliseconds()
 	srows, err := s.db.R.QueryContext(ctx, `SELECT machine, session, cwd FROM usage_sessions
-		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (instr(cwd, '/job') > 0 OR instr(cwd, '\job') > 0)`,
-		uid, first-24*time.Hour.Milliseconds())
+		WHERE user_id = ? AND last_at >= ? AND (instr(cwd, '/job') > 0 OR instr(cwd, '\job') > 0)
+		UNION
+		SELECT machine, session, cwd FROM usage_sessions
+		WHERE user_id = ? AND last_at IS NULL AND (instr(cwd, '/job') > 0 OR instr(cwd, '\job') > 0)`,
+		uid, sinceUsage, uid)
 	if err != nil {
 		return nil, err
 	}
