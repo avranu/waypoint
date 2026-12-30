@@ -14,9 +14,6 @@ import (
 )
 
 const (
-	// prePRFixSource tags runner jobs dispatched to address open pre-PR review
-	// findings on the pushed branch before opening an armed pull request (WP-2622).
-	prePRFixSource = "review_fix"
 	// prePRFixMaxAttempts bounds pre-PR runner fixer attempts per round before
 	// escalating to a person via wp request (branch kept pushed, no PR opened).
 	// Two attempts match Waypoint's 2-tier model escalation ladder
