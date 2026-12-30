@@ -269,6 +269,7 @@ type HookEvent struct {
 	kept    string
 	advance *stepRow
 	review  *reviewAsk
+	stopped bool
 }
 
 // HookPending is the background work a Stop reports: Claude Code's
@@ -1697,6 +1698,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	pausedStop := res.Pause != nil && evs[len(evs)-1].Event == "Stop"
 	var advance *stepRow
 	var review *reviewAsk
+	var stoppedSessions []int64
 	leftStop := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		for n, ev := range evs {
@@ -1724,6 +1726,9 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			if err := s.applyHookEvent(ctx, t, actor, x, &ev); err != nil {
 				return err
 			}
+			if ev.stopped {
+				stoppedSessions = append(stoppedSessions, x.ID)
+			}
 			last := n == len(evs)-1
 			deliverInstr := false
 			if last {
@@ -1736,7 +1741,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				case "SubagentStart":
 					deliverInstr = true
 				case "UserPromptSubmit":
-					deliverInstr = !ev.InstructionsDelivered && ev.kept == "" && !ev.quiet && strings.TrimSpace(ev.AgentID) == ""
+					deliverInstr = !ev.InstructionsDelivered && ev.kept == "" && !ev.quiet && !ev.stopped && strings.TrimSpace(ev.AgentID) == ""
 				case "PostModelSwitch":
 					deliverInstr = !ev.InstructionsDelivered && ev.Source == "context" && strings.TrimSpace(ev.AgentID) == ""
 				}
@@ -1867,6 +1872,9 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, sid := range stoppedSessions {
+		s.restoreSessionReleasedRequestNotifications(ctx, sid)
 	}
 	if review != nil {
 		res.Block = s.reviewProgress(ctx, review)
@@ -2683,8 +2691,17 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 	nudgeBabysit := false
 	for _, e := range events {
 		switch e.Kind {
-		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvSessionFinished, EvSessionEnded:
+		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvSessionFinished:
 			nudgeWatches = true
+		case EvSessionEnded:
+			nudgeWatches = true
+			if sid := dataInt(e, "session"); sid > 0 {
+				s.restoreSessionReleasedRequestNotifications(ctx, sid)
+			}
+		case EvQuotaGuardStop:
+			if sid := dataInt(e, "session"); sid > 0 {
+				s.restoreSessionReleasedRequestNotifications(ctx, sid)
+			}
 		case EvIssueUpdated:
 			if e.Field == "relation" {
 				nudgeWatches = true
