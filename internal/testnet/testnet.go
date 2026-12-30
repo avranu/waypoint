@@ -107,32 +107,57 @@ func Reserved(host string) bool {
 	return false
 }
 
-// searchDomains reads the search list from a resolv.conf.
+// searchDomains reads the search list from a resolv.conf, normalized to
+// lowercase without trailing dots, deduplicated, and ordered longest-first
+// so a shorter overlapping suffix (e.g. ts.net) cannot shadow a longer one
+// (e.g. tail92f27.ts.net).
 func searchDomains(path string) []string {
 	b, err := os.ReadFile(path) // #nosec G304 -- the resolver's own config
 	if err != nil {
 		return nil
 	}
 	var out []string
+	seen := map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(string(b)))
 	for sc.Scan() {
-		if fs := strings.Fields(sc.Text()); len(fs) > 1 && (fs[0] == "search" || fs[0] == "domain") {
-			out = append(out, fs[1:]...)
+		line := sc.Text()
+		if i := strings.IndexAny(line, "#;"); i >= 0 {
+			line = line[:i]
+		}
+		if fs := strings.Fields(line); len(fs) > 1 && (fs[0] == "search" || fs[0] == "domain") {
+			for _, raw := range fs[1:] {
+				d := strings.TrimSuffix(strings.ToLower(raw), ".")
+				if d == "" || seen[d] {
+					continue
+				}
+				seen[d] = true
+				out = append(out, d)
+			}
 		}
 	}
+	slices.SortStableFunc(out, func(a, b string) int {
+		return len(b) - len(a)
+	})
 	return out
 }
 
 // refuse records a refused try at host, written prefix+host+suffix,
-// without a search domain the resolver appended; a reserved name isn't
-// recorded.
+// without the longest search domain the resolver appended; a reserved name
+// isn't recorded.
 func refuse(prefix, host, suffix string) {
 	host = strings.TrimSuffix(host, ".")
-	for _, d := range search {
-		if h, ok := strings.CutSuffix(host, "."+d); ok && h != "" {
-			host = h
-			break
+	best := 0
+	for _, raw := range search {
+		d := strings.TrimSuffix(raw, ".")
+		if d == "" || len(d) <= best || len(host) <= len(d)+1 {
+			continue
 		}
+		if host[len(host)-len(d)-1] == '.' && strings.EqualFold(host[len(host)-len(d):], d) {
+			best = len(d)
+		}
+	}
+	if best > 0 {
+		host = host[:len(host)-best-1]
 	}
 	if Reserved(host) {
 		return
