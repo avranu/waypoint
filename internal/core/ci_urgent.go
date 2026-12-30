@@ -3,9 +3,13 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
@@ -13,6 +17,273 @@ import (
 // CIUrgentLabel is the pull request label that sends its CI to the urgent
 // lane.
 const CIUrgentLabel = "ci-urgent"
+
+const (
+	ciUrgentRunnerLabel   = "forgejo-ci-urgent"
+	ciPriorityRunnerLabel = "forgejo-ci-priority"
+)
+
+var (
+	ciUrgentCandidatesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_ci_urgent_candidates_total",
+		Help: "Merge-line candidates started by lane (urgent or normal).",
+	}, []string{"lane"})
+	ciUrgentLaneRuns = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "waypoint_ci_urgent_lane_runs",
+		Help: "Active urgent CI runs by routing status (routed or missed).",
+	}, []string{"status"})
+)
+
+// ciRefWantsUrgent reports whether r should be routed to forgejo-ci-urgent,
+// matching .forgejo/workflows/ci.yml: push runs on wp-queue/...-urgent branches
+// and pull_request runs whose event payload (when known) or linked PR carries
+// ci-urgent (WP-2851). Using the run's event_payload prevents false positives
+// on PR runs that started before ci-urgent was added.
+func ciRefWantsUrgent(r CIRef) bool {
+	switch r.Event {
+	case "push", "":
+		return isUrgentStackBranch(r.Ref)
+	case "pull_request", "pull_request_target":
+		if r.eventPRKnown {
+			return r.eventPRUrgent
+		}
+		return r.PR != nil && r.PR.Urgent
+	default:
+		return false
+	}
+}
+
+type urgentLaneCounts struct {
+	routed int
+	missed int
+}
+
+type forgeUrgentState uint8
+
+const (
+	forgeUrgentNo forgeUrgentState = iota
+	forgeUrgentYes
+	forgeUrgentUnknown
+)
+
+// forgeUrgentCapability reports whether a forge's runner pool advertises
+// forgejo-ci-urgent, or forgeUrgentUnknown when no configured/reported pool
+// exists and live runner discovery failed transiently.
+func forgeUrgentCapability(hosts []CIHost, configured []CIPoolRunner, rr ciRunners) forgeUrgentState {
+	var forgeRunners []ActionRunner
+	if rr.err == nil {
+		forgeRunners = rr.list
+	}
+	_, runners := ciPoolModel(configured, forgeRunners, 1)
+	if rp := reportedPool(hosts, configured, 1); rp != nil {
+		runners = rp
+	} else if len(configured) == 0 && rr.err != nil {
+		if errors.Is(rr.err, errRunnersHidden) || noActions(rr.err) {
+			return forgeUrgentNo
+		}
+		return forgeUrgentUnknown
+	}
+	for _, rn := range runners {
+		if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+			return forgeUrgentYes
+		}
+	}
+	return forgeUrgentNo
+}
+
+// urgentLaneRepoCounts computes active routed/missed urgent runs for one repo
+// on an urgent-lane forge. ok is false when this repo's snapshot data is
+// incomplete (ActionRuns failed, ActionJobs failed for an urgent run, or PR
+// labels were unread for a PR run without event_payload), signaling the caller
+// to retain this repo's last complete reading rather than clobbering it or
+// freezing unrelated repos.
+func urgentLaneRepoCounts(d *ciRepoData, snap *ciSnapshot) (urgentLaneCounts, bool) {
+	if d.err != nil && d.jobs == nil {
+		return urgentLaneCounts{}, false
+	}
+	fid := d.ref.forge.ID
+	var out urgentLaneCounts
+	for _, run := range d.active {
+		ref := CIRef{ForgeID: fid, Repo: d.ref.repo, Ref: run.PrettyRef, Event: run.Event, SHA: run.CommitSHA,
+			eventPRKnown: run.EventHasPR, eventPRUrgent: run.EventUrgent}
+		if pr, found := snap.prs[ciPRKey(fid, d.ref.repo, ref.SHA)]; found {
+			ref.PR = &pr
+		}
+		if snap.prsUnread && !run.EventHasPR && (run.Event == "pull_request" || run.Event == "pull_request_target") {
+			return urgentLaneCounts{}, false
+		}
+		if !ciRefWantsUrgent(ref) {
+			continue
+		}
+		jobs, ok := d.jobs[run.ID]
+		if !ok {
+			return urgentLaneCounts{}, false
+		}
+		if runTerminalFailed(jobs) {
+			continue
+		}
+		var active, urgent bool
+		for _, j := range jobs {
+			if (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
+				continue
+			}
+			active = true
+			if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+				urgent = true
+			}
+		}
+		if !active {
+			continue
+		}
+		if urgent {
+			out.routed++
+		} else {
+			out.missed++
+		}
+	}
+	return out, true
+}
+
+// noteUrgentLaneMetrics updates waypoint_ci_urgent_lane_runs from the full,
+// unfiltered fleet snapshot, caching the last complete (routed, missed) counts
+// per repo in ciBoardCache so a partial read failure on one repo or forge
+// preserves that repo's last reading without clobbering it to 0 or freezing
+// unrelated healthy repos (WP-2851).
+func (s *Service) noteUrgentLaneMetrics(ctx context.Context, snap *ciSnapshot) {
+	if snap == nil {
+		return
+	}
+	hosts, err := s.ciHosts(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "read CI hosts for urgent-lane metrics", "err", err)
+		return
+	}
+	forgeState := map[int64]forgeUrgentState{}
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil {
+			continue
+		}
+		fid := d.ref.forge.ID
+		if _, seen := forgeState[fid]; seen {
+			continue
+		}
+		forgeState[fid] = forgeUrgentCapability(hosts[fid], snap.pools[fid], snap.runners[fid])
+	}
+	activeKeys := make(map[string]bool, len(snap.repos))
+	updates := make(map[string]urgentLaneCounts, len(snap.repos))
+	failed := 0
+	for _, d := range snap.repos {
+		if d == nil || d.ref.forge == nil {
+			continue
+		}
+		fid := d.ref.forge.ID
+		k := ciRepoKey(fid, d.ref.repo)
+		activeKeys[k] = true
+		switch forgeState[fid] {
+		case forgeUrgentUnknown:
+			delete(updates, k)
+			failed++
+		case forgeUrgentNo:
+			updates[k] = urgentLaneCounts{}
+		case forgeUrgentYes:
+			if cnt, ok := urgentLaneRepoCounts(d, snap); ok {
+				updates[k] = cnt
+			} else {
+				delete(updates, k)
+				failed++
+			}
+		}
+	}
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.urgentLane == nil {
+		c.urgentLane = map[string]urgentLaneCounts{}
+	}
+	for k, cnt := range updates {
+		c.urgentLane[k] = cnt
+	}
+	pruned := false
+	for k := range c.urgentLane {
+		if !activeKeys[k] {
+			delete(c.urgentLane, k)
+			pruned = true
+		}
+	}
+	if len(updates) == 0 && failed > 0 && !pruned {
+		return
+	}
+	var routed, missed int
+	for _, cnt := range c.urgentLane {
+		routed += cnt.routed
+		missed += cnt.missed
+	}
+	ciUrgentLaneRuns.WithLabelValues("routed").Set(float64(routed))
+	ciUrgentLaneRuns.WithLabelValues("missed").Set(float64(missed))
+}
+
+// ciUrgentLaneAudit checks active non-hidden urgent runs on forges whose pool
+// advertises forgejo-ci-urgent, returning those whose active jobs did not ask
+// for forgejo-ci-urgent and the count of urgent runs routed onto it.
+func ciUrgentLaneAudit(b *CIBoard) (missed []CIRun, routed int) {
+	urgentForge := map[int64]bool{}
+	for _, pool := range b.Pools {
+		for _, rn := range pool.Runners {
+			if len(rn.Labels) > 0 && hasLabel(rn.Labels, ciUrgentRunnerLabel) {
+				urgentForge[pool.ForgeID] = true
+				break
+			}
+		}
+	}
+	if len(urgentForge) == 0 {
+		return nil, 0
+	}
+	type runKey struct {
+		forge int64
+		repo  string
+		id    int64
+	}
+	type laneCheck struct {
+		active, urgent bool
+	}
+	lanes := map[runKey]*laneCheck{}
+	record := func(j CIJob) {
+		if j.Hidden || (j.Status != "running" && j.Status != "waiting") || len(j.RunsOn) == 0 {
+			return
+		}
+		k := runKey{j.ForgeID, strings.ToLower(j.Repo), j.RunID}
+		lc := lanes[k]
+		if lc == nil {
+			lc = &laneCheck{}
+			lanes[k] = lc
+		}
+		lc.active = true
+		if hasLabel(j.RunsOn, ciUrgentRunnerLabel) {
+			lc.urgent = true
+		}
+	}
+	for _, j := range b.Running {
+		record(j)
+	}
+	for _, j := range b.Queued {
+		record(j)
+	}
+	for _, r := range b.Runs {
+		if r.Hidden || !urgentForge[r.ForgeID] || !ciRefWantsUrgent(r.CIRef) {
+			continue
+		}
+		lc := lanes[runKey{r.ForgeID, strings.ToLower(r.Repo), r.RunID}]
+		if lc == nil || !lc.active {
+			continue
+		}
+		if lc.urgent {
+			routed++
+		} else {
+			missed = append(missed, r)
+		}
+	}
+	return missed, routed
+}
 
 func hasLabel(labels []string, name string) bool {
 	return slices.ContainsFunc(labels, func(l string) bool { return strings.EqualFold(l, name) })
@@ -60,6 +331,10 @@ func (s *Service) urgentFromLink(ctx context.Context, e *Event) {
 	if err := s.labelPRUrgent(ctx, SystemActor(), pr, true); err != nil {
 		s.log.WarnContext(ctx, "label a pull request linked to an urgent task", "pr", pr.ID, "task", e.IssueKey, "err", err)
 	}
+}
+
+func urgentPRAs(alias string) string {
+	return alias + `.labels LIKE '%"` + CIUrgentLabel + `"%'`
 }
 
 // urgentPR is SQL true for a pull_requests row of alias p labelled
@@ -134,11 +409,20 @@ var urgentOverlapApplyJob = `(source = '` + prReconcileSource + `' AND EXISTS (S
 	WHERE o.id = runner_jobs.source_id AND o.runner_job_id = runner_jobs.id AND o.status = '` + proverlap.StatusApplying + `' AND o.stage = '` + proverlap.StageApply + `'
 	AND ` + overlapStage2GatedPRSQL("p.id") + ` AND ` + urgentPR + `))`
 
+// urgentReviewJob is SQL true for a runner_jobs row (table runner_jobs, no
+// alias) that is a PR bot review/reply job for an open/draft, non-superseded
+// ci-urgent pull request (WP-2884). Correlated EXISTS probes bot_runs and
+// pull_requests by primary key instead of scanning pull_requests on every
+// runner poll.
+const urgentReviewJob = `(kind = '` + JobReview + `' AND source = '` + botRunSource + `' AND EXISTS (SELECT 1 FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+	WHERE b.id = runner_jobs.source_id AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND ` + urgentPR + `))`
+
 // urgentJob is SQL true for any runner_jobs row (table runner_jobs, no alias)
 // that belongs to the urgent claim tier: urgent pull requests' babysit rounds,
-// urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287) and the
-// Stage-2 overlap applies on urgent pull requests' branches.
-var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
+// urgent pull requests' bot reviews (WP-2884), urgent pull requests' / pre-PR
+// tasks' audits (WP-686, WP-2287) and the Stage-2 overlap applies on urgent
+// pull requests' branches.
+var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentReviewJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
 
 // armedPRAuditJob is SQL true for a runner_jobs row (table runner_jobs, no
 // alias) that is a code audit attached to an armed open/draft pull request
@@ -310,7 +594,7 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 			s.log.WarnContext(ctx, "pr authority failed", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", rerr)
 		}
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	err = s.write(ctx, actor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
 		}
@@ -319,4 +603,11 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: map[bool]string{true: "urgent", false: "not urgent"}[on], Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if on && pr.ArmedAt != nil && pr.QueuedAt != nil {
+		s.lineChangedAsync(lineOf(pr))
+	}
+	return nil
 }
