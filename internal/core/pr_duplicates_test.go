@@ -19,7 +19,7 @@ func setupDuplicatePREnv(t *testing.T) (*env, *shipForge, *Project, *Forge, *Act
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.forgePeople(f, "wp-bot")
+	e.forgePeople(f, "wp-bot", "me")
 	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "acme/app", false); err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +330,7 @@ func TestCIDoctorDuplicateIssuePRs(t *testing.T) {
 	}
 	byKey := map[string]CIFinding{}
 	for _, fn := range findings {
-		byKey[fn.key] = fn
+		byKey[fn.Key] = fn
 	}
 	fArmed, ok := byKey[fmt.Sprintf("duplicate_issue_prs:%d:acme/app:%s", f.ID, issArmed.Key)]
 	if !ok || fArmed.Level != "problem" || !strings.Contains(fArmed.Next, "wp pr supersede 101 --by 102") {
@@ -485,16 +485,18 @@ func TestArmByLabelBlockedByDuplicateIssuePR(t *testing.T) {
 
 	// Simulate applying the automerge label to PR #2 via recordPR.
 	fp := &ForgePR{
-		Number:   res2.Pull.Number,
-		Title:    "PR 2",
-		State:    "open",
-		URL:      res2.Pull.URL,
-		Author:   "wp-bot",
-		HeadRef:  "lbl-b",
-		BaseRef:  "main",
-		HeadRepo: "acme/app",
-		HeadSHA:  "abc1234",
-		Labels:   []string{automergeLabel},
+		Number:     res2.Pull.Number,
+		Title:      "PR 2",
+		State:      "open",
+		URL:        res2.Pull.URL,
+		Author:     "wp-bot",
+		HeadRef:    "lbl-b",
+		BaseRef:    "main",
+		HeadRepo:   "acme/app",
+		HeadSHA:    "abc1234",
+		Labels:     []string{automergeLabel},
+		actor:      "me",
+		hookAction: "labeled",
 	}
 	if _, err := e.s.recordPR(e.ctx, f, "acme/app", fp, true); err != nil {
 		t.Fatalf("recordPR with automerge label: %v", err)
