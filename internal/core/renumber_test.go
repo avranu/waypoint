@@ -710,3 +710,311 @@ func TestDoctorRenumberClashSurvivesMergedTarget(t *testing.T) {
 		t.Fatalf("expected clash finding cleared when target #5 closed without merging, got %+v", findings)
 	}
 }
+
+// WP-3033: a stacked PR onto a lagging non-default base branch that merged
+// already-merged migrations from main alongside its own new migration must
+// never rename the main migrations (nor flag them as duplicate-suffix clashes),
+// and must place its own new migration above the max of both base and main.
+func TestRenumberStackedPRLeavesDefaultBranchMigrationsUntouched(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.noWaits()
+
+	const (
+		stackBase = "wp-2710-trust-boundary-p3"
+		baseTip   = "base-tip-1"
+		mainTip   = "main-tip-1"
+	)
+	m402 := rnDir + "0402_model_registry.sql"
+	m420 := rnDir + "0420_agent_sessions_checkout_escape_indexes.sql"
+	m421Base := rnDir + "0421_stack_base.sql"
+	m421PR := rnDir + "0421_stacked_new.sql"
+
+	se.sg.union = unionFake{
+		blobs: true,
+		head: map[string]string{
+			m402:   "CREATE TABLE model_registry (id INTEGER);\n",
+			m420:   "CREATE INDEX idx_escape ON agent_sessions(id);\n",
+			m421PR: "CREATE TABLE stacked_new (id INTEGER);\n",
+		},
+	}
+	se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[rnHead+":"+m402] = se.sg.union.head[m402]
+	se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+	se.sg.fileAt[rnHead+":"+m421PR] = se.sg.union.head[m421PR]
+
+	// Base lags main (lacks 0402 and 0420) while carrying 0421_stack_base.sql;
+	// main already has 0402 and 0420 merged.
+	renumberBase.Store(se.sg, &renumberDir{
+		heads: map[string][]string{
+			baseTip: {rnDir + "0001_a.sql", rnDir + "0002_b.sql", m421Base},
+			mainTip: {rnDir + "0001_a.sql", rnDir + "0002_b.sql", m402, m420},
+		},
+	})
+	se.sg.tips = map[string]string{
+		"fix-login": rnHead,
+		stackBase:   baseTip,
+		"main":      mainTip,
+	}
+
+	pr := testPR
+	pr.HeadRepo, pr.BaseRef = "me/app", stackBase
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", pr)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(m402, m420, m421PR)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+
+	if len(se.sg.union.log) != 1 {
+		t.Fatalf("expected exactly 1 commit, got %q", se.sg.union.log)
+	}
+	if !strings.Contains(se.sg.union.log[0], "0421_stacked_new.sql to 0422_stacked_new.sql") {
+		t.Fatalf("unexpected commit message: %q", se.sg.union.log[0])
+	}
+	if strings.Contains(se.sg.union.log[0], "0402_model_registry") || strings.Contains(se.sg.union.log[0], "0420_agent_sessions") {
+		t.Fatalf("already-merged main migrations were renamed: %q", se.sg.union.log[0])
+	}
+	h := se.sg.union.head
+	if _, ok := h[m402]; !ok {
+		t.Errorf("already-merged %s was deleted from branch", m402)
+	}
+	if _, ok := h[m420]; !ok {
+		t.Errorf("already-merged %s was deleted from branch", m420)
+	}
+	if _, ok := h[m421PR]; ok {
+		t.Errorf("old PR migration %s was not removed", m421PR)
+	}
+	if h[rnDir+"0422_stacked_new.sql"] != "CREATE TABLE stacked_new (id INTEGER);\n" {
+		t.Errorf("renamed PR migration missing or altered: %q", h[rnDir+"0422_stacked_new.sql"])
+	}
+	// No bogus duplicate-suffix clashes recorded for merged main migrations.
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected no duplicate-suffix clashes for merged main migrations, got %+v", findings)
+	}
+}
+
+// WP-3033: when main has higher migration numbers than a lagging stacked base,
+// a new PR migration is placed above the max of both base and main, main's
+// migrations stay untouched across sibling stacked PRs without false clashes,
+// and a push to main invalidates the stacked base's memo.
+func TestRenumberStackedPRPlacesNewAboveMainAndBase(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.noWaits()
+
+	const (
+		stackBase = "t3/multi-harness-transcript-facts"
+		baseTip   = "base-tip-1"
+		mainTip1  = "main-tip-1"
+		mainTip2  = "main-tip-2"
+	)
+	m420 := rnDir + "0420_agent_sessions_checkout_escape_indexes.sql"
+	m425Main := rnDir + "0425_newer_on_main.sql"
+	m421PR5 := rnDir + "0421_pr5_work.sql"
+	m426PR6 := rnDir + "0426_pr6_work.sql"
+
+	se.sg.union = unionFake{
+		blobs: true,
+		head: map[string]string{
+			m420:    "CREATE INDEX idx_escape ON agent_sessions(id);\n",
+			m421PR5: "CREATE TABLE pr5_work (id INTEGER);\n",
+			m426PR6: "CREATE TABLE pr6_work (id INTEGER);\n",
+		},
+	}
+	se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+	se.sg.fileAt[rnHead+":"+m421PR5] = se.sg.union.head[m421PR5]
+	se.sg.fileAt[rnHd6+":"+m420] = se.sg.union.head[m420]
+	se.sg.fileAt[rnHd6+":"+m426PR6] = se.sg.union.head[m426PR6]
+
+	// Base only goes up to 0002; main goes up to 0425.
+	renumberBase.Store(se.sg, &renumberDir{
+		heads: map[string][]string{
+			baseTip:  {rnDir + "0001_a.sql", rnDir + "0002_b.sql"},
+			mainTip1: {rnDir + "0001_a.sql", rnDir + "0002_b.sql", m420, m425Main},
+			mainTip2: {rnDir + "0001_a.sql", rnDir + "0002_b.sql", m420, m425Main, rnDir + "0426_landed_on_main.sql"},
+		},
+	})
+	se.sg.tips = map[string]string{
+		"fix-login": rnHead,
+		"other":     rnHd6,
+		stackBase:   baseTip,
+		"main":      mainTip1,
+	}
+
+	pr5 := testPR
+	pr5.HeadRepo, pr5.BaseRef = "me/app", stackBase
+	pr6 := testPR
+	pr6.Number, pr6.HeadRef, pr6.HeadSHA, pr6.HeadRepo, pr6.Title, pr6.BaseRef = 6, "other", rnHd6, "me/app", "Other", stackBase
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", pr5)
+	se.pullHook("opened", pr6)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(m420, m421PR5)
+	se.sg.diffs[rnHd6] = addDiff(m420, m426PR6)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	// Fail closed when main's directory cannot be listed: no commits made.
+	se.rnDir().failRef = mainTip1
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("committed when default branch could not be listed: %q", se.sg.union.log)
+	}
+	se.rnDir().failRef = ""
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	// Now pass succeeds: PR #5's 0421_pr5_work.sql is <= main's 0425 and PR #6
+	// already holds 0426, so PR #5 moves to 0427 while 0420 stays untouched on
+	// both PRs and PR #6 stays untouched (and no bogus duplicate clash).
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr5_work.sql to 0427_pr5_work.sql") {
+		t.Fatalf("calls = %q", se.sg.union.log)
+	}
+	if _, ok := se.sg.union.head[m420]; !ok {
+		t.Errorf("already-merged %s was removed", m420)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 {
+		t.Fatalf("expected no duplicate-suffix clashes between sibling stacked PRs, got %+v", findings)
+	}
+
+	// Update PR #5 head to reflect its rename to 0427, then advance main to
+	// mainTip2 (which adds 0426_landed_on_main.sql) and notify renumberBaseMoved
+	// on main: stacked base's memo must be invalidated so PR #6's 0426 moves to 0428.
+	pr5.HeadSHA = rnNew
+	se.sg.tips["fix-login"] = rnNew
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("synchronize", pr5)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs[rnNew] = addDiff(m420, rnDir+"0427_pr5_work.sql")
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = '' WHERE number = 5`); err != nil {
+		t.Fatal(err)
+	}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 1 {
+		t.Fatalf("expected no extra commit before main moved, got %q", se.sg.union.log)
+	}
+
+	se.sg.tips["main"] = mainTip2
+	se.s.renumberBaseMoved(lineRef{forge: se.f.ID, repo: "me/app", base: "main"})
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+	if len(se.sg.union.log) != 2 || !strings.Contains(se.sg.union.log[1], "0426_pr6_work.sql to 0428_pr6_work.sql") {
+		t.Fatalf("expected PR #6 to renumber after main moved, got %q", se.sg.union.log)
+	}
+}
+
+// WP-3033: a new migration on a stacked PR whose suffix duplicates a migration
+// already on main (with a different number) is still flagged as a duplicate
+// against main (not auto-renumbered), while exact-path main migrations on a
+// too-large stacked PR are ignored.
+func TestRenumberStackedPRDuplicateSuffixAgainstMainAndTooLarge(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.noWaits()
+
+	const (
+		stackBase = "feature-stack"
+		baseTip   = "base-tip-1"
+		mainTip   = "main-tip-1"
+	)
+	m402Main := rnDir + "0402_model_registry.sql"
+	m430Dup := rnDir + "0430_model_registry.sql"
+	m431Large := rnDir + "0431_large_only.sql"
+
+	se.sg.union = unionFake{
+		blobs: true,
+		head: map[string]string{
+			m402Main: "CREATE TABLE model_registry (id INTEGER);\n",
+			m430Dup:  "CREATE TABLE model_registry_dup (id INTEGER);\n",
+		},
+		mergeBase: "mb-stack",
+	}
+	se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[rnHead+":"+m402Main] = se.sg.union.head[m402Main]
+	se.sg.fileAt[rnHead+":"+m430Dup] = se.sg.union.head[m430Dup]
+
+	renumberBase.Store(se.sg, &renumberDir{
+		heads: map[string][]string{
+			baseTip:    {rnDir + "0001_a.sql"},
+			mainTip:    {rnDir + "0001_a.sql", m402Main},
+			"mb-stack": {rnDir + "0001_a.sql"},
+			rnHd6:      {rnDir + "0001_a.sql", m402Main, m431Large},
+		},
+	})
+	se.sg.tips = map[string]string{
+		"fix-login": rnHead,
+		"other":     rnHd6,
+		stackBase:   baseTip,
+		"main":      mainTip,
+	}
+
+	pr5 := testPR
+	pr5.HeadRepo, pr5.BaseRef = "me/app", stackBase
+	pr6 := testPR
+	pr6.Number, pr6.HeadRef, pr6.HeadSHA, pr6.HeadRepo, pr6.Title, pr6.BaseRef = 6, "other", rnHd6, "me/app", "Large", stackBase
+	se.sg.diffErr = map[string]error{rnHd6: errDiffTooLarge}
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", pr5)
+	se.pullHook("opened", pr6)
+	se.s.Wait()
+	se.sg.tipErr = nil
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = addDiff(m402Main, m430Dup)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	se.s.renumberPass(se.ctx, ref, baseTip, nil)
+	se.s.Wait()
+
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("expected no renumber commits, got %q", se.sg.union.log)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only PR #5's 0430_model_registry.sql should be flagged (naming main);
+	// PR #6 (too-large) must NOT be flagged for exact-path m402Main.
+	if len(findings) != 1 || findings[0].PR != 5 || !strings.Contains(findings[0].Detail, "0430_model_registry.sql duplicates 0402_model_registry.sql already on main") {
+		t.Fatalf("unexpected clash findings: %+v", findings)
+	}
+}
