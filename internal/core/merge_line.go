@@ -331,16 +331,17 @@ func (s *Service) activeCandidatePinsFrom(ctx context.Context, live []*queueStac
 	return pins, runningHeads
 }
 
-// inLiveCandidate reports whether prID at headSHA is currently part of any live
-// (running, passed, or ready) merge-line candidate on ref (used by
+// inLiveCandidate reports whether pr at its head is currently part of any live
+// (running, passed, or ready) merge-line candidate on base, which for a stacked
+// pull request is the root line's rather than its own base (used by
 // moveStackChild and babysitStepHeld).
-func (s *Service) inLiveCandidate(ctx context.Context, ref lineRef, prID int64, headSHA string) bool {
-	if prID == 0 || ref.base == "" {
+func (s *Service) inLiveCandidate(ctx context.Context, pr *PullRequest, base string) bool {
+	if pr.ID == 0 || base == "" {
 		return false
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT heads FROM queue_stacks
 		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL AND state IN (?, ?, ?)`,
-		ref.forge, ref.repo, ref.base, stackRunning, stackPassed, stackReady)
+		pr.ForgeID, pr.Repo, base, stackRunning, stackPassed, stackReady)
 	if err != nil {
 		return false
 	}
@@ -355,7 +356,7 @@ func (s *Service) inLiveCandidate(ctx context.Context, ref lineRef, prID int64, 
 			continue
 		}
 		for _, h := range heads {
-			if h.PRID == prID && h.SHA != "" && (headSHA == "" || sameSHA(h.SHA, headSHA)) {
+			if h.PRID == pr.ID && h.SHA != "" && (pr.HeadSHA == "" || sameSHA(h.SHA, pr.HeadSHA)) {
 				return true
 			}
 		}

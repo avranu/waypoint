@@ -2213,7 +2213,7 @@ afterQueuedJob:
 			// that state without kicking it out; otherwise wake the root line
 			// only on state/wait transitions so we don't spin gathers every tick
 			// while an unsettled parent blocks admission (WP-ADR153 pt 3).
-			if s.inLiveCandidate(ctx, root, pr.ID, pr.HeadSHA) {
+			if s.inLiveCandidate(ctx, pr, root.base) {
 				s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+root.base+" (stacked on "+pr.BaseRef+")")
 				return
 			}

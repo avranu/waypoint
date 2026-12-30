@@ -325,7 +325,7 @@ func TestMergeSpeedStackedPRRidesRootLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	se.line()
-	if se.s.inLiveCandidate(se.ctx, lineRef{forge: se.f.ID, repo: "me/app", base: "main"}, p8.ID, p8.HeadSHA) {
+	if se.s.inLiveCandidate(se.ctx, p8, "main") {
 		t.Fatalf("expected stacked child #8 to stay out of root line when parent #7 is unsettled")
 	}
 }
