@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -44,7 +45,6 @@ const (
 	babysitModel           = "sonnet"
 	babysitEffort          = "high"
 	babysitJobTimeout      = 60 * 60
-	babysitSource          = "babysit"
 	babysitResyncEvery     = 5 * time.Minute
 	babysitRestResyncEvery = time.Hour
 )
@@ -935,6 +935,13 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if id == 0 {
 		return
 	}
+	// Wake any stacked children held behind this PR when its CI, arming,
+	// conflict/mergeability, supersede, or open/closed state changes — even
+	// when the parent itself has no active babysit row (Audit #7340.1).
+	switch e.Kind {
+	case EvPRCI, EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed:
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(context.WithoutCancel(ctx), id) })
+	}
 	var n int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
 		return
@@ -1180,11 +1187,18 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
+			if e, ok := escalationOf(job.Input); ok {
+				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+				if e.CLI != "" {
+					b.Rounds[i].CLI = e.CLI
+				}
+			}
 			// A round that counts ends its own CLI/pool's limits in a row; it
-			// says nothing about another CLI or independent Antigravity pool.
+			// says nothing about another CLI or independent Antigravity/OpenCode pool.
 			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
 			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
-			if doneCLI == assessorCLI {
+			switch {
+			case doneCLI == assessorCLI:
 				pool := quotaPoolForCLI(doneCLI, doneModel)
 				if pool == QuotaPoolAntigravity3P {
 					delete(b.limits, QuotaPoolAntigravity3P)
@@ -1195,19 +1209,21 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				if job.State == "done" {
 					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
 				}
-			} else {
+			case doneCLI == "opencode" && modelselect.DefaultPool(doneCLI, "", doneModel) == modelselect.PoolOpenCodeGo:
+				delete(b.limits, modelselect.PoolOpenCodeGo)
+				if job.State == "done" {
+					now := s.now()
+					if job.StartedAt == nil || !s.auditSpent.startedBeforeNote(now, b.ownerID, doneCLI, doneModel, *job.StartedAt) {
+						s.auditSpent.clearAt(now, b.ownerID, doneCLI, doneModel)
+					}
+				}
+			default:
 				delete(b.limits, doneCLI)
 				if job.State == "done" && doneCLI == claudeCLI {
 					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
 				}
 			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
-			if e, ok := escalationOf(job.Input); ok {
-				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
-				if e.CLI != "" {
-					b.Rounds[i].CLI = e.CLI
-				}
-			}
 			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
 				if s.ownerSharesModels(ctx, b.ownerID) {
 					s.observeModel(ctx, sm, "job", s.now())
@@ -1910,7 +1926,13 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 					}
 				}
 			}
-			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
+			wait := s.roundWait(ctx, b.Round, b.JobID)
+			if isAnyQuotaWait(wait) && pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, wait)
+				pr.QueuedAt = nil
+				s.nudgeLine(ctx, pr)
+			}
+			s.setState(ctx, b, pr, BabysitWorking, wait)
 			return
 		}
 		s.recordRoundOutcome(ctx, b.ID, b.JobID)
@@ -2190,6 +2212,24 @@ afterQueuedJob:
 		}
 		s.babysitTell(ctx, b, pr, key, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 	case pr.ArmedAt != nil && mergeWaitIn(rd.Reasons) != "":
+		if root := s.rootLineOf(ctx, pr); root.base != "" && root.base != pr.BaseRef &&
+			pr.CIState == CIPassed && sameSHA(pr.ciSHA, pr.HeadSHA) && !s.hasNonStackBlockingReason(pr, rd.Reasons) {
+			// Stacked PR whose own checks and reviews are settled: if it is
+			// actively riding a live candidate on the root merge line, reflect
+			// that state without kicking it out; otherwise wake the root line
+			// only on state/wait transitions so we don't spin gathers every tick
+			// while an unsettled parent blocks admission (WP-ADR153 pt 3).
+			if s.inLiveCandidate(ctx, pr, root.base) {
+				s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+root.base+" (stacked on "+pr.BaseRef+")")
+				return
+			}
+			wait := mergeWaitIn(rd.Reasons)
+			if b.State != BabysitWatching || b.Wait != wait {
+				s.lineChangedAsync(root)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, mergeWaitIn(rd.Reasons))
 			pr.QueuedAt = nil
@@ -2524,6 +2564,8 @@ func (s *Service) commentWork(ctx context.Context, pr *PullRequest, b *Babysit, 
 		case rc.Dealt, elsewhere[rc.Ref]:
 		case rc.Verdict == VerdictNeedsPerson:
 			person = append(person, rc.Ref)
+		case s.botHeld(ctx, pr.ID, rc):
+			person = append(person, rc.Ref)
 		case minor[rc.Ref]:
 			late = append(late, rc.Ref)
 		default:
@@ -2601,6 +2643,12 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		return
 	}
 	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
+		return
+	}
+	// Stacked-parent hold runs AFTER waitForBaseRed so children in a base-red
+	// hold still refresh base tips and recover when base turns green first
+	// (Audit #7340.6).
+	if forced == nil && s.shouldHoldForStackedParent(ctx, b, pr) {
 		return
 	}
 	stuck := false
@@ -3552,7 +3600,7 @@ func babysitPrompt(pr *PullRequest, b *Babysit, round *BabysitRound, t *PRTodo, 
 	var p strings.Builder
 	fmt.Fprintf(&p, "Babysitter for PR %d %s, round %d. This is branch %s at %s. Deal with the work below, then end.\n", pr.Number, promptPRTitle(pr.Title), n, quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA))
 	p.WriteString(`Whether the code is right is yours to judge. Run the checks for what you change (AGENTS.md, CLAUDE.md or the Makefile), installing tools the way CI does.
-When the repository has a .waypoint/pre-push, run ` + "`sh .waypoint/pre-push`" + ` on your commits before you end and fix what it reports: it is what CI's lint would refuse, and the runner runs it again before it pushes.
+The runner runs the base branch's .waypoint/pre-push check automatically before pushing (never execute a PR-modified .waypoint/pre-push script directly).
 Commit each piece of work as soon as it is done, a merge of the base first when there is a conflict. Waypoint pushes your commits when you end, and preserves committed work if the runner stops the round for hanging or timing out (uncommitted changes are dropped). ` + depLockfilePromptRule(babysitExemptLockfiles(pr), false) + `
 ` + dependencyAgeRule + `
 ` + followUpTaskRule + `
@@ -3843,6 +3891,7 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	// rewrite of it is the same hold, not a new one.
 	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson ||
 		b.NeedsPersonReasonKind != "" && b.NeedsPersonReasonKind != reasonKind)
+	prevState := b.State
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
@@ -3898,6 +3947,10 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, triggerSite
 	if stampDefer {
 		b.liveDeferSHA, b.liveDeferAt = newDeferSHA, newDeferAt
+	}
+	if pr != nil && ((isUnstableParentBabysitState(prevState) && !isUnstableParentBabysitState(state)) || (prevState != BabysitReady && state == BabysitReady)) {
+		pCopy := *pr
+		s.goBG(func() { s.nudgeStackedChildren(context.WithoutCancel(ctx), &pCopy) })
 	}
 	if enteredNeedsPerson {
 		cat := needsperson.CategoryFor(reasonKind)

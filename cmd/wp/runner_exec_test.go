@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -645,6 +646,86 @@ func TestReviewJobIsReadOnly(t *testing.T) {
 	}
 }
 
+// WP-2862: a review job carrying ReviewDiff writes `.waypoint-review/`
+// (files.txt, change.diff, and diff/<path>.diff) inside the confined checkout
+// so a single agentic review session can read arbitrarily large PR diffs, and
+// runnerFeatureList advertises core.FeatureReviewDiff.
+func TestReviewJobWritesReviewDiffIntoCheckout(t *testing.T) {
+	if !slices.Contains(runnerFeatureList(), core.FeatureReviewDiff) {
+		t.Fatalf("runnerFeatureList missing %q: %v", core.FeatureReviewDiff, runnerFeatureList())
+	}
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	fakeCLI(t, "claude", `#!/bin/sh
+cat >/dev/null
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ ! -f .waypoint-review/diff/pkg/foo.go.diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing .waypoint-review files"}'
+  exit 1
+fi
+grep -q '+ 2| func Foo()' .waypoint-review/diff/pkg/foo.go.diff || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"diff content mismatch"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	o := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: "pkg/foo.go", Diff: "diff --git a/pkg/foo.go b/pkg/foo.go\n@@ -1,1 +1,2 @@\n+ 2| func Foo() {}\n"},
+			{Path: "pkg/bar.go", Diff: "diff --git a/pkg/bar.go b/pkg/bar.go\n@@ -1,1 +1,2 @@\n+ 2| func Bar() {}\n"},
+		},
+	})
+	if o.State != "done" {
+		t.Fatalf("outcome = %+v, want done", o)
+	}
+
+	// Hostile traversal and newline paths are rejected without escaping the checkout.
+	for _, badPath := range []string{"../escape.go", "pkg/a.go\nb.go"} {
+		bad := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+			CLI:    "claude",
+			Prompt: "Review full PR.",
+			Repo:   remote,
+			ReviewDiff: []reviewDiffFile{
+				{Path: badPath, Diff: "+ 1| bad\n"},
+			},
+		})
+		if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
+			t.Fatalf("bad path %q ReviewDiff outcome = %+v, want failed", badPath, bad)
+		}
+	}
+
+	// Per-file write failure (NAME_MAX > 255 bytes after ".diff") falls back
+	// cleanly to change.diff + files.txt and tells the model in the prompt.
+	fakeCLI(t, "claude", `#!/bin/sh
+prompt=$(cat)
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ -d .waypoint-review/diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"unexpected .waypoint-review layout on perFile fallback"}'
+  exit 1
+fi
+echo "$prompt" | grep -q "per-file diff files under .waypoint-review/diff/ could not be written" || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing perFile fallback prompt note"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	longName := "pkg/" + strings.Repeat("a", 252) + ".go"
+	fb := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: longName, Diff: "+ 1| long\n"},
+		},
+	})
+	if fb.State != "done" {
+		t.Fatalf("perFile fallback outcome = %+v, want done", fb)
+	}
+}
+
 func TestAgentJobFailures(t *testing.T) {
 	p := newTestProc(t)
 	remote := newGitRepo(t)
@@ -1061,8 +1142,22 @@ func TestAgentJobToken(t *testing.T) {
 	if got := token(agentJob{Permission: "edit"}); got != "" {
 		t.Errorf("edit: %q", got)
 	}
-	if got := token(agentJob{Permission: "edit_run", Confine: true}); got != "" {
-		t.Errorf("confined: %q", got)
+	if got := token(agentJob{Permission: "read", ReadOnly: true, Confine: true}); got != "" {
+		t.Errorf("confined read: %q", got)
+	}
+	// Non-read Confine fails closed at driver construction and never runs or
+	// receives a token (Audit #5903.2).
+	_ = os.Remove(filepath.Join(rec, "token"))
+	run := newRun(time.Minute)
+	run.token = "wpt_job"
+	o := p.execAgent(context.Background(), run, "agent", agentJob{
+		CLI: "claude", Prompt: "x", Repo: remote, Permission: "edit_run", Confine: true,
+	})
+	if o.State != "failed" || !strings.Contains(o.Error, "can't be confined") {
+		t.Fatalf("confined edit_run: got %+v, want fail-closed confinement error", o)
+	}
+	if b, err := os.ReadFile(filepath.Join(rec, "token")); err == nil && strings.TrimSpace(string(b)) != "" {
+		t.Errorf("confined edit_run leaked token: %q", string(b))
 	}
 }
 
@@ -1453,4 +1548,204 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
 		t.Errorf("launchd stale heartbeat failed open: %q", out.String())
 	}
+}
+
+// WP-2840: JSONSchema-required agent jobs that exit 0 / status=SUCCESS with
+// empty output and no structured JSON must fail cleanly (preserving tokens)
+// rather than returning State="done" with an empty answer.
+func TestJSONSchemaJobFailsOnEmptyOutput(t *testing.T) {
+	const schema = `{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}`
+
+	t.Run("antigravity_empty_output_fails", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-empty-1","init":{"model":"gemini-4-neon"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-empty-1","status":"SUCCESS","response":"","structured_output":null,"usage":{"input_tokens":200,"output_tokens":12,"thinking_tokens":8,"cache_read_tokens":50}}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "ended without an answer") {
+			t.Fatalf("outcome = %+v, want failed with ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 200 || tok.Output != 20 || tok.CacheRead != 50 {
+			t.Errorf("tokens = %+v, want preserved usage", tok)
+		}
+	})
+
+	t.Run("claude_empty_output_fails", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"","usage":{"input_tokens":90,"output_tokens":4},"total_cost_usd":0.002}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "ended without an answer") {
+			t.Fatalf("outcome = %+v, want failed with ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 90 || tok.Output != 4 {
+			t.Errorf("tokens = %+v, want preserved usage", tok)
+		}
+	})
+
+	t.Run("antigravity_structured_output_with_empty_text_succeeds", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-ok-1","status":"SUCCESS","response":"","structured_output":{"summary":"healthy"},"usage":{"input_tokens":50,"output_tokens":10}}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v, want done", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if got, _ := res["structured"].(json.RawMessage); string(got) != `{"summary":"healthy"}` {
+			t.Errorf("structured = %s, want {\"summary\":\"healthy\"}", got)
+		}
+	})
+
+	t.Run("non_schema_edit_job_with_empty_response_still_delivers_commits", func(t *testing.T) {
+		fakeCLI(t, "agy", `#!/bin/sh
+echo "edited" > edited-by-agy.txt
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-edit-1","status":"SUCCESS","response":"","usage":{"input_tokens":50,"output_tokens":10}}}'
+`)
+		remote := newGitRepo(t)
+		gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "antigravity", Model: "gemini-4-neon", Prompt: "Edit a file.", Repo: remote,
+			Branch: "agent/empty-summary", Push: true, Permission: "edit_run", CommitMessage: "Edit file",
+		})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v, want done so committed work is delivered", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["pushed"] != true {
+			t.Fatalf("expected pushed=true, got %+v", res)
+		}
+		if got := gitOut(t, remote, "show", "agent/empty-summary:edited-by-agy.txt"); strings.TrimSpace(got) != "edited" {
+			t.Errorf("pushed file = %q, want edited", got)
+		}
+	})
+
+	t.Run("codex_whitespace_output_fails_and_preserves_cli_error", func(t *testing.T) {
+		fakeCLI(t, "codex", `#!/bin/sh
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"   \n\t "}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":140,"cached_input_tokens":20,"output_tokens":6}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "codex", Model: "gpt-5", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "codex ended without an answer") {
+			t.Fatalf("outcome = %+v, want codex ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 120 || tok.CacheRead != 20 || tok.Output != 6 {
+			t.Errorf("tokens = %+v, want preserved codex usage (Input=120, CacheRead=20, Output=6)", tok)
+		}
+
+		// When turn.failed accompanies a whitespace-only message, the CLI/quota error must win.
+		fakeCLI(t, "codex", `#!/bin/sh
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"   "}}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"weekly usage limit reached"}}'
+`)
+		o2 := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "codex", Model: "gpt-5", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o2.State != "failed" || !strings.Contains(o2.Error, "weekly usage limit reached") {
+			t.Fatalf("outcome = %+v, want CLI/quota failure preserved", o2)
+		}
+		if res2, _ := o2.Result.(map[string]any); res2["empty_output"] == true {
+			t.Errorf("turn.failed error unexpectedly tagged empty_output=true")
+		}
+	})
+
+	t.Run("cursor_whitespace_output_fails_and_preserves_tokens", func(t *testing.T) {
+		fakeCLI(t, "cursor-agent", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  \n\t ","usage":{"inputTokens":111,"outputTokens":7,"cacheReadTokens":3,"cacheWriteTokens":2}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "cursor", Model: "auto", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "cursor-agent ended without an answer") {
+			t.Fatalf("outcome = %+v, want cursor-agent ended without an answer", o)
+		}
+		res, _ := o.Result.(map[string]any)
+		if res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+		tok, _ := res["tokens"].(tokenUse)
+		if tok.Input != 113 || tok.Output != 7 || tok.CacheRead != 3 {
+			t.Errorf("tokens = %+v, want preserved cursor usage (Input=113, Output=7, CacheRead=3)", tok)
+		}
+	})
+
+	t.Run("claude_empty_json_string_structured_output_fails", func(t *testing.T) {
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  ","structured_output":"","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "claude ended without an answer") {
+			t.Fatalf("outcome = %+v, want claude ended without an answer", o)
+		}
+		if res, _ := o.Result.(map[string]any); res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+	})
+
+	t.Run("claude_whitespace_json_string_structured_output_fails_and_falls_back_to_text", func(t *testing.T) {
+		remote := newGitRepo(t)
+		p := newTestProc(t)
+
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"  ","structured_output":" \n\t ","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o.State != "failed" || !strings.Contains(o.Error, "claude ended without an answer") {
+			t.Fatalf("whitespace structured_output empty text: outcome = %+v, want failed", o)
+		}
+		if res, _ := o.Result.(map[string]any); res["empty_output"] != true {
+			t.Errorf("empty_output = %v, want true", res["empty_output"])
+		}
+
+		fakeCLI(t, "claude", `#!/bin/sh
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"summary\":\"from-claude-text\"}","structured_output":" \n ","usage":{"input_tokens":80,"output_tokens":3}}'
+`)
+		o2 := p.execAgent(context.Background(), newRun(time.Minute), "agent", agentJob{
+			CLI: "claude", Model: "sonnet", Prompt: "Check health.", Repo: remote, Permission: "edit_run", JSONSchema: schema,
+		})
+		if o2.State != "done" {
+			t.Fatalf("whitespace structured_output text fallback: outcome = %+v, want done", o2)
+		}
+		res2, _ := o2.Result.(map[string]any)
+		if got, _ := res2["structured"].(json.RawMessage); string(got) != `{"summary":"from-claude-text"}` {
+			t.Errorf("structured = %s, want {\"summary\":\"from-claude-text\"}", got)
+		}
+	})
 }

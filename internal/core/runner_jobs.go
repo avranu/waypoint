@@ -267,6 +267,26 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			}
 			in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", AgentRead
 			in.Confine = true
+			if len(in.ReviewDiff) > 0 {
+				if len(in.ReviewDiff) > runnerReviewDiffMaxFiles {
+					return n, "", nil, invalid("a review job can carry at most %d diff files", runnerReviewDiffMaxFiles)
+				}
+				seen := map[string]bool{}
+				total := 0
+				for _, f := range in.ReviewDiff {
+					if !safeReviewDiffPath(f.Path) || seen[f.Path] {
+						return n, "", nil, invalid("review diff path %q isn't a unique path inside the repository", f.Path)
+					}
+					seen[f.Path] = true
+					total += len(f.Diff)
+				}
+				if total > runnerReviewDiffMax {
+					return n, "", nil, invalid("a review job's diff files can be at most %d MB", runnerReviewDiffMax>>20)
+				}
+				addJobFeature(&n.feature, FeatureReviewDiff)
+			}
+		} else {
+			in.ReviewDiff = nil
 		}
 		openllmsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if kind == JobAudit {
@@ -277,14 +297,23 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
 				}
-				if !slices.Contains([]string{"", "fallback", "never"}, in.GatewayPaid) {
-					return n, "", nil, invalid("gateway paid must be fallback or never")
+				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
+					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
+				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
 				}
 				if in.GatewayArm != "" && !gatewayArmRE.MatchString(in.GatewayArm) {
 					return n, "", nil, invalid("%q isn't an arm label", in.GatewayArm)
@@ -335,8 +364,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -344,11 +376,18 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
+				}
 				in.GatewayArm, in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
+				in.GatewayFamilies, in.GatewayExcludeFamilies = nil, nil
 				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax, in.GatewayRunMax = "", false, 0, 0
 				in.GatewayPurpose, in.GatewayPriorFamilies, in.GatewayWarmKey, in.GatewayWarmSession = "", nil, "", ""
 			}
@@ -399,8 +438,11 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayExclude, err = cleanGatewayExclude(in.GatewayExclude); err != nil {
 					return n, "", nil, err
 				}
-				if in.GatewayWeakest != "" && !gatewayWeakestRE.MatchString(in.GatewayWeakest) {
-					return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+				if in.GatewayWeakest != "" {
+					if !opencode.IsValidWeakestSpec(in.GatewayWeakest) {
+						return n, "", nil, invalid("%q isn't a model name", in.GatewayWeakest)
+					}
+					in.GatewayWeakest = opencode.NormalizeWeakest(in.GatewayWeakest)
 				}
 				if !slices.Contains([]string{"", "normal", prioritySurplus}, in.GatewayPriority) {
 					return n, "", nil, invalid("gateway priority must be normal or surplus")
@@ -408,9 +450,16 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if !slices.Contains([]string{"", "fallback", "allowed", "never"}, in.GatewayPaid) {
 					return n, "", nil, invalid("gateway paid must be fallback, allowed or never")
 				}
+				if in.GatewayFamilies, err = cleanGatewayFamilies(in.GatewayFamilies); err != nil {
+					return n, "", nil, err
+				}
+				if in.GatewayExcludeFamilies, err = cleanGatewayFamilies(in.GatewayExcludeFamilies); err != nil {
+					return n, "", nil, err
+				}
 				addJobFeature(&n.feature, FeatureOpenLLMs)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid = nil, "", "", ""
+				in.GatewayFamilies, in.GatewayExcludeFamilies = nil, nil
 			}
 		}
 		// The escalation is Waypoint's to write too (EnqueueRunnerJob and
@@ -640,6 +689,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		return n, "", nil, invalid("kind must be command, apply, agent, review, audit, session, message, autopilot or autopilot_start")
 	}
 	b, _ := json.Marshal(v)
+	if kind == JobReview && len(b) > runnerInputMax {
+		return n, "", nil, invalid("a review job's encoded input can be at most %d MB", runnerInputMax>>20)
+	}
 	return n, title, b, nil
 }
 
@@ -839,17 +891,25 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 		switch {
 		case needs.dir != "" && !slices.ContainsFunc(candidates, func(r *Runner) bool { return dirAllowed(needs.dir, r.AllowedDirs) }):
 			return nil, dirNotAllowedError(needs.dir, candidates)
-		case (needs.kind == JobReview || needs.kind == JobAudit) && slices.ContainsFunc(candidates, func(r *Runner) bool {
+		case needs.kind == JobAudit && slices.ContainsFunc(candidates, func(r *Runner) bool {
 			n := needs
 			n.kind = ""
 			return runnerCanTake(r, n)
 		}):
 			n := needs
 			n.kind = ""
-			if needs.kind == JobAudit {
-				return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
+			return nil, invalid("%s", oldAuditRunnerWhy(candidates, n))
+		case needs.kind == JobReview && slices.ContainsFunc(candidates, func(r *Runner) bool {
+			n := needs
+			n.kind = ""
+			if n.cli == "opencode" && slices.Contains(strings.Split(n.feature, ","), FeatureOpenLLMs) {
+				n.feature = FeatureOpenLLMs
+			} else {
+				n.feature = ""
 			}
-			return nil, invalid("%s", oldRunnerWhy(candidates, n))
+			return runnerCanTake(r, n)
+		}):
+			return nil, invalid("%s", oldRunnerWhy(candidates, needs))
 		case needs.cli == "opencode" && slices.Contains(strings.Split(needs.feature, ","), FeatureOpenLLMs):
 			return nil, invalid("no runner has opencode with OpenLLMs configured")
 		case needs.cli != "":

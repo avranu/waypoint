@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
@@ -221,8 +222,15 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if _, hasModel := argAfter(dNoGW.args, "--model"); hasModel {
 		t.Errorf("no-gateway empty-model unexpectedly passed --model: %v", dNoGW.args)
 	}
-	if !dNoGW.keepKeys {
-		t.Errorf("no-gateway empty-model keepKeys = false, want true")
+	if dNoGW.keepKeys {
+		t.Errorf("no-gateway empty-model read-only keepKeys = true, want false (WP-2711)")
+	}
+	dNoGWEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver edit_run without OpenLLMs: %v", err)
+	}
+	if !dNoGWEdit.keepKeys {
+		t.Errorf("no-gateway empty-model edit_run keepKeys = false, want true")
 	}
 
 	// With OpenLLMs configured, empty-model must explicitly route through
@@ -279,8 +287,15 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if err != nil {
 		t.Fatalf("opencodeDriver openrouter: %v", err)
 	}
-	if !dOther.keepKeys {
-		t.Errorf("openrouter keepKeys = false, want true")
+	if dOther.keepKeys {
+		t.Errorf("openrouter read-only keepKeys = true, want false (WP-2711)")
+	}
+	dOtherEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "openrouter/some/model", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver openrouter edit_run: %v", err)
+	}
+	if !dOtherEdit.keepKeys {
+		t.Errorf("openrouter edit_run keepKeys = false, want true")
 	}
 	cfgOther := parseCfg(t, dOther.env["OPENCODE_CONFIG_CONTENT"])
 	if dp := disabledSet(cfgOther); !slices.Contains(dp, "opencode") || !slices.Contains(dp, "opencode-go") {
@@ -298,8 +313,15 @@ func TestOpencodeDriverEmptyModelRoutesExplicitlyToOpenLLMsAndDisablesOpenCodeGo
 	if gotModel, ok := argAfter(dGo.args, "--model"); !ok || gotModel != "opencode-go/muse-ember-1.1" {
 		t.Errorf("opencode-go args = %v, want --model opencode-go/muse-ember-1.1", dGo.args)
 	}
-	if !dGo.keepKeys {
-		t.Errorf("opencode-go keepKeys = false, want true")
+	if dGo.keepKeys {
+		t.Errorf("opencode-go read-only keepKeys = true, want false (WP-2711)")
+	}
+	dGoEdit, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: "opencode-go/muse-ember-1.1", Permission: "edit_run"}, "p", "/bin/opencode", "/w/job1")
+	if err != nil {
+		t.Fatalf("opencodeDriver opencode-go edit_run: %v", err)
+	}
+	if !dGoEdit.keepKeys {
+		t.Errorf("opencode-go edit_run keepKeys = false, want true")
 	}
 	cfgGo := parseCfg(t, dGo.env["OPENCODE_CONFIG_CONTENT"])
 	if dp := disabledSet(cfgGo); !slices.Contains(dp, "opencode") || slices.Contains(dp, "opencode-go") {
@@ -490,8 +512,10 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Errorf("upstream path = %q, want /custom/v1/chat/completions", gotPath)
 	}
 	routing, _ := gotBody["routing"].(map[string]any)
-	if routing["weakest"] != core.ReviewFloorBar || routing["paid"] != "fallback" {
-		t.Errorf("upstream routing = %+v", routing)
+	wantWeakest, _ := opencode.ParseWeakest(core.ReviewFloorBar)
+	gotWeakest, _ := routing["weakest"].([]any)
+	if len(gotWeakest) != len(wantWeakest) || gotWeakest[0] != wantWeakest[0] || gotWeakest[1] != wantWeakest[1] || routing["paid"] != "fallback" {
+		t.Errorf("upstream routing = %+v, want weakest=%v paid=fallback", routing, wantWeakest)
 	}
 	if ex, _ := gotBody["exclude"].([]any); len(ex) != 1 || ex[0] != "*claude*" {
 		t.Errorf("upstream exclude = %+v", gotBody["exclude"])
@@ -551,6 +575,16 @@ func TestOpenLLMsRoutingProxyInjectsCapabilityBarAndProtectsAPIKey(t *testing.T)
 		t.Fatalf("startOpenLLMsRoutingProxy with cancelled ctx: %v", err)
 	}
 	px2.Close()
+
+	// Invalid non-empty weakest fails closed at proxy startup and in
+	// injectOpenLLMsRouting rather than forwarding an unbarred request (7131.1).
+	if pxBad, err := startOpenLLMsRoutingProxy(context.Background(), openLLMsConfig{BaseURL: upstream.URL + "/v1", APIKey: realSecret}, openLLMsRouting{Weakest: "deepseek-v4.1-flash,"}); err == nil {
+		pxBad.Close()
+		t.Fatalf("startOpenLLMsRoutingProxy accepted invalid weakest")
+	}
+	if _, _, err := injectOpenLLMsRouting([]byte(`{"model":"code"}`), openLLMsRouting{Weakest: "deepseek-v4.1-flash, ;bad"}); err == nil {
+		t.Fatalf("injectOpenLLMsRouting accepted invalid weakest")
+	}
 }
 
 func TestRunnerFeatureListAdvertisesOpenLLMsWhenConfigured(t *testing.T) {
@@ -814,7 +848,9 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	if len(reqs) != 6 {
 		t.Fatalf("upstream received %d requests, want 6", len(reqs))
 	}
-	if reqs[0].Routing["weakest"] != core.ReviewFloorBar || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
+	wantWeakest, _ := opencode.ParseWeakest(core.ReviewFloorBar)
+	gotWeakest, _ := reqs[0].Routing["weakest"].([]any)
+	if len(gotWeakest) != len(wantWeakest) || gotWeakest[0] != wantWeakest[0] || gotWeakest[1] != wantWeakest[1] || reqs[0].Routing["paid"] != "fallback" || len(reqs[0].Exclude) != 1 {
 		t.Errorf("primary request routing/exclude = %+v / %+v", reqs[0].Routing, reqs[0].Exclude)
 	}
 	for _, idx := range []int{1, 2} {
@@ -865,5 +901,49 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 	}
 	if len(reqs[0].Exclude) != 1 {
 		t.Errorf("primary openllms/free dropped exclude = %v", reqs[0].Exclude)
+	}
+}
+
+func TestInjectOpenLLMsRoutingFamilies(t *testing.T) {
+	r := openLLMsRouting{
+		PrimaryModel:    "audit",
+		Weakest:         core.ReviewFloorBar,
+		Paid:            "allowed",
+		Families:        []string{"gemini"},
+		ExcludeFamilies: []string{"claude"},
+	}
+	if !r.active() {
+		t.Fatal("openLLMsRouting with families should be active")
+	}
+	out, smallModel, err := injectOpenLLMsRouting([]byte(`{"model":"audit","messages":[]}`), r)
+	if err != nil || smallModel {
+		t.Fatalf("injectOpenLLMsRouting(audit) = (small=%v, err=%v), want (false, nil)", smallModel, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rt, _ := doc["routing"].(map[string]any)
+	fams, _ := rt["families"].([]any)
+	exFams, _ := rt["exclude_families"].([]any)
+	if len(fams) != 1 || fams[0] != "gemini" || len(exFams) != 1 || exFams[0] != "claude" {
+		t.Fatalf("routing = %+v, want families=[gemini] exclude_families=[claude]", rt)
+	}
+
+	// Small-model "free" calls must never inherit primary families/exclude_families.
+	outFree, smallFree, errFree := injectOpenLLMsRouting([]byte(`{"model":"free","messages":[]}`), r)
+	if errFree != nil || !smallFree {
+		t.Fatalf("injectOpenLLMsRouting(free) = (small=%v, err=%v), want (true, nil)", smallFree, errFree)
+	}
+	var freeDoc map[string]any
+	if err := json.Unmarshal(outFree, &freeDoc); err != nil {
+		t.Fatal(err)
+	}
+	freeRT, _ := freeDoc["routing"].(map[string]any)
+	if _, has := freeRT["families"]; has {
+		t.Errorf("free small-model leaked families: %v", freeRT["families"])
+	}
+	if _, has := freeRT["exclude_families"]; has {
+		t.Errorf("free small-model leaked exclude_families: %v", freeRT["exclude_families"])
 	}
 }

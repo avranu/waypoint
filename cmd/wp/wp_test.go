@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
 	snapshotBudget = time.Minute
-	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "BASH_MAX_OUTPUT_LENGTH", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
+	for _, k := range []string{"CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "BASH_MAX_OUTPUT_LENGTH", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_APPDATA_DIR", "ANTIGRAVITY_APP_DATA_DIR", "T3CODE_THREAD_ID", "TMUX_PANE", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "WP_OPENCODE_PLUGIN", "WP_PERMISSION_CLASSIFIER", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", "WAYPOINT_SESSION", "WAYPOINT_UNATTENDED", noWorktreeEnv} {
 		_ = os.Unsetenv(k)
 	}
 	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
@@ -378,6 +378,7 @@ func (e *env) run(args ...string) (string, int) {
 
 func TestCLIAgainstServer(t *testing.T) {
 	e := newEnv(t)
+	e.svc.AllowUnconfiguredSafetyClear = true // tests CLI against server without configuring an AI screen model
 	t.Chdir(t.TempDir())
 	t.Setenv("WAYPOINT_PROJECT", "WAYF")
 	ctx := context.Background()

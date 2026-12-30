@@ -190,7 +190,12 @@ const FeatureGatewayHelpers = "gateway_helpers"
 // (and its last message, which may carry server-wide telemetry) to the project.
 const FeatureUnreported = "unreported"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+// FeatureReviewDiff: the runner's wp writes AgentJob.ReviewDiff into
+// `.waypoint-review/` inside a read-only review checkout so one agentic review
+// session can inspect PR diffs larger than the inline prompt cap (WP-2862).
+const FeatureReviewDiff = "review_diff"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -593,6 +598,12 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 		return err
 	}
 	err = s.write(ctx, actor, func(t *tx) error {
+		// Unpin queued warm-resume audit jobs targeting this runner so another
+		// online runner can claim them instead of cancelling the audit (WP-2839).
+		if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+			JobAudit, auditSource, id); err != nil {
+			return err
+		}
 		rows, err := t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE state IN ('queued','running') AND (runner_id = ? OR target_runner_id = ?)`, id, id)
 		if err != nil {
 			return err
@@ -1118,12 +1129,13 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	return true
 }
 
-// claimOrder is the queue a runner takes from, in turn: the rounds and audits
-// of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
-// then the rounds at the front of a merge line, which claimRunnerJob takes by
-// frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
-// non-urgent audits of armed open/draft pull requests (WP-2349), then
-// non-urgent audits of unarmed/closed pull requests, then the other audits.
+// claimOrder is the queue a runner takes from, in turn: the rounds, bot reviews,
+// and audits of urgent pull requests and urgent pre-PR tasks/branches (WP-686,
+// WP-2287, WP-2884), then the rounds at the front of a merge line, which
+// claimRunnerJob takes by frontRounds, not from this list (WP-1618, WP-ADR149),
+// every non-audit kind, non-urgent audits of armed open/draft pull requests
+// (WP-2349), then non-urgent audits of unarmed/closed pull requests, then the
+// other audits.
 // Each lists its jobs oldest first; the parameters are the owner, the runner,
 // JobAudit, auditSource, the id to start after and a page size.
 const claimUrgent = 0
@@ -1143,12 +1155,13 @@ var claimOrder = []string{
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
 // read from its input (checkRunnerInput's jobNeeds.feature): a task
-// session's kickoff (WP-1037), non-Claude T3/tmux message delivery (WP-2361,
-// WP-2866), OpenLLMs routing on opencode (WP-2538, WP-2883), and/or an
-// unreported agent/review/audit job. Multiple features are comma-separated and
-// checked by runnerHasFeatures.
+// session's kickoff (WP-1037), large PR review diffs (WP-2862), non-Claude
+// T3/tmux message delivery (WP-2361, WP-2866), OpenLLMs routing on opencode
+// (WP-2538, WP-2883), and/or an unreported agent/review/audit job. Multiple
+// features are comma-separated and checked by runnerHasFeatures.
 const jobFeatureCol = `trim(` +
 	`CASE WHEN kind = '` + JobSession + `' AND coalesce(json_extract(input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
 	`WHEN kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND cli = 'opencode' AND lower(coalesce(json_extract(input, '$.model'), '')) LIKE 'openllms/_%' ` +
@@ -1160,6 +1173,7 @@ const jobFeatureCol = `trim(` +
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `trim(` +
 	`CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `,' ELSE '' END || ` +
+	`CASE WHEN j.kind = '` + JobReview + `' AND coalesce(json_array_length(json_extract(j.input, '$.review_diff')), 0) > 0 THEN '` + FeatureReviewDiff + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.t3_thread_id'), '') != '' THEN '` + FeatureT3Message + `,' ` +
 	`WHEN j.kind = '` + JobMessage + `' AND lower(trim(coalesce(json_extract(j.input, '$.cli'), ''))) NOT IN ('', 'claude') AND coalesce(json_extract(j.input, '$.tmux_pane'), '') != '' THEN '` + FeatureTmuxMessage + `,' ELSE '' END || ` +
 	`CASE WHEN j.kind IN ('` + JobAgent + `', '` + JobReview + `', '` + JobAudit + `') AND j.cli = 'opencode' AND lower(coalesce(json_extract(j.input, '$.model'), '')) LIKE 'openllms/_%' ` +
@@ -1408,10 +1422,10 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
-// this runner may run, atomically. Rounds and audits of urgent pull requests
-// (and audits of urgent pre-PR tasks/branches, WP-2287, and Stage-2 overlap
-// applies on urgent pull requests' branches) go first, then the
-// round of a pull request at the front of its merge
+// this runner may run, atomically. Rounds, bot reviews (WP-2884), and audits
+// of urgent pull requests (and audits of urgent pre-PR tasks/branches, WP-2287,
+// and Stage-2 overlap applies on urgent pull requests' branches) go first,
+// then the round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
 // (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, with
@@ -1580,7 +1594,8 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
 				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, jobTokenReadOnly(c.Kind, c.Input), jobTokenUnreported(c.Kind, c.Input)); err != nil {
+					ro, perms := jobTokenPermissionsFor(c.Kind, source, c.Input)
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, ro, perms); err != nil {
 						return err
 					}
 					if signer != nil && project.Valid {
@@ -1821,7 +1836,7 @@ const jobUntakenError = "No runner took this job within a day."
 func (s *Service) CheckRunners(ctx context.Context) {
 	now := s.nowMS()
 	var wentOffline []*Runner
-	var expiredRunning bool
+	var expiredRunning, unpinned bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT id, name, owner_id FROM runners WHERE online = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)`, now-runnerOnlineFor.Milliseconds())
 		if err != nil {
@@ -1840,6 +1855,12 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		for _, r := range gone {
 			if _, err := t.ExecContext(ctx, `UPDATE runners SET online = 0 WHERE id = ?`, r.ID); err != nil {
 				return err
+			}
+			if res, err := t.ExecContext(ctx, `UPDATE runner_jobs SET target_runner_id = NULL WHERE state = 'queued' AND kind = ? AND source = ? AND target_runner_id = ?`,
+				JobAudit, auditSource, r.ID); err != nil {
+				return err
+			} else if n, _ := res.RowsAffected(); n > 0 {
+				unpinned = true
 			}
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
@@ -1892,7 +1913,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}); err != nil {
 		s.log.WarnContext(ctx, "check runners", "err", err)
 	} else {
-		wake := expiredRunning
+		wake := expiredRunning || unpinned
 		for _, r := range wentOffline {
 			s.clearCapacity(r.ID)
 			if s.releaseDrainLease(r.Owner.ID, r.ID) {

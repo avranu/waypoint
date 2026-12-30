@@ -260,16 +260,46 @@ func TestNoProgressFindings(t *testing.T) {
 }
 
 func TestSlowHostFindings(t *testing.T) {
-	run := func(host string, seconds int64) ciHostRun {
-		return ciHostRun{forgeID: 1, host: host, job: "backend", repo: "me/app", workflow: "ci.yml", name: "ci / backend", started: 1000, ended: 1000 + seconds*1000}
+	run := func(host, name string, seconds int64) ciHostRun {
+		return ciHostRun{forgeID: 1, host: host, job: name, repo: "me/app", workflow: "ci.yml", name: name, started: 1000, ended: 1000 + seconds*1000}
 	}
 	var runs []ciHostRun
 	for range 5 {
-		runs = append(runs, run("runner2", 900), run("runner1", 450))
+		runs = append(runs, run("runner2", "ci / backend", 900), run("runner1", "ci / backend", 450))
 	}
 	got := slowHostFindings(runs, allVisible)
-	if len(got) != 1 || got[0].Kind != "host_slow" || got[0].Level != "warn" || !strings.Contains(got[0].Title, "runner2") || !strings.Contains(got[0].Detail, "me/app ci / backend") {
+	if len(got) != 1 || got[0].Kind != "host_slow" || got[0].Level != "info" || !strings.Contains(got[0].Title, "runner2") || !strings.Contains(got[0].Detail, "me/app ci / backend") {
 		t.Fatalf("slow: %+v", got)
+	}
+	if strings.Contains(got[0].Title, "up to") {
+		t.Fatalf("single-job host_slow title must not include 'up to' suffix: %q", got[0].Title)
+	}
+	if got[0].Next != "" {
+		t.Fatalf("host_slow should not prescribe filing a task by default, got next=%q", got[0].Next)
+	}
+	if !strings.Contains(got[0].Detail, "Host speed differences are secondary") {
+		t.Fatalf("expected secondary-telemetry guidance in detail: %q", got[0].Detail)
+	}
+	// Multi-job ratio with similar ratios (max < median*1.25) omits the 'up to' suffix.
+	nearMax := append([]ciHostRun{}, runs...)
+	for range 5 {
+		nearMax = append(nearMax, run("runner2", "ci / lint", 840), run("runner1", "ci / lint", 400)) // 2.1x vs 2.0x
+	}
+	gotNear := slowHostFindings(nearMax, allVisible)
+	if len(gotNear) != 1 || strings.Contains(gotNear[0].Title, "up to") {
+		t.Fatalf("median-near-max multi-job title must not include 'up to': %+v", gotNear)
+	}
+	// Multi-job ratio reports median rather than exaggerating with a single outlier max.
+	multi := append([]ciHostRun{}, runs...)
+	for range 5 {
+		multi = append(multi,
+			run("runner2", "ci / lint", 800), run("runner1", "ci / lint", 400),
+			run("runner2", "ci / docker", 240), run("runner1", "ci / docker", 30), // 8.0x outlier
+		)
+	}
+	gotMulti := slowHostFindings(multi, allVisible)
+	if len(gotMulti) != 1 || !strings.Contains(gotMulti[0].Title, "2.0 times slower") || !strings.Contains(gotMulti[0].Title, "up to 8.0x") {
+		t.Fatalf("expected median 2.0x with up to 8.0x outlier, got: %+v", gotMulti)
 	}
 	if got := slowHostFindings(runs, func(int64, string) bool { return false }); len(got) != 0 {
 		t.Fatalf("hidden: %+v", got)
@@ -279,7 +309,7 @@ func TestSlowHostFindings(t *testing.T) {
 	}
 	var short []ciHostRun
 	for range 5 {
-		short = append(short, run("runner2", 40), run("runner1", 20))
+		short = append(short, run("runner2", "ci / backend", 40), run("runner1", "ci / backend", 20))
 	}
 	if got := slowHostFindings(short, allVisible); len(got) != 0 {
 		t.Fatalf("short: %+v", got)
@@ -291,7 +321,7 @@ func TestSlowHostFindings(t *testing.T) {
 func TestNotifyCIHealthOncePerWindow(t *testing.T) {
 	be := newBabysitEnv(t)
 	admins := []int64{be.admin.User.ID}
-	f := CIFinding{Kind: "host_no_progress", Title: "CI host runner2 has made no progress", key: "host_no_progress:runner2"}
+	f := CIFinding{Kind: "host_no_progress", Title: "CI host runner2 has made no progress", Key: "host_no_progress:runner2"}
 	count := func() int {
 		t.Helper()
 		var n int

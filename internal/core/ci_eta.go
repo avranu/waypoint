@@ -204,6 +204,21 @@ func labelRank(labels []string) int {
 	return len(labels)
 }
 
+// ciJobLaneRank orders jobs competing for a slot at the same ready time:
+// urgent-lane jobs first, then priority-lane jobs, then everything else
+// (WP-2851). Reported hosts advertise the union of their general, priority,
+// and urgent runner labels, so without lane ranking newer urgent jobs simulate
+// behind older heavy jobs.
+func ciJobLaneRank(runsOn []string) int {
+	if hasLabel(runsOn, ciUrgentRunnerLabel) {
+		return 0
+	}
+	if hasLabel(runsOn, ciPriorityRunnerLabel) {
+		return 1
+	}
+	return 2
+}
+
 func offers(labels, runsOn []string) bool {
 	if len(labels) == 0 {
 		return true
@@ -214,6 +229,19 @@ func offers(labels, runsOn []string) bool {
 		}
 	}
 	return true
+}
+
+// simJobEarlier reports whether job a (ready at start) should be scheduled
+// ahead of job b (ready at bStart): earliest start first, then higher-priority
+// runner lane (urgent > priority > normal), then lowest Forgejo job ID.
+func simJobEarlier(start time.Time, a simJob, bStart time.Time, b simJob) bool {
+	if !start.Equal(bStart) {
+		return start.Before(bStart)
+	}
+	if ar, br := ciJobLaneRank(a.runsOn), ciJobLaneRank(b.runsOn); ar != br {
+		return ar < br
+	}
+	return a.id < b.id
 }
 
 // simulate plays the queue forward from now. Running jobs hold a slot of a
@@ -294,7 +322,7 @@ func simulate(now time.Time, pool []CIPoolRunner, jobs []simJob) {
 					k, start = n, st
 				}
 			}
-			if bi < 0 || start.Before(bStart) || (start.Equal(bStart) && j.id < jobs[bi].id) {
+			if bi < 0 || simJobEarlier(start, *j, bStart, jobs[bi]) {
 				bi, bk, bStart = i, k, start
 			}
 		}

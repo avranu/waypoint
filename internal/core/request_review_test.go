@@ -143,7 +143,7 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if got.Routing["paid"] != "never" {
 		t.Errorf("routing.paid = %v, want never", got.Routing["paid"])
 	}
-	if got.Routing["weakest"] != reviewFloorBar {
+	if !weakestMatches(got.Routing["weakest"], reviewFloorBar) {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], reviewFloorBar)
 	}
 	if len(got.Messages) < 2 || !strings.Contains(got.Messages[1].Content, "GOMEMLIMIT=2GiB") {

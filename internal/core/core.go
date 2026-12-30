@@ -278,6 +278,11 @@ type Service struct {
 	Forges ForgeClient
 	// language models for AI tasks, swappable in tests
 	LLM LLM
+	// AllowUnconfiguredSafetyClear is a test-only opt-out that lets unreviewed
+	// agent text and relayed bot text fall back to rule-only screening when no
+	// safety screen model is configured. Production always leaves this false
+	// (fail closed, WP-2710).
+	AllowUnconfiguredSafetyClear bool
 	// Meaning is the meaning service (package meaning); nil without one.
 	Meaning       meaning.Models
 	aiSlots       chan struct{}
@@ -320,6 +325,7 @@ type Service struct {
 	codeRabbitInFlight   map[int64]int
 	codeRabbitPRInFlight map[int64]bool
 	tidyCache            sync.Map
+	botScreens           sync.Map
 	goneRepos            sync.Map
 	defaultBranches      sync.Map
 	botLogins            sync.Map
@@ -697,13 +703,13 @@ const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
 	FROM (
 		SELECT project_id AS pid, repo, cwd, last_seen_at
 		FROM agent_sessions
-		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
+		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND machine = ? COLLATE NOCASE AND project_id IS NOT NULL
 		UNION ALL
 		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
 		FROM agent_sessions y
 		JOIN agent_runs r ON r.session_id = y.id
 		JOIN issues i ON i.id = r.issue_id
-		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
+		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND y.machine = ? COLLATE NOCASE
 	) s
 	GROUP BY s.pid, lower(s.repo), s.cwd
 	ORDER BY max(s.last_seen_at) DESC
