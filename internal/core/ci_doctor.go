@@ -1466,6 +1466,9 @@ func (s *Service) mergedCandidateSHAs(ctx context.Context, ref lineRef, since ti
 		ORDER BY ended_at DESC, id DESC`,
 		ref.forge, ref.repo, ref.base, stackMerged, since.UnixMilli())
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read merged merge-queue candidate SHAs", "repo", ref.repo, "base", ref.base, "err", err)
+		}
 		return out
 	}
 	defer rows.Close()

@@ -198,9 +198,12 @@ func TestCIDoctorFullRunIncludesQueuePushCandidates(t *testing.T) {
 	if _, ok := byName["release"]; ok {
 		t.Fatalf("main push run release should not be timed as a PR full-tier job: %+v", byName["release"])
 	}
-	// Verify explicit queue-push helper vs PR-head helper separation (7340.19).
+	// Verify explicit queue-push helper vs PR-head helper separation (7340.19) and fallback when no candidate matches.
 	if qr := queuePushFullRunOf(h, "prhead"); qr.ok {
 		t.Fatalf("queuePushFullRunOf must not match pull_request runs: %+v", qr)
+	}
+	if fb := fullRunForMerge(h, "prhead", []string{"missing-sha"}); !fb.ok || fb.last != "current" {
+		t.Fatalf("fullRunForMerge fallback without matching candidate = %+v, want current", fb)
 	}
 }
 
@@ -286,6 +289,34 @@ func TestCIDoctorPipelineFindingsBoundaries(t *testing.T) {
 				"speculative_low_yield": "warn",
 				"babysit_round_churn":   "info",
 			},
+		},
+		{
+			name: "count arm alone (>=50% stacked PRs with 0% open hours) triggers stacking_drag",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				OpenPRs: 10, StackedPRs: 5, MaxStackDepth: 1, OpenHoursTotal: 100, OpenHoursStacked: 0,
+			},
+			wantKinds: map[string]string{
+				"stacking_drag": "warn",
+			},
+		},
+		{
+			name: "rounds 64% stays info",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				RoundsTotal: 100, RoundsClassed: 100, RoundsNothingPushed: 40, RoundsRepeat: 24, // 64% -> info
+			},
+			wantKinds: map[string]string{
+				"babysit_round_churn": "info",
+			},
+		},
+		{
+			name: "rounds 49% stays silent",
+			in: CIPipelineHealth{
+				Repo: "me/app", WindowDays: 7,
+				RoundsTotal: 100, RoundsClassed: 100, RoundsNothingPushed: 25, RoundsRepeat: 24, // 49% -> none
+			},
+			wantKinds: map[string]string{},
 		},
 		{
 			name: "rounds >= 65% escalates babysit_round_churn to warn",

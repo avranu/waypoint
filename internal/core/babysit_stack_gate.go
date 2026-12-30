@@ -16,11 +16,14 @@ const (
 )
 
 func isStackedParentHoldWait(wait string) bool {
-	return strings.HasPrefix(wait, stackedParentHoldPrefix)
+	return strings.HasPrefix(wait, stackedParentHoldPrefix) ||
+		strings.Contains(wait, earlyRoundHeldSep+stackedParentHoldPrefix)
 }
 
 func isStackedParentWait(wait string) bool {
-	return isStackedParentHoldWait(wait) || strings.HasPrefix(wait, stackedSupersededParentPrefix)
+	return isStackedParentHoldWait(wait) ||
+		strings.HasPrefix(wait, stackedSupersededParentPrefix) ||
+		strings.Contains(wait, earlyRoundHeldSep+stackedSupersededParentPrefix)
 }
 
 func stackedParentHoldWait(parentNum int, why string) string {

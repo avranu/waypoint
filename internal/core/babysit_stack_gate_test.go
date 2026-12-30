@@ -588,6 +588,70 @@ func TestBabysitStackGateWakesHeldChildrenOnParentEventsWithoutParentBabysit(t *
 	if still89 == nil || !isStackedParentHoldWait(still89.Wait) {
 		t.Fatalf("expected Ready->Ready update NOT to re-nudge child #89, got %+v", still89)
 	}
+
+	// Early-round stacked-parent hold persisted with earlyRoundHeldSep must also wake on parent settle (7430).
+	resP90, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 90, 'Early-hold parent', 'draft', 'main', 'feat/p90', 'sha90', 'https://forge/me/app/pulls/90', 'alice', 'passed', 'sha90', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p90ID, _ := resP90.LastInsertId()
+	resC91, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 91, 'Early-held child', 'draft', 'feat/p90', 'feat/c91', 'sha91', 'https://forge/me/app/pulls/91', 'alice', 'passed', 'sha91', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c91ID, _ := resC91.LastInsertId()
+	earlyWait := "checks running on sha91" + earlyRoundHeldSep + stackedParentHoldWait(90, "CI failed")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, c91ID, BabysitWatching, earlyWait, be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	be.s.onBabysitEvent(be.ctx, &Event{Kind: EvPRCI, Data: map[string]any{"pr_id": p90ID}})
+	be.s.bg.Wait()
+	after91, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c91ID)
+	if after91 == nil || isStackedParentWait(after91.Wait) || after91.Wait == earlyWait {
+		t.Fatalf("expected early-held child #91 to wake when parent #90 settled, got %+v", after91)
+	}
+
+	// Mergeable clearing (false -> true) during recordPR wakes children held for "has merge conflicts" (7430).
+	resP92, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, mergeable, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 92, 'Conflicted parent', 'draft', 'main', 'feat/p92', 'sha92', 'https://forge/me/app/pulls/92', 'alice', 'passed', 'sha92', 0, ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resC93, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
+		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 93, 'Child of conflicted', 'draft', 'feat/p92', 'feat/c93', 'sha93', 'https://forge/me/app/pulls/93', 'alice', 'passed', 'sha93', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resP92
+	c93ID, _ := resC93.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits (pr_id, state, wait, owner_id, created_at, updated_at, wait_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, c93ID, BabysitWatching, stackedParentHoldWait(92, "has merge conflicts"), be.admin.User.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	tr := true
+	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &ForgePR{
+		Number: 92, Title: "Conflicted parent", State: "draft",
+		BaseRef: "main", HeadRef: "feat/p92", HeadSHA: "sha92",
+		URL: "https://forge/me/app/pulls/92", Author: "alice", Mergeable: &tr,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	be.s.bg.Wait()
+	after93, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c93ID)
+	if after93 == nil || isStackedParentWait(after93.Wait) {
+		t.Fatalf("expected child #93 to wake when parent #92 mergeable cleared, got %+v", after93)
+	}
 }
 
 func TestBabysitStackGateNudgeBFSBoundCycleAndErrors(t *testing.T) {
