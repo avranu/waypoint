@@ -74,7 +74,7 @@ func guard() {
 				if h, port, err := net.SplitHostPort(addr); err == nil {
 					host, suffix = h, ":"+port
 				}
-				refuse("", host, suffix)
+				refuse("", host, suffix, false)
 				return nil, fmt.Errorf("dial %s: %w", addr, ErrRefused)
 			}
 			return dial(ctx, network, addr)
@@ -107,36 +107,81 @@ func Reserved(host string) bool {
 	return false
 }
 
-// searchDomains reads the search list from a resolv.conf.
+// searchDomains reads the active search list from a resolv.conf using Go's
+// pure-Go resolver rules (net/dnsconfig_unix.go: last search/domain directive
+// wins, domain uses its first field only, lines starting with # or ; are
+// comments). Entries are normalized to lowercase without leading/trailing
+// dots, deduplicated, and ordered longest-first so a shorter overlapping
+// suffix (e.g. ts.net) cannot shadow a longer one (e.g. tail92f27.ts.net).
 func searchDomains(path string) []string {
 	b, err := os.ReadFile(path) // #nosec G304 -- the resolver's own config
 	if err != nil {
 		return nil
 	}
-	var out []string
+	var rawList []string
 	sc := bufio.NewScanner(strings.NewReader(string(b)))
 	for sc.Scan() {
-		if fs := strings.Fields(sc.Text()); len(fs) > 1 && (fs[0] == "search" || fs[0] == "domain") {
-			out = append(out, fs[1:]...)
+		line := sc.Text()
+		if len(line) > 0 && (line[0] == '#' || line[0] == ';') {
+			continue
+		}
+		fs := strings.Fields(line)
+		if len(fs) < 1 {
+			continue
+		}
+		switch fs[0] {
+		case "domain":
+			if len(fs) > 1 {
+				rawList = []string{fs[1]}
+			}
+		case "search":
+			rawList = fs[1:]
 		}
 	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rawList))
+	seen := map[string]bool{}
+	for _, raw := range rawList {
+		d := strings.Trim(strings.ToLower(raw), ".")
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	slices.SortStableFunc(out, func(a, b string) int {
+		return len(b) - len(a)
+	})
 	return out
 }
 
-// refuse records a refused try at host, written prefix+host+suffix,
-// without a search domain the resolver appended; a reserved name isn't
-// recorded.
-func refuse(prefix, host, suffix string) {
-	host = strings.TrimSuffix(host, ".")
-	// The longest matching domain wins: with "ts.net" listed before
-	// "x.ts.net", cutting the first match would leave ".x" on the name.
-	name := host
-	for _, d := range search {
-		if h, ok := strings.CutSuffix(host, "."+d); ok && h != "" && len(h) < len(name) {
-			name = h
+// refuse records a refused try at host, written prefix+host+suffix; a reserved
+// name isn't recorded. When stripSearch is true (DNS queries from dnsConn),
+// the longest search domain the resolver could have appended is stripped first;
+// direct HTTP dials pass stripSearch=false so literal hosts under a search
+// domain (e.g. example.com.tail92f27.ts.net) are never silenced.
+func refuse(prefix, host, suffix string, stripSearch bool) {
+	host = strings.TrimRight(host, ".")
+	if stripSearch {
+		mu.Lock()
+		domains := search
+		mu.Unlock()
+		best := 0
+		for _, raw := range domains {
+			d := strings.Trim(raw, ".")
+			if d == "" || len(d) <= best || len(host) <= len(d)+1 {
+				continue
+			}
+			if host[len(host)-len(d)-1] == '.' && strings.EqualFold(host[len(host)-len(d):], d) {
+				best = len(d)
+			}
+		}
+		if best > 0 {
+			host = host[:len(host)-best-1]
 		}
 	}
-	host = name
 	if Reserved(host) {
 		return
 	}
@@ -189,7 +234,7 @@ type dnsConn struct{ net.Conn }
 func (c *dnsConn) Write(b []byte) (int, error) {
 	if len(b) > 2 {
 		if name := questionName(b[2:]); name != "" {
-			refuse("DNS ", name, "")
+			refuse("DNS ", name, "", true)
 		}
 	}
 	return len(b), nil
