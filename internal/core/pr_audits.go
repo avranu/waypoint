@@ -655,9 +655,13 @@ func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudi
 	if slices.Contains(aCopy.chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
 		if aCopy.Weakest == "" || isReviewFloorBar(aCopy.Weakest) {
 			aCopy.Weakest = reviewFloorBar
+		} else if isTrustedAuditBar(aCopy.Weakest) {
+			aCopy.Weakest = trustedAuditBar
 		}
 	} else if isReviewFloorBar(aCopy.Weakest) {
 		aCopy.Weakest = ""
+	} else if isTrustedAuditBar(aCopy.Weakest) {
+		aCopy.Weakest = trustedAuditBar
 	}
 	models, _ := json.Marshal(aCopy.chain)
 	p2 := *prep1
@@ -718,7 +722,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	var cursorDeferSecond bool
 	if !customAdmin && owner != 0 && chainHasCLI(baseChain, "cursor") {
 		pace := s.CursorQuotaPace(ctx, owner, now)
-		if pace.Kind == PoolPaceExhausted || (pace.Kind == PoolPaceAhead && firstIn.weakest != trustedAuditBar) {
+		if pace.Kind == PoolPaceExhausted || (pace.Kind == PoolPaceAhead && !isTrustedAuditBar(firstIn.weakest)) {
 			cursorDeferSecond = true
 		}
 	}

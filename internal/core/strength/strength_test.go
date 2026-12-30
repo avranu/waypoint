@@ -266,25 +266,81 @@ func TestStripProviderPrefixesAndEffectiveFinderTier(t *testing.T) {
 
 func TestVerifierBar(t *testing.T) {
 	bare := func(s string) string { return StripProviderPrefixes(s) }
+	multiTrusted := "grok-4.7-medium, claude-sonnet-5-5, gemini-helium"
+	revMultiTrusted := "gemini-helium, claude-sonnet-5-5, grok-4.7-medium"
 	for _, c := range []struct {
 		name               string
-		finder, bar        string
+		finder, effort     string
+		bar                string
 		trusted, floor, fl string
 		want               string
 	}{
-		{"grok high keeps grok high", "cursor/grok-4.7-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
-		{"gemini-4-neon keeps gemini-4-neon", "opencode/openllms/google/gemini-4-neon", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"free unranked uses trusted", "gateway/opencode/muse-ember-1.1-free", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"non-free unranked uses flagship", "vendor/qwen3-coder-480b", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"unranked with floor bar uses trusted", "opencode/openllms/crowllm/muse", "deepseek-v4.1-flash", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "gemini-4-neon", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"haiku default uses floor", "claude-haiku-4-5", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
-		{"unrecorded uses flagship", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"grok high keeps grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"gemini-4-neon keeps gemini-4-neon", "opencode/openllms/google/gemini-4-neon", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"free unranked uses trusted", "gateway/opencode/muse-ember-1.1-free", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"non-free unranked uses flagship", "vendor/qwen3-coder-480b", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"unranked with floor bar uses trusted", "opencode/openllms/crowllm/muse", "", "deepseek-v4.1-flash", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "", "gemini-4-neon", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"haiku default uses floor", "claude-haiku-4-5", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
+		{"unrecorded uses flagship", "", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		// Multi-model trustedBar handling (WP-3053): entries parsed individually,
+		// order-independent, no effort-suffix leakage or family-precedence inflation.
+		{"multi trusted grok high keeps grok high", "cursor/grok-4.7-high", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"multi trusted reversed grok high keeps grok high", "cursor/grok-4.7-high", "", "", revMultiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"multi trusted sonnet 5.6 keeps sonnet 5.6", "claude-sonnet-5-6", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-6"},
+		{"multi trusted sonnet 5.5 uses multi trusted", "claude-sonnet-5-5", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted sonnet 5.5 low stays at trusted not floor", "claude-sonnet-5-5", "low", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted gemini-helium uses multi trusted", "gemini-helium", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted grok medium uses multi trusted", "cursor/grok-4.7-medium", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted haiku default uses floor", "claude-haiku-4-5", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
+		{"multi trusted haiku high uses multi trusted", "claude-haiku-4-5-high", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted free unranked uses multi trusted", "gateway/opencode/muse-ember-1.1-free", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted unranked with floor bar uses multi trusted", "opencode/openllms/crowllm/muse", "", "deepseek-v4.1-flash", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", multiTrusted},
+		{"multi trusted unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "", "gemini-4-neon", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"multi trusted opus+grok does not inflate to opus for neon finder", "gemini-4-neon", "", "", "claude-opus-5-5, grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"multi trusted opus+grok does not drop sonnet low to tier1 floor", "claude-sonnet-5-5", "low", "", "claude-opus-5-5, grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-opus-5-5, grok-4.7-medium"},
+		// Single-model Tier-2 low-effort guard (7385.7), suffixed/empty segments (7385.5),
+		// and empty/unranked trusted bar edges (7385.6).
+		{"single trusted sonnet 5.5 low stays at trusted not floor", "claude-sonnet-5-5", "low", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"suffixed entry grok high in multi trusted satisfies grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-high, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high, gemini-helium"},
+		{"malformed empty comma segment fails closed consistently with ParseWeakest", "claude-sonnet-5-5", "", "", "grok-4.7-medium,, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
+		{"empty trusted bar falls back to finder bare model", "claude-sonnet-5-5", "", "", "", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
+		{"unranked entry in trusted bar fails closed to finder bare model", "claude-sonnet-5-5", "", "", "grok-4.7-medium, qwen4-35b-a3b", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
 	} {
-		got := VerifierBar(Parse(c.finder, ""), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
+		got := VerifierBar(Parse(c.finder, c.effort), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
 		if got != c.want {
 			t.Errorf("%s: VerifierBar = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+func TestParseBarModels(t *testing.T) {
+	// Per-entry parsing prevents effort suffixes from leaking across commas in
+	// either direction (7428.3) and delegates list validation to
+	// opencode.ParseWeakest (7428.5).
+	got := parseBarModels("grok-4.7-medium, claude-sonnet-5-5, gemini-helium")
+	if len(got) != 3 {
+		t.Fatalf("parseBarModels len = %d, want 3 (%+v)", len(got), got)
+	}
+	if got[0].Family != "grok" || got[0].Major != 4 || got[0].Minor != 7 || got[0].Effort != "medium" {
+		t.Errorf("entry 0 = %+v, want grok 4.7 (medium)", got[0])
+	}
+	if got[1].Family != "sonnet" || got[1].Major != 5 || got[1].Minor != 5 || got[1].Effort != "" {
+		t.Errorf("entry 1 = %+v, want sonnet 5.5 with empty effort", got[1])
+	}
+	if got[2].Family != "gemini-helium" || got[2].Effort != "" {
+		t.Errorf("entry 2 = %+v, want gemini-helium with empty effort", got[2])
+	}
+
+	rev := parseBarModels("claude-sonnet-5-5, grok-4.7-medium")
+	if len(rev) != 2 || rev[0].Family != "sonnet" || rev[0].Effort != "" || rev[1].Family != "grok" || rev[1].Effort != "medium" {
+		t.Fatalf("reversed parseBarModels = %+v, want [sonnet('') grok('medium')]", rev)
+	}
+
+	for _, bad := range []string{"", "   ", "grok-4.7-medium,, gemini-helium", "grok-4.7-medium,", ",grok-4.7-medium", "grok-4.7-medium, ../bad"} {
+		if m := parseBarModels(bad); m != nil {
+			t.Errorf("parseBarModels(%q) = %+v, want nil", bad, m)
 		}
 	}
 }

@@ -296,7 +296,7 @@ func auditAskedModel(ran []string, m AgentModel) bool {
 // accepted, while Tier 1 (Haiku, Gemini Flash, mini/oss) and unranked/free CLI
 // models are rejected so a high-stakes change is never audited below its bar.
 func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
-	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
+	if m.CLI == GatewayCLI || bar == "" || !isTrustedAuditBar(bar) {
 		return true
 	}
 	if slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
@@ -311,6 +311,20 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if !p.Known() || p.Effort == "minimal" || p.Effort == "low" {
 		return false
 	}
+	// Every entry in trustedAuditBar is a Tier-2 peer. Upgrade legacy spellings
+	// via currentAuditBar so stored legacy rows enforce the same per-lineage
+	// minimum versions (e.g. grok-4.7+, claude-sonnet-5-5+) as trustedAuditBar
+	// (WP-3053, 7385.2). Because strength.Compare only enforces version ordering
+	// within the same lineage, check every entry so older same-lineage models
+	// cannot bypass their family's minimum version bar via a cross-lineage peer.
+	if models, ok := opencode.ParseWeakest(currentAuditBar(bar)); ok && len(models) > 0 {
+		for _, bm := range models {
+			if v, _ := strength.Compare(p, strength.Parse(bm, "")); v == strength.Weaker {
+				return false
+			}
+		}
+		return true
+	}
 	v, _ := strength.Compare(p, strength.Parse(bar, ""))
 	return v == strength.AtLeast
 }
@@ -319,7 +333,7 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 // no_model_at_bar answer parks its bar, for the one family it was aimed at or,
 // with family "", for any (parkGatewayBar).
 func gatewayBarKey(bar, family string) string {
-	return gatewayRefusalKey("bar:"+canonicalWeakestKey(bar), family)
+	return gatewayRefusalKey("bar:"+canonicalWeakestKey(currentAuditBar(bar)), family)
 }
 
 // parkGatewayBar keeps low-quota routing from counting the gateway as

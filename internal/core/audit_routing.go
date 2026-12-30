@@ -898,7 +898,7 @@ func (s *Service) routeAuditChain(ctx context.Context, chain []AgentModel, rc au
 
 	// Pool-pace integration for direct-Cursor pools.
 	if chainHasCLI(out, "cursor") {
-		highStakesFirst := rc.weakest == trustedAuditBar && !isRepeat
+		highStakesFirst := isTrustedAuditBar(rc.weakest) && !isRepeat
 		switch cursorPace.Kind {
 		case PoolPaceExhausted:
 			out = demoteCursorModels(out, rc.weakest, canPromote)
@@ -1101,7 +1101,7 @@ func (s *Service) applyAuditJobRouting(ctx context.Context, a *CodeAudit, m Agen
 			// first gateway attempt in round 0 (never cumulatively across
 			// all historical passes), and retry without it if the gateway
 			// returns no_model_at_bar or excluded_model (Audit #5295.3).
-			if exclude != nil && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+			if exclude != nil && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
 				*exclude = mergeGatewayExcludeKeepingKnownFamily(*exclude, prior.priorFamilies[:1])
 			}
 		}
@@ -1234,7 +1234,7 @@ func (s *Service) cursorYieldPolicyFor(ctx context.Context, a *CodeAudit, repo *
 			}
 		}
 	}
-	highStakesFirst := a.Weakest == trustedAuditBar && !isRepeat
+	highStakesFirst := isTrustedAuditBar(a.Weakest) && !isRepeat
 
 	switch p.cursorPace.Kind {
 	case PoolPaceExhausted:
