@@ -39,14 +39,17 @@ const (
 
 // whParts is a call's dollars by kind of token.
 type whParts struct {
-	Input   float64 `json:"input"`
-	Output  float64 `json:"output"`
-	Write5m float64 `json:"cache_write_5m"`
-	Write1h float64 `json:"cache_write_1h"`
-	Read    float64 `json:"cache_read"`
+	Input        float64 `json:"input"`
+	Output       float64 `json:"output"`
+	Write5m      float64 `json:"cache_write_5m"`
+	Write1h      float64 `json:"cache_write_1h"`
+	Read         float64 `json:"cache_read"`
+	Unattributed float64 `json:"unattributed,omitempty"`
 }
 
-func (p whParts) total() float64 { return p.Input + p.Output + p.Write5m + p.Write1h + p.Read }
+func (p whParts) total() float64 {
+	return p.Input + p.Output + p.Write5m + p.Write1h + p.Read + p.Unattributed
+}
 
 func (p *whParts) add(o whParts) {
 	p.Input += o.Input
@@ -54,6 +57,7 @@ func (p *whParts) add(o whParts) {
 	p.Write5m += o.Write5m
 	p.Write1h += o.Write1h
 	p.Read += o.Read
+	p.Unattributed += o.Unattributed
 }
 
 // whCall is one deduplicated model call.
@@ -71,6 +75,7 @@ type whCall struct {
 	parts                                       whParts
 	ships                                       int  // wp ship commands the call ran
 	assumed                                     bool // no price is known for the model
+	errored                                     bool // call ended in an API/limit error (excluded from limitIncidents ok calls)
 }
 
 func whSessionKey(harness, id string) string {
@@ -294,7 +299,53 @@ func isRunnerWorkPath(p string) bool {
 	if strings.Contains(p, "waypoint-runner-work-job") || isRunnerJobDir(p) {
 		return true
 	}
-	return strings.Contains(filepath.ToSlash(p), "/waypoint/runner/work/job")
+	slash := filepath.ToSlash(p)
+	if strings.Contains(slash, "/waypoint/runner/work/job") {
+		return true
+	}
+	segs := strings.Split(slash, "/")
+	for i := 0; i+1 < len(segs); i++ {
+		if segs[i] == "work" && isRunnerWorkDirName(segs[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isRunnerWorkDirName matches runner job worktree basenames created under
+// <cacheDir>/work/: plain job<id>-<rand>, warm job<id>-warm-..., or objective
+// job<id>-obj-... (even when --cache-dir / WAYPOINT_RUNNER_CACHE is custom).
+func isRunnerWorkDirName(seg string) bool {
+	rest, ok := strings.CutPrefix(seg, "job")
+	if !ok {
+		return false
+	}
+	idPart, tail, ok := strings.Cut(rest, "-")
+	if !ok || !isAllDigits(idPart) || tail == "" {
+		return false
+	}
+	if isAllDigits(tail) {
+		return true
+	}
+	if s, ok := strings.CutPrefix(tail, "warm-"); ok && s != "" {
+		return true
+	}
+	if s, ok := strings.CutPrefix(tail, "obj-"); ok && s != "" {
+		return true
+	}
+	return false
 }
 
 func isRunnerCheckoutPath(p string) bool {
@@ -892,7 +943,6 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 		if sc.in(hc.TS) {
 			sc.apiError(&rawLine{APIError: hc.Harness + "_error"}, hc.Error, hc.Session, fallbackDir, hc.TS)
 		}
-		return
 	}
 	size := hc.Input + hc.Output + hc.CW5 + hc.CW1 + hc.CR
 	if hc.Model == "" || strings.HasPrefix(hc.Model, "<") || size == 0 {
@@ -932,6 +982,7 @@ func (sc *whScan) applyHarnessCall(hc harnessCall, prices []burnPrice) {
 	call.model = hc.Model
 	call.parts = parts
 	call.assumed = assumed
+	call.errored = hc.Error != ""
 	call.ctx = hc.Input + hc.CR + hc.CW5 + hc.CW1
 	call.blocks = nil
 	call.cmds = nil

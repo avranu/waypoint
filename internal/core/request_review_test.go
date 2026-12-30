@@ -144,7 +144,7 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if got.Routing["paid"] != "never" {
 		t.Errorf("routing.paid = %v, want never", got.Routing["paid"])
 	}
-	if got.Routing["weakest"] != elevatedAuditBar {
+	if !weakestMatches(got.Routing["weakest"], elevatedAuditBar) {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
 	if len(got.Messages) < 2 || !strings.Contains(got.Messages[1].Content, "GOMEMLIMIT=2GiB") {
@@ -3099,7 +3099,7 @@ func TestRequestReviewDefenseInDepthOnUnverifiedDownload(t *testing.T) {
 	}
 	got := calls[0]
 	// 1. Model floor bar must be elevatedAuditBar ("claude haiku"), not reviewFloorBar.
-	if got.Routing["weakest"] != elevatedAuditBar {
+	if !weakestMatches(got.Routing["weakest"], elevatedAuditBar) {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
 	// 2. Prompt must include visible sibling projects (GD, CA) with credentials stripped,

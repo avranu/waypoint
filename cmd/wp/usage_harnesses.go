@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -58,11 +59,133 @@ type harnessToolCall struct {
 	Outcome string // "ok", "error", or ""/"unknown"
 }
 
+// harnessTriggerState tracks the pending call trigger across turns for all
+// non-Claude parsers (Antigravity, Codex, Gemini CLI, OpenCode) so user
+// prompts, tool results, compactions, and zero-token/errored retries follow
+// one consistent state machine.
+type harnessTriggerState struct {
+	trig     string
+	lastTool string
+	started  bool
+}
+
+func (s *harnessTriggerState) onUser(isMain, isNotif bool) {
+	switch {
+	case !isMain && !s.started:
+		s.trig = "subagent task prompt"
+	case isNotif:
+		s.trig = "notification/peer message"
+	default:
+		s.trig = "typed prompt"
+	}
+	s.lastTool = ""
+	s.started = true
+}
+
+func (s *harnessTriggerState) onCompact() {
+	s.trig = "compaction/resume"
+	s.lastTool = ""
+}
+
+func (s *harnessTriggerState) next(isMain bool) string {
+	if s.trig != "" {
+		return s.trig
+	}
+	if s.lastTool != "" {
+		return "tool result: " + s.lastTool
+	}
+	if !isMain {
+		return "subagent task prompt"
+	}
+	return "session start"
+}
+
+func (s *harnessTriggerState) afterCall(tools []harnessToolCall, errored bool) {
+	if errored {
+		s.afterNoUsage(tools)
+		return
+	}
+	s.started = true
+	if len(tools) > 0 {
+		s.lastTool = tools[len(tools)-1].Name
+		s.trig = ""
+	} else {
+		s.lastTool = ""
+		s.trig = "continuation"
+	}
+}
+
+// afterNoUsage preserves pending trigger state across empty/zero-token/failed
+// turns unless the turn invoked a tool, in which case that tool becomes the
+// next trigger.
+func (s *harnessTriggerState) afterNoUsage(tools []harnessToolCall) {
+	if len(tools) > 0 {
+		s.lastTool = tools[len(tools)-1].Name
+		s.trig = ""
+		s.started = true
+	}
+}
+
+// costHintParts distributes a harness-recorded scalar USD cost across whParts.
+// When a family/vendor price row yields non-zero component costs, costHint is
+// scaled proportionally across those components; if only one token bucket is
+// non-zero, 100% belongs to that bucket; otherwise it is booked honestly under
+// Unattributed so Input/Output/Read are never fabricated or misattributed.
+func costHintParts(costHint float64, ref *burnPrice, model string, in, out, cw5, cw1, cr int64) whParts {
+	if ref != nil {
+		inUSD, outUSD, cw5USD, cw1USD, crUSD := ref.costParts(model, in, out, cw5, cw1, cr)
+		if sum := inUSD + outUSD + cw5USD + cw1USD + crUSD; sum > 0 {
+			scale := costHint / sum
+			return whParts{
+				Input:   inUSD * scale,
+				Output:  outUSD * scale,
+				Write5m: cw5USD * scale,
+				Write1h: cw1USD * scale,
+				Read:    crUSD * scale,
+			}
+		}
+	}
+	nonZero := 0
+	if in > 0 {
+		nonZero++
+	}
+	if out > 0 {
+		nonZero++
+	}
+	if cw5 > 0 {
+		nonZero++
+	}
+	if cw1 > 0 {
+		nonZero++
+	}
+	if cr > 0 {
+		nonZero++
+	}
+	if nonZero == 1 {
+		switch {
+		case in > 0:
+			return whParts{Input: costHint}
+		case out > 0:
+			return whParts{Output: costHint}
+		case cw5 > 0:
+			return whParts{Write5m: costHint}
+		case cw1 > 0:
+			return whParts{Write1h: costHint}
+		case cr > 0:
+			return whParts{Read: costHint}
+		}
+	}
+	return whParts{Unattributed: costHint}
+}
+
 // resolveHarnessCost computes list-price USD parts for a harness call using one
 // shared policy across wp report usage (guardFallback=false) and --session
 // (guardFallback=true). An exact listed model price (including an explicit $0
 // row) always wins; CostHint beats guessed family/vendor fallbacks when present;
-// family-inherited matches report assumedAs in --session (matching burnTree.price).
+// family-inherited matches report assumedAs in --session (matching burnTree.price);
+// unpriced non-free models (and deleted tombstones) return assumed=true with
+// assumedAs="" so both reports surface them under unpriced_models instead of
+// silently printing $0.
 func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr int64, costHint float64, guardFallback bool) (parts whParts, assumed bool, assumedAs string) {
 	p, exact, known, deleted := burnPriceLookup(prices, model)
 	if exact && !deleted {
@@ -70,7 +193,13 @@ func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr 
 		return whParts{Input: inUSD, Output: outUSD, Write5m: cw5USD, Write1h: cw1USD, Read: crUSD}, false, ""
 	}
 	if !deleted && costHint > 0 {
-		return whParts{Input: costHint}, false, ""
+		var ref *burnPrice
+		if known {
+			ref = &p
+		} else if gp, basis := burnGuardPrice(prices, model); basis == burnFamily || basis == burnBlind {
+			ref = &gp
+		}
+		return costHintParts(costHint, ref, model, in, out, cw5, cw1, cr), false, ""
 	}
 	if known {
 		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(model, in, out, cw5, cw1, cr)
@@ -87,7 +216,10 @@ func resolveHarnessCost(prices []burnPrice, model string, in, out, cw5, cw1, cr 
 		if basis == burnFamily || basis == burnBlind {
 			return parts, true, gp.Model
 		}
-		return parts, false, ""
+		if !deleted && strength.IsFreeModel(model) {
+			return parts, false, ""
+		}
+		return parts, true, ""
 	}
 	return whParts{}, true, ""
 }
@@ -908,10 +1040,8 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	var at int64
-	trig := ""
-	started := false
+	var trigs harnessTriggerState
 	prompt := ""
-	lastTool := ""
 	agentID := "main"
 	if !f.Main {
 		if _, cid, ok := antigravityConvOfPath(f.Path); ok {
@@ -960,15 +1090,7 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 					if f.Main && prompt == "" && text != "" {
 						prompt = text
 					}
-					if !f.Main && !started {
-						trig = "subagent task prompt"
-					} else if cmpPromptKind(text) == 'n' {
-						trig = "notification/peer message"
-					} else {
-						trig = "typed prompt"
-					}
-					started = true
-					lastTool = ""
+					trigs.onUser(f.Main, cmpPromptKind(text) == 'n')
 				case "GENERIC", "COMMAND_STATUS":
 					if agy.ExitCode != nil {
 						if *agy.ExitCode == 0 {
@@ -982,13 +1104,21 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 				case "PLANNER_RESPONSE":
 					model := cleanModel(agy.Model)
 					outTok := agy.out()
-					if agy.Error != "" && (model == "" || agy.InputTokens+outTok+agy.CacheReadTokens == 0) {
-						errorsOut = append(errorsOut, harnessCall{
-							Session: f.Session, AgentID: agentID, Kind: f.Kind, Main: f.Main,
-							Harness: "antigravity", File: f.Path, Cwd: f.Cwd, Prompt: cmpStr(prompt, f.Title),
-							TS: ts, Error: agy.Error,
-						})
-					} else if model != "" && !strings.HasPrefix(model, "<") && agy.InputTokens+outTok+agy.CacheReadTokens > 0 {
+					hasUsage := model != "" && !strings.HasPrefix(model, "<") && agy.InputTokens+outTok+agy.CacheReadTokens > 0
+					if !hasUsage {
+						if agy.Error != "" {
+							if idx, exists := byStep[agy.StepIndex]; exists {
+								calls[idx].call.Error = agy.Error
+							} else {
+								errorsOut = append(errorsOut, harnessCall{
+									Session: f.Session, AgentID: agentID, Kind: f.Kind, Main: f.Main,
+									Harness: "antigravity", File: f.Path, Cwd: f.Cwd, Prompt: cmpStr(prompt, f.Title),
+									TS: ts, Error: agy.Error,
+								})
+							}
+						}
+						trigs.afterNoUsage(nil)
+					} else {
 						tools := make([]harnessToolCall, 0, len(agy.ToolCalls))
 						for _, tc := range agy.ToolCalls {
 							if tc.Name == "" {
@@ -997,18 +1127,12 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 							cn, rawIn := normalizeAntigravityTool(tc.Name, tc.Args)
 							tools = append(tools, harnessToolCall{Name: cn, Input: rawIn})
 						}
-						callTrig := trig
+						callTrig := ""
 						if idx, exists := byStep[agy.StepIndex]; exists {
 							// Rewrite of the same step keeps the trigger that woke the step.
 							callTrig = calls[idx].call.Trigger
-						} else if callTrig == "" {
-							if lastTool != "" {
-								callTrig = "tool result: " + lastTool
-							} else if !f.Main {
-								callTrig = "subagent task prompt"
-							} else {
-								callTrig = "session start"
-							}
+						} else {
+							callTrig = trigs.next(f.Main)
 						}
 						hc := harnessCall{
 							Key:     fmt.Sprintf("%s\x00agy-step-%d", f.Path, agy.StepIndex),
@@ -1029,6 +1153,7 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 							CR:      agy.CacheReadTokens,
 							Trigger: callTrig,
 							Tools:   tools,
+							Error:   agy.Error,
 						}
 						if idx, exists := byStep[agy.StepIndex]; exists {
 							calls[idx].call = hc
@@ -1036,14 +1161,7 @@ func parseAntigravityHarnessFile(f usageFile, emit func(harnessCall)) error {
 							byStep[agy.StepIndex] = len(calls)
 							calls = append(calls, agyRecorded{stepIndex: agy.StepIndex, call: hc})
 						}
-						if len(tools) > 0 {
-							lastTool = tools[len(tools)-1].Name
-							trig = ""
-						} else {
-							lastTool = ""
-							trig = "continuation"
-						}
-						started = true
+						trigs.afterCall(tools, agy.Error != "")
 					}
 				case "ERROR_MESSAGE":
 					if text := strings.TrimSpace(whText(agy.Content)); text != "" {
@@ -1182,8 +1300,7 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 	cwd := f.Cwd
 	model := ""
 	prompt := ""
-	trig := ""
-	lastTool := ""
+	var trigs harnessTriggerState
 	var at int64
 	var prevTotal codexTokenUsage
 	hasPrevTotal := false
@@ -1258,8 +1375,7 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								if prompt == "" && text != "" {
 									prompt = text
 								}
-								trig = "typed prompt"
-								lastTool = ""
+								trigs.onUser(true, false)
 							}
 						case "function_call", "custom_tool_call":
 							if pl.Name != "" && pl.Name != "write_stdin" {
@@ -1289,8 +1405,7 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								if prompt == "" {
 									prompt = text
 								}
-								trig = "typed prompt"
-								lastTool = ""
+								trigs.onUser(true, false)
 							}
 						case "error":
 							if text := strings.TrimSpace(pl.Message); text != "" {
@@ -1329,15 +1444,9 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								}
 								prevTotal = cur
 								hasPrevTotal = true
-								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trig, lastTool, pendingTools); ok {
+								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trigs.next(true), pendingTools); ok {
 									emittedCalls = append(emittedCalls, hc)
-									if len(pendingTools) > 0 {
-										lastTool = pendingTools[len(pendingTools)-1].Name
-										trig = ""
-									} else {
-										lastTool = ""
-										trig = "continuation"
-									}
+									trigs.afterCall(pendingTools, false)
 									pendingTools = nil
 								}
 							} else if pl.Info.LastTokenUsage != nil && !pl.Info.LastTokenUsage.empty() {
@@ -1349,15 +1458,9 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 								prevTotal.ReasoningOutputTokens += u.ReasoningOutputTokens
 								prevTotal.TotalTokens += u.TotalTokens
 								hasPrevTotal = true
-								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trig, lastTool, pendingTools); ok {
+								if hc, ok := buildCodexCall(f, sessID, cwd, prompt, model, ts, lineNo, u, trigs.next(true), pendingTools); ok {
 									emittedCalls = append(emittedCalls, hc)
-									if len(pendingTools) > 0 {
-										lastTool = pendingTools[len(pendingTools)-1].Name
-										trig = ""
-									} else {
-										lastTool = ""
-										trig = "continuation"
-									}
+									trigs.afterCall(pendingTools, false)
 									pendingTools = nil
 								}
 							}
@@ -1391,7 +1494,7 @@ func parseCodexHarnessFile(f usageFile, emit func(harnessCall)) error {
 	return nil
 }
 
-func buildCodexCall(f usageFile, sessID, cwd, prompt, model string, ts int64, lineNo int, u codexTokenUsage, trig, lastTool string, tools []harnessToolCall) (harnessCall, bool) {
+func buildCodexCall(f usageFile, sessID, cwd, prompt, model string, ts int64, lineNo int, u codexTokenUsage, callTrig string, tools []harnessToolCall) (harnessCall, bool) {
 	if u.empty() {
 		return harnessCall{}, false
 	}
@@ -1403,14 +1506,6 @@ func buildCodexCall(f usageFile, sessID, cwd, prompt, model string, ts int64, li
 	}
 	if model == "" {
 		model = "unknown"
-	}
-	callTrig := trig
-	if callTrig == "" {
-		if lastTool != "" {
-			callTrig = "tool result: " + lastTool
-		} else {
-			callTrig = "session start"
-		}
 	}
 	return harnessCall{
 		Key:     fmt.Sprintf("%s\x00codex-line-%d", f.Path, lineNo),
@@ -1523,8 +1618,7 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 	var topModel, topTS string
 
 	prompt := ""
-	trig := ""
-	lastTool := ""
+	var trigs harnessTriggerState
 	var at int64
 	emitted := 0
 	msgIdx := 0
@@ -1541,37 +1635,8 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" && prompt == "" {
 				prompt = text
 			}
-			trig = "typed prompt"
-			lastTool = ""
+			trigs.onUser(true, false)
 			return
-		}
-		if role == "error" {
-			if text := strings.TrimSpace(codexContentText(m.Content)); text != "" {
-				emit(harnessCall{
-					Session: sessID, AgentID: "main", Kind: "main", Main: true,
-					Harness: "gemini-cli", File: f.Path, Cwd: cwd, TS: ts, Error: text,
-				})
-			}
-			trig = ""
-			lastTool = ""
-			return
-		}
-		if m.Tokens == nil {
-			trig = ""
-			lastTool = ""
-			return
-		}
-		tok := *m.Tokens
-		cached := min(max(tok.Cached, 0), max(tok.Input, 0))
-		uncachedIn := max(tok.Input-cached, 0) + max(tok.Tool, 0)
-		outTok := geminiOutputTokens(tok)
-		if uncachedIn+cached+outTok == 0 {
-			return
-		}
-		model := cleanModel(cmpStr(m.Model, topModel))
-		if model == "" {
-			// Avoid "gemini" / "gemini-*", which burnFallbackAliases/burnVendors map to Gemini pricing.
-			model = "unknown"
 		}
 		tools := make([]harnessToolCall, 0, len(m.ToolCalls))
 		for _, tc := range m.ToolCalls {
@@ -1579,13 +1644,31 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 				tools = append(tools, normalizeGeminiToolCall(tc.ID, tc.Name, tc.Args, tc.Status))
 			}
 		}
-		callTrig := trig
-		if callTrig == "" {
-			if lastTool != "" {
-				callTrig = "tool result: " + lastTool
-			} else {
-				callTrig = "session start"
+		errText := ""
+		if role == "error" {
+			errText = strings.TrimSpace(codexContentText(m.Content))
+		}
+		var uncachedIn, cached, outTok int64
+		if m.Tokens != nil {
+			tok := *m.Tokens
+			cached = min(max(tok.Cached, 0), max(tok.Input, 0))
+			uncachedIn = max(tok.Input-cached, 0) + max(tok.Tool, 0)
+			outTok = geminiOutputTokens(tok)
+		}
+		if uncachedIn+cached+outTok == 0 {
+			if errText != "" {
+				emit(harnessCall{
+					Session: sessID, AgentID: "main", Kind: "main", Main: true,
+					Harness: "gemini-cli", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
+				})
 			}
+			trigs.afterNoUsage(tools)
+			return
+		}
+		model := cleanModel(cmpStr(m.Model, topModel))
+		if model == "" {
+			// Avoid "gemini" / "gemini-*", which burnFallbackAliases/burnVendors map to Gemini pricing.
+			model = "unknown"
 		}
 		msgKey := m.ID
 		if msgKey == "" {
@@ -1610,17 +1693,12 @@ func parseGeminiCLIHarnessFile(f usageFile, emit func(harnessCall)) error {
 			Input:   uncachedIn,
 			Output:  outTok,
 			CR:      cached,
-			Trigger: callTrig,
+			Trigger: trigs.next(true),
 			Tools:   tools,
+			Error:   errText,
 		})
 		emitted++
-		if len(tools) > 0 {
-			lastTool = tools[len(tools)-1].Name
-			trig = ""
-		} else {
-			lastTool = ""
-			trig = "continuation"
-		}
+		trigs.afterCall(tools, errText != "")
 	}
 
 	if strings.HasSuffix(f.Path, ".jsonl") {
@@ -2139,131 +2217,35 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 			return err
 		}
 
-		prompt := ""
-		trig := ""
-		lastTool := ""
-		emitted := 0
+		var msgs []ocMessageRecord
 		for mrows.Next() {
-			var mid, mtype, data string
-			var created, updated int64
-			if err := mrows.Scan(&mid, &mtype, &created, &updated, &data); err != nil {
+			var rec ocMessageRecord
+			var data string
+			if err := mrows.Scan(&rec.id, &rec.mtype, &rec.created, &rec.updated, &data); err != nil {
 				_ = mrows.Close()
 				return err
 			}
-			var md ocMsgData
-			_ = json.Unmarshal([]byte(data), &md)
-			role := strings.ToLower(cmpStr(mtype, md.Role))
-			ts := md.Time.Completed
-			if ts == 0 {
-				ts = md.Time.Created
-			}
-			if ts == 0 {
-				ts = updated
-			}
-			if ts == 0 {
-				ts = created
-			}
-			switch role {
-			case "compaction":
-				emit(harnessCall{
-					Session: rootID, AgentID: agentID, Kind: kind, Desc: s.title, Depth: depth, Main: isMain,
-					Harness: "opencode", File: fileRef, Cwd: s.dir, TS: ts, Compact: true,
-				})
-				trig = "compaction/resume"
-			case "error", "idle":
-				if errText := ocErrorText(md.Error); errText != "" {
-					emit(harnessCall{
-						Session: rootID, AgentID: agentID, Kind: kind, Desc: s.title, Depth: depth, Main: isMain,
-						Harness: "opencode", File: fileRef, Cwd: s.dir, TS: ts, Error: errText,
-					})
-				}
-			case "user":
-				if text := strings.TrimSpace(cmpStr(md.Text, textByMsg[mid])); text != "" && prompt == "" {
-					prompt = text
-				}
-				if !isMain && emitted == 0 {
-					trig = "subagent task prompt"
-				} else {
-					trig = "typed prompt"
-				}
-				lastTool = ""
-			case "assistant":
-				errText := ocErrorText(md.Error)
-				var inTok, outTok, crTok, cwTok int64
-				if md.Tokens != nil {
-					inTok = max(md.Tokens.Input, 0)
-					// Verified against live opencode.db: session_v2.tokens_output excludes
-					// tokens_reasoning (e.g. output=94, reasoning=2744 on a single turn).
-					outTok = max(md.Tokens.Output, 0) + max(md.Tokens.Reasoning, 0)
-					crTok = max(md.Tokens.Cache.Read, 0)
-					cwTok = max(md.Tokens.Cache.Write, 0)
-				}
-				if inTok+outTok+crTok+cwTok == 0 {
-					if errText != "" {
-						emit(harnessCall{
-							Session: rootID, AgentID: agentID, Kind: kind, Desc: s.title, Depth: depth, Main: isMain,
-							Harness: "opencode", File: fileRef, Cwd: s.dir, TS: ts, Error: errText,
-						})
-					}
-					trig = ""
-					lastTool = ""
-					continue
-				}
-				model := parseOpenCodeModel(md.Model, md.ModelID, md.ProviderID)
-				if model == "" {
-					model = defaultModel
-				}
-				if model == "" {
-					model = "unknown"
-				}
-				tools := toolsByMsg[mid]
-				callTrig := trig
-				if callTrig == "" {
-					if lastTool != "" {
-						callTrig = "tool result: " + lastTool
-					} else if !isMain {
-						callTrig = "subagent task prompt"
-					} else {
-						callTrig = "session start"
-					}
-				}
-				emit(harnessCall{
-					Key:      fmt.Sprintf("%s\x00oc-msg-%s", dbPath, mid),
-					Session:  rootID,
-					AgentID:  agentID,
-					Kind:     kind,
-					Desc:     s.title,
-					Depth:    depth,
-					Main:     isMain,
-					Harness:  "opencode",
-					File:     fileRef,
-					Cwd:      s.dir,
-					Prompt:   cmpStr(prompt, s.title),
-					TS:       ts,
-					Model:    model,
-					Input:    inTok,
-					Output:   outTok,
-					CW5:      cwTok,
-					CR:       crTok,
-					CostHint: md.Cost,
-					Trigger:  callTrig,
-					Tools:    tools,
-				})
-				emitted++
-				if len(tools) > 0 {
-					lastTool = tools[len(tools)-1].Name
-					trig = ""
-				} else {
-					lastTool = ""
-					trig = "continuation"
-				}
-			}
+			_ = json.Unmarshal([]byte(data), &rec.data)
+			msgs = append(msgs, rec)
 		}
 		if err := mrows.Err(); err != nil {
 			_ = mrows.Close()
 			return err
 		}
 		_ = mrows.Close()
+
+		prompt, emitted := emitOpenCodeMessages(ocSessionContext{
+			keyPrefix:    dbPath + "\x00oc-msg-",
+			rootID:       rootID,
+			agentID:      agentID,
+			kind:         kind,
+			title:        s.title,
+			depth:        depth,
+			isMain:       isMain,
+			fileRef:      fileRef,
+			cwd:          s.dir,
+			defaultModel: defaultModel,
+		}, msgs, toolsByMsg, textByMsg, emit)
 
 		// Summary fallback if messages carried no token breakdowns but session row did.
 		if emitted == 0 && s.in+s.out+s.reas+s.cr+s.cw > 0 {
@@ -2304,6 +2286,124 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 	return nil
 }
 
+type ocSessionContext struct {
+	keyPrefix    string
+	rootID       string
+	agentID      string
+	kind         string
+	title        string
+	depth        int
+	isMain       bool
+	fileRef      string
+	cwd          string
+	defaultModel string
+}
+
+type ocMessageRecord struct {
+	id      string
+	mtype   string
+	created int64
+	updated int64
+	data    ocMsgData
+}
+
+// emitOpenCodeMessages normalizes one OpenCode session's ordered message list
+// into harnessCalls. Shared by both parseOpenCodeDB and parseOpenCodeJSONLFile
+// so error reporting, trigger tracking, and token extraction stay identical.
+func emitOpenCodeMessages(ctx ocSessionContext, msgs []ocMessageRecord, toolsByMsg map[string][]harnessToolCall, textByMsg map[string]string, emit func(harnessCall)) (prompt string, emitted int) {
+	var trigs harnessTriggerState
+	for i, m := range msgs {
+		md := m.data
+		role := strings.ToLower(cmpStr(m.mtype, md.Role))
+		ts := md.Time.Completed
+		if ts == 0 {
+			ts = md.Time.Created
+		}
+		if ts == 0 {
+			ts = m.updated
+		}
+		if ts == 0 {
+			ts = m.created
+		}
+		switch role {
+		case "compaction":
+			emit(harnessCall{
+				Session: ctx.rootID, AgentID: ctx.agentID, Kind: ctx.kind, Desc: ctx.title, Depth: ctx.depth, Main: ctx.isMain,
+				Harness: "opencode", File: ctx.fileRef, Cwd: ctx.cwd, TS: ts, Compact: true,
+			})
+			trigs.onCompact()
+		case "error", "idle":
+			if errText := ocErrorText(md.Error); errText != "" {
+				emit(harnessCall{
+					Session: ctx.rootID, AgentID: ctx.agentID, Kind: ctx.kind, Desc: ctx.title, Depth: ctx.depth, Main: ctx.isMain,
+					Harness: "opencode", File: ctx.fileRef, Cwd: ctx.cwd, TS: ts, Error: errText,
+				})
+			}
+		case "user":
+			if text := strings.TrimSpace(cmpStr(md.Text, textByMsg[m.id])); text != "" && prompt == "" {
+				prompt = text
+			}
+			trigs.onUser(ctx.isMain, false)
+		case "assistant":
+			errText := ocErrorText(md.Error)
+			tools := toolsByMsg[m.id]
+			var inTok, outTok, crTok, cwTok int64
+			if md.Tokens != nil {
+				inTok = max(md.Tokens.Input, 0)
+				// Verified against live opencode.db: session_v2.tokens_output excludes
+				// tokens_reasoning (e.g. output=94, reasoning=2744 on a single turn).
+				outTok = max(md.Tokens.Output, 0) + max(md.Tokens.Reasoning, 0)
+				crTok = max(md.Tokens.Cache.Read, 0)
+				cwTok = max(md.Tokens.Cache.Write, 0)
+			}
+			if inTok+outTok+crTok+cwTok == 0 {
+				if errText != "" {
+					emit(harnessCall{
+						Session: ctx.rootID, AgentID: ctx.agentID, Kind: ctx.kind, Desc: ctx.title, Depth: ctx.depth, Main: ctx.isMain,
+						Harness: "opencode", File: ctx.fileRef, Cwd: ctx.cwd, TS: ts, Error: errText,
+					})
+				}
+				trigs.afterNoUsage(tools)
+				continue
+			}
+			model := parseOpenCodeModel(md.Model, md.ModelID, md.ProviderID)
+			if model == "" {
+				model = cmpStr(ctx.defaultModel, "unknown")
+			}
+			keyID := m.id
+			if keyID == "" {
+				keyID = fmt.Sprintf("msg-%d", i)
+			}
+			emit(harnessCall{
+				Key:      ctx.keyPrefix + keyID,
+				Session:  ctx.rootID,
+				AgentID:  ctx.agentID,
+				Kind:     ctx.kind,
+				Desc:     ctx.title,
+				Depth:    ctx.depth,
+				Main:     ctx.isMain,
+				Harness:  "opencode",
+				File:     ctx.fileRef,
+				Cwd:      ctx.cwd,
+				Prompt:   cmpStr(prompt, ctx.title),
+				TS:       ts,
+				Model:    model,
+				Input:    inTok,
+				Output:   outTok,
+				CW5:      cwTok,
+				CR:       crTok,
+				CostHint: md.Cost,
+				Trigger:  trigs.next(ctx.isMain),
+				Tools:    tools,
+				Error:    errText,
+			})
+			emitted++
+			trigs.afterCall(tools, errText != "")
+		}
+	}
+	return prompt, emitted
+}
+
 // parseOpenCodeJSONLFile parses an exported OpenCode JSONL transcript (as
 // written by archiveOpenCode / wp transcript), supporting both legacy
 // opencode_session snapshots and append-only opencode_session_init v2 delta
@@ -2314,20 +2414,13 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 		return err
 	}
 	defer func() { _ = fh.Close() }()
-	type msgItem struct {
-		id      string
-		role    string
-		created int64
-		updated int64
-		data    ocMsgData
-	}
 	type partItem struct {
 		messageID string
 		partType  string
 		data      ocPartData
 	}
 	var msgOrder []string
-	msgsByID := map[string]msgItem{}
+	msgsByID := map[string]ocMessageRecord{}
 	var partOrder []string
 	partsByID := map[string]partItem{}
 	sessID := f.Session
@@ -2388,9 +2481,9 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 					if _, exists := msgsByID[id]; !exists {
 						msgOrder = append(msgOrder, id)
 					}
-					msgsByID[id] = msgItem{
+					msgsByID[id] = ocMessageRecord{
 						id:      id,
-						role:    strings.ToLower(strings.TrimSpace(cmpStr(env.Role, env.MsgType))),
+						mtype:   strings.ToLower(strings.TrimSpace(cmpStr(env.Role, env.MsgType))),
 						created: env.TimeCreated,
 						updated: env.TimeUpdated,
 						data:    md,
@@ -2425,7 +2518,6 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			return rerr
 		}
 	}
-
 	toolsByMsg := map[string][]harnessToolCall{}
 	textByMsg := map[string]string{}
 	for _, pid := range partOrder {
@@ -2447,121 +2539,29 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 		}
 	}
 
-	prompt := ""
-	trig := ""
-	lastTool := ""
-	for i, mid := range msgOrder {
-		m := msgsByID[mid]
-		role := strings.ToLower(strings.TrimSpace(cmpStr(m.role, m.data.Role)))
-		ts := m.data.Time.Completed
-		if ts == 0 {
-			ts = m.data.Time.Created
-		}
-		if ts == 0 {
-			ts = m.updated
-		}
-		if ts == 0 {
-			ts = m.created
-		}
-		switch role {
-		case "compaction":
-			emit(harnessCall{
-				Session: sessID, AgentID: "main", Kind: "main", Main: true,
-				Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Compact: true,
-			})
-			trig = "compaction/resume"
-			continue
-		case "error", "idle":
-			if errText := ocErrorText(m.data.Error); errText != "" {
-				emit(harnessCall{
-					Session: sessID, AgentID: "main", Kind: "main", Desc: title, Main: true,
-					Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
-				})
-			}
-			continue
-		case "user":
-			if t := strings.TrimSpace(cmpStr(m.data.Text, textByMsg[m.id])); t != "" && prompt == "" {
-				prompt = t
-			}
-			trig = "typed prompt"
-			lastTool = ""
-			continue
-		}
-		if role != "assistant" {
-			continue
-		}
-		errText := ocErrorText(m.data.Error)
-		var inTok, outTok, crTok, cwTok int64
-		if m.data.Tokens != nil {
-			inTok = max(m.data.Tokens.Input, 0)
-			outTok = max(m.data.Tokens.Output, 0) + max(m.data.Tokens.Reasoning, 0)
-			crTok = max(m.data.Tokens.Cache.Read, 0)
-			cwTok = max(m.data.Tokens.Cache.Write, 0)
-		}
-		if inTok+outTok+crTok+cwTok == 0 {
-			if errText != "" {
-				emit(harnessCall{
-					Session: sessID, AgentID: "main", Kind: "main", Desc: title, Main: true,
-					Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
-				})
-			}
-			trig = ""
-			lastTool = ""
-			continue
-		}
-		model := parseOpenCodeModel(m.data.Model, m.data.ModelID, m.data.ProviderID)
-		if model == "" {
-			model = cmpStr(defaultModel, "unknown")
-		}
-		tools := toolsByMsg[m.id]
-		callTrig := trig
-		if callTrig == "" {
-			if lastTool != "" {
-				callTrig = "tool result: " + lastTool
-			} else {
-				callTrig = "session start"
-			}
-		}
-		keyID := m.id
-		if keyID == "" {
-			keyID = fmt.Sprintf("msg-%d", i)
-		}
-		emit(harnessCall{
-			Key:      fmt.Sprintf("%s\x00oc-jsonl-%s", f.Path, keyID),
-			Session:  sessID,
-			AgentID:  "main",
-			Kind:     "main",
-			Desc:     title,
-			Main:     true,
-			Harness:  "opencode",
-			File:     f.Path,
-			Cwd:      cwd,
-			Prompt:   cmpStr(prompt, title),
-			TS:       ts,
-			Model:    model,
-			Input:    inTok,
-			Output:   outTok,
-			CW5:      cwTok,
-			CR:       crTok,
-			CostHint: m.data.Cost,
-			Trigger:  callTrig,
-			Tools:    tools,
-		})
-		if len(tools) > 0 {
-			lastTool = tools[len(tools)-1].Name
-			trig = ""
-		} else {
-			lastTool = ""
-			trig = "continuation"
-		}
+	msgs := make([]ocMessageRecord, 0, len(msgOrder))
+	for _, mid := range msgOrder {
+		msgs = append(msgs, msgsByID[mid])
 	}
+	emitOpenCodeMessages(ocSessionContext{
+		keyPrefix:    f.Path + "\x00oc-jsonl-",
+		rootID:       sessID,
+		agentID:      "main",
+		kind:         "main",
+		title:        title,
+		depth:        0,
+		isMain:       true,
+		fileRef:      f.Path,
+		cwd:          cwd,
+		defaultModel: defaultModel,
+	}, msgs, toolsByMsg, textByMsg, emit)
 	return nil
 }
 
 // ---- burnTree integration for non-Claude/non-Antigravity harnesses ----
 
 func (t *burnTree) recordHarnessCall(hc harnessCall, prices []burnPrice) {
-	if hc.Compact || hc.Error != "" {
+	if hc.Compact {
 		return
 	}
 	if hc.Model == "" || strings.HasPrefix(hc.Model, "<") {
@@ -2587,11 +2587,18 @@ func (t *burnTree) recordHarnessCall(hc harnessCall, prices []burnPrice) {
 		t.Agents[agentID] = a
 	}
 	parts, assumed, asModel := resolveHarnessCost(prices, hc.Model, hc.Input, hc.Output, hc.CW5, hc.CW1, hc.CR, hc.CostHint, true)
-	if assumed && asModel != "" {
-		if t.Assumed == nil {
-			t.Assumed = map[string]string{}
+	if assumed {
+		if asModel != "" {
+			if t.Assumed == nil {
+				t.Assumed = map[string]string{}
+			}
+			t.Assumed[hc.Model] = asModel
+		} else {
+			if t.Unpriced == nil {
+				t.Unpriced = map[string]bool{}
+			}
+			t.Unpriced[hc.Model] = true
 		}
-		t.Assumed[hc.Model] = asModel
 	}
 	cost := parts.total()
 	ctx := hc.Input + hc.CR + hc.CW5 + hc.CW1

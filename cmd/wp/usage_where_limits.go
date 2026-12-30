@@ -17,7 +17,7 @@ func (sc *whScan) limitIncidents() whLimits {
 	out := whLimits{Incidents: []whIncident{}, OtherErrs: sc.apiErrors}
 	okByHarness := map[string][]*whCall{}
 	for _, c := range sc.order {
-		if sc.in(c.ts) {
+		if sc.in(c.ts) && !c.errored {
 			h := cmpStr(c.harness, "claude")
 			okByHarness[h] = append(okByHarness[h], c)
 		}
