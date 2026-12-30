@@ -43,9 +43,9 @@ func TestCIHistory(t *testing.T) {
 	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
 	e.s.Forges = cl
 	at := func(day, hm string) string { return "2026-10-" + day + "T" + hm + ":00Z" }
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked"] = map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running"] = map[string]any{"workflow_runs": []map[string]any{}}
-	a.reply["GET /admin/actions/runners?page=1&limit=50"] = 403
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50&status=waiting&status=running&status=blocked", map[string]any{"workflow_runs": []map[string]any{}})
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50&status=running", map[string]any{"workflow_runs": []map[string]any{}})
+	a.setReply("GET /admin/actions/runners?page=1&limit=50", 403)
 	task := func(id, run int, name, status, title, day, start, end string) map[string]any {
 		return map[string]any{"id": id, "name": name, "run_number": run, "workflow_id": "ci.yml", "status": status, "display_title": title,
 			"created_at": at(day, start), "run_started_at": at(day, start), "updated_at": at(day, end)}
@@ -66,12 +66,12 @@ func TestCIHistory(t *testing.T) {
 		task(800, 5, "backend", "success", "Add", "28", "09:00", "09:10"),
 		task(799, 4, "backend", "success", "Add", "28", "08:00", "08:01"),
 	}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": recent}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": recent})
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{
 		fixRun,
 		run(5, "success", "Add", "28", "08:55", "09:42"),
 		draftRun,
-	}}
+	}})
 	count := func(table string) int {
 		t.Helper()
 		var n int
@@ -103,12 +103,12 @@ func TestCIHistory(t *testing.T) {
 	}
 
 	e.setClock(e.clockNow().Add(5 * time.Minute))
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{
 		run(6, "success", "Fix", "28", "10:00", "11:00"),
 		run(5, "success", "Add", "28", "08:55", "09:42"),
-	}}
+	}})
 	recent = append([]map[string]any{task(804, 6, "lint", "success", "Fix", "28", "10:50", "11:00")}, recent...)
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": recent}
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": recent})
 	e.s.RecordCIHistory(e.ctx)
 	var status string
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT status FROM ci_runs WHERE number = 6`).Scan(&status); err != nil || status != "success" {
@@ -119,8 +119,8 @@ func TestCIHistory(t *testing.T) {
 	}
 
 	old := []map[string]any{task(700, 2, "backend", "success", "Old", "22", "09:05", "09:25"), task(701, 2, "lint", "failure", "Old", "22", "09:06", "09:07")}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": append(recent, old...)}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{run(2, "failure", "Old", "22", "09:00", "09:25")}}
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": append(recent, old...)})
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{run(2, "failure", "Old", "22", "09:00", "09:25")}})
 	e.s.BackfillCIHistory(e.ctx)
 	if n := count("ci_jobs"); n != 8 {
 		t.Fatalf("after the backfill: %d jobs, want 8", n)
@@ -128,7 +128,7 @@ func TestCIHistory(t *testing.T) {
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT wait_s FROM ci_jobs WHERE task_id = 700`).Scan(&wait); err != nil || wait != 5*60 {
 		t.Errorf("a backfilled job's wait, from its run's creation: %d %v", wait, err)
 	}
-	a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{task(600, 1, "backend", "success", "Older", "21", "09:00", "09:10")}}
+	a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{task(600, 1, "backend", "success", "Older", "21", "09:00", "09:10")}})
 	e.s.BackfillCIHistory(e.ctx)
 	if n := count("ci_jobs"); n != 8 {
 		t.Errorf("a second backfill read the repo again: %d jobs", n)
@@ -217,6 +217,96 @@ func TestRunDraft(t *testing.T) {
 	}
 }
 
+// WP-2851 / Audit #6416.1: ActionRun.UnmarshalJSON tolerates non-string
+// event_payload values (bools from marshaled ActionRuns, inline objects, null,
+// numbers, arrays) and extracts Draft, EventHasPR, and EventUrgent cleanly.
+func TestActionRunUnmarshalEventPayload(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantDraft  bool
+		wantHasPR  bool
+		wantUrgent bool
+	}{
+		{
+			name:       "json string with urgent draft PR",
+			raw:        `{"id":1,"event_payload":"{\"pull_request\":{\"title\":\"WIP: Urgent\",\"labels\":[{\"name\":\"ci-urgent\"}]}}"}`,
+			wantDraft:  true,
+			wantHasPR:  true,
+			wantUrgent: true,
+		},
+		{
+			name:       "json string with non-urgent PR",
+			raw:        `{"id":2,"event_payload":"{\"pull_request\":{\"title\":\"Fix\",\"labels\":[{\"name\":\"bug\"}]}}"}`,
+			wantDraft:  false,
+			wantHasPR:  true,
+			wantUrgent: false,
+		},
+		{
+			name:       "inline json object with urgent draft PR",
+			raw:        `{"id":3,"event_payload":{"pull_request":{"title":"WIP: Inline","labels":[{"name":"CI-URGENT"}]}}}`,
+			wantDraft:  true,
+			wantHasPR:  true,
+			wantUrgent: true,
+		},
+		{
+			name:      "bool false",
+			raw:       `{"id":4,"event_payload":false}`,
+			wantDraft: false,
+		},
+		{
+			name:      "bool true",
+			raw:       `{"id":5,"event_payload":true}`,
+			wantDraft: true,
+		},
+		{
+			name: "null",
+			raw:  `{"id":6,"event_payload":null}`,
+		},
+		{
+			name: "missing",
+			raw:  `{"id":7}`,
+		},
+		{
+			name: "number tolerated",
+			raw:  `{"id":8,"event_payload":42}`,
+		},
+		{
+			name: "array tolerated",
+			raw:  `{"id":9,"event_payload":[1,2]}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var r ActionRun
+			if err := json.Unmarshal([]byte(tc.raw), &r); err != nil {
+				t.Fatalf("Unmarshal(%s): %v", tc.raw, err)
+			}
+			if bool(r.Draft) != tc.wantDraft || r.EventHasPR != tc.wantHasPR || r.EventUrgent != tc.wantUrgent {
+				t.Errorf("got Draft=%v EventHasPR=%v EventUrgent=%v, want %v %v %v",
+					r.Draft, r.EventHasPR, r.EventUrgent, tc.wantDraft, tc.wantHasPR, tc.wantUrgent)
+			}
+		})
+	}
+
+	// Marshaling an ActionRun emits event_payload as bool; round-tripping must
+	// succeed and preserve Draft without error.
+	for _, draft := range []runDraft{false, true} {
+		orig := ActionRun{ID: 99, Index: 10, WorkflowID: "ci.yml", Status: "running", Draft: draft}
+		b, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("Marshal(draft=%v): %v", draft, err)
+		}
+		var got ActionRun
+		if err := json.Unmarshal(b, &got); err != nil {
+			t.Fatalf("Unmarshal round-trip(draft=%v): %v", draft, err)
+		}
+		if got.ID != orig.ID || got.Draft != orig.Draft {
+			t.Errorf("round-trip(draft=%v) = %+v, want ID=%d Draft=%v", draft, got, orig.ID, orig.Draft)
+		}
+	}
+}
+
 // Kept history moves from full to draft once, for that repo's draft runs only.
 func TestRetierCIHistory(t *testing.T) {
 	e := newEnv(t)
@@ -280,7 +370,7 @@ func TestRetierCIHistory(t *testing.T) {
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM server_settings WHERE key LIKE ?`, ciRetierKey+"%").Scan(&marked); err != nil || marked != 0 {
 		t.Fatalf("after a 404 the repo is marked done: %d %v", marked, err)
 	}
-	a.reply[list] = runsReply
+	a.setReply(list, runsReply)
 	e.s.RetierCIHistory(e.ctx)
 	var left int
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM ci_test_runs WHERE task_id = 40 AND tier = ''`).Scan(&left); err != nil || left != 0 {
@@ -293,7 +383,7 @@ func TestRetierCIHistory(t *testing.T) {
 		t.Errorf("after the re-tier:\n got %s\nwant %s", got, want)
 	}
 
-	a.reply[list] = map[string]any{"workflow_runs": []map[string]any{{"index_in_repo": 5, "status": "success", "event_payload": `{"pull_request":{"title":"WIP: Add"}}`}}}
+	a.setReply(list, map[string]any{"workflow_runs": []map[string]any{{"index_in_repo": 5, "status": "success", "event_payload": `{"pull_request":{"title":"WIP: Add"}}`}}})
 	e.s.RetierCIHistory(e.ctx)
 	if got := tiers(); got != want {
 		t.Errorf("a second pass changed rows:\n got %s\nwant %s", got, want)
@@ -909,7 +999,7 @@ func TestCIHistoryHealthRatesAudit5080(t *testing.T) {
 	t.Run("non-main/master default branch works without ci_coverage via forge DefaultBranch (5080.2)", func(t *testing.T) {
 		e, a, f, cl, now, exec := setup(t)
 		e.s.Forges = cl
-		a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "develop"}
+		a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "develop"})
 		ts := func(h int) int64 { return now.Add(-time.Duration(h) * time.Hour).UnixMilli() }
 		exec(`INSERT INTO ci_runs(forge_id, repo, number, workflow, event, ref, sha, title, tier, status, created_at) VALUES
 			(?, 'acme/app', 1, 'ci.yml', 'push', 'develop', 'd1', 'Break develop', '', 'failure', ?),
@@ -930,9 +1020,9 @@ func TestCIHistoryHealthRatesAudit5080(t *testing.T) {
 	t.Run("RecordCIHistory caches non-main default branch in server_settings for offline CIHistory (5080.2)", func(t *testing.T) {
 		e, a, f, cl, now, exec := setup(t)
 		e.s.Forges = cl
-		a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "trunk"}
-		a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{}}
-		a.reply["GET /repos/acme/app/actions/tasks?page=1&limit=50"] = map[string]any{"workflow_runs": []map[string]any{}}
+		a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "trunk"})
+		a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{}})
+		a.setReply("GET /repos/acme/app/actions/tasks?page=1&limit=50", map[string]any{"workflow_runs": []map[string]any{}})
 		e.s.RecordCIHistory(e.ctx)
 
 		// Now drop Forges and keep ci_coverage empty; CIHistory must still use cached "trunk".
@@ -1065,7 +1155,7 @@ func TestCIHistoryHealthRatesAudit5089(t *testing.T) {
 	t.Run("live DefaultBranch takes precedence over stale ci_coverage ref (c10659)", func(t *testing.T) {
 		e, a, f, cl, now, exec := setup(t)
 		e.s.Forges = cl
-		a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "develop"}
+		a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "develop"})
 		t0 := now.Add(-2 * time.Hour).UnixMilli()
 		// Stale ci_coverage row claims master was default.
 		exec(`INSERT INTO ci_coverage(forge_id, repo, sha, ref, event, on_default, shards, complete, stmts, covered, updated_at)
@@ -1169,9 +1259,9 @@ func TestCIHistoryHealthRatesAudit5096(t *testing.T) {
 
 		// The history pass reads only the doctor's two days, so this job, five
 		// days old, stays unread and unverified rather than being guessed at.
-		a.reply["GET /repos/acme/app/actions/runs?run_number=1&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}}
-		a.reply["GET /repos/acme/app/actions/runs/9001/jobs"] = []map[string]any{{"id": 77, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}}
-		a.reply["GET /repos/acme/app/actions/jobs/77/logs"] = "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
+		a.setReply("GET /repos/acme/app/actions/runs?run_number=1&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}})
+		a.setReply("GET /repos/acme/app/actions/runs/9001/jobs", []map[string]any{{"id": 77, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}})
+		a.setReply("GET /repos/acme/app/actions/jobs/77/logs", "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n")
 		if err := e.s.readStepFailed(e.ctx, f, "acme/app"); err != nil {
 			t.Fatal(err)
 		}
@@ -1297,12 +1387,12 @@ func TestCIHistoryCandidateStateIsNoRunVerdict(t *testing.T) {
 
 	// The logs are read: the dropped candidate's job had failed first, the
 	// failed candidate's other run was only stopped.
-	a.reply["GET /repos/acme/app/actions/runs?run_number=1&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}}
-	a.reply["GET /repos/acme/app/actions/runs/9001/jobs"] = []map[string]any{{"id": 71, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}}
-	a.reply["GET /repos/acme/app/actions/jobs/71/logs"] = "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n"
-	a.reply["GET /repos/acme/app/actions/runs?run_number=3&limit=1"] = map[string]any{"workflow_runs": []map[string]any{{"id": 9003, "index_in_repo": 3}}}
-	a.reply["GET /repos/acme/app/actions/runs/9003/jobs"] = []map[string]any{{"id": 73, "run_id": 9003, "name": "browser", "task_id": 103, "status": "cancelled"}}
-	a.reply["GET /repos/acme/app/actions/jobs/73/logs"] = "running tests\ncontext canceled\n"
+	a.setReply("GET /repos/acme/app/actions/runs?run_number=1&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 9001, "index_in_repo": 1}}})
+	a.setReply("GET /repos/acme/app/actions/runs/9001/jobs", []map[string]any{{"id": 71, "run_id": 9001, "name": "backend", "task_id": 101, "status": "cancelled"}})
+	a.setReply("GET /repos/acme/app/actions/jobs/71/logs", "--- FAIL: TestThing\n⚙️ [runner]: exitcode '1': failure\n🏁  Job failed\ncontext canceled\n")
+	a.setReply("GET /repos/acme/app/actions/runs?run_number=3&limit=1", map[string]any{"workflow_runs": []map[string]any{{"id": 9003, "index_in_repo": 3}}})
+	a.setReply("GET /repos/acme/app/actions/runs/9003/jobs", []map[string]any{{"id": 73, "run_id": 9003, "name": "browser", "task_id": 103, "status": "cancelled"}})
+	a.setReply("GET /repos/acme/app/actions/jobs/73/logs", "running tests\ncontext canceled\n")
 	if err := e.s.readStepFailed(e.ctx, f, "acme/app"); err != nil {
 		t.Fatal(err)
 	}

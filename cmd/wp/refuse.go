@@ -47,6 +47,9 @@ func hookRefusalWith(in hookEventInput, task func(cmd string) (kind, text string
 	if json.Unmarshal(in.ToolInput, &ti) != nil || ti.Command == "" {
 		return "", ""
 	}
+	if text := catastrophicRmRefusal(ti.Command); text != "" {
+		return "catastrophic-rm", text
+	}
 	if text := sessionHookForgeRefusal(ti.Command); text != "" {
 		return "session-hook-forge", text
 	}
@@ -160,10 +163,34 @@ func shellBodies(words []string) [][]*guardCmd {
 	case name == "eval":
 		return [][]*guardCmd{parseShell(strings.Join(args, " "))}
 	case shellNames[name]:
-		for i, a := range args {
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
-				return [][]*guardCmd{parseShell(args[i+1])}
+		sawC := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				if sawC && i+1 < len(args) {
+					return [][]*guardCmd{parseShell(args[i+1])}
+				}
+				return nil
 			}
+			if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && len(a) > 1 {
+				if a == "-o" || a == "+o" || a == "--rcfile" || a == "--init-file" {
+					i++
+					continue
+				}
+				if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+					if strings.Contains(a[1:], "c") {
+						sawC = true
+					}
+					if strings.HasSuffix(a, "o") {
+						i++
+					}
+				}
+				continue
+			}
+			if sawC {
+				return [][]*guardCmd{parseShell(a)}
+			}
+			return nil
 		}
 	}
 	return nil
@@ -223,6 +250,230 @@ func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
 			if msg := sessionHookForgeCmds(body, depth+1); msg != "" {
 				return msg
 			}
+		}
+	}
+	return ""
+}
+
+// catastrophicRmRefusal hard-denies shell commands that combine `cd /` (or
+// `cd ~` / `cd $HOME` / bare `cd`) with recursive `rm`, or run recursive `rm`
+// against root, home, dot, parent, or an unanchored shell variable (such as
+// `cd / && rm -rf "$tmp"` or `rm -rf "$var"` / `rm -rf /tmp/$var`) where an
+// empty, dot, or slash value could wipe the filesystem (WP-2988).
+func catastrophicRmRefusal(command string) string {
+	return catastrophicRmCmds(parseShell(command), 0, "", "")
+}
+
+func catastrophicRmCmds(cmds []*guardCmd, depth int, riskyDir, prevRiskyDir string) string {
+	if depth > sessionHookMaxDepth {
+		return ""
+	}
+	type rmGroupFrame struct {
+		group        *guardGroup
+		riskyDir     string
+		prevRiskyDir string
+	}
+	var stack []rmGroupFrame
+	inGroup := func(cur, anc *guardGroup) bool {
+		for p := cur; p != nil; p = p.Parent {
+			if p == anc {
+				return true
+			}
+		}
+		return false
+	}
+	syncGroup := func(target *guardGroup) {
+		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			riskyDir, prevRiskyDir = f.riskyDir, f.prevRiskyDir
+		}
+		var top *guardGroup
+		if len(stack) > 0 {
+			top = stack[len(stack)-1].group
+		}
+		if target == top {
+			return
+		}
+		var push []*guardGroup
+		for p := target; p != nil && p != top; p = p.Parent {
+			push = append(push, p)
+		}
+		for j := len(push) - 1; j >= 0; j-- {
+			stack = append(stack, rmGroupFrame{
+				group:        push[j],
+				riskyDir:     riskyDir,
+				prevRiskyDir: prevRiskyDir,
+			})
+		}
+	}
+	defer syncGroup(nil)
+
+	for i, c := range cmds {
+		syncGroup(c.Group)
+		for _, sub := range c.Subs {
+			if msg := catastrophicRmCmds(sub, depth+1, riskyDir, prevRiskyDir); msg != "" {
+				return msg
+			}
+		}
+		words := hookForgeWords(c)
+		if len(words) == 0 {
+			continue
+		}
+		inSubshell := c.Detached || c.PipeIn || (i+1 < len(cmds) && cmds[i+1].PipeIn)
+		bin := path.Base(words[0])
+		args := words[1:]
+		if bin == "cd" {
+			if inSubshell {
+				continue
+			}
+			target := ""
+			endOpts := false
+			for _, a := range args {
+				if !endOpts && a == "--" {
+					endOpts = true
+					continue
+				}
+				if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+					continue
+				}
+				target = strings.TrimSpace(a)
+				break
+			}
+			if target == "-" {
+				riskyDir, prevRiskyDir = prevRiskyDir, riskyDir
+				continue
+			}
+			nextRisky := ""
+			if isRiskyRmWorkingDir(target) {
+				if target == "" {
+					nextRisky = "$HOME"
+				} else {
+					nextRisky = target
+				}
+			} else if strings.ContainsAny(target, "$`*") {
+				// An unanchored variable like `cd $dir` changes to $HOME when empty.
+				if idx := strings.IndexAny(target, "$`*"); idx == 0 || isRiskyRmVarPrefix(collapseSlashes(target[:idx])) {
+					nextRisky = target
+				}
+			}
+			prevRiskyDir = riskyDir
+			riskyDir = nextRisky
+			continue
+		}
+		if bin == "rm" {
+			recursive, targets := parseRmArgs(args)
+			if recursive {
+				if riskyDir != "" {
+					return "Waypoint refuses recursive `rm` after `cd " + riskyDir + "` (WP-2988): never change to `/` or `$HOME` before running `rm -rf`. Remove a concrete anchored path directly (e.g. `rm -rf -- /tmp/your-dir`)."
+				}
+				for _, t := range targets {
+					if why := catastrophicRmTargetReason(t); why != "" {
+						return "Waypoint refuses recursive `rm` on `" + t + "` (" + why + "; WP-2988): pass a concrete anchored path (e.g. `/tmp/prefix-name` or `./subdir`), never root, dot, `$HOME`, or an unanchored shell variable."
+					}
+				}
+			}
+		}
+		for _, body := range shellBodies(words) {
+			if msg := catastrophicRmCmds(body, depth+1, riskyDir, prevRiskyDir); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
+}
+
+func collapseSlashes(s string) string {
+	for strings.Contains(s, "//") {
+		s = strings.ReplaceAll(s, "//", "/")
+	}
+	return s
+}
+
+func normalizeRmCleanPath(s string) string {
+	t := collapseSlashes(strings.TrimSpace(s))
+	if t == "" {
+		return ""
+	}
+	return path.Clean(t)
+}
+
+func isRiskyRmWorkingDir(target string) bool {
+	cleaned := normalizeRmCleanPath(target)
+	if cleaned == "" || cleaned == "/" {
+		return true // bare `cd` changes to $HOME; `/` or `/tmp/..` resolves to root
+	}
+	switch cleaned {
+	case "~", "$HOME", "${HOME}", "/etc", "/usr", "/var", "/root", "/home", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/sys", "/proc", "/dev":
+		return true
+	}
+	return strings.HasPrefix(cleaned, "/etc/") || strings.HasPrefix(cleaned, "/usr/") || strings.HasPrefix(cleaned, "/root/")
+}
+
+func isRiskyRmVarPrefix(prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	hadSlash := strings.HasSuffix(prefix, "/")
+	cleaned := normalizeRmCleanPath(prefix)
+	if hadSlash {
+		if cleaned == "/" {
+			return true
+		}
+		cleaned += "/"
+	}
+	switch cleaned {
+	case "", "/", ".", "./", "..", "../", "~", "~/", "/tmp/", "/var/tmp/",
+		"/etc/", "/usr/", "/var/", "/root/", "/home/":
+		return true
+	}
+	return false
+}
+
+func parseRmArgs(args []string) (recursive bool, targets []string) {
+	endOpts := false
+	for _, a := range args {
+		if !endOpts && a == "--" {
+			endOpts = true
+			continue
+		}
+		if !endOpts && strings.HasPrefix(a, "-") && a != "-" {
+			if a == "--recursive" || a == "-r" || a == "-R" {
+				recursive = true
+			} else if !strings.HasPrefix(a, "--") && (strings.Contains(a[1:], "r") || strings.Contains(a[1:], "R")) {
+				recursive = true
+			}
+			continue
+		}
+		targets = append(targets, a)
+	}
+	return recursive, targets
+}
+
+func catastrophicRmTargetReason(raw string) string {
+	t := collapseSlashes(strings.TrimSpace(raw))
+	if t == "" {
+		return "empty target"
+	}
+	cleaned := normalizeRmCleanPath(t)
+	if cleaned == "/" {
+		return "targets filesystem root"
+	}
+	switch cleaned {
+	case "/*", ".", "./*", ".*", "./.*", "..", "../*", "../.*", "~", "~/*", "*",
+		"$HOME", "${HOME}", "$HOME/*", "${HOME}/*":
+		return "targets root, current/parent dir, home, or bare glob"
+	case "/etc", "/etc/*", "/usr", "/usr/*", "/var", "/var/*", "/root", "/root/*",
+		"/home", "/home/*", "/bin", "/bin/*", "/sbin", "/sbin/*", "/lib", "/lib/*",
+		"/lib64", "/lib64/*", "/boot", "/boot/*", "/sys", "/sys/*", "/proc", "/proc/*",
+		"/dev", "/dev/*", "/opt", "/opt/*", "/srv", "/srv/*",
+		"/tmp", "/tmp/*", "/var/tmp", "/var/tmp/*":
+		return "targets top-level system or shared directory"
+	}
+	if idx := strings.IndexAny(t, "$`"); idx >= 0 {
+		prefix := collapseSlashes(t[:idx])
+		if isRiskyRmVarPrefix(prefix) {
+			return "unanchored shell variable expansion in recursive rm"
 		}
 	}
 	return ""

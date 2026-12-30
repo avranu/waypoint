@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -113,35 +116,54 @@ func hookRunCmd(c *cli, args []string) error {
 	return nil
 }
 
+// handleUnreadableHookInput handles oversized, unreadable, or invalid-JSON
+// hook payloads for KindPreTool and KindPermission:
+//  1. Read-only runner jobs fail closed with "deny" (KindPreTool strictly on
+//     WAYPOINT_RUNNER_READ_ONLY per cmd/wp/read_pictures.go; KindPermission on
+//     both WAYPOINT_RUNNER_READ_ONLY and WAYPOINT_RUNNER_READ_JOB).
+//  2. Unattended sessions run evalGuardUnreadable ("deny" + guard.log/metrics).
+//  3. Interactive KindPermission payloads always fail safe with explicit "ask"
+//     (never an empty decision that could leave an auto-allow effect untouched).
+func handleUnreadableHookInput(c *cli, adapter harness.Adapter, kind string, stdout io.Writer, why error) {
+	evName := harness.EventPreToolUse
+	roBlocked := os.Getenv(runnerReadOnlyEnv) != ""
+	if kind == harness.KindPermission {
+		evName = harness.EventPermission
+		roBlocked = isReadOnlyRunnerJob()
+	}
+	if roBlocked {
+		writeAdapterReply(stdout, adapter, harness.Reply{
+			Event:    evName,
+			Decision: "deny",
+			Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+		})
+		return
+	}
+	rep, post := c.evalGuardUnreadable(why)
+	rep.Event = evName
+	if kind == harness.KindPermission && rep.Decision == "" {
+		rep.Decision = "ask"
+	}
+	writeAdapterReply(stdout, adapter, rep)
+	runPostWrite(post)
+}
+
 // hookRun decodes one wire hook payload using adapter, executes Waypoint's
 // harness-agnostic policy handlers for kind, routes advisory context according
 // to adapter.Caps(), and encodes the resulting Reply back to stdout.
 func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdout io.Writer, noPrompts bool) {
 	maxBytes := int64(4 << 20)
-	if kind == harness.KindPreTool {
+	if kind == harness.KindPreTool || kind == harness.KindPermission {
 		maxBytes = guardInputMax
 	}
 	raw, err := io.ReadAll(io.LimitReader(stdin, maxBytes+1))
 	if err != nil || int64(len(raw)) > maxBytes {
-		if kind == harness.KindPreTool {
+		if kind == harness.KindPreTool || kind == harness.KindPermission {
 			why := err
 			if why == nil {
 				why = fmt.Errorf("it is over %d MB", maxBytes>>20)
 			}
-			if os.Getenv(runnerReadOnlyEnv) != "" {
-				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    harness.EventPreToolUse,
-					Decision: "deny",
-					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
-				})
-				return
-			}
-			rep, post := c.evalGuardUnreadable(why)
-			if rep.Event == "" {
-				rep.Event = harness.EventPreToolUse
-			}
-			writeAdapterReply(stdout, adapter, rep)
-			runPostWrite(post)
+			handleUnreadableHookInput(c, adapter, kind, stdout, why)
 			return
 		}
 		var emptyEv harness.Event
@@ -151,22 +173,8 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	}
 	ev, err := adapter.Decode(raw)
 	if err != nil {
-		if kind == harness.KindPreTool {
-			why := fmt.Errorf("it isn't JSON: %w", err)
-			if os.Getenv(runnerReadOnlyEnv) != "" {
-				writeAdapterReply(stdout, adapter, harness.Reply{
-					Event:    harness.EventPreToolUse,
-					Decision: "deny",
-					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
-				})
-				return
-			}
-			rep, post := c.evalGuardUnreadable(why)
-			if rep.Event == "" {
-				rep.Event = harness.EventPreToolUse
-			}
-			writeAdapterReply(stdout, adapter, rep)
-			runPostWrite(post)
+		if kind == harness.KindPreTool || kind == harness.KindPermission {
+			handleUnreadableHookInput(c, adapter, kind, stdout, fmt.Errorf("it isn't JSON: %w", err))
 			return
 		}
 		var emptyEv harness.Event
@@ -196,6 +204,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var resumeCtx string
 		var modelPost func()
 		if in.HookEventName == harness.EventSessionStart {
+			// A subagent is never a separate top-level session on any harness:
+			// ignore SessionStart when AgentID is set so child lifecycles never
+			// create phantom sessions or clobber the parent session's metadata.
+			if in.AgentID != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+				return
+			}
 			// A subagent's conversation is no session of its own: it is reported on
 			// its parent's (WP-2282), and its instructions come with that SubagentStart.
 			// Because Antigravity fires SessionStart before the subagent's first
@@ -473,6 +488,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 	case harness.KindPreTool:
 		rep := harness.Reply{Event: harness.EventPreToolUse, RawEvent: in.RawEvent}
+		// Keep KindPreTool strictly gated on WAYPOINT_RUNNER_READ_ONLY (never
+		// WAYPOINT_RUNNER_READ_JOB): per cmd/wp/read_pictures.go, Codex read-only
+		// jobs set WAYPOINT_RUNNER_READ_JOB=1 and rely on shell reads.
 		if os.Getenv(runnerReadOnlyEnv) != "" {
 			if in.ToolName == "" {
 				rep.Decision = "deny"
@@ -487,9 +505,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 		}
-		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
-		// tool; in normal sessions, unwatched tools fast-path to silence.
-		if in.ToolName == "" || !preToolWatched(in.ToolName) {
+		// PreToolUse matches "*" on Antigravity/Codex/Gemini so read-only jobs
+		// and PreToolClassifier harnesses reach every tool. Unwatched tools
+		// fast-path to silence only when no PreToolClassifier is configured.
+		classifierPath := ""
+		if caps.PreToolClassifier {
+			classifierPath = resolvePermissionClassifier()
+		}
+		if in.ToolName == "" || (!preToolWatched(in.ToolName) && classifierPath == "") {
 			writeAdapterReply(stdout, adapter, rep)
 			return
 		}
@@ -508,70 +531,98 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				toolIn.AgentID = in.SessionID
 			}
 		}
-		if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
-			postFns = append(postFns, modelPost)
-		}
+		if preToolWatched(in.ToolName) {
+			if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
+				postFns = append(postFns, modelPost)
+			}
 
-		guardRep, guardPost := evalHookGuard(c, toolIn)
-		if guardPost != nil {
-			postFns = append(postFns, guardPost)
-		}
-		if guardRep.Decision == "deny" {
-			guardRep.Event = harness.EventPreToolUse
-			guardRep.RawEvent = in.RawEvent
-			writeAdapterReply(stdout, adapter, guardRep)
-			runPostWrite(postFns...)
-			return
-		}
-		if guardRep.Context != "" {
-			notes = append(notes, guardRep.Context)
-		}
-
-		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
-			gateRep := evalHookGate(c, toolIn)
-			if gateRep.Decision == "deny" {
-				gateRep.Event = harness.EventPreToolUse
-				gateRep.RawEvent = in.RawEvent
-				writeAdapterReply(stdout, adapter, gateRep)
+			guardRep, guardPost := evalHookGuard(c, toolIn)
+			if guardPost != nil {
+				postFns = append(postFns, guardPost)
+			}
+			if guardRep.Decision == "deny" {
+				guardRep.Event = harness.EventPreToolUse
+				guardRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, guardRep)
 				runPostWrite(postFns...)
 				return
 			}
-			if gateRep.Context != "" {
-				notes = append(notes, gateRep.Context)
+			if guardRep.Context != "" {
+				notes = append(notes, guardRep.Context)
+			}
+
+			if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
+				gateRep := evalHookGate(c, toolIn)
+				if gateRep.Decision == "deny" {
+					gateRep.Event = harness.EventPreToolUse
+					gateRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, gateRep)
+					runPostWrite(postFns...)
+					return
+				}
+				if gateRep.Context != "" {
+					notes = append(notes, gateRep.Context)
+				}
+			}
+
+			// Record invoke_subagent launches only after guard and gate allow the
+			// tool call, so a denied launch never leaks unbound entries or defers
+			// subsequent top-level SessionStarts.
+			if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
+				parentModel := concreteSubagentModel(in.Model)
+				if parentModel == "" {
+					parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
+				}
+				if parentModel == "" && callerLaunch != nil {
+					parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
+				}
+				c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
+			}
+
+			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+				nudgeRep, nudgePost := evalHookNudge(c, toolIn)
+				if nudgePost != nil {
+					postFns = append(postFns, nudgePost)
+				}
+				if nudgeRep.Decision == "deny" {
+					nudgeRep.Event = harness.EventPreToolUse
+					nudgeRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, nudgeRep)
+					runPostWrite(postFns...)
+					return
+				}
+				if nudgeRep.Decision == "allow" {
+					rep.Decision, rep.Reason = nudgeRep.Decision, nudgeRep.Reason
+				}
+				if nudgeRep.Context != "" {
+					notes = append(notes, nudgeRep.Context)
+				}
+			}
+
+			if in.ToolName == harness.ToolAskUserQuestion {
+				_, evPost := evalHookEvent(c, toolIn, noPrompts)
+				if evPost != nil {
+					postFns = append(postFns, evPost)
+				}
 			}
 		}
 
-		// Record invoke_subagent launches only after guard and gate allow the
-		// tool call, so a denied launch never leaks unbound entries or defers
-		// subsequent top-level SessionStarts.
-		if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
-			parentModel := concreteSubagentModel(in.Model)
-			if parentModel == "" {
-				parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
-			}
-			if parentModel == "" && callerLaunch != nil {
-				parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
-			}
-			c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
-		}
-
-		if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
-			nudgeRep, nudgePost := evalHookNudge(c, toolIn)
-			if nudgePost != nil {
-				postFns = append(postFns, nudgePost)
-			}
-			if nudgeRep.Decision == "allow" {
-				rep.Decision, rep.Reason = nudgeRep.Decision, nudgeRep.Reason
-			}
-			if nudgeRep.Context != "" {
-				notes = append(notes, nudgeRep.Context)
-			}
-		}
-
-		if in.ToolName == harness.ToolAskUserQuestion {
-			_, evPost := evalHookEvent(c, toolIn, noPrompts)
-			if evPost != nil {
-				postFns = append(postFns, evPost)
+		if classifierPath != "" {
+			calls := canonicalClassifierCalls(ev)
+			if len(calls) > 0 {
+				dec, reason, _ := evalPermissionClassifier(context.Background(), classifierPath, toolIn.SessionID, toolIn.Cwd, toolIn.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					if rep.Decision == "" {
+						rep.Decision = "allow"
+					}
+				}
 			}
 		}
 
@@ -736,6 +787,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.clearHarnessPrompt(in.SessionID)
 			c.clearHarnessContinuation(in.SessionID)
 		}
+		// On harnesses whose Stop wire contract lacks a passive systemMessage
+		// field (e.g. Antigravity, OpenCode), defer any non-continuing Stop
+		// SystemMessage (such as an interactive protected-diff warning) to the
+		// next PreInvocation / PostTool / prompt hook so it is never silently
+		// dropped.
+		if !caps.StopSystemMessage && rep.Decision != "continue" && rep.SystemMessage != "" && (caps.DeferredContextHook || caps.PostToolContext) {
+			if !c.addDeferredHookNote(in.SessionID, rep.SystemMessage) {
+				c.countDrop("deferred_stop_note", harness.EventStop, 1)
+			}
+		}
 		if rep.Event == "" {
 			rep.Event = harness.EventStop
 		}
@@ -751,6 +812,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
+		// A subagent ending is never a top-level SessionEnd on any harness.
+		if in.AgentID != "" || (adapter.Name() == "antigravity" && c.isKnownAntigravitySubagent(in)) {
+			writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionEnd, RawEvent: in.RawEvent})
+			return
+		}
 		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
 		// report's requests, which run on in a process of their own.
 		c.clearHarnessPrompt(in.SessionID)
@@ -763,12 +829,678 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
+	case harness.KindPermission:
+		rep := harness.Reply{Event: harness.EventPermission, RawEvent: in.RawEvent}
+		if isReadOnlyRunnerJob() {
+			if in.ToolName == "" || !readJobTool(in.ToolName) {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job: only reading and searching files is allowed, not " + cmpStr(ev.RawToolName, cmpStr(in.ToolName, "this action")) + "."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+		}
+		wpDecision := ev.WPDecision
+		if wpDecision == "deny" {
+			rep.Decision, rep.Reason = "deny", "Blocked by Waypoint's guard hook."
+			writeAdapterReply(stdout, adapter, rep)
+			return
+		}
+		if wpDecision == "ask" {
+			rep.Decision = "ask"
+			writeAdapterReply(stdout, adapter, rep)
+			return
+		}
+		var postFns []func()
+		// On a cache miss (permission.evaluate fired without a prior
+		// tool.execute.before), run Waypoint's canonical pre-tool checks here
+		// so Waypoint deny and allow verdicts still act with full subagent
+		// attribution. On a cache hit, execute.before already ran them.
+		if !ev.FromCache && in.ToolName != "" && preToolWatched(in.ToolName) {
+			guardRep, guardPost := evalHookGuard(c, in)
+			if guardPost != nil {
+				postFns = append(postFns, guardPost)
+			}
+			if guardRep.Decision == "deny" {
+				guardRep.Event = harness.EventPermission
+				guardRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, guardRep)
+				runPostWrite(postFns...)
+				return
+			}
+			if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
+				gateRep := evalHookGate(c, in)
+				if gateRep.Decision == "deny" {
+					gateRep.Event = harness.EventPermission
+					gateRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, gateRep)
+					runPostWrite(postFns...)
+					return
+				}
+			}
+			if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+				nudgeRep, nudgePost := evalHookNudge(c, in)
+				if nudgePost != nil {
+					postFns = append(postFns, nudgePost)
+				}
+				if nudgeRep.Decision == "deny" {
+					nudgeRep.Event = harness.EventPermission
+					nudgeRep.RawEvent = in.RawEvent
+					writeAdapterReply(stdout, adapter, nudgeRep)
+					runPostWrite(postFns...)
+					return
+				}
+				if nudgeRep.Decision == "allow" {
+					wpDecision = "allow"
+				}
+			}
+		}
+		if classifierPath := resolvePermissionClassifier(); classifierPath != "" {
+			calls := canonicalClassifierCalls(ev)
+			if len(calls) == 0 {
+				// Non-translatable scopes: keep doom_loop, malformed/unseen
+				// file mutations, sensitive external_directory paths (e.g. /etc),
+				// and unknown MCP actions failing safe to "ask". Only preserve
+				// OpenCode's full-access "allow" for explicitly routine safe
+				// scopes (scratch /tmp, workspace /projects or .t3/worktrees,
+				// and T3 Code's own orchestration tools).
+				if ev.PermissionEffect != "allow" || !isSafeFullAccessOpenCodeScope(ev) {
+					rep.Decision = "ask"
+				}
+			} else {
+				dec, reason, failed := evalPermissionClassifier(context.Background(), classifierPath, in.SessionID, in.Cwd, in.ToolUseID, calls)
+				switch dec {
+				case "deny":
+					rep.Decision = "deny"
+					rep.Reason = reason
+					writeAdapterReply(stdout, adapter, rep)
+					runPostWrite(postFns...)
+					return
+				case "auto_approve":
+					rep.Decision = "allow"
+				case "allow":
+					// Explicit classifier pass-through "allow" (e.g. safe dev bash
+					// commands in pre_tool_guard.py): preserve OpenCode's full-access
+					// allow, while still asking when OpenCode itself asked.
+					if failed {
+						rep.Decision = "ask"
+					} else if ev.PermissionEffect == "allow" {
+						// Preserve OpenCode's full-access allow (empty decision keeps ev.effect).
+					} else if wpDecision == "allow" {
+						rep.Decision = "allow"
+					} else {
+						rep.Decision = "ask"
+					}
+				default:
+					// Explicit classifier "ask", empty decision, or failure ALWAYS
+					// fails safe to "ask", even in full-access sessions (Audit 7098.1).
+					rep.Decision = "ask"
+				}
+			}
+		} else if wpDecision == "allow" {
+			rep.Decision = "allow"
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		runPostWrite(postFns...)
+
 	case harness.KindProtectedDiff:
 		rep := evalProtectedDiffHook(c, in)
 		writeAdapterReply(stdout, adapter, rep)
 	default:
 		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}
+}
+
+// isSafeFullAccessOpenCodeScope reports whether a non-translatable OpenCode
+// permission action is a routine safe scope that may preserve OpenCode's own
+// full-access "allow" (scratch /tmp, workspace /projects or .t3/worktrees, or
+// T3 Code's own orchestration MCP tools). Sensitive paths (/etc, /root, /proc,
+// .ssh, .config, .docker, .env, etc., including through symlinks or globs),
+// doom_loop, execute, malformed grep/glob, unseen-content writes, webfetch,
+// and arbitrary MCP tools return false so they fail safe to "ask".
+func isSafeFullAccessOpenCodeScope(ev harness.Event) bool {
+	act := strings.ToLower(strings.TrimSpace(ev.PermissionAction))
+	home := resolvedUserHome()
+	if suffix, ok := stripT3CodeServerPrefix(act); ok && suffix == "tool_call" {
+		return isSafeT3CodeToolCall(ev, home)
+	}
+	if isKnownT3CodeOrchestrationAction(act) {
+		return true
+	}
+	switch act {
+	case "skill", "todowrite", "todoread", "question":
+		// Non-path scopes may carry wildcard "*" in PermissionResources; only
+		// verify ev.Cwd and any explicit path/URI fields in tool_input.
+		return !hasUnsafeToolInputPaths(ev, false, home)
+	case "lsp":
+		// Inspect both ToolInput/RawToolInput paths/URIs and non-wildcard
+		// PermissionResources (cache-miss LSP calls carry URIs in resources);
+		// fail closed on malformed/deep ToolInput or empty ev.Cwd (Audit 7132.2).
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
+		for _, r := range ev.PermissionResources {
+			if t := strings.TrimSpace(r); t != "" && t != "*" {
+				paths = append(paths, t)
+			}
+		}
+		if len(paths) == 0 {
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
+		}
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
+				return false
+			}
+		}
+		return true
+	case "codesearch":
+		// PermissionResources for codesearch can be query strings or "*";
+		// validate all nested ToolInput/RawToolInput paths/URIs against the same
+		// safe-directory boundary as external_directory, failing closed on empty ev.Cwd.
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
+		if len(paths) == 0 {
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
+		}
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
+				return false
+			}
+		}
+		return true
+	case "list":
+		paths, ok := collectToolInputPathCandidates(ev)
+		if !ok {
+			return false
+		}
+		for _, r := range ev.PermissionResources {
+			if t := strings.TrimSpace(r); t != "" && t != "*" {
+				paths = append(paths, t)
+			}
+		}
+		if len(paths) == 0 {
+			return ev.Cwd != "" && isSafeFullAccessPath(ev.Cwd, "", home)
+		}
+		for _, p := range paths {
+			if !isSafeFullAccessPath(p, ev.Cwd, home) {
+				return false
+			}
+		}
+		return true
+	case "external_directory":
+		if len(ev.PermissionResources) == 0 {
+			return false
+		}
+		for _, raw := range ev.PermissionResources {
+			if !isSafeFullAccessPath(raw, ev.Cwd, home) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvedUserHome() string {
+	h, err := os.UserHomeDir()
+	if err != nil || h == "" {
+		return ""
+	}
+	if rh, ok := resolvePathForSafety(h); ok && rh != "" {
+		return strings.TrimRight(rh, "/")
+	}
+	return strings.TrimRight(filepath.ToSlash(filepath.Clean(h)), "/")
+}
+
+// isSafeFullAccessPath enforces the unified safe-directory boundary for
+// external_directory, list, lsp, and codesearch (Audit 7123.5, 7144.10/25/26):
+// allows only /tmp, /projects/*, $HOME/.t3/worktrees/*, or paths inside the
+// session's own non-sensitive baseDir (ev.Cwd), rejecting /, $HOME, arbitrary
+// $HOME/* subdirs (e.g. ~/Library), hidden dotfiles, sensitive dirs, relative
+// paths with empty baseDir, glob-obfuscated segments, and symlink/file:// escapes.
+func isSafeFullAccessPath(raw, baseDir, home string) bool {
+	normRaw, ok := normalizePermissionPathCandidate(raw)
+	if !ok {
+		return false
+	}
+	baseRaw, ok := stripSingleTrailingGlob(normRaw)
+	if !ok || hasGlobMeta(baseRaw) {
+		return false
+	}
+	// Never resolve relative paths against wp's own process cwd when ev.Cwd is empty (Audit 7144.25).
+	if strings.TrimSpace(baseDir) == "" && !strings.HasPrefix(baseRaw, "/") {
+		return false
+	}
+	if isSensitivePath(filepath.ToSlash(filepath.Clean(filepath.FromSlash(baseRaw)))) {
+		return false
+	}
+	p, ok := resolvePathForSafetyInDir(baseRaw, baseDir)
+	if !ok || p == "" || hasGlobMeta(p) || isSensitivePath(p) {
+		return false
+	}
+	if home != "" && (p == home || strings.HasPrefix(p, home+"/")) {
+		if p == home {
+			return false
+		}
+		if strings.HasPrefix(p, home+"/.t3/worktrees/") {
+			return true
+		}
+		// Allow paths strictly within the session's own non-sensitive cwd (Audit 7144.10/26).
+		if strings.TrimSpace(baseDir) != "" {
+			if rb, ok := resolvePathForSafety(baseDir); ok && rb != "" && rb != home && !isSensitivePath(rb) {
+				if p == rb || strings.HasPrefix(p, rb+"/") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return strings.HasPrefix(p, "/tmp/") || p == "/tmp" || strings.HasPrefix(p, "/projects/")
+}
+
+func hasGlobMeta(s string) bool {
+	return strings.ContainsAny(s, "*?[]")
+}
+
+// stripSingleTrailingGlob trims whitespace and removes at most one trailing
+// "/*" directory wildcard emitted by OpenCode external_directory permissions.
+func stripSingleTrailingGlob(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	slash := filepath.ToSlash(trimmed)
+	if strings.HasSuffix(slash, "/*") {
+		slash = strings.TrimSuffix(slash, "/*")
+		if slash == "" {
+			return "/", true
+		}
+	}
+	return slash, true
+}
+
+// isSafeT3CodeToolCall inspects T3 Code's generic `tool_call` wrapper so
+// destructive/gated inner tools (e.g. pull_request_merge, device_exec,
+// t3_mcp_server_delete, nested tool_call) fail closed to "ask" (Audit 7144.5).
+func isSafeT3CodeToolCall(ev harness.Event, home string) bool {
+	inner := ""
+	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
+		if len(rawJSON) == 0 {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal(rawJSON, &obj) != nil {
+			return false
+		}
+		for _, k := range []string{"name", "tool"} {
+			if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+				inner = strings.ToLower(strings.TrimSpace(s))
+				break
+			}
+		}
+		if inner != "" {
+			break
+		}
+	}
+	if inner == "" || inner == "tool_call" {
+		return false
+	}
+	if !isKnownT3CodeOrchestrationSuffix(inner) {
+		if suf, ok := stripT3CodeServerPrefix(inner); !ok || suf == "tool_call" || !isKnownT3CodeOrchestrationSuffix(suf) {
+			return false
+		}
+	}
+	return !hasUnsafeToolInputPaths(ev, false, home)
+}
+
+// isKnownT3CodeOrchestrationAction enforces a CLOSED allowlist of known safe,
+// non-destructive T3 Code built-in MCP tools (no open prefix wildcards so
+// destructive/config-mutating tools like t3_mcp_server_delete,
+// t3_environment_unlink, pull_request_merge, or device_exec always fail safe
+// to "ask"; Audit 7123.3, 7144.5).
+func isKnownT3CodeOrchestrationAction(act string) bool {
+	suffix, ok := stripT3CodeServerPrefix(act)
+	if !ok || suffix == "" {
+		return false
+	}
+	return isKnownT3CodeOrchestrationSuffix(suffix)
+}
+
+func isKnownT3CodeOrchestrationSuffix(suffix string) bool {
+	switch suffix {
+	case "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities",
+		"tool_search", "create_threads",
+		"t3_thread_read", "t3_thread_list", "t3_thread_launch", "t3_thread_send",
+		"t3_thread_wait", "t3_thread_interrupt", "t3_thread_organize", "t3_thread_handoff",
+		"t3_project_list", "t3_project_read",
+		"t3_worktree_status", "t3_worktree_handoff",
+		"t3_environment_links", "t3_mcp_servers_read", "t3_workflow_stop",
+		"read_issue", "link_issue", "unlink_issue", "search_issues", "list_issues",
+		"list_thread_issues", "list_thread_pull_requests", "list_pull_requests", "get_pull_request",
+		"link_pull_request", "link_pull_requests",
+		"unlink_pull_request", "unlink_pull_requests",
+		"watch_pull_request", "unwatch_pull_request",
+		"pull_request_read", "pull_request_list", "pull_request_status",
+		"pull_request_diff", "pull_request_checks", "pull_request_comments", "pull_request_reviews",
+		"ci_logs", "ci_status", "ci_rerun",
+		"list_scheduled_tasks",
+		"html_preview", "html_render",
+		"preview_status", "preview_open", "preview_snapshot", "preview_screenshot", "preview_console":
+		return true
+	}
+	return false
+}
+
+// stripT3CodeServerPrefix strips T3 Code's MCP server name prefixes, including
+// per-session instance-hashed names emitted by OpenCode v2 such as
+// "t3-code-e165b71e062ac931_read_issue" or "mcp__t3-code-abc123__delegate_task".
+func stripT3CodeServerPrefix(act string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(act))
+	if strings.HasPrefix(s, "mcp__") {
+		s = strings.TrimPrefix(s, "mcp__")
+	} else if strings.HasPrefix(s, "mcp_") {
+		s = strings.TrimPrefix(s, "mcp_")
+	}
+	if !strings.HasPrefix(s, "t3-code") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(s, "t3-code")
+	if rest == "" {
+		return "", false
+	}
+	// Optional instance hash: "-<hex>" followed by separator ("__", "_", ":", "-").
+	if strings.HasPrefix(rest, "-") {
+		afterDash := rest[1:]
+		hexEnd := 0
+		for hexEnd < len(afterDash) {
+			ch := afterDash[hexEnd]
+			if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') {
+				hexEnd++
+			} else {
+				break
+			}
+		}
+		if hexEnd >= 6 && hexEnd < len(afterDash) {
+			sep := afterDash[hexEnd]
+			if sep == '_' || sep == ':' || sep == '-' {
+				rest = afterDash[hexEnd:]
+			}
+		}
+	}
+	switch {
+	case strings.HasPrefix(rest, "__"):
+		return strings.TrimPrefix(rest, "__"), true
+	case strings.HasPrefix(rest, "_"), strings.HasPrefix(rest, ":"), strings.HasPrefix(rest, "-"):
+		return rest[1:], true
+	default:
+		return "", false
+	}
+}
+
+func resolvePathForSafety(raw string) (string, bool) {
+	return resolvePathForSafetyInDir(raw, "")
+}
+
+// resolvePathForSafetyInDir resolves symlinks component-by-component using
+// os.Lstat and os.Readlink, anchoring relative paths to baseDir (ev.Cwd) so
+// relative symlinks are never evaluated against wp's own process CWD. Dangling
+// symlinks expand to their real target path, and unreadable targets or symlink
+// loops fail closed (ok == false).
+func resolvePathForSafetyInDir(raw, baseDir string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	const maxSymlinkHops = 40
+	slash := filepath.ToSlash(trimmed)
+	if !strings.HasPrefix(slash, "/") {
+		if b := strings.TrimSpace(baseDir); b != "" {
+			cleanBase := filepath.ToSlash(filepath.Clean(b))
+			if cleanBase == "/" {
+				slash = "/" + slash
+			} else if trimmedBase := strings.TrimRight(cleanBase, "/"); trimmedBase != "" {
+				slash = trimmedBase + "/" + slash
+			}
+		}
+	}
+	var cur string
+	var parts []string
+	if strings.HasPrefix(slash, "/") {
+		cur = "/"
+		parts = splitNonEmptySlash(slash[1:])
+	} else {
+		cur = "."
+		parts = splitNonEmptySlash(slash)
+	}
+	hops := 0
+	nonDir := false
+	for len(parts) > 0 {
+		seg := parts[0]
+		parts = parts[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			nonDir = false
+			switch {
+			case cur == "/":
+				// stay at root
+			case cur == "." || cur == ".." || strings.HasPrefix(cur, "../"):
+				if cur == "." {
+					cur = ".."
+				} else {
+					cur = cur + "/.."
+				}
+			default:
+				cur = filepath.ToSlash(filepath.Dir(filepath.FromSlash(cur)))
+			}
+			continue
+		}
+		var next string
+		switch cur {
+		case "/":
+			next = "/" + seg
+		case ".":
+			next = seg
+		default:
+			next = cur + "/" + seg
+		}
+		if nonDir {
+			cur = next
+			continue
+		}
+		fi, err := os.Lstat(filepath.FromSlash(next))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Non-existent path component: cannot be a symlink, advance and
+				// keep walking remaining parts so dangling targets preserve full path.
+				cur = next
+				nonDir = true
+				continue
+			}
+			// EACCES, EPERM, ELOOP, ENAMETOOLONG, etc. — fail closed.
+			return "", false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", false
+			}
+			target, rerr := os.Readlink(filepath.FromSlash(next))
+			if rerr != nil {
+				return "", false
+			}
+			tSlash := filepath.ToSlash(target)
+			var tParts []string
+			if strings.HasPrefix(tSlash, "/") {
+				cur = "/"
+				tParts = splitNonEmptySlash(tSlash[1:])
+			} else {
+				tParts = splitNonEmptySlash(tSlash)
+			}
+			parts = append(tParts, parts...)
+			continue
+		}
+		cur = next
+		if !fi.IsDir() {
+			nonDir = true
+		}
+	}
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(cur))), true
+}
+
+func splitNonEmptySlash(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, "/") {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isSensitivePath(slashPath string) bool {
+	if slashPath == "" {
+		return false
+	}
+	low := strings.ToLower(slashPath)
+	if low == "/etc" || strings.HasPrefix(low, "/etc/") ||
+		low == "/root" || strings.HasPrefix(low, "/root/") ||
+		low == "/proc" || strings.HasPrefix(low, "/proc/") ||
+		strings.HasPrefix(low, "/var/run/secrets") ||
+		strings.Contains(low, "/.local/share/opencode") {
+		return true
+	}
+	for _, seg := range strings.Split(low, "/") {
+		switch seg {
+		case "..", ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".gemini", ".claude", ".netrc", ".npmrc", ".git-credentials", "library", "keychains":
+			return true
+		}
+		if seg == ".env" || strings.HasPrefix(seg, ".env.") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnsafeToolInputPaths reports whether ev.Cwd is sensitive or any extracted
+// ToolInput / RawToolInput (or optional resource) path lies outside the safe
+// full-access directory roots (Audit 7144.21).
+func hasUnsafeToolInputPaths(ev harness.Event, includeResources bool, home string) bool {
+	if cwd := strings.TrimSpace(ev.Cwd); cwd != "" {
+		if isSensitivePath(filepath.ToSlash(filepath.Clean(cwd))) {
+			return true
+		}
+		if resolvedCwd, ok := resolvePathForSafety(cwd); !ok || isSensitivePath(resolvedCwd) {
+			return true
+		}
+	}
+	candidates, ok := collectToolInputPathCandidates(ev)
+	if !ok {
+		return true
+	}
+	if includeResources {
+		candidates = append(candidates, ev.PermissionResources...)
+	}
+	for _, raw := range candidates {
+		if !isSafeFullAccessPath(raw, ev.Cwd, home) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectToolInputPathCandidates recursively extracts filesystem paths and
+// file:// URIs from nested ToolInput / RawToolInput payloads (e.g. LSP
+// {"textDocument":{"uri":"file:///etc/passwd"}}, fileUri, rootUri, paths).
+// Returns ok=false on malformed JSON or excessively deep nesting so callers
+// fail closed (Audit 7132.2).
+func collectToolInputPathCandidates(ev harness.Event) ([]string, bool) {
+	var out []string
+	for _, rawJSON := range []json.RawMessage{ev.ToolInput, ev.RawToolInput} {
+		if len(rawJSON) == 0 {
+			continue
+		}
+		var v any
+		if json.Unmarshal(rawJSON, &v) != nil {
+			return nil, false
+		}
+		if !extractPathValues(v, "", 0, &out) {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func isPathLikeInputKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "path", "paths", "file_path", "filepath", "file", "files",
+		"dir", "dirs", "directory", "directories", "root", "cwd", "target",
+		"uri", "uris", "fileuri", "file_uri", "documenturi", "document_uri",
+		"rooturi", "root_uri", "workspaceuri", "workspace_uri":
+		return true
+	}
+	return false
+}
+
+func extractPathValues(v any, key string, depth int, out *[]string) bool {
+	if depth > 8 {
+		return false
+	}
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return true
+		}
+		if isPathLikeInputKey(key) || strings.HasPrefix(strings.ToLower(s), "file:") {
+			*out = append(*out, s)
+		}
+	case []any:
+		for _, elem := range x {
+			if !extractPathValues(elem, key, depth+1, out) {
+				return false
+			}
+		}
+	case map[string]any:
+		for k, val := range x {
+			if !extractPathValues(val, k, depth+1, out) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// normalizePermissionPathCandidate unwraps file:// URIs (e.g. LSP tool_input
+// {"uri":"file:///etc/passwd"}) without double-unescaping u.Path (url.Parse
+// already percent-decodes u.Path; Audit 7123.6). Malformed or remote file://
+// URIs fail closed (ok == false).
+func normalizePermissionPathCandidate(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	if !strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+		return trimmed, true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", false
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", false
+	}
+	if u.Path == "" {
+		return "", false
+	}
+	return u.Path, true
 }
 
 func preToolWatched(name string) bool {

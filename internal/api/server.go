@@ -27,7 +27,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-
 	"go.opentelemetry.io/otel/trace"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -414,6 +413,10 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 			return nil, err
 		}
 		if ag := strings.TrimSpace(r.Header.Get("X-Waypoint-Agent")); ag != "" && len(ag) <= 100 && a.Agent == "" {
+			low := strings.ToLower(ag)
+			if strings.HasPrefix(low, "waypoint/") || strings.HasPrefix(low, "automation/") {
+				return nil, core.ErrForbidden
+			}
 			a.Agent = ag
 		}
 		if env := strings.TrimSpace(r.Header.Get("X-Waypoint-Agent-Env")); env != "" && len(env) <= 100 {

@@ -80,7 +80,7 @@ func init() {
 		projectCmd, envCmd, timerCmd, automationCmd, pipelineCmd,
 		pageCmd,
 		requestCmd, askCmd,
-		setupCmd, authCmd, configCmd, doctorCmd, guardLogCmd, hookCmd, kitCmd, sandboxCmd, statuslineCmd, updateCmd, versionCmd, helpCmd,
+		setupCmd, authCmd, settingsCmd, configCmd, doctorCmd, guardLogCmd, hookCmd, kitCmd, sandboxCmd, statuslineCmd, updateCmd, versionCmd, helpCmd,
 	}
 }
 
@@ -415,7 +415,7 @@ ls, next, batch, new, page ls and page new use the first of:
                             key:value filters
   3. WAYPOINT_PROJECT=REF   same as -p
   4. the git repo here      the projects its origin remote is attached to
-  5. wp config set project  your default project
+  5. wp settings set project your default project (same as wp config set project)
   6. every project (ls, next, batch and search stop and ask for -p or -A instead)
 -A covers every project. Sub-projects are included; new items go in the project itself.
 In a git repo attached to no project, these commands fail rather than fall back.

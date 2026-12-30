@@ -258,23 +258,6 @@ func (c *cli) checkKit(add addCheck) {
 	}
 }
 
-// opencodeInstalledFn reports whether OpenCode appears installed on this
-// machine (tests swap it so host binaries don't leak into doctor assertions).
-var opencodeInstalledFn = func() bool {
-	if os.Getenv("OPENCODE") != "" {
-		return true
-	}
-	if _, err := exec.LookPath("opencode"); err == nil {
-		return true
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if fi, err := os.Stat(filepath.Join(home, ".config", "opencode")); err == nil && fi.IsDir() {
-			return true
-		}
-	}
-	return false
-}
-
 // hookLookPath resolves bare PATH-based hook commands (tests swap it so host
 // PATH entries don't leak into doctor assertions).
 var hookLookPath = exec.LookPath
@@ -321,6 +304,8 @@ func brokenHookBinary(path string, match func(string) bool, currentExe string) s
 	return ""
 }
 
+// checkHooks inspects hook installation and drift across Claude Code and all
+// registered non-Claude harnesses (including OpenCode).
 func (c *cli) checkHooks(add addCheck) {
 	curExe := hookExe()
 	if !claudeInstalled() {
@@ -406,9 +391,6 @@ func (c *cli) checkHooks(add addCheck) {
 				add(checkWarn, label, "not installed in %s (missing wp hook run): wp hook %s", res.Path, a.Name())
 			}
 		}
-	}
-	if opencodeInstalledFn() {
-		add(checkWarn, "opencode hooks", "opencode has no wp hook run adapter yet (WP-2543); local OpenCode sessions lack dev-time protected-file hooks")
 	}
 	c.checkRepoLegacyHooks(add)
 }

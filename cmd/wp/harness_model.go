@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -388,6 +389,240 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	return ""
 }
 
+func isPlaceholderModelSegment(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "" ||
+		strings.EqualFold(s, "auto") ||
+		strings.EqualFold(s, "inherit") ||
+		strings.EqualFold(s, "default") ||
+		strings.EqualFold(s, "none") ||
+		strings.EqualFold(s, "unknown") ||
+		strings.HasPrefix(s, "<")
+}
+
+func hasPlaceholderModel(s string) bool {
+	s = strings.TrimSpace(s)
+	if isPlaceholderModelSegment(s) {
+		return true
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if isPlaceholderModelSegment(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseOpenCodeStoredModel normalizes a model value stored in opencode.db,
+// which may be either a JSON object ({"providerID":"opencode-go","id":"muse-ember-1.1","variant":"high"})
+// or a plain "provider/model" string.
+func parseOpenCodeStoredModel(raw string) (model, effort string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(raw, "{") {
+		var obj struct {
+			ID         string `json:"id"`
+			ModelID    string `json:"modelID"`
+			ProviderID string `json:"providerID"`
+			Variant    string `json:"variant"`
+		}
+		if json.Unmarshal([]byte(raw), &obj) == nil {
+			id := strings.TrimSpace(cmpStr(obj.ID, obj.ModelID))
+			if hasPlaceholderModel(id) {
+				return "", ""
+			}
+			prov := strings.TrimSpace(obj.ProviderID)
+			if prov != "" && !strings.HasPrefix(id, prov+"/") {
+				model = prov + "/" + id
+			} else {
+				model = id
+			}
+			norm := normalizeObservedModel(model)
+			if hasPlaceholderModel(norm) {
+				return "", ""
+			}
+			v := strings.ToLower(strings.TrimSpace(obj.Variant))
+			if slices.Contains(strength.Efforts, v) {
+				effort = v
+			}
+			return norm, effort
+		}
+	}
+	norm := normalizeObservedModel(raw)
+	if hasPlaceholderModel(norm) {
+		return "", ""
+	}
+	return norm, ""
+}
+
+// parseOpenCodeMessageData extracts the assistant model/effort from either
+// OpenCode v2's `session_message.data` or v1's `message.data` JSON payload.
+func parseOpenCodeMessageData(raw string, requireAssistantRole bool) (model, effort string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || !strings.HasPrefix(raw, "{") {
+		return "", ""
+	}
+	var msg struct {
+		Role       string          `json:"role"`
+		Model      json.RawMessage `json:"model"`
+		ModelID    string          `json:"modelID"`
+		ProviderID string          `json:"providerID"`
+		Variant    string          `json:"variant"`
+	}
+	if json.Unmarshal([]byte(raw), &msg) != nil {
+		return "", ""
+	}
+	if requireAssistantRole && !strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") {
+		return "", ""
+	}
+	if len(msg.Model) > 0 {
+		var s string
+		if json.Unmarshal(msg.Model, &s) == nil {
+			if m, e := parseOpenCodeStoredModel(s); m != "" {
+				return m, e
+			}
+		} else if m, e := parseOpenCodeStoredModel(string(msg.Model)); m != "" {
+			return m, e
+		}
+	}
+	if id := strings.TrimSpace(msg.ModelID); id != "" && !hasPlaceholderModel(id) {
+		cand := id
+		if prov := strings.TrimSpace(msg.ProviderID); prov != "" && !strings.HasPrefix(id, prov+"/") {
+			cand = prov + "/" + id
+		}
+		norm := normalizeObservedModel(cand)
+		if norm != "" && !hasPlaceholderModel(norm) {
+			eff := ""
+			v := strings.ToLower(strings.TrimSpace(msg.Variant))
+			if slices.Contains(strength.Efforts, v) {
+				eff = v
+			}
+			return norm, eff
+		}
+	}
+	return "", ""
+}
+
+// openOpenCodeReadOnlyDB opens the local opencode.db strictly read-only with a
+// short busy timeout. Shared by opencodeSessionModel and
+// opencodeSessionModelsAndTime (Audit 7144.20).
+func openOpenCodeReadOnlyDB() (*sql.DB, bool) {
+	dbPath := openCodeDBPath()
+	if dbPath == "" {
+		return nil, false
+	}
+	fi, err := os.Lstat(dbPath)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return nil, false
+	}
+	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(dbPath))
+	dsn := "file:" + esc + "?mode=ro&_pragma=busy_timeout(200)&_pragma=query_only(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, false
+	}
+	return db, true
+}
+
+// opencodeSessionModel reads the model recorded for sessionID in opencode.db
+// (strictly read-only), checking v2's session_v2/session_message tables and
+// v1's session/message tables. When latest is false, it scans all recorded
+// session and assistant message models and returns the weakest (preserving
+// WP-2228 audit rejection anti-spoofing); when latest is true, it returns the
+// most recent model (for WP-2283 mid-session switch detection).
+func opencodeSessionModel(sessionID string, latest bool) (model, effort string) {
+	if sessionID == "" || !reSafeID.MatchString(sessionID) {
+		return "", ""
+	}
+	db, ok := openOpenCodeReadOnlyDB()
+	if !ok {
+		return "", ""
+	}
+	defer func() { _ = db.Close() }()
+
+	if latest {
+		for _, table := range []string{"session_v2", "session"} {
+			var raw string
+			// #nosec G202 -- table name is from a fixed allowlist above
+			if err := db.QueryRow(`SELECT coalesce(model, '') FROM `+table+` WHERE id = ? LIMIT 1`, sessionID).Scan(&raw); err == nil {
+				if m, e := parseOpenCodeStoredModel(raw); m != "" {
+					return m, e
+				}
+			}
+		}
+		if rows, err := db.Query(`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY time_created DESC LIMIT 200`, sessionID); err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil {
+					if m, e := parseOpenCodeMessageData(d, false); m != "" {
+						return m, e
+					}
+				}
+			}
+		}
+		if rows, err := db.Query(`SELECT coalesce(data, '') FROM message WHERE session_id = ? ORDER BY time_created DESC LIMIT 200`, sessionID); err == nil {
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil {
+					if m, e := parseOpenCodeMessageData(d, true); m != "" {
+						return m, e
+					}
+				}
+			}
+		}
+		return "", ""
+	}
+
+	var weakModel, weakEffort string
+	consider := func(m, eff string) {
+		if m == "" {
+			return
+		}
+		next := pickWeakerModel(weakModel, m)
+		if next != weakModel {
+			weakModel = next
+			weakEffort = eff
+		} else if m == weakModel {
+			weakEffort = pickWeakerEffort(weakEffort, eff)
+		}
+	}
+	for _, table := range []string{"session_v2", "session"} {
+		var raw string
+		// #nosec G202 -- table name is from a fixed allowlist above
+		if err := db.QueryRow(`SELECT coalesce(model, '') FROM `+table+` WHERE id = ? LIMIT 1`, sessionID).Scan(&raw); err == nil {
+			if m, e := parseOpenCodeStoredModel(raw); m != "" {
+				consider(m, e)
+			}
+		}
+	}
+	// Scan all assistant message rows for the session so long sessions (>2000
+	// messages) cannot hide a mid-session downgrade (WP-2228 / Audit 7144.8).
+	for _, q := range []struct {
+		sql               string
+		requireAssistRole bool
+	}{
+		{`SELECT coalesce(data, '') FROM session_message WHERE session_id = ? AND type = 'assistant'`, false},
+		{`SELECT coalesce(data, '') FROM message WHERE session_id = ?`, true},
+	} {
+		if rows, err := db.Query(q.sql, sessionID); err == nil {
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil {
+					if m, e := parseOpenCodeMessageData(d, q.requireAssistRole); m != "" {
+						consider(m, e)
+					}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	return weakModel, weakEffort
+}
+
 // resolveHarnessTranscriptModel reads a harness transcript and returns
 // (model, effort), filling effort from the model suffix when the
 // transcript did not carry a separate effort field. When latest is false, it
@@ -395,6 +630,13 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 // WP-2228); when latest is true, it scans only the tail for the most recent
 // model (for mid-session switch detection, WP-2283).
 func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, latest bool) (model, effort string) {
+	if cliName == "opencode" {
+		model, effort = opencodeSessionModel(sessionID, latest)
+		if effort == "" && model != "" {
+			effort = strength.Parse(model, "").Effort
+		}
+		return model, effort
+	}
 	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
 		switch cliName {
 		case "claude":

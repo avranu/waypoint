@@ -247,6 +247,36 @@ func jsonAnswer(text string) json.RawMessage {
 	return nil
 }
 
+// normalizeStructuredOutput trims raw structured_output from a CLI result event
+// and clears empty, null, or whitespace-only JSON string payloads so drivers
+// fall back to text JSON extraction and catch empty JSONSchema outputs uniformly.
+func normalizeStructuredOutput(raw json.RawMessage) json.RawMessage {
+	structured := bytes.TrimSpace(raw)
+	if len(structured) == 0 || string(structured) == "null" {
+		return nil
+	}
+	if structured[0] == '"' {
+		var s string
+		if json.Unmarshal(structured, &s) == nil && strings.TrimSpace(s) == "" {
+			return nil
+		}
+	}
+	return structured
+}
+
+// emptyAnswerError marks a clean JSONSchema empty-output failure (distinct from
+// a CLI crash or error event) so runAgentCLI can tag Result["empty_output"]=true
+// for server-side unreadable classification (WP-2840, 6536.1).
+type emptyAnswerError struct {
+	msg string
+}
+
+func (e *emptyAnswerError) Error() string { return e.msg }
+
+func emptyAnswerErr(cli string) error {
+	return &emptyAnswerError{msg: cli + " ended without an answer"}
+}
+
 // hintMax caps one tool call's entry in the job log. The server keeps only the
 // first 1 MB of a job's log, so one huge heredoc or prompt must not crowd out
 // what follows. It is far above any ordinary command (WP-860).
@@ -975,6 +1005,7 @@ type claudeEvent struct {
 		CacheWrite1hTokens       int64   `json:"cacheCreationEphemeral1hInputTokens"`
 		CostUSD                  float64 `json:"costUSD"`
 	} `json:"modelUsage"`
+	RateLimitInfo *claudeRateLimitInfo `json:"rate_limit_info"`
 }
 
 // errCLIError marks an error explicitly reported by a CLI's own structured
@@ -1130,9 +1161,11 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
+	var rq claudeRunnerQuota
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
 	d.servedModel = func() string { return claudePrimaryServedModel(res, in.Model) }
 	d.modelUsage = func() map[string]map[string]any { return claudeModelUsageMap(res) }
+	d.quota = func() claudeRunnerQuota { return rq }
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -1143,6 +1176,17 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			d.sessionID = ev.SessionID
 		}
 		switch ev.Type {
+		case "rate_limit_event":
+			f5, f7 := parseClaudeRateLimitEvent(ev.RateLimitInfo)
+			seenAt := claudeQuotaNow().UnixMilli()
+			if f5 != nil {
+				rq.FiveHour = f5
+				rq.FiveHourAt = seenAt
+			}
+			if f7 != nil {
+				rq.SevenDay = f7
+				rq.SevenDayAt = seenAt
+			}
 		case "assistant":
 			if len(ev.Message.Content) > 0 && ev.Message.Model != "<synthetic>" {
 				d.spoke = true
@@ -1181,12 +1225,12 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res.IsError {
 			return res.Result, nil, t, cliErrf("claude reported an error: %s", excerpt(orStr(res.Result, res.Subtype), 300))
 		}
-		structured := res.StructuredOutput
-		if string(structured) == "null" {
-			structured = nil
-		}
+		structured := normalizeStructuredOutput(res.StructuredOutput)
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Result)
+		}
+		if in.JSONSchema != "" && strings.TrimSpace(res.Result) == "" && len(structured) == 0 {
+			return "", nil, t, emptyAnswerErr("claude")
 		}
 		return res.Result, structured, t, nil
 	}
@@ -1291,10 +1335,14 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
-		if failure != "" && answer == "" {
+		emptyAnswer := answer == "" || (in.JSONSchema != "" && strings.TrimSpace(answer) == "")
+		if failure != "" && emptyAnswer {
 			return "", nil, tokens, cliErrf("codex reported an error: %s", excerpt(failure, 300))
 		}
-		if answer == "" {
+		if emptyAnswer {
+			if in.JSONSchema != "" {
+				return "", nil, tokens, emptyAnswerErr("codex")
+			}
 			return "", nil, tokens, errors.New("codex ended without an answer")
 		}
 		return answer, jsonAnswer(answer), tokens, nil
@@ -1394,9 +1442,48 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	if opencode.DirectZen(model) {
 		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
 	}
+	if provider, rest, named := strings.Cut(model, "/"); named && strings.TrimSpace(rest) == "" {
+		return nil, fmt.Errorf("invalid opencode model %q: missing model name after %q", model, provider+"/")
+	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
 	if useOpenLLMs {
 		model = openLLMsProviderPrefix + openLLMsID
+	}
+	// Every run turns the Zen provider off (and OpenCode Go unless in.Model
+	// explicitly names opencode-go/<model>), so no default or session-title
+	// call can silently drain Zen or personal paid opencode-go quota. When
+	// OpenLLMs is configured and in.Model is empty, explicitly route through
+	// openllms/free (--model, config "model", and keepKeys=false) (WP-2883).
+	var gateway *openLLMsConfig
+	var routingProxy *openLLMsRoutingProxy
+	if useOpenLLMs || model == "" {
+		cfg, err := resolveOpenLLMsConfig()
+		switch {
+		case err == nil:
+			if !useOpenLLMs {
+				openLLMsID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+				useOpenLLMs = true
+				model = opencode.OpenLLMsFree
+			}
+			routing := openLLMsRouting{
+				PrimaryModel: openLLMsID,
+				Weakest:      strings.TrimSpace(in.GatewayWeakest),
+				Paid:         strings.TrimSpace(in.GatewayPaid),
+				Priority:     strings.TrimSpace(in.GatewayPriority),
+				Exclude:      in.GatewayExclude,
+			}
+			if useOpenLLMs && routing.active() {
+				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+				if perr != nil {
+					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
+				}
+				routingProxy = px
+				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
+			}
+			gateway = &cfg
+		case useOpenLLMs:
+			return nil, fmt.Errorf("openllms model %q: %w", model, err)
+		}
 	}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -1409,6 +1496,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
 	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	if routingProxy != nil {
+		d.close = routingProxy.Close
+		d.servedModel = routingProxy.servedModel
+	}
 	switch in.perm() {
 	case "read":
 		if in.NoTools {
@@ -1421,37 +1512,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	case "edit_run":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 	}
-	// Every run turns the Zen provider off, whatever the model: with no model
-	// opencode picks its own default, and it may title a session with a small
-	// model of Zen's beside any other provider's.
-	var gateway *openLLMsConfig
-	var routingProxy *openLLMsRoutingProxy
-	if useOpenLLMs || model == "" {
-		cfg, err := resolveOpenLLMsConfig()
-		switch {
-		case err == nil:
-			routing := openLLMsRouting{
-				Weakest:  strings.TrimSpace(in.GatewayWeakest),
-				Paid:     strings.TrimSpace(in.GatewayPaid),
-				Priority: strings.TrimSpace(in.GatewayPriority),
-				Exclude:  in.GatewayExclude,
-			}
-			if useOpenLLMs && routing.active() {
-				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
-				if perr != nil {
-					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
-				}
-				routingProxy = px
-				d.close = px.Close
-				d.servedModel = px.servedModel
-				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
-			}
-			gateway = &cfg
-		case useOpenLLMs:
-			return nil, fmt.Errorf("openllms model %q: %w", model, err)
-		}
-	}
-	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
+	cfgJSON, err := opencodeConfigJSONFor(gateway, openLLMsID, opencode.IsGo(model))
 	if err != nil {
 		if routingProxy != nil {
 			routingProxy.Close()
@@ -1473,6 +1534,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			if text == "" {
 				if pErr := routingProxy.lastErrorSummary(); pErr != "" {
 					return "", nil, tokenUse{}, cliErrf("opencode reported an error: %s", excerpt(pErr, 300))
+				}
+				if in.JSONSchema != "" {
+					return "", nil, tokenUse{}, emptyAnswerErr("opencode")
 				}
 				return "", nil, tokenUse{}, errors.New("opencode ended without an answer")
 			}
@@ -1561,6 +1625,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			}
 			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
 				return "", nil, tokens, cliErrf("opencode reported an error: %s", excerpt(pErr, 300))
+			}
+			if in.JSONSchema != "" {
+				return "", nil, tokens, emptyAnswerErr("opencode")
 			}
 			return "", nil, tokens, errors.New("opencode ended without an answer")
 		}
@@ -1754,6 +1821,7 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	args = append(args, "--", prompt)
 	var res cursorEvent
+	var gotResult bool
 	d := &cliDriver{args: args, isStream: true, calls: &callClock{}}
 	feed := callFeed{clock: d.calls}
 	d.line = func(line []byte, out *logSink) {
@@ -1787,13 +1855,17 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			}
 		case "result":
 			res = ev
+			gotResult = true
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
-		if res.Result == "" && !res.IsError {
-			return "", nil, tokenUse{}, errors.New("cursor-agent ended without an answer")
-		}
 		t := tokenUse{Input: res.Usage.Input + res.Usage.CacheWrite, Output: res.Usage.Output, CacheRead: res.Usage.CacheRead}
+		if (res.Result == "" || (in.JSONSchema != "" && strings.TrimSpace(res.Result) == "")) && !res.IsError {
+			if gotResult && in.JSONSchema != "" {
+				return "", nil, t, emptyAnswerErr("cursor-agent")
+			}
+			return "", nil, t, errors.New("cursor-agent ended without an answer")
+		}
 		if res.IsError {
 			return res.Result, nil, t, cliErrf("cursor-agent reported an error: %s", excerpt(res.Result, 300))
 		}
@@ -2016,10 +2088,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res.Error != "" || (res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS")) {
 			return res.Response, nil, t, cliErrf("antigravity reported an error: %s", excerpt(orStr(res.Error, orStr(res.Response, res.Status)), 300))
 		}
-		structured := res.StructuredOutput
-		if string(structured) == "null" {
-			structured = nil
-		}
+		structured := normalizeStructuredOutput(res.StructuredOutput)
 		if structured == nil && in.JSONSchema != "" {
 			structured = jsonAnswer(res.Response)
 			if structured == nil {
@@ -2028,6 +2097,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				// nil for the server's decodeRunnerAnswerFit (WP-2566, WP-2617).
 				structured = kernel.LastJSONObject(res.Response, schemaRequired(in.JSONSchema)...)
 			}
+		}
+		if in.JSONSchema != "" && strings.TrimSpace(res.Response) == "" && len(structured) == 0 {
+			return "", nil, t, emptyAnswerErr("antigravity")
 		}
 		return res.Response, structured, t, nil
 	}

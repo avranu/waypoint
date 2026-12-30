@@ -31,6 +31,7 @@ func (geminiAdapter) Caps() Capabilities {
 		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
 		SlashCommandFiles:   true,  // Gemini CLI requires ~/.gemini/commands/*.toml for custom /commands
 		StopSystemMessage:   true,
+		PreToolClassifier:   true,
 	}
 }
 

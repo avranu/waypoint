@@ -574,9 +574,10 @@ left out and why. Nothing is recorded as sent.`,
 
 var instrDeliveryCmd = &command{
 	name: "delivery", args: "on|off [-p PROJECT]",
-	summary: "turn agent instructions on or off for a whole project",
+	summary: "turn agent instructions on or off for a whole project (same as wp settings set agent_instructions)",
 	about: `Off: sessions in the project's repos are sent no instructions at all, its
-own or global, until it is turned on again. The instructions are kept.`,
+own or global, until it is turned on again. The instructions are kept.
+Same as "wp settings set agent_instructions on|off".`,
 	examples: []string{"wp instruction delivery off", "wp instruction delivery on -p WP"},
 	run: func(c *cli, args []string) error {
 		fs := c.flags()

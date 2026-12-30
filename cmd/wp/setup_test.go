@@ -186,6 +186,12 @@ func TestHooksRefreshThemselves(t *testing.T) {
 
 	_ = c.updateState(func(s *State) { s.Hooks = nil })
 	_ = os.WriteFile(path, []byte(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/x/wp hook claude-report"}]}]}}`), 0o600)
+	// Narrow guardTempDirs so `path` (inside t.TempDir()) acts as lasting user
+	// settings while temp/worktree/symlinked ephemeral binaries are refused.
+	tmpTargetDir := t.TempDir()
+	oldGuardTempDirs := guardTempDirs
+	guardTempDirs = func() []string { return []string{"/tmp/mw-repro-123", "/var/tmp", tmpTargetDir} }
+	t.Cleanup(func() { guardTempDirs = oldGuardTempDirs })
 	for _, ephemeral := range []string{
 		"/tmp/go-build123/b001/wp.test",
 		"/tmp/mw-repro-123/wp",
@@ -238,7 +244,6 @@ func TestHooksRefreshThemselves(t *testing.T) {
 	// Symlink whose own absolute path is NOT ephemeral ("/opt/wp/bin/wp-link")
 	// but whose target lives in a temp directory must be detected via
 	// hookEvalSymlinks / filepath.EvalSymlinks (WP-2795, 6143.9, 6174.3).
-	tmpTargetDir := t.TempDir()
 	targetBin := filepath.Join(tmpTargetDir, "wp")
 	if err := os.WriteFile(targetBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
 		t.Fatal(err)
@@ -277,6 +282,9 @@ func TestHooksRefreshThemselves(t *testing.T) {
 // recovery; refreshHarnessHooks skips disabled Antigravity skills and syncs
 // Codex slash files without modifying hooks.json.
 func TestHookInstallAndRefreshRefuseEphemeralBinary(t *testing.T) {
+	oldGuardTempDirs := guardTempDirs
+	guardTempDirs = func() []string { return nil }
+	t.Cleanup(func() { guardTempDirs = oldGuardTempDirs })
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())

@@ -16,10 +16,8 @@ const (
 )
 
 func countCalls(a *apiFake, prefix string) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	n := 0
-	for _, c := range a.got {
+	for _, c := range a.allCalls() {
 		if c.method == "GET" && strings.HasPrefix(c.path, prefix) {
 			n++
 		}
@@ -35,8 +33,8 @@ func branchCalls(a *apiFake) int  { return countCalls(a, "/repos/me/app/branches
 func TestAheadOfTwoCommitsIsAskedOnce(t *testing.T) {
 	ctx := context.Background()
 	a, f, c := newAPIFake(t, "forgejo")
-	a.reply["GET /repos/me/app/compare/"+memoA+"..."+memoB] = map[string]any{"total_commits": 2}
-	a.reply["GET /repos/me/app/compare/"+memoA+"..."+memoC] = map[string]any{"total_commits": 0}
+	a.setReply("GET /repos/me/app/compare/"+memoA+"..."+memoB, map[string]any{"total_commits": 2})
+	a.setReply("GET /repos/me/app/compare/"+memoA+"..."+memoC, map[string]any{"total_commits": 0})
 	for range 2 {
 		if n, err := c.Ahead(ctx, f, "me/app", memoA, memoB); err != nil || n != 2 {
 			t.Fatalf("ahead %d %v", n, err)
@@ -67,16 +65,16 @@ func TestAheadErrorsAndMovingRefsAreNotRemembered(t *testing.T) {
 	if _, err := c.Ahead(ctx, f, "me/app", memoA, memoB); err == nil { // the fake says 404
 		t.Fatal("want the forge's error")
 	}
-	a.reply["GET /repos/me/app/compare/"+memoA+"..."+memoB] = map[string]any{"total_commits": 1}
+	a.setReply("GET /repos/me/app/compare/"+memoA+"..."+memoB, map[string]any{"total_commits": 1})
 	if n, err := c.Ahead(ctx, f, "me/app", memoA, memoB); err != nil || n != 1 {
 		t.Fatalf("after the error: %d %v", n, err)
 	}
 	if got := compareCalls(a); got != 2 {
 		t.Fatalf("compare calls = %d, want 2 (an error is not remembered)", got)
 	}
-	a.reply["GET /repos/me/app/compare/main..."+memoB] = map[string]any{"total_commits": 1}
-	a.reply["GET /repos/me/app/compare/"+memoA+"...main"] = map[string]any{"total_commits": 1}
-	a.reply["GET /repos/me/app/compare/abc1234..."+memoB] = map[string]any{"total_commits": 1}
+	a.setReply("GET /repos/me/app/compare/main..."+memoB, map[string]any{"total_commits": 1})
+	a.setReply("GET /repos/me/app/compare/"+memoA+"...main", map[string]any{"total_commits": 1})
+	a.setReply("GET /repos/me/app/compare/abc1234..."+memoB, map[string]any{"total_commits": 1})
 	before := compareCalls(a)
 	for range 2 {
 		_, _ = c.Ahead(ctx, f, "me/app", "main", memoB)
@@ -115,9 +113,9 @@ func TestAheadMemoIsBounded(t *testing.T) {
 // again; and a merge Waypoint makes in between drops the tip read before it.
 func TestBaseTipIsReadOncePerSweep(t *testing.T) {
 	a, f, c := newAPIFake(t, "forgejo")
-	a.reply["GET /repos/me/app/branches/main"] = map[string]any{"commit": map[string]any{"id": memoA}}
+	a.setReply("GET /repos/me/app/branches/main", map[string]any{"commit": map[string]any{"id": memoA}})
 	for _, h := range []string{memoB, memoC} {
-		a.reply["GET /repos/me/app/compare/"+h+"..."+memoA] = map[string]any{"total_commits": 0}
+		a.setReply("GET /repos/me/app/compare/"+h+"..."+memoA, map[string]any{"total_commits": 0})
 	}
 	var gen atomic.Uint64
 	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)

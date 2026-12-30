@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -75,11 +76,15 @@ func clearAgentEnv(t *testing.T) {
 		"ANTIGRAVITY_CONVERSATION_ID",
 		"GEMINI_CLI",
 		"OPENCODE",
+		"OPENCODE_SESSION_ID",
 		"CODEX_SANDBOX",
 		"CODEX_SANDBOX_NETWORK_DISABLED",
 		"WAYPOINT_UNATTENDED",
 		"WAYPOINT_SESSION",
 		"WAYPOINT_AGENT",
+		"WAYPOINT_RUNNER_JOB",
+		"WAYPOINT_RUNNER_READ_ONLY",
+		"WAYPOINT_RUNNER_READ_JOB",
 		"CLAUDE_SESSION_ID",
 	} {
 		t.Setenv(k, "")
@@ -1116,6 +1121,759 @@ func TestLoopReviewAndAuditRegressions(t *testing.T) {
 	for k := range c.state.Loops {
 		if strings.HasPrefix(k, "cwd:") {
 			t.Fatalf("stale CLI cwd loop %q remained after hook session armed: %+v", k, c.state.Loops)
+		}
+	}
+}
+
+func TestLoopHardenedGroundingCrossFamilyAndFileChurn(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, out, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-hardened")
+
+	// /ralph --hardened arms both RequireGrounding and RequireCrossFamily and captures AuthorModel from hook input.
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-hardened",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "/ralph --hardened --max-rounds 5 Fix parser and retain transcripts",
+	})
+	if rep.StopTurn {
+		t.Fatalf("unexpected StopTurn: %+v", rep)
+	}
+	if !strings.Contains(rep.Context, "wp loop ground") {
+		t.Fatalf("expected grounding hint in Stage-1 runway context, got: %q", rep.Context)
+	}
+	_, l := findLoopKey(&c.state, "sess-hardened", repo, true)
+	if l == nil || !l.RequireGrounding || !l.RequireCrossFamily || l.AuthorModel != "opencode-go/muse-ember-1.1" {
+		t.Fatalf("unexpected hardened loop state: %+v", l)
+	}
+
+	stopIn := hookEventInput{
+		SessionID:     "sess-hardened",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventStop,
+	}
+
+	// Stage A0: Stop blocks until `wp loop ground` records verified upstream contracts.
+	stopRep := c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "wp loop ground") {
+		t.Fatalf("expected Stage-A0 grounding gate, got: %+v", stopRep)
+	}
+	// Anti-gaming: PASS is rejected before grounding is recorded.
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Attempted pass before grounding",
+		"--evidence", "Ran tests and verified diff cleanly",
+	}); err == nil || !strings.Contains(err.Error(), "Stage-0 grounding") {
+		t.Fatalf("expected PASS before grounding to be rejected, got: %v", err)
+	}
+	// Anti-gaming: trivial grounding summary/contracts rejected.
+	if err := cmdLoopGround(c, []string{"--summary", "too short", "--contracts", "x"}); err == nil {
+		t.Fatalf("expected short grounding summary to be rejected")
+	}
+
+	// Record real Stage-0 grounding contract (explicit origin/main + real repo file citation).
+	if err := cmdLoopGround(c, []string{
+		"--summary", "Verified Hermes v0.22.2 retention and logrotate contracts",
+		"--contracts", "README.md:1 repo baseline; origin/main:agent/hermes/config.yaml:200 sessions.auto_prune=false; upstream:hermes_state_maintenance.py:250 retention_days=0 prunes all",
+	}); err != nil {
+		t.Fatalf("cmdLoopGround: %v", err)
+	}
+
+	// Commit round 1 adding a regex patch to parser.go -> record FAIL.
+	commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar tagRE = regexp.MustCompile(`<tool.*?>`)\n", "patch 1")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Quadratic regex on unclosed tag",
+		"--gaps", "parser.go:3 O(N^2) regex backtracking",
+	}); err != nil {
+		t.Fatalf("record fail 1: %v", err)
+	}
+
+	// Commit round 2 mutating the regex in parser.go (different HEAD!) -> record FAIL -> triggers unified prchurn heuristic-churn escalation!
+	commitFile(t, repo, "parser.go", "package p\nimport \"regexp\"\nvar tagRE = regexp.MustCompile(`<tool[^>]*?>`)\nvar fallbackRE = regexp.MustCompile(`</tool>`)\n", "patch 2")
+	out.Reset()
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "fail",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+		"--summary", "Regex prose truncation regression",
+		"--gaps", "parser.go:3 tagRE truncates '< tool'",
+	}); err != nil {
+		t.Fatalf("record fail 2: %v", err)
+	}
+	if !strings.Contains(out.String(), "Ground & Refocus") || !strings.Contains(out.String(), "heuristic-churn") || !strings.Contains(out.String(), "parser.go") {
+		t.Fatalf("expected unified analyzeLoopHealth heuristic-churn escalation across different HEADs, got:\n%s", out.String())
+	}
+
+	// Stop verification prompt surfaces BOTH the unified health ladder guidance AND cross-family requirement.
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Ground & Refocus") || !strings.Contains(stopRep.Reason, "PYTHONPATH") || !strings.Contains(stopRep.Reason, "muse-ember") {
+		t.Fatalf("expected unified churn + cross-family prompt on Stop, got: %+v", stopRep)
+	}
+
+	// Verify-prompt includes Recorded Grounding Contract, unified Loop Health & Churn Context, and Anti-Bait-and-Switch rules.
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, nil); err != nil {
+		t.Fatalf("cmdLoopVerifyPrompt: %v", err)
+	}
+	vp := out.String()
+	for _, want := range []string{
+		"Recorded Grounding Contract",
+		"hermes_state_maintenance.py:250",
+		"Loop Health & Churn Context",
+		"parser.go",
+		"Literal requirements traceability & git freshness (zero bait-and-switch)",
+		"Upstream & runtime contract grounding",
+	} {
+		if !strings.Contains(vp, want) {
+			t.Fatalf("verify-prompt missing %q:\n%s", want, vp)
+		}
+	}
+
+	// Cross-family guard rejects same-family PASS (even free vs go variant of muse-ember!).
+	commitFile(t, repo, "parser.go", "package p\n// canonical rewrite\n", "canonical parser")
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode/muse-ember-1.1-free",
+		"--summary", "Same family pass",
+		"--evidence", "Verified canonical parser and prefix fuzz tests",
+	}); err == nil || !strings.Contains(err.Error(), "same model family (muse-ember)") {
+		t.Fatalf("expected same-family PASS to be rejected, got: %v", err)
+	}
+
+	// Dual-reviewer pass containing at least one cross-family model (DeepSeek + fresh Muse Ember) clears Stage B1,
+	// then Stop escalates to Stage B2 (Final Frontier Sign-Off), and a frontier-tier PASS clears Stop!
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "opencode",
+		SessionID:     "thread:verify-dual-1",
+		Cwd:           repo,
+		Model:         "opencode-go/deepseek-v4.1-flash",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nCheck parser.go",
+	}, false)
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
+		"--verifier-ref", "thread:verify-dual-1",
+		"--summary", "Dual adversarial review passed cleanly",
+		"--evidence", "Both DeepSeek 1214 and fresh Muse Ember ran prefix/scaling repros on clean HEAD with 0 blocking findings",
+	}); err != nil {
+		t.Fatalf("expected dual cross-family PASS to succeed, got: %v", err)
+	}
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "continue" || !strings.Contains(stopRep.Reason, "Final frontier sign-off gate") {
+		t.Fatalf("expected Stage B2 frontier sign-off escalation on Stop, got: %+v", stopRep)
+	}
+	_, _ = evalHookEvent(c, hookEventInput{
+		Harness:       "antigravity",
+		SessionID:     "thread:verify-frontier-1",
+		Cwd:           repo,
+		Model:         "antigravity/gemini-4-neon",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal signoff",
+	}, false)
+	if err := cmdLoopRecord(c, []string{
+		"--verdict", "pass",
+		"--verifier-model", "antigravity/gemini-4-neon",
+		"--verifier-ref", "thread:verify-frontier-1",
+		"--summary", "Frontier sign-off passed cleanly",
+		"--evidence", "Verified all requirement clauses and parser invariants on clean HEAD",
+	}); err != nil {
+		t.Fatalf("expected frontier PASS to succeed, got: %v", err)
+	}
+
+	// Final Stop releases cleanly.
+	stopRep = c.evalLoopStop(stopIn)
+	if stopRep.Decision != "" {
+		t.Fatalf("expected clean Stop after hardened loop pass, got: %+v", stopRep)
+	}
+}
+
+func TestLoopGroundPromptAndFocusedVerifyPrompts(t *testing.T) {
+	repo := initTempGitRepo(t)
+	c, out, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+	t.Setenv("WAYPOINT_SESSION", "sess-prompts")
+
+	if _, err := c.armLoop("sess-prompts", repo, loopStartOpts{
+		Mode:               "ralph",
+		Goal:               "Keep all transcripts indefinitely",
+		RequireGrounding:   true,
+		RequireCrossFamily: true,
+		AuthorModel:        "opencode-go/muse-ember-1.1",
+		HumanArmed:         true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := cmdLoopGroundPrompt(c, nil); err != nil {
+		t.Fatalf("cmdLoopGroundPrompt: %v", err)
+	}
+	gp := out.String()
+	for _, want := range []string{
+		"Stage 0: Read-Only Grounding Scout",
+		"Keep all transcripts indefinitely",
+		"HEAD..origin/main",
+		"Real-Producer, Stream- & Transport-Parity Test Matrix",
+		"wp loop ground",
+	} {
+		if !strings.Contains(gp, want) {
+			t.Fatalf("ground-prompt missing %q:\n%s", want, gp)
+		}
+	}
+
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "exploit"}); err != nil {
+		t.Fatalf("verify-prompt exploit: %v", err)
+	}
+	if !strings.Contains(out.String(), "Exploit, Upstream Contracts & Systems Boundaries") || !strings.Contains(out.String(), "U+2028") {
+		t.Fatalf("exploit verify-prompt missing expected focus:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "spec"}); err != nil {
+		t.Fatalf("verify-prompt spec: %v", err)
+	}
+	if !strings.Contains(out.String(), "Literal Requirements, Call-Site Wiring, Test Reality & Operational Lifecycle") {
+		t.Fatalf("spec verify-prompt missing expected focus:\n%s", out.String())
+	}
+
+	if err := cmdLoopVerifyPrompt(c, []string{"--focus", "bogus"}); err == nil {
+		t.Fatalf("expected invalid --focus to return usage error")
+	}
+}
+
+func TestZeroFlagMuseEmberAutoHarnessAndZeroFrontierImpact(t *testing.T) {
+	t.Setenv("WAYPOINT_RUNNER_JOB", "")
+	t.Setenv("WAYPOINT_RUNNER_READ_ONLY", "")
+	t.Setenv("WAYPOINT_RUNNER_READ_JOB", "")
+
+	// 1. Frontier models MUST be 100% unaffected (zero guidance, zero auto-arm, zero Stop gate).
+	for _, frontier := range []string{
+		"gemini-4-neon",
+		"google/gemini-4-neon-high",
+		"claude-opus-5-6",
+		"claude-sonnet-5-6",
+		"opencode-go/deepseek-v4.1-flash",
+	} {
+		t.Run("frontier_"+modelFamily(frontier), func(t *testing.T) {
+			repo := initTempGitRepo(t)
+			c, _, _ := newLoopTestCLI(t)
+			t.Chdir(repo)
+			sid := "sess-frontier-" + modelFamily(frontier)
+
+			startRep, _ := evalHookEvent(c, hookEventInput{
+				Harness:       "opencode",
+				SessionID:     sid,
+				Cwd:           repo,
+				Model:         frontier,
+				HookEventName: harness.EventSessionStart,
+			}, false)
+			if strings.Contains(startRep.Context, "Hardened Coding Mode") {
+				t.Fatalf("frontier %s got Muse Ember guidance: %q", frontier, startRep.Context)
+			}
+			promptRep, _ := evalHookEvent(c, hookEventInput{
+				Harness:       "opencode",
+				SessionID:     sid,
+				Cwd:           repo,
+				Model:         frontier,
+				HookEventName: harness.EventUserPromptSubmit,
+				Prompt:        "Refactor foo.go cleanly",
+			}, false)
+			if strings.Contains(promptRep.Context, "Hardened Coding Mode") {
+				t.Fatalf("frontier %s got coding guidance on prompt: %q", frontier, promptRep.Context)
+			}
+			if _, l := findLoopKey(&c.state, sid, repo, true); l != nil {
+				t.Fatalf("frontier %s unexpectedly auto-armed a loop: %+v", frontier, l)
+			}
+			// Edit + commit + dirty file: Stop still MUST NOT block frontier models!
+			commitFile(t, repo, "foo.go", "package p\n// changed\n", "frontier change")
+			if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("wip"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stopRep, _ := evalHookEvent(c, hookEventInput{
+				Harness:       "opencode",
+				SessionID:     sid,
+				Cwd:           repo,
+				Model:         frontier,
+				HookEventName: harness.EventStop,
+			}, false)
+			if stopRep.Decision != "" {
+				t.Fatalf("frontier %s blocked on Stop: %+v", frontier, stopRep)
+			}
+			// PostCompact also emits nothing for frontier models.
+			compactRep, _ := evalHookEvent(c, hookEventInput{
+				Harness:       "opencode",
+				SessionID:     sid,
+				Cwd:           repo,
+				Model:         frontier,
+				HookEventName: harness.EventPostCompact,
+			}, false)
+			if compactRep.Context != "" {
+				t.Fatalf("frontier %s got compaction context: %q", frontier, compactRep.Context)
+			}
+			// /ralph on frontier does NOT force --hardened.
+			_ = evalHookSlash(c, hookEventInput{
+				SessionID:     sid,
+				Cwd:           repo,
+				Model:         frontier,
+				HookEventName: harness.EventUserPromptSubmit,
+				Prompt:        "/ralph Check foo.go",
+			})
+			_, rl := findLoopKey(&c.state, sid, repo, true)
+			if rl == nil || rl.RequireGrounding || rl.RequireCrossFamily {
+				t.Fatalf("frontier /ralph unexpectedly forced hardened flags: %+v", rl)
+			}
+		})
+	}
+
+	// 2. Subagents and runner jobs are NOT auto-armed even on muse-ember.
+	t.Run("subagent_and_runner_excluded", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		subRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "sess-parent",
+			AgentID:       "child-agent-1",
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Review foo.go",
+		}, false)
+		if subRep.Context != "" {
+			t.Fatalf("subagent got coding guidance: %q", subRep.Context)
+		}
+		if _, l := findLoopKey(&c.state, "sess-parent", repo, true); l != nil {
+			t.Fatalf("subagent auto-armed parent loop: %+v", l)
+		}
+		t.Setenv("WAYPOINT_RUNNER_READ_ONLY", "1")
+		runRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "sess-runner",
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Audit PR",
+		}, false)
+		if runRep.Context != "" {
+			t.Fatalf("runner job got coding guidance: %q", runRep.Context)
+		}
+		if _, l := findLoopKey(&c.state, "sess-runner", repo, true); l != nil {
+			t.Fatalf("runner job auto-armed loop: %+v", l)
+		}
+	})
+
+	// 3. Zero-flag Muse Ember: pure Q&A releases cleanly; code edits enforce full hardened loop.
+	t.Run("muse_ember_zero_flag_qa_and_mutation", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		const sid = "ses_muse_zero_flag_1"
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("OPENCODE", "1")
+
+		// Pure Q&A turn: injects guidance once, arms lazy loop, releases cleanly on Stop with zero edits.
+		qaRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Explain how foo works in this repo",
+		}, false)
+		if !strings.Contains(qaRep.Context, "[Waypoint Hardened Coding Mode]") {
+			t.Fatalf("expected coding-mode guidance on first Muse Ember prompt, got: %q", qaRep.Context)
+		}
+		qaStop, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if qaStop.Decision != "" {
+			t.Fatalf("pure Q&A turn should release with zero friction, got: %+v", qaStop)
+		}
+
+		// Coding turn (still ZERO flags, plain prompt): guidance NOT duplicated, new lazy loop armed.
+		codeRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Implement safe config loader with tests",
+		}, false)
+		if strings.Contains(codeRep.Context, "[Waypoint Hardened Coding Mode]") {
+			t.Fatalf("guidance should only inject once per session, got duplicate: %q", codeRep.Context)
+		}
+
+		// Agent cannot stop or self-verify its own auto-armed hardened loop!
+		if err := cmdLoopStop(c, nil); err == nil || !strings.Contains(err.Error(), "protected loop") {
+			t.Fatalf("expected agent shell `wp loop stop` to be blocked on auto-armed loop, got: %v", err)
+		}
+
+		// Edit a file (uncommitted): Stop enforces Stage A0 Grounding first!
+		if err := os.WriteFile(filepath.Join(repo, "loader.go"), []byte("package p\n// v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stopA0, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopA0.Decision != "continue" || !strings.Contains(stopA0.Reason, "wp loop ground") {
+			t.Fatalf("expected Stage-A0 grounding gate, got: %+v", stopA0)
+		}
+
+		// Record grounding -> Stop enforces Stage A1 clean commit!
+		if err := cmdLoopGround(c, []string{
+			"--summary", "Verified loader callers and config schema",
+			"--contracts", "loader.go:1 checked callers and defaults",
+		}); err != nil {
+			t.Fatalf("cmdLoopGround: %v", err)
+		}
+		stopA1, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopA1.Decision != "continue" || !strings.Contains(stopA1.Reason, "Uncommitted changes") {
+			t.Fatalf("expected Stage-A1 dirty gate, got: %+v", stopA1)
+		}
+
+		// Commit -> Stop enforces Stage B fresh cross-family review!
+		commitFile(t, repo, "loader.go", "package p\n// v1 committed\n", "implement loader")
+		stopB1, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopB1.Decision != "continue" || !strings.Contains(stopB1.Reason, "deepseek-v4.1-flash") {
+			t.Fatalf("expected Stage-B cross-family gate with actionable verifier guidance, got: %+v", stopB1)
+		}
+
+		// Compaction re-grounding re-injects literal goal and HEAD.
+		compactRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventPostCompact,
+		}, false)
+		if !strings.Contains(compactRep.Context, "[Waypoint Compaction Re-Grounding]") || !strings.Contains(compactRep.Context, "Implement safe config loader") {
+			t.Fatalf("expected compaction re-grounding context, got: %q", compactRep.Context)
+		}
+
+		// Record FAIL -> fix commit -> Stage 3R automatically demands fresh cross-family pass on new HEAD!
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "fail",
+			"--verifier-model", "opencode-go/deepseek-v4.1-flash",
+			"--summary", "Missing validation on empty path",
+			"--gaps", "loader.go empty path",
+		}); err != nil {
+			t.Fatalf("record fail: %v", err)
+		}
+		commitFile(t, repo, "loader.go", "package p\n// v2 fixed\n", "fix empty path")
+		stopB2, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopB2.Decision != "continue" || !strings.Contains(stopB2.Reason, "Verification gate") {
+			t.Fatalf("expected Stage-3R delta verification gate on new HEAD, got: %+v", stopB2)
+		}
+
+		// Same-family PASS rejected; cross-family PASS clears Stop cleanly!
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "opencode/muse-ember-1.1-free",
+			"--summary", "Self signoff",
+			"--evidence", "Checked loader.go tests pass locally",
+		}); err == nil {
+			t.Fatalf("expected same-family PASS rejection")
+		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "thread:verify-delta-1",
+			Cwd:           repo,
+			Model:         "opencode-go/deepseek-v4.1-flash",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nDelta check",
+		}, false)
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "opencode-go/deepseek-v4.1-flash,opencode-go/muse-ember-1.1",
+			"--verifier-ref", "thread:verify-delta-1",
+			"--summary", "Delta verification clean",
+			"--evidence", "Verified empty path and error handling via repro tests on clean HEAD",
+		}); err != nil {
+			t.Fatalf("cross-family PASS failed: %v", err)
+		}
+		stopFrontier, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopFrontier.Decision != "continue" || !strings.Contains(stopFrontier.Reason, "Final frontier sign-off gate") {
+			t.Fatalf("expected Stage B2 frontier sign-off gate after fast-tier PASS, got: %+v", stopFrontier)
+		}
+		_, _ = evalHookEvent(c, hookEventInput{
+			Harness:       "antigravity",
+			SessionID:     "thread:verify-frontier-1",
+			Cwd:           repo,
+			Model:         "antigravity/gemini-4-neon",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "# Independent Verification Assignment (Read-Only, Fresh Context)\nFinal frontier signoff",
+		}, false)
+		if err := cmdLoopRecord(c, []string{
+			"--verdict", "pass",
+			"--verifier-model", "antigravity/gemini-4-neon",
+			"--verifier-ref", "thread:verify-frontier-1",
+			"--summary", "Frontier sign-off clean",
+			"--evidence", "Verified all requirement clauses and loader.go error handling on clean HEAD",
+		}); err != nil {
+			t.Fatalf("frontier PASS failed: %v", err)
+		}
+		stopDone, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopDone.Decision != "" {
+			t.Fatalf("expected clean Stop after frontier PASS, got: %+v", stopDone)
+		}
+	})
+
+	// 4. OpenCode DB fallback + late-bound model-sync + WP_HARDENED_MODELS=off escape hatch.
+	t.Run("opencode_db_model_and_late_sync", func(t *testing.T) {
+		repo := initTempGitRepo(t)
+		xdgData := t.TempDir()
+		t.Setenv("XDG_DATA_HOME", xdgData)
+		ocDir := filepath.Join(xdgData, "opencode")
+		if err := os.MkdirAll(ocDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		dbPath := filepath.Join(ocDir, "opencode.db")
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.Exec(`
+			CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT);
+			CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+			INSERT INTO session_v2 (id, model) VALUES ('ses_db_v2', '{"providerID":"opencode-go","id":"muse-ember-1.1","variant":"high"}');
+			INSERT INTO session_v2 (id, model) VALUES ('ses_db_msg_only', NULL);
+			INSERT INTO session_message (id, session_id, type, time_created, data) VALUES ('m1', 'ses_db_msg_only', 'assistant', 100, '{"model":{"providerID":"opencode-go","id":"muse-ember-1.1","variant":"medium"}}');
+		`)
+		_ = db.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m, eff := harnessSessionModel("opencode", "ses_db_v2", ""); m != "opencode-go/muse-ember-1.1" || eff != "high" {
+			t.Fatalf("session_v2 lookup = (%q, %q), want (opencode-go/muse-ember-1.1, high)", m, eff)
+		}
+		if m, eff := harnessSessionModel("opencode", "ses_db_msg_only", ""); m != "opencode-go/muse-ember-1.1" || eff != "medium" {
+			t.Fatalf("session_message fallback = (%q, %q), want (opencode-go/muse-ember-1.1, medium)", m, eff)
+		}
+
+		// Late-bound model-sync (when UserPromptSubmit had empty model) arms the loop & returns ONLY hardened guidance.
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(repo)
+		syncRep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     "ses_late_sync",
+			Cwd:           repo,
+			Source:        "model-sync",
+			Model:         "opencode-go/muse-ember-1.1",
+			Prompt:        "Fix widget bug",
+			HookEventName: harness.EventSessionStart,
+		}, false)
+		if !strings.Contains(syncRep.Context, "[Waypoint Hardened Coding Mode]") || strings.Contains(syncRep.Context, "wp syntax") {
+			t.Fatalf("model-sync should return ONLY hardened guidance without sessionHint, got: %q", syncRep.Context)
+		}
+		if _, l := findLoopKey(&c.state, "ses_late_sync", repo, true); l == nil || !l.AutoArmed || l.OriginalGoal != "Fix widget bug" {
+			t.Fatalf("model-sync did not arm lazy loop: %+v", l)
+		}
+
+		// WP_HARDENED_MODELS=off disables auto-harness completely.
+		t.Setenv("WP_HARDENED_MODELS", "off")
+		if modelNeedsHardenedHarness("opencode-go/muse-ember-1.1") {
+			t.Fatalf("WP_HARDENED_MODELS=off did not disable hardened harness")
+		}
+	})
+
+	// 5. Multi-repo workspace (parent dir is NOT a git repo, child repo myapp/ IS):
+	// matches real T3 Code workspaces like /home/alice/.t3/worktrees/myapp/wp-XXXX!
+	t.Run("multi_repo_workspace_auto_harness", func(t *testing.T) {
+		ws := t.TempDir()
+		childRepo := filepath.Join(ws, "myapp")
+		if err := os.MkdirAll(childRepo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", childRepo}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-q")
+		if err := os.WriteFile(filepath.Join(childRepo, "README.md"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit("add", "README.md")
+		runGit("commit", "-q", "-m", "init")
+
+		c, _, _ := newLoopTestCLI(t)
+		t.Chdir(ws)
+		const sid = "ses_multi_repo_1"
+		t.Setenv("OPENCODE_SESSION_ID", sid)
+		t.Setenv("OPENCODE", "1")
+
+		// Plain prompt from parent multi-repo workspace arms lazy loop with StartHeads[childRepo].
+		rep, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        "Implement APP-18 cleanly in myapp/",
+		}, false)
+		if !strings.Contains(rep.Context, "[Waypoint Hardened Coding Mode]") {
+			t.Fatalf("expected coding guidance in multi-repo workspace, got: %q", rep.Context)
+		}
+		_, l := findLoopKey(&c.state, sid, ws, true)
+		if l == nil || !l.AutoArmed || l.StartHeads[filepath.Clean(childRepo)] == "" {
+			t.Fatalf("expected multi-repo StartHeads recorded, got: %+v", l)
+		}
+
+		// Commit a change inside child myapp/ (clean tree, HEAD moved) -> Stop MUST bind Top=childRepo and enforce Stage A0 Grounding!
+		commitFile(t, childRepo, "admin.py", "def overview(): return {}\n", "add admin tool")
+		stopA0, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopA0.Decision != "continue" || !strings.Contains(stopA0.Reason, "wp loop ground") {
+			t.Fatalf("expected multi-repo Stop to enforce Stage-A0 grounding after child commit, got: %+v", stopA0)
+		}
+		_, l = findLoopKey(&c.state, sid, ws, true)
+		if l == nil || !samePath(l.Top, childRepo) {
+			t.Fatalf("expected Stop to bind l.Top to child repo %s, got: %+v", childRepo, l)
+		}
+
+		// Grounding -> Stop enforces Stage B cross-family review!
+		if err := cmdLoopGround(c, []string{
+			"--summary", "Verified Waypoint API endpoints from origin/main",
+			"--contracts", "myapp/admin.py:1 verified admin entrypoint; origin/main:internal/api/admin.go:42 verified read-only routes",
+		}); err != nil {
+			t.Fatalf("cmdLoopGround: %v", err)
+		}
+		stopB, _ := evalHookEvent(c, hookEventInput{
+			Harness:       "opencode",
+			SessionID:     sid,
+			Cwd:           ws,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventStop,
+		}, false)
+		if stopB.Decision != "continue" || !strings.Contains(stopB.Reason, "deepseek-v4.1-flash") {
+			t.Fatalf("expected Stage-B cross-family gate in multi-repo workspace, got: %+v", stopB)
+		}
+
+		// Async delegate_task in flight via OpenCode background_tasks MUST yield
+		// cleanly on Stop without burning a StageNudge!
+		_, beforeWait := findLoopKey(&c.state, sid, ws, true)
+		nudgesBefore := beforeWait.TotalNudges
+		waitOut := runHarnessHook(t, c, "opencode", harness.KindStop, map[string]any{
+			"session_id":       sid,
+			"cwd":              ws,
+			"hook_event_name":  "Stop",
+			"model":            "opencode-go/muse-ember-1.1",
+			"background_tasks": []map[string]string{{"type": "delegate_task", "status": "running", "description": "node:delegated-task:abc"}},
+		}, false)
+		if strings.Contains(waitOut, `"continue"`) {
+			t.Fatalf("Stop with active OpenCode background_tasks must yield cleanly, got: %s", waitOut)
+		}
+		_, afterWait := findLoopKey(&c.state, sid, ws, true)
+		if afterWait.TotalNudges != nudgesBefore {
+			t.Fatalf("Stop while waiting for async verifier burned a nudge: %d -> %d", nudgesBefore, afterWait.TotalNudges)
+		}
+
+		// rememberClaim inside child repo binds TaskKey on the auto-armed loop!
+		t.Chdir(childRepo)
+		c.rememberClaim("ASSIST-19")
+		_, bound := findLoopKey(&c.state, sid, ws, true)
+		if bound == nil || bound.TaskKey != "ASSIST-19" {
+			t.Fatalf("expected rememberClaim to bind TaskKey ASSIST-19 on auto-armed loop, got: %+v", bound)
+		}
+	})
+}
+
+func TestLoopWrappedSlashReachesHardenedArmingAndSkipsAutoArmOnSlash(t *testing.T) {
+	interactiveSession(t)
+	repo := initTempGitRepo(t)
+	c, _, _ := newLoopTestCLI(t)
+	t.Chdir(repo)
+
+	// 1. T3-wrapped /ralph on muse-ember unwraps cleanly and arms all hardened gates.
+	wrappedRalph := "<USER_REQUEST><t3_code_instructions>rules</t3_code_instructions>\n<user_request>/ralph Fix flaky reconnect loop</user_request>\n<runtime_info>You are running in T3 Code.</runtime_info></USER_REQUEST>"
+	rep := evalHookSlash(c, hookEventInput{
+		SessionID:     "sess-wrapped-ralph",
+		Cwd:           repo,
+		Model:         "opencode-go/muse-ember-1.1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Prompt:        wrappedRalph,
+	})
+	if rep.StopTurn {
+		t.Fatalf("unexpected StopTurn for wrapped /ralph: %+v", rep)
+	}
+	if !strings.Contains(rep.Context, "wp loop ground") {
+		t.Fatalf("expected grounding requirement in hardened wrapped /ralph context, got: %q", rep.Context)
+	}
+	_, l := findLoopKey(&c.state, "sess-wrapped-ralph", repo, true)
+	if l == nil || !l.RequireGrounding || !l.RequireDiffHygiene || !l.RequireCrossFamily || !l.RequireFrontierSignoff || l.OriginalGoal != "Fix flaky reconnect loop" {
+		t.Fatalf("unexpected hardened loop state from wrapped /ralph: %+v", l)
+	}
+
+	// 2. T3-wrapped /wp status or /keep on muse-ember must NOT auto-arm a coding loop.
+	for _, cmd := range []string{"/wp status", "/keep"} {
+		sid := "sess-wrapped-" + strings.TrimPrefix(strings.ReplaceAll(cmd, " ", "-"), "/")
+		wrapped := "<USER_REQUEST><user_request>" + cmd + "</user_request></USER_REQUEST>"
+		_ = c.maybeArmHardenedSession(hookEventInput{
+			SessionID:     sid,
+			Cwd:           repo,
+			Model:         "opencode-go/muse-ember-1.1",
+			HookEventName: harness.EventUserPromptSubmit,
+			Prompt:        wrapped,
+		}, "opencode-go/muse-ember-1.1", true)
+		if _, got := findLoopKey(&c.state, sid, repo, true); got != nil {
+			t.Fatalf("wrapped %q unexpectedly auto-armed a loop: %+v", cmd, got)
 		}
 	}
 }

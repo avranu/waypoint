@@ -33,6 +33,7 @@ fresh checkout). It shows the plan and asks once; --yes skips the question.`,
 		"wp setup --allow ~/code --allow /srv/projects",
 		"wp setup --yes --no-runner",
 		"curl -fsSL https://waypoint.example.com/setup | sh -s -- --yes",
+		"irm https://waypoint.example.com/setup.ps1 | iex",
 	},
 	run:  cmdSetup,
 	subs: []*command{setupDoctorCmd},
@@ -58,10 +59,12 @@ var openAnswers = func() io.ReadCloser {
 	if stdinIsTerminal() {
 		return io.NopCloser(os.Stdin)
 	}
-	if runtime.GOOS != "windows" {
-		if f, err := os.Open("/dev/tty"); err == nil {
-			return f
-		}
+	tty := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		tty = "CONIN$"
+	}
+	if f, err := os.Open(tty); err == nil {
+		return f
 	}
 	return nil
 }
@@ -196,14 +199,11 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 	}
 
 	setupExe := hookExe()
-	ephemeralSetupExe := ephemeralHookExe(setupExe)
 	switch {
 	case f.noHooks:
 		p.hooksSkip = "--no-hooks"
 	case !claudeInstalled():
 		p.hooksSkip = "Claude Code isn't installed here; run wp setup again once it is"
-	case ephemeralSetupExe:
-		p.hooksSkip = "temporary/worktree binary " + setupExe + "; install wp first or run wp hook claude --force"
 	default:
 		path, err := claudeSettingsPath()
 		if err != nil {
@@ -212,6 +212,10 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		res, err := installClaudeHooks(path, hookInstallOpts{exe: setupExe, noPrompts: f.noPrompts, keepNoPrompts: true, dryRun: true})
 		if err != nil {
 			return nil, err
+		}
+		if err := lastingInstall(setupExe, res.path); err != nil {
+			p.hooksSkip = err.Error()
+			break
 		}
 		p.hooks, p.hooksPath, p.noPrompts = true, res.path, res.noPrompts
 		switch {
@@ -234,16 +238,10 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 			if path == "" {
 				continue
 			}
-			if ephemeralSetupExe {
-				p.extraHooks = append(p.extraHooks, harnessHookPlan{
-					adapter: a,
-					path:    path,
-					state:   "skip",
-					err:     "temporary/worktree binary " + setupExe + "; install wp first or run wp hook " + a.Name() + " --force",
-				})
-				continue
-			}
 			res, err := a.Install(path, harness.InstallOpts{Exe: setupExe, NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
+			if err == nil {
+				err = lastingInstall(setupExe, res.Path)
+			}
 			if err != nil {
 				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
 				continue
@@ -313,6 +311,8 @@ func serviceKind() string {
 		return "a systemd user service"
 	case "darwin":
 		return "a launchd agent"
+	case "windows":
+		return "a Windows scheduled task"
 	}
 	return "a command to start yourself (no service on " + runtime.GOOS + " yet)"
 }
@@ -401,8 +401,8 @@ func (c *cli) runSetup(p *setupPlan) error {
 			return err
 		}
 		exe := hookExe()
-		if ephemeralHookExe(exe) {
-			summary = append(summary, "Claude Code hooks: skipped (temporary/worktree binary "+exe+"; install wp first or run wp hook claude --force).")
+		if err := lastingInstall(exe, path); err != nil {
+			summary = append(summary, "Claude Code hooks: skipped ("+err.Error()+").")
 		} else {
 			res, err := installClaudeHooks(path, hookInstallOpts{exe: exe, noPrompts: p.noPrompts, keepNoPrompts: true})
 			if err != nil {
@@ -437,11 +437,7 @@ func (c *cli) runSetup(p *setupPlan) error {
 			continue
 		}
 		exe := hookExe()
-		if ephemeralHookExe(exe) {
-			summary = append(summary, eh.adapter.Label()+" hooks: skipped (temporary/worktree binary "+exe+"; install wp first or run wp hook "+eh.adapter.Name()+" --force).")
-			continue
-		}
-		res, err := eh.adapter.Install(eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
+		res, err := installHarnessHooks(eh.adapter, eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
 		if err != nil {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
 			continue

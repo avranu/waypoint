@@ -30,9 +30,10 @@ const (
 )
 
 const (
-	stackPrefix  = "wp-queue/"
-	stackFile    = ".waypoint-queue"
-	stackContext = "waypoint/stack"
+	stackPrefix       = "wp-queue/"
+	stackUrgentSuffix = "-urgent"
+	stackFile         = ".waypoint-queue"
+	stackContext      = "waypoint/stack"
 	// stackStartWait: a stack whose branch has no status this long after it
 	// was made counts as failed, and the fallback (lineFallbackFor) tests each pull
 	// request on its own branch (the workflow doesn't run on its pushes after
@@ -100,6 +101,17 @@ type queueStack struct {
 	// tip already holds (lineGather).
 	Merged int
 }
+
+// isUrgentStackBranch reports whether ref (branch name or refs/heads/...) is
+// an urgent merge line candidate branch (wp-queue/<base>/<n>-<id>-urgent,
+// WP-2851).
+func isUrgentStackBranch(ref string) bool {
+	b := strings.TrimPrefix(ref, "refs/heads/")
+	return strings.HasPrefix(b, stackPrefix) && strings.HasSuffix(b, stackUrgentSuffix)
+}
+
+// urgent reports whether st was started on the urgent candidate branch.
+func (st *queueStack) urgent() bool { return isUrgentStackBranch(st.Branch) }
 
 // name says what the stack is: "main + #7 + #8".
 func (st *queueStack) name() string {

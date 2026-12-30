@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
@@ -1180,11 +1181,18 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
+			if e, ok := escalationOf(job.Input); ok {
+				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+				if e.CLI != "" {
+					b.Rounds[i].CLI = e.CLI
+				}
+			}
 			// A round that counts ends its own CLI/pool's limits in a row; it
-			// says nothing about another CLI or independent Antigravity pool.
+			// says nothing about another CLI or independent Antigravity/OpenCode pool.
 			doneCLI := s.roundJobCLI(ctx, b.Rounds[i])
 			doneModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
-			if doneCLI == assessorCLI {
+			switch {
+			case doneCLI == assessorCLI:
 				pool := quotaPoolForCLI(doneCLI, doneModel)
 				if pool == QuotaPoolAntigravity3P {
 					delete(b.limits, QuotaPoolAntigravity3P)
@@ -1195,19 +1203,21 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				if job.State == "done" {
 					s.auditSpent.clear(b.ownerID, assessorCLI, cmp(doneModel, assessorModel))
 				}
-			} else {
+			case doneCLI == "opencode" && modelselect.DefaultPool(doneCLI, "", doneModel) == modelselect.PoolOpenCodeGo:
+				delete(b.limits, modelselect.PoolOpenCodeGo)
+				if job.State == "done" {
+					now := s.now()
+					if job.StartedAt == nil || !s.auditSpent.startedBeforeNote(now, b.ownerID, doneCLI, doneModel, *job.StartedAt) {
+						s.auditSpent.clearAt(now, b.ownerID, doneCLI, doneModel)
+					}
+				}
+			default:
 				delete(b.limits, doneCLI)
 				if job.State == "done" && doneCLI == claudeCLI {
 					s.auditSpent.clearCLI(b.ownerID, claudeCLI)
 				}
 			}
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
-			if e, ok := escalationOf(job.Input); ok {
-				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
-				if e.CLI != "" {
-					b.Rounds[i].CLI = e.CLI
-				}
-			}
 			if sm := strings.TrimSpace(res.ServedModel); sm != "" {
 				if s.ownerSharesModels(ctx, b.ownerID) {
 					s.observeModel(ctx, sm, "job", s.now())
@@ -1230,8 +1240,13 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 			}
 			if b.Rounds[i].Pushed {
 				b.Rounds[i].Diff, b.Rounds[i].PushSHA = res.Diff, res.Commit
-			} else if _, refused := protectedRefusal(b.Rounds[i]); refused {
-				b.Rounds[i].Diff = res.Diff
+			} else {
+				if b.Rounds[i].Held != nil && res.Commit != "" {
+					b.Rounds[i].PushSHA = res.Commit
+				}
+				if _, refused := protectedRefusal(b.Rounds[i]); refused {
+					b.Rounds[i].Diff = res.Diff
+				}
 			}
 			if h := b.Rounds[i].Held; b.Rounds[i].Pushed || h != nil && h.All {
 				b.Rounds[i].Files = res.Files
@@ -1927,37 +1942,42 @@ afterQueuedJob:
 			s.closeCovered(ctx, b, pr, comments)
 		}
 	}
-	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) && !s.restOver(ctx, b, pr) {
-		if r := lastRound(b); resting(r) {
-			// A first failure on the head is ruled out as a flake while it
-			// rests too: no round runs on it meanwhile (WP-1853).
-			// A re-run that passed is filed as the flake it was; the rest
-			// ends by its own rules, not by that.
-			s.flakeProven(ctx, b, pr)
-			if s.restFlakeRerun(ctx, b, pr) {
-				return
-			}
-			s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
-		} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
-			}
-			s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
-		} else if b.NeedsPersonReasonKind == "" {
-			// Backfill legacy post-upgrade parked rows in place without writing
-			// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
-			reasonKind := needsperson.ReasonParkedQuestion
-			if len(r.WaitsOn) > 0 {
-				reasonKind = needsperson.ReasonParkedWaitsOnRequest
-			}
-			s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
+	if parkedOn(b, pr.HeadSHA) && !s.settledWhileParked(ctx, b, pr) {
+		if s.unparkBaseRed(ctx, b, pr) {
+			return
 		}
-		if pr.QueuedAt != nil {
-			s.leaveQueueWhy(ctx, pr, b.Wait)
-			s.nudgeLine(ctx, pr)
+		if !s.restOver(ctx, b, pr) {
+			if r := lastRound(b); resting(r) {
+				// A first failure on the head is ruled out as a flake while it
+				// rests too: no round runs on it meanwhile (WP-1853).
+				// A re-run that passed is filed as the flake it was; the rest
+				// ends by its own rules, not by that.
+				s.flakeProven(ctx, b, pr)
+				if s.restFlakeRerun(ctx, b, pr) {
+					return
+				}
+				s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
+			} else if wait := b.Wait; b.State != BabysitNeedsPerson || !strings.HasPrefix(wait, parkWait) {
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(cmp(r.Question, "what should happen to it?"), 200), reasonKind, needsperson.SiteBabysitParkedRepair)
+			} else if b.NeedsPersonReasonKind == "" {
+				// Backfill legacy post-upgrade parked rows in place without writing
+				// a duplicate babysit_waits transition row (WP-2734, audit 5895.4).
+				reasonKind := needsperson.ReasonParkedQuestion
+				if len(r.WaitsOn) > 0 {
+					reasonKind = needsperson.ReasonParkedWaitsOnRequest
+				}
+				s.backfillNeedsPersonMeta(ctx, b, reasonKind, needsperson.SiteBabysitParkedRepair)
+			}
+			if pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, b.Wait)
+				s.nudgeLine(ctx, pr)
+			}
+			return
 		}
-		return
 	}
 	if pr.HeadSHA == "" {
 		s.setState(ctx, b, pr, BabysitWatching, "its head isn't known yet")
@@ -2055,6 +2075,9 @@ afterQueuedJob:
 			return
 		}
 		if len(findings) == 0 && s.waitForDepAge(ctx, b, pr, failed) {
+			return
+		}
+		if len(findings) == 0 && s.waitForBaseRed(ctx, b, pr, failed, rw.churn) {
 			return
 		}
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
@@ -2587,6 +2610,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	if r := activeHeldRound(b, pr.HeadSHA); forced == nil && r != nil && r.PushSHA != "" && kernel.SameSHA(r.PushSHA, pr.HeadSHA) && s.heldWait(ctx, b, pr, r) {
 		return
 	}
+	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
+		return
+	}
 	stuck := false
 	recoveringSession := false
 	recoveredFromRound := 0
@@ -3023,6 +3049,18 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 			}
 		}
 	}
+	base := cmp(pr.BaseRef, "its base")
+	switch s.syncBranchBeforeRerun(ctx, b, pr, true) {
+	case syncUpdated, syncWaiting:
+		s.setState(ctx, b, pr, BabysitWatching, checksWait+" after merging "+base+" into it")
+		return
+	case syncLanded:
+		s.setState(ctx, b, pr, BabysitWatching, "its work is already on "+base+"; finishing it")
+		return
+	case syncConflict:
+		s.dropLineForConflict(ctx, b, pr)
+		return
+	}
 	cl, ok := s.Forges.(ForgeCIRetry)
 	if !ok || f.token == "" {
 		person("Waypoint can't ask this forge to re-run them.")
@@ -3115,7 +3153,7 @@ func personal(pr *PullRequest, reasons []string) string {
 }
 
 func isPersonalReason(pr *PullRequest, r string) bool {
-	return strings.HasPrefix(r, "review gate: ") ||
+	return (strings.HasPrefix(r, "review gate: ") && pr.GateState != GatePending) ||
 		strings.HasSuffix(r, " asked for changes") ||
 		auditHoldReason(r) ||
 		strings.HasPrefix(r, driftStopReason) ||
@@ -3460,7 +3498,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		model = opencode.OpenLLMsCode
 		effort = ""
 		complexWhy = ""
-		gatewayPaid = "fallback"
+		gatewayPaid = "never"
 		if plan.rung == rungStrong || plan.rung == rungAssessor {
 			gatewayWeakest = babysitStrongBar
 		} else {
@@ -3473,7 +3511,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		cli = assessorCLI
 	}
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
-		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
+		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, MergeTarget: true, WorkTimeout: timeout, KeepOnTimeout: true,
 		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

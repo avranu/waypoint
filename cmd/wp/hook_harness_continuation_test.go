@@ -20,6 +20,7 @@ import (
 // continue reply) may suppress the resume it was armed for, but never the
 // person's own prompt once it is stale, orphaned, or dropped too early.
 func TestAntigravityContinuationBounds(t *testing.T) {
+	interactiveSession(t)
 	var mu sync.Mutex
 	prompts := map[string]int{}
 	armedAtStop := map[string]bool{}

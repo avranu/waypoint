@@ -264,8 +264,12 @@ func (c *cli) heldHere() string {
 // keeps the branch it was taken on, so a branch switch doesn't hand the old
 // branch's task the new branch's commits (WP-2259).
 func (c *cli) rememberClaim(keys ...string) {
+	if len(keys) == 0 || keys[0] == "" {
+		return
+	}
 	if dir, err := os.Getwd(); err == nil {
 		c.rememberClaimIn(dir, c.sessionID(), keys...)
+		c.bindClaimedTaskToLoop(keys[0])
 	}
 }
 

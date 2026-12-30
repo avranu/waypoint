@@ -390,6 +390,19 @@ type sessionState struct {
 	// of this session may be satisfied by one (WP-126). Otherwise it stays
 	// silent and costs nothing.
 	WatchUntil int64 `json:"watch_until,omitempty"`
+	// HardenedGuidanceSent records whether the concise coding-mode guidance for
+	// models requiring the hardened harness (e.g. muse-ember) has already been
+	// injected once into this session.
+	HardenedGuidanceSent bool `json:"hardened_guidance_sent,omitempty"`
+	// ReadOnlyReviewSession records that this session was prompted as a
+	// read-only reviewer/grounding scout so evalLoopStop's dirty-worktree
+	// backstop never traps it in a coding loop (Audit 7118.1), and records its
+	// observed model/cwd/timestamp so verifyCrossFamilyRef can mechanically
+	// verify delegated verifier sessions without an honor-system fallback.
+	ReadOnlyReviewSession bool      `json:"read_only_review_session,omitempty"`
+	ReviewModel           string    `json:"review_model,omitempty"`
+	ReviewCwd             string    `json:"review_cwd,omitempty"`
+	ReviewUpdatedAt       time.Time `json:"review_updated_at,omitzero"`
 }
 
 type pendingReport struct {
@@ -957,8 +970,9 @@ func detectHarness(getenv func(string) string) string {
 
 var configCmd = &command{
 	name: "config", group: "Setup", args: "[get KEY | set KEY [VALUE]]",
-	summary: "show or change settings",
-	about: `Settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+	summary: "local CLI settings (same as wp settings cli)",
+	about: `Local CLI settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+For project settings (or both together), use "wp settings".
 Keys:
   server   the Waypoint URL (changing it forgets the token)
   token    the API token (wp auth login sets it)
@@ -972,8 +986,8 @@ No arguments shows them all.`,
 
 func init() {
 	configCmd.subs = []*command{
-		{name: "get", args: "KEY", summary: "print one setting", examples: []string{"wp config get project"}, run: configGet},
-		{name: "set", args: "KEY [VALUE]", summary: "change a setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus"}, run: configSet},
+		{name: "get", args: "KEY", summary: "print one local CLI setting", examples: []string{"wp config get project"}, run: configGet},
+		{name: "set", args: "KEY [VALUE]", summary: "change a local CLI setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus"}, run: configSet},
 		{name: "server", args: "URL", summary: "set the server (same as set server URL)", examples: []string{"wp config server https://waypoint.example.com"}, hidden: true,
 			run: func(c *cli, args []string) error { return configSet(c, append([]string{"server"}, args...)) }},
 		{name: "doctor", summary: "the same as wp setup doctor", hidden: true, run: setupDoctorCmd.run},
@@ -988,6 +1002,9 @@ func configShow(c *cli, args []string) error {
 	}
 	if len(pos) > 0 {
 		return c.usage("no config command %q", pos[0])
+	}
+	if c.asJSON {
+		return c.emitValue(c.cliConfigPayload())
 	}
 	fmt.Fprintf(c.out, "config: %s\n", filepath.Join(c.dir, "config.json"))
 	fmt.Fprintf(c.out, "server:  %s\n", orDash(c.server()))
@@ -1005,12 +1022,7 @@ func configGet(c *cli, args []string) error {
 	if len(pos) != 1 {
 		return c.usage("expected one KEY: %s", strings.Join(configKeys, ", "))
 	}
-	v, err := c.getConfig(pos[0])
-	if err != nil {
-		return err
-	}
-	c.println(v)
-	return nil
+	return c.emitCLIGet(pos[0])
 }
 
 func configSet(c *cli, args []string) error {
@@ -1036,13 +1048,14 @@ func (c *cli) getConfig(key string) (string, error) {
 	case "project":
 		return c.cfg.Project, nil
 	case "agent":
-		return c.agentID(), nil
+		return c.agentHeader(), nil
 	}
 	return "", c.usage("keys are %s", strings.Join(configKeys, ", "))
 }
 
 func (c *cli) setConfig(key, value string) error {
 	value = strings.TrimSpace(value)
+	tokenCleared := false
 	switch key {
 	case "server":
 		value = strings.TrimRight(value, "/")
@@ -1051,13 +1064,14 @@ func (c *cli) setConfig(key, value string) error {
 		}
 		if value != c.cfg.Server && c.cfg.Token != "" {
 			c.cfg.Token = ""
-			defer c.println("Forgot the token for the old server; run wp auth login.")
+			tokenCleared = true
 		}
 		c.cfg.Server = value
 	case "token":
 		c.cfg.Token = value
 	case "project":
-		c.cfg.Project = strings.ToUpper(value)
+		value = strings.ToUpper(value)
+		c.cfg.Project = value
 	case "agent":
 		c.cfg.Agent = value
 	default:
@@ -1066,10 +1080,29 @@ func (c *cli) setConfig(key, value string) error {
 	if err := c.saveConfig(); err != nil {
 		return err
 	}
-	if key == "token" {
-		value = maskToken(value)
+	if c.asJSON {
+		jsonVal := value
+		out := map[string]any{
+			"scope":         "cli",
+			"key":           key,
+			"value":         jsonVal,
+			"token_cleared": tokenCleared,
+			"config_path":   filepath.Join(c.dir, "config.json"),
+		}
+		if key == "token" {
+			out["value"] = maskTokenJSON(value)
+			out["token_set"] = value != ""
+		}
+		return c.emitValue(out)
 	}
-	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(value))
+	shown := value
+	if key == "token" {
+		shown = maskToken(value)
+	}
+	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(shown))
+	if tokenCleared {
+		c.println("Forgot the token for the old server; run wp auth login.")
+	}
 	return nil
 }
 
@@ -1083,6 +1116,18 @@ func orDash(s string) string {
 func maskToken(t string) string {
 	if len(t) <= 12 {
 		return orDash(t)
+	}
+	return t[:12] + "…"
+}
+
+// maskTokenJSON masks tokens for JSON responses while preserving "" for unset
+// tokens (instead of text-display "-").
+func maskTokenJSON(t string) string {
+	if t == "" {
+		return ""
+	}
+	if len(t) <= 12 {
+		return t
 	}
 	return t[:12] + "…"
 }

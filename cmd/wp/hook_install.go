@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -64,40 +63,26 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		return
 	}
 	exe := hookExe()
-	if exe == "wp" || ephemeralHookExe(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
-		return
-	}
 	name := adapter.Name()
-	wantSchema := adapter.SchemaVersion()
-	due := func(h *hooksInstalled) bool {
-		stale := h == nil || ephemeralHookExe(h.Exe) || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
-		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
-	}
-	if !due(c.state.HarnessHooks[name]) {
-		return
-	}
-	var savedPath string
-	claimed := false
-	_ = c.updateState(func(s *State) {
-		if s.HarnessHooks == nil {
-			s.HarnessHooks = map[string]*hooksInstalled{}
-		}
-		if !due(s.HarnessHooks[name]) {
-			return
-		}
-		if s.HarnessHooks[name] == nil {
-			s.HarnessHooks[name] = &hooksInstalled{}
-		}
-		s.HarnessHooks[name].Tried = time.Now()
-		savedPath, claimed = s.HarnessHooks[name].Settings, true
-	})
-	if !claimed {
-		return
-	}
-	home, _ := os.UserHomeDir()
-	canonical := adapter.ConfigPath(home, os.Getenv)
-	path := preferCanonicalConfigPath(savedPath, canonical)
-	if path == "" {
+	path, ok := c.claimHookRefresh(
+		exe,
+		adapter.SchemaVersion(),
+		func() string {
+			home, _ := os.UserHomeDir()
+			return adapter.ConfigPath(home, os.Getenv)
+		},
+		func(s *State) *hooksInstalled { return s.HarnessHooks[name] },
+		func(s *State) *hooksInstalled {
+			if s.HarnessHooks == nil {
+				s.HarnessHooks = map[string]*hooksInstalled{}
+			}
+			if s.HarnessHooks[name] == nil {
+				s.HarnessHooks[name] = &hooksInstalled{}
+			}
+			return s.HarnessHooks[name]
+		},
+	)
+	if !ok {
 		return
 	}
 	// Never silently rewrite hook commands for harnesses that require explicit
@@ -119,9 +104,9 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 				after, aErr := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true, DryRun: true})
 				if aErr == nil && after.Present && !after.Changed {
 					c.recordHarnessHooks(name, path, after, exe, false)
-				} else if path != savedPath {
+				} else {
 					_ = c.updateState(func(s *State) {
-						if s.HarnessHooks != nil && s.HarnessHooks[name] != nil {
+						if s.HarnessHooks != nil && s.HarnessHooks[name] != nil && s.HarnessHooks[name].Settings != path {
 							s.HarnessHooks[name].Settings = path
 						}
 					})
@@ -130,7 +115,7 @@ func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
 		}
 		return
 	}
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
+	res, err := installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
 	if err != nil || !res.Present {
 		return
 	}
@@ -163,10 +148,12 @@ func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
 		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
 	}
 	exe := hookExe()
-	if !*uninstall && !*force && ephemeralHookExe(exe) {
-		return fmt.Errorf("refusing to install %s hooks pointing at temporary/worktree binary %s (install wp first or pass --force)", adapter.Label(), exe)
+	var res harness.InstallResult
+	if *force {
+		res, err = adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	} else {
+		res, err = installHarnessHooks(adapter, path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
 	}
-	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
 	if err != nil {
 		return err
 	}
