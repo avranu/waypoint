@@ -16,6 +16,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/auditreject"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func configureRejectionGateway(t *testing.T, re *rejectionEnv, g http.Handler) {
@@ -1261,6 +1262,19 @@ func TestSubTierGatewayExcludesInvariants(t *testing.T) {
 	for _, sample := range []string{"grok-3-mini", "gpt-5-mini", "deepseek-v4.1-flash", "gemini-3-flash", "claude-haiku-5-5"} {
 		if !slices.ContainsFunc(tierMidEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
 			t.Errorf("subTierGatewayExcludes(TierMid) = %v missed Tier-1 sample %q", tierMidEx, sample)
+		}
+	}
+	// Every member of the expanded multi-model trustedAuditBar (WP-3053) must
+	// remain eligible under Tier-2 sub-tier excludes.
+	trustedMembers, ok := opencode.ParseWeakest(trustedAuditBar)
+	if !ok || len(trustedMembers) == 0 {
+		t.Fatalf("opencode.ParseWeakest(trustedAuditBar=%q) failed", trustedAuditBar)
+	}
+	for _, member := range trustedMembers {
+		for _, g := range tierMidEx {
+			if gatewayGlobMatch(g, member) {
+				t.Errorf("subTierGatewayExcludes(TierMid) glob %q wrongly excludes trustedAuditBar member %q", g, member)
+			}
 		}
 	}
 
