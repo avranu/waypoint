@@ -3351,7 +3351,7 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 		}
 		rt, _ := g.bodies[0]["routing"].(map[string]any)
 		g.mu.Unlock()
-		if rt["weakest"] != trustedAuditBar || rt["paid"] != "allowed" {
+		if !weakestMatches(rt["weakest"], trustedAuditBar) || rt["paid"] != "allowed" {
 			t.Fatalf("stage arbiter gateway routing = %+v, want weakest=%q paid=allowed", rt, trustedAuditBar)
 		}
 
