@@ -252,7 +252,10 @@ func TestQuotaResetClearsRoutingAndBabysitLimits(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Five-hour is still 100%, so 3P must stay spent.
+	// Five-hour is still 100%, so 3P must stay spent and its auditSpent cooldown must not be cleared.
+	if !be.s.auditSpent.poolUntil(be.clockNow(), uid, QuotaPoolAntigravity3P).After(be.clockNow()) {
+		t.Fatal("3P auditSpent cooldown should remain active while 5h window is still 100%")
+	}
 	if !be.s.auditModelSpent(be.ctx, uid, antigravitySonnetAuditModel, be.clockNow()) {
 		t.Fatal("3P should remain spent while 5h window is still 100%")
 	}
