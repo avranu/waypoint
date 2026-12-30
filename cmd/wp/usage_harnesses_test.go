@@ -144,11 +144,6 @@ func writeTestOpenCodeV2Fixture(t *testing.T, home, mainID, subID, cwd string, t
 	return dbPath
 }
 
-func jsonInt(n int64) string {
-	b, _ := json.Marshal(n)
-	return string(b)
-}
-
 func writeTestGeminiCLIFixture(t *testing.T, home, sessID, cwd string, ts time.Time) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(cwd))

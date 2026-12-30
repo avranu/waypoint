@@ -27,6 +27,10 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 	if r == nil || r.userID <= 0 {
 		return nil
 	}
+	ownerActor := s.requestReviewOwnerActor(ctx, r)
+	if ownerActor == nil {
+		return nil
+	}
 	viewerIDs := s.requestReviewViewerIDs(ctx, r)
 	if len(viewerIDs) == 0 {
 		return nil
@@ -38,15 +42,21 @@ func (s *Service) loadRequestReviewWorkspace(ctx context.Context, r *Request) []
 	}
 
 	// Intersect active non-guest projects across all viewers who can read this
-	// request's persisted adversarial review.
+	// request's persisted adversarial review, honoring any runner-job or
+	// filing-actor scope on the request owner (audit #6700.1, WP-2864).
 	var common []*Project
 	var commonSet map[int64]bool
 	for i, uid := range viewerIDs {
-		u, err := s.userByID(ctx, s.db.R, uid)
-		if err != nil || u == nil {
-			return nil
+		var actor *Actor
+		if uid == r.userID {
+			actor = ownerActor
+		} else {
+			u, err := s.userByID(ctx, s.db.R, uid)
+			if err != nil || u == nil {
+				return nil
+			}
+			actor = &Actor{User: u, Agent: "waypoint/request-review"}
 		}
-		actor := &Actor{User: u, Agent: "waypoint/request-review"}
 		projects, err := s.ListProjects(ctx, actor, false)
 		if err != nil {
 			return nil

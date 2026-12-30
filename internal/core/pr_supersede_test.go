@@ -815,7 +815,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	if prStrangerTrailer.Agent == "" {
 		t.Fatal("test invariant: expected the trailer to set pr.Agent")
 	}
-	for _, p := range []*PullRequest{prMirror, prMirrorWithTrailer, prSpoofBody, prSpoofBodyWithTrailer, prFork, prEvilBot, prRenovatePrefix, prBareBot, prStranger, prStrangerTrailer} {
+	for _, p := range []*PullRequest{prMirror, prMirrorWithTrailer, prMirrorPlain, prSpoofBody, prSpoofBodyWithTrailer, prFork, prEvilBot, prRenovatePrefix, prBareBot, prStranger, prStrangerTrailer} {
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, p.ID); err != nil {
 			t.Fatal(err)
 		}

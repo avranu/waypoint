@@ -10,10 +10,30 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
+// errNoRunnableCheckout marks the definitive result from commandDirOnQ that a
+// command filed in an ephemeral runner job worktree has no allowed checkout to
+// run in (as distinct from transient DB or context errors).
+var errNoRunnableCheckout = errors.New("no runnable checkout")
+
+type noRunnableCheckoutError struct {
+	err error
+}
+
+func (e *noRunnableCheckoutError) Error() string   { return e.err.Error() }
+func (e *noRunnableCheckoutError) Unwrap() []error { return []error{e.err, errNoRunnableCheckout} }
+
+func isNoRunnableCheckoutErr(err error) bool {
+	return errors.Is(err, ErrNoRunner) || errors.Is(err, errNoRunnableCheckout)
+}
+
 // commandDir is where a request's command runs on ownerID's runner on
 // machine (WP-2279); see commandDirOn.
 func (s *Service) commandDir(ctx context.Context, ownerID int64, machine, dir, repo string) (string, error) {
-	return s.commandDirOn(ctx, ownerID, s.runnerOnMachine(ctx, ownerID, machine), dir, repo)
+	rn, err := s.runnerOnMachineQ(ctx, s.db.R, ownerID, machine)
+	if err != nil {
+		return "", err
+	}
+	return s.commandDirOnQ(ctx, s.db.R, ownerID, rn, dir, repo)
 }
 
 // commandDirOn is where a request's command runs on rn, ownerID's runner on
@@ -29,6 +49,10 @@ func (s *Service) commandDir(ctx context.Context, ownerID int64, machine, dir, r
 // Every other directory is returned as it is, for the runner's --allow
 // check to judge.
 func (s *Service) commandDirOn(ctx context.Context, ownerID int64, rn *Runner, dir, repo string) (string, error) {
+	return s.commandDirOnQ(ctx, s.db.R, ownerID, rn, dir, repo)
+}
+
+func (s *Service) commandDirOnQ(ctx context.Context, q queryer, ownerID int64, rn *Runner, dir, repo string) (string, error) {
 	c, ok := cleanDir(dir)
 	if !ok {
 		return dir, nil
@@ -44,7 +68,11 @@ func (s *Service) commandDirOn(ctx context.Context, ownerID int64, rn *Runner, d
 	if rn == nil {
 		return "", ErrNoRunner
 	}
-	if co := s.allowedCheckout(ctx, ownerID, rn, repo, work); co != "" {
+	co, err := s.allowedCheckoutQ(ctx, q, ownerID, rn, repo, work)
+	if err != nil {
+		return "", err
+	}
+	if co != "" {
 		return path.Join(co, rel), nil
 	}
 	if rel == "" && len(rn.AllowedDirs) == 1 {
@@ -54,8 +82,10 @@ func (s *Service) commandDirOn(ctx context.Context, ownerID int64, rn *Runner, d
 	if repo != "" {
 		what = "no session on " + rn.Name + " recorded a checkout of " + repo + " that it allows"
 	}
-	return "", kernel.Invalid("it was filed in runner job worktree %s, which is removed when the job ends, and %s (%s allows %s); file it again with --dir naming an allowed directory",
-		c, what, rn.Name, orNone(rn.AllowedDirs))
+	return "", &noRunnableCheckoutError{err: kernel.Invalid(
+		"it was filed in runner job worktree %s, which is removed when the job ends, and %s (%s allows %s); file it again with --dir naming an allowed directory",
+		c, what, rn.Name, orNone(rn.AllowedDirs),
+	)}
 }
 
 func orNone(dirs []string) string {
@@ -171,35 +201,39 @@ func allDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
-// allowedCheckout is the checkout of repo (owner/name) that rn allows, as
+// allowedCheckoutQ is the checkout of repo (owner/name) that rn allows, as
 // the latest of ownerID's sessions on rn's machine to record one says: the
 // root git reports for the session's cwd (agent_sessions.root), never a
-// directory picked by its name. "" when there is none.
-func (s *Service) allowedCheckout(ctx context.Context, ownerID int64, rn *Runner, repo string, work []string) string {
+// directory picked by its name. ("", nil) when there is none; non-nil error on
+// DB/context failure so callers never confuse transient errors with no checkout.
+func (s *Service) allowedCheckoutQ(ctx context.Context, q queryer, ownerID int64, rn *Runner, repo string, work []string) (string, error) {
 	if repo == "" {
-		return ""
+		return "", nil
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT root FROM agent_sessions
+	rows, err := q.QueryContext(ctx, `SELECT root FROM agent_sessions
 		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
 		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`, ownerID, rn.Name, repo)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var root string
-		if rows.Scan(&root) != nil {
-			continue
+		if err := rows.Scan(&root); err != nil {
+			return "", err
 		}
 		c, ok := cleanDir(root)
 		if !ok {
 			continue
 		}
 		if _, job := jobWorktreeSubdir(c, work...); !job && dirAllowed(c, rn.AllowedDirs) {
-			return c
+			return c, nil
 		}
 	}
-	return ""
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return "", nil
 }
 
 // fillRunsIn sets RunsIn or CantRunIn on list's command cells as RunCell
@@ -231,8 +265,10 @@ func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request)
 			switch {
 			case errors.Is(err, ErrNoRunner):
 				// The page says there is no runner there already.
-			case err != nil:
+			case errors.Is(err, errNoRunnableCheckout):
 				c.CantRunIn = err.Error()
+			case err != nil:
+				return err
 			case got != dir:
 				c.RunsIn = got
 			}
