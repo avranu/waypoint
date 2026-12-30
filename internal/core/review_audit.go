@@ -2279,7 +2279,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	// audit stays as it was (audit 4779.1).
 	aimAt := func(fam string, chain []AgentModel, weakest string) bool {
 		if offOnly {
-			chain = s.offClaudeOf(ctx, st.userID, weakest, fam, chain)
+			chain = s.offClaudeOfFor(ctx, st.userID, st.projectID, weakest, fam, chain)
 		}
 		if fam == "" || len(chain) == 0 {
 			return false
@@ -2308,6 +2308,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	// ceiling with autopilot off, bypassed under hard pause above).
 	filterOffClaude := func(repo string) error {
 		if offOnly && in.targetFamily != "" {
+			if in.gatewayPaid == "" {
+				in.gatewayPaid = "allowed"
+			}
 			return nil
 		}
 		if offOnly {
@@ -2324,6 +2327,17 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 				return auditRefused{fmt.Errorf("no competent non-Claude model is available while Claude quota is low")}
 			}
 			in.chain = offChain
+			// Delegate non-Claude frontier routing to OpenLLMs: exclude the
+			// exhausted Claude family and allow paid/subscription pools (e.g.
+			// behind-pace Antigravity Gemini, OpenCode Go, Cursor) so OpenLLMs
+			// routes by live availability without Waypoint duplicating quota
+			// tracking (WP-3004, OPEN-966).
+			if !slices.Contains(in.excludeFamilies, "claude") {
+				in.excludeFamilies = append(in.excludeFamilies, "claude")
+			}
+			if in.gatewayPaid == "" {
+				in.gatewayPaid = "allowed"
+			}
 			return nil
 		}
 		chain, ok := gate.chain(in.chain)

@@ -127,7 +127,7 @@ func init() {
 	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd, qualityCoverageCmd, qualityPipelineCmd}
 	envCmd.subs = slices.DeleteFunc(envCmd.subs, func(s *command) bool { return s == envDeployCmd })
 	logCmd.name = "time"
-	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, reportHealthCmd, activityCmd, reportQualityCmd,
+	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, reportHealthCmd, reportDigestCmd, activityCmd, reportQualityCmd,
 		usageMeaningCmd, usageFeatureCmd, reportTasksCmd, reportRequestsCmd}
 	recordCmd.subs = []*command{recordUsageCmd, logCmd, envDeployCmd}
 	for _, cmd := range []*command{activityCmd, mistakesCmd, logCmd, usageMeaningCmd, usageFeatureCmd, envDeployCmd} {
