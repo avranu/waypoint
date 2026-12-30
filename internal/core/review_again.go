@@ -1017,33 +1017,6 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doEnd:
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
-	case doRelease:
-		if bp.facts != nil && bp.facts.noUndecidedRelease {
-			todo, lines, err := s.againTodoLines(ctx, audit)
-			if err != nil {
-				return "", "", err
-			}
-			if len(todo) > 0 {
-				s.recordShipHold(ctx, actor, g.issueID, g.taskPID, audit, round, holdRound, len(todo))
-				return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
-					g.label(), audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
-			}
-		}
-		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
-		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, round, in.AuditID, in.Check)
-		if uerr != nil {
-			return "", "", uerr
-		}
-		if unverifiedPost {
-			s.noteUncheckedPostCheck(ctx, round)
-			if bp.facts != nil {
-				bp.facts.uncheckedPostCheck = round
-			}
-		}
-		if bp.facts != nil {
-			bp.facts.released = round
-		}
-		return "", "", nil
 	}
 	if audit == 0 {
 		return "", "", nil
@@ -4132,6 +4105,8 @@ func (bp *beforePR) clearShip() {
 	bp.UncheckedPostCheck = false
 	bp.DecidedHeadSHA = ""
 	bp.LoopEscalation = nil
+	bp.FixJobID, bp.FixAttempts, bp.FixAt, bp.FixModel = 0, 0, 0, ""
+	bp.RecoveryAuditID, bp.RecoveryAttempts, bp.RecoveryAt = 0, 0, 0
 	bp.facts = nil
 }
 
@@ -4186,46 +4161,6 @@ func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
 // (Audit #2825.2, #2843.4, WP-2392). Early intra-round diagnosis guidance
 // triggers at check 3+ long before this failsafe is reached.
 const maxRoundChecks = reviewRoundsCap
-
-// hasUnverifiedPostCheckFix reports whether round has an unverified post-check
-// fix (even when undecided findings put in.Check in checkDisagreed) or an
-// unfinished/failed follow-up commit-keyed mark check (sha != "") that must
-// persist before_pr.unchecked_post_check on release (Audit #2825.1, #2837.1,
-// #2865.3).
-func (s *Service) hasUnverifiedPostCheckFix(ctx context.Context, round, auditID int64, checkState string) (bool, error) {
-	if checkState == checkResolvedFixed {
-		return true, nil
-	}
-	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
-	if err != nil {
-		return false, err
-	}
-	if cid == 0 {
-		return false, nil
-	}
-	var status, reqKey string
-	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, request_key FROM code_audits WHERE id = ?`, cid).Scan(&status, &created, &reqKey); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
-	}
-	_, sha, hasKey := parseCheckAuditKey(reqKey)
-	if status != AuditDone {
-		return hasKey && sha != "", nil
-	}
-	if hasKey && sha != "" {
-		if bp := roundBeforePR(ctx, s.db.R, round); bp != nil && bp.CheckErr != "" && bp.CheckErrAt >= created {
-			return true, nil
-		}
-	}
-	fixedPost, _, err := s.fixedAfterCheck(ctx, s.db.R, round, auditID, cid, created)
-	if err != nil {
-		return false, err
-	}
-	return fixedPost, nil
-}
 
 // hasDisputedCriticalHigh reports whether any done check audit in checks
 // contains a critical or high finding that the session rejected (rather than

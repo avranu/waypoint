@@ -15,14 +15,14 @@ func TestReviewAgainConflictReturns(t *testing.T) {
 		change func(e *loopEnv, round int64)
 	}{
 		{"another ship recorded a newer round", func(e *loopEnv, round int64) {
-			e.exec(`INSERT INTO work_log(issue_id, kind, state, session_id, run_id, user_id, agent, prompt, created_at, updated_at)
-				SELECT issue_id, 'review', 'skipped', session_id, run_id, user_id, 'claude', '', 1, 1 FROM work_log WHERE id = ?`, round)
+			e.exec(`INSERT INTO work_log(issue_id, kind, state, reason, session_id, run_id, user_id, agent, prompt, created_at, updated_at)
+				SELECT issue_id, 'review', 'skipped', 'the agent skipped it: raced', session_id, run_id, user_id, 'claude', '', 1, 1 FROM work_log WHERE id = ?`, round)
 		}},
 		{"the round's report was taken back (not started)", func(e *loopEnv, round int64) {
 			e.exec(`UPDATE work_log SET started_at = NULL WHERE id = ?`, round)
 		}},
 		{"the round is in a state no report can end", func(e *loopEnv, round int64) {
-			e.exec(`UPDATE work_log SET state = 'skipped' WHERE id = ?`, round)
+			e.exec(`UPDATE work_log SET state = 'skipped', reason = 'the agent skipped it: raced' WHERE id = ?`, round)
 		}},
 		{"another ship decided the round first", func(e *loopEnv, round int64) {
 			var issue, audit int64

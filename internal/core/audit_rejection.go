@@ -44,8 +44,9 @@ type rejectionDisagreementRefusal struct{ error }
 
 func (e *rejectionDisagreementRefusal) Unwrap() error { return e.error }
 
-// rejectsOwnRound: the actor is the round's own job, or the session the
-// round was started for, rejecting findings of that round's audits. Those
+// rejectsOwnRound: the actor is the round's own job (a babysit round's, or a
+// review round's running pre-PR fixer), or the session the round was started
+// for, rejecting findings of that round's audits. Those
 // are the round's to answer and aren't held to the finder's strength (WP-750).
 func rejectsOwnRound(ctx context.Context, q queryer, actor *Actor, audit int64, key string) (bool, error) {
 	if actor.RunnerJob != 0 {
@@ -56,12 +57,21 @@ func rejectsOwnRound(ctx context.Context, q queryer, actor *Actor, audit int64, 
 		}
 	}
 	rest, ok := strings.CutPrefix(key, "review-round:")
-	if !ok || actor.Session == 0 {
+	if !ok {
 		return false, nil
 	}
 	num, _, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
 	if err != nil {
+		return false, nil
+	}
+	if actor.RunnerJob != 0 {
+		ok, err := found(q.QueryRowContext(ctx, `SELECT 1 FROM runner_jobs WHERE id = ? AND source = 'review_fix' AND source_id = ? AND state = 'running'`, actor.RunnerJob, round))
+		if ok || err != nil {
+			return ok, err
+		}
+	}
+	if actor.Session == 0 {
 		return false, nil
 	}
 	return found(q.QueryRowContext(ctx, `SELECT 1 FROM work_log WHERE id = ? AND kind = 'review' AND session_id = ?`, round, actor.Session))

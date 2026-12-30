@@ -472,15 +472,26 @@ func (s *Service) roundAtStopByID(ctx context.Context, t *tx, x *AgentSession, r
 	if err != nil {
 		return false, err
 	}
-	if own != 0 {
-		reason = ""
+	// An audit-backed round (own wp audit report OR completed runner audit in
+	// code_audits) already has structured findings; an empty Stop LastMessage
+	// (e.g. Antigravity hooks) must never mark it read_state='failed' or
+	// "the session stopped without a report" (WP-2758, WP-2584).
+	auditBacked := own != 0
+	if !auditBacked && in.Audit == AuditDone && !in.ReadNothing && in.AuditID != 0 {
+		if total, fixed, rejected, err = s.auditReportCounts(ctx, t, r.id, in.AuditID); err != nil {
+			return false, err
+		}
+		auditBacked = true
+	}
+	if auditBacked {
+		read, reason = readDone, ""
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, reason = ?, ended_at = ?, read_state = ?, read_at = ?, updated_at = ? WHERE id = ? AND state = 'running'`,
 		body, reason, at, read, at+reviewReadDelay.Milliseconds(), s.nowMS(), r.id); err != nil {
 		return false, err
 	}
 	s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
-	if own != 0 {
+	if auditBacked {
 		if err := s.countOwnRound(ctx, t, r.issueID, r.id, total, fixed, rejected, at); err != nil {
 			return false, err
 		}
@@ -545,8 +556,8 @@ const reviewInterruptsMax = 3
 // new one (wp ship --review --force) ended interrupted, and roundRestarted
 // why a pending round started over because the ship's head is newer than the
 // one its audit reads (roundBehind). The review went on in the new round, so
-// neither counts towards reviewInterruptsMax, and neither is opened as a
-// round that never ran (shipSettledRounds, doReleaseAfterRunEnded) (WP-1325).
+// neither counts towards reviewInterruptsMax, and neither is recovered or
+// escalated as a round that failed (shipSettledRounds) (WP-1325, WP-2622).
 const (
 	roundReplaced  = "replaced by another review the agent asked for"
 	roundRestarted = "more was committed since its review was asked for"

@@ -143,9 +143,10 @@ func TestHeldReviewWatchdogLeavesAWorkingSession(t *testing.T) {
 	}
 }
 
-// The review can't start: the pull request opens anyway, the task and run
-// finish as wp ship would have, the person hears why, and autopilot moves
-// on.
+// The review can't start and no recovery audit runner is available: Waypoint
+// keeps the branch pushed with NO unarmed PR opened, halts the round cleanly,
+// comments on the task, files a deduplicated human request, holds the task,
+// and autopilot moves on to the next task (WP-2622, WP-ADR176).
 func TestHeldReviewFailsOpen(t *testing.T) {
 	a, g, first := heldEnv(t)
 	second := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
@@ -161,34 +162,36 @@ func TestHeldReviewFailsOpen(t *testing.T) {
 	}
 	a.tick(2 * time.Minute)
 	created, _, _, _ := g.snapshot()
-	if len(created) != 1 || !strings.Contains(created[0].Body, "without an adversarial review") || !strings.Contains(created[0].Body, "What changed.") {
-		t.Fatalf("created = %+v", created)
+	if len(created) != 0 {
+		t.Fatalf("created = %+v, want 0 unarmed PRs", created)
 	}
-	var armed, babysat int
-	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
-	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM babysits`).Scan(&babysat)
-	if armed != 0 || babysat != 1 {
-		t.Errorf("armed %d, babysat %d (want unarmed=0, babysat=1)", armed, babysat)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set on escalated round, got %+v", bp)
 	}
 	d, err := a.s.GetIssue(a.ctx, a.admin, first.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Status.Name != "In Review" || d.ClaimedBy != "" {
+	if d.Status.Name == "In Review" || d.ClaimedBy != "" {
 		t.Errorf("task = %s, claimed by %q", d.Status.Name, d.ClaimedBy)
 	}
 	var comments int
-	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM comments WHERE issue_id = ? AND body LIKE 'No adversarial review ran%'`, first.ID).Scan(&comments)
+	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM comments WHERE issue_id = ? AND body LIKE 'Pre-PR adversarial review%'`, first.ID).Scan(&comments)
 	if comments != 1 {
-		t.Errorf("comments = %d", comments)
+		t.Errorf("escalation comments = %d, want 1", comments)
+	}
+	var reqCount int
+	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, id)).Scan(&reqCount)
+	if reqCount != 1 {
+		t.Errorf("escalation requests = %d, want 1", reqCount)
 	}
 	var ended sql.NullInt64
 	var outcome string
 	_ = a.s.db.R.QueryRow(`SELECT ended_at, outcome FROM agent_runs WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, first.ID).Scan(&ended, &outcome)
-	if !ended.Valid || outcome != "done" {
-		t.Errorf("run = %v %q", ended, outcome)
+	if !ended.Valid || outcome != "released" {
+		t.Errorf("run = %v %q, want ended released", ended, outcome)
 	}
-	if n := a.lastNotice(); !strings.Contains(n, "without its adversarial review") || !strings.Contains(n, "tmux went away") {
+	if n := a.lastNotice(); !strings.Contains(n, "did not settle") || !strings.Contains(n, "tmux went away") {
 		t.Errorf("notice = %q", n)
 	}
 	var in AutopilotJob
@@ -244,26 +247,34 @@ func TestHeldShipNotUrgent(t *testing.T) {
 	}
 }
 
-// When Waypoint opens it because the review couldn't run, nobody ran a
-// command to read the note, so the person's notice says it (WP-543).
+// Even when --urgent was passed, a review that fails to start must NOT open
+// an unarmed PR; it escalates cleanly and notifies the person (WP-2622).
 func TestHeldReviewFailsOpenUrgent(t *testing.T) {
-	a, _, _ := heldEnv(t, func(in *OpenPRInput) { in.Urgent = true })
+	a, g, _ := heldEnv(t, func(in *OpenPRInput) { in.Urgent = true })
 	a.stopWith("Waiting for the review.")
+	id := a.heldRound()
 	a.tick(61 * time.Second)
 	if len(a.jobs) != 1 {
 		t.Fatalf("jobs = %+v", a.jobs)
 	}
 	a.failJob(1, "failed", "tmux went away")
 	a.tick(2 * time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %+v, want 0 unarmed PRs", created)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set on escalated round, got %+v", bp)
+	}
 	var n string
-	_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%without its adversarial review'`).Scan(&n)
-	if !strings.Contains(n, "cut the line") || !strings.Contains(n, "--off") {
+	_ = a.s.db.R.QueryRow(`SELECT body FROM notifications WHERE title LIKE '%pre-PR review did not settle%'`).Scan(&n)
+	if !strings.Contains(n, "tmux went away") || !strings.Contains(n, "did not open an unarmed pull request") {
 		t.Errorf("notice = %q", n)
 	}
 }
 
-// Whose cancel it was decides: a person's stays a decision, Waypoint's
-// own is a failure.
+// Whose cancel it was decides: a person's stays a decision (holds without
+// escalating); Waypoint's own cancel triggers recovery/escalation without
+// opening an unarmed PR (WP-2622).
 func TestHeldReviewCancelled(t *testing.T) {
 	t.Run("by a person", func(t *testing.T) {
 		a, g, _ := heldEnv(t)
@@ -288,11 +299,15 @@ func TestHeldReviewCancelled(t *testing.T) {
 	t.Run("by Waypoint", func(t *testing.T) {
 		a, g, _ := heldEnv(t)
 		a.stopWith("Waiting for the review.")
+		id := a.heldRound()
 		a.tick(61 * time.Second)
 		a.failJob(1, "cancelled", "No runner finished it within 12 minutes.")
 		a.tick(2 * time.Minute)
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("opened %+v", created)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %+v, want 0 unarmed PRs", created)
+		}
+		if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+			t.Fatalf("expected ShipStop set after Waypoint cancel escalation, got %+v", bp)
 		}
 	})
 }
@@ -311,13 +326,21 @@ func TestHeldReviewDoneStaysStopped(t *testing.T) {
 	}
 }
 
-// The forge is down: Waypoint keeps trying, then says so.
+// The forge is down when shipping a cleanly reviewed round: Waypoint keeps
+// trying for heldShipRetry, then stops the step and says so.
 func TestHeldReviewOpenFails(t *testing.T) {
-	a, g, _ := heldEnv(t)
+	a, box, g := firstEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+	if _, err := a.s.AgentTake(a.ctx, a.ag, first.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := a.ship(first.Key, ShipAuto, func(in *OpenPRInput) { in.Body = "What changed." }); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
 	g.createErr = errors.New("forge unavailable")
 	a.stopWith("Waiting for the review.")
 	a.tick(61 * time.Second)
-	a.failJob(1, "failed", "tmux went away")
+	a.endAudit(box, "done")
 	a.tick(2 * time.Minute)
 	if st := a.step(); st.state != StepWaiting || !strings.Contains(st.detail, "forge unavailable") {
 		t.Fatalf("step = %+v", st)
@@ -337,7 +360,8 @@ func TestHeldReviewOpenFails(t *testing.T) {
 
 func (a *apEnv) heldKey() string { return a.round(a.heldRound()).key }
 
-// No runner comes back: the task isn't left waiting for one.
+// No runner comes back: after heldNoRunnerWait the round fails and escalates
+// without opening an unarmed PR (WP-2622).
 func TestHeldReviewNoRunner(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
@@ -358,12 +382,16 @@ func TestHeldReviewNoRunner(t *testing.T) {
 	if r := a.round(id); r.state != RoundFailed || !strings.Contains(a.reason(id), "no runner was online") {
 		t.Fatalf("round = %+v %q", r, a.reason(id))
 	}
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("opened %+v", created)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %+v, want 0 unarmed PRs", created)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set after no-runner escalation, got %+v", bp)
 	}
 }
 
-// A screen that never comes free gives up too, after longer.
+// A screen that never comes free gives up after heldScreenWait and escalates
+// without opening an unarmed PR (WP-2622).
 func TestHeldReviewBusyScreen(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
@@ -380,8 +408,11 @@ func TestHeldReviewBusyScreen(t *testing.T) {
 		t.Fatalf("round = %+v, reason %q", r, a.reason(id))
 	}
 	a.tick(time.Second)
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("opened %+v", created)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %+v, want 0 unarmed PRs", created)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set after busy-screen escalation, got %+v", bp)
 	}
 }
 
@@ -460,8 +491,8 @@ func TestHeldReviewAutopilotOffThenStopped(t *testing.T) {
 	}
 }
 
-// A review that can't run after the switch opens its pull request without
-// it, as it would with autopilot on, and nothing starts after it.
+// A review that can't run after autopilot is turned off escalates without
+// opening an unarmed PR, and nothing starts after it (WP-2622).
 func TestHeldReviewAutopilotOffAfterFailure(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
@@ -476,10 +507,13 @@ func TestHeldReviewAutopilotOffAfterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.tick(2 * time.Minute)
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("opened %+v", created)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %+v, want 0 unarmed PRs", created)
 	}
-	if n := a.lastNotice(); !strings.Contains(n, "opened without its adversarial review") {
+	if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop set after escalation, got %+v", bp)
+	}
+	if n := a.lastNotice(); !strings.Contains(n, "did not settle") {
 		t.Errorf("notice = %q", n)
 	}
 	if st := a.step(); st.state != StepStopped || st.reason != "off" {
@@ -512,8 +546,11 @@ func TestHeldReviewWaitsCountFromTheTrouble(t *testing.T) {
 		if r := a.round(id); r.state != RoundFailed {
 			t.Fatalf("round = %+v", r)
 		}
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("opened %+v", created)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %+v, want 0 unarmed PRs", created)
+		}
+		if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.ShipStop == "" {
+			t.Fatalf("expected ShipStop set after escalation, got %+v", bp)
 		}
 	})
 	t.Run("a busy screen after a long audit queue", func(t *testing.T) {
@@ -561,13 +598,11 @@ func TestHeldReviewWaitsCountFromTheTrouble(t *testing.T) {
 			t.Fatalf("round = %+v, reason %q", r, reason)
 		}
 		a.tick(time.Second)
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("opened %+v", created)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %+v, want 0 unarmed PRs (dispatches pre-PR fixer instead)", created)
 		}
-		var comment string
-		if err := a.s.db.R.QueryRow(`SELECT body FROM comments WHERE issue_id = (SELECT issue_id FROM work_log WHERE id = ?) AND body LIKE '%before this pull request%' ORDER BY id DESC LIMIT 1`, id).Scan(&comment); err != nil ||
-			!strings.HasPrefix(comment, "The adversarial review's findings weren't given to the session before this pull request: ") {
-			t.Errorf("comment = %q, %v", comment, err)
+		if bp := roundBeforePR(a.ctx, a.s.db.R, id); bp == nil || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+			t.Fatalf("expected pre-PR fixer dispatched for completed audit findings, got %+v", bp)
 		}
 	})
 	t.Run("a busy screen after outwaiting the audit", func(t *testing.T) {
@@ -1027,9 +1062,9 @@ func TestReviewRunningAutopilotOffSubagentStop(t *testing.T) {
 }
 
 // A pull request Waypoint opens with no review says how many problems the
-// round's Haiku checks confirmed before the reviewing model failed, and the
-// audit that holds them: in the pull request's body and in the task's
-// comment (WP-1320).
+// Escalation of an unsettled pre-PR round cites what the round's Haiku checks
+// confirmed before the reviewing model failed: in the task's comment, the
+// notice, and the human request — without opening an unarmed PR (WP-1320, WP-2622).
 func TestHeldShipSaysWhatThePanelConfirmed(t *testing.T) {
 	a, g, first := heldEnv(t)
 	a.exec(`PRAGMA foreign_keys = OFF`)
@@ -1053,28 +1088,32 @@ func TestHeldShipSaysWhatThePanelConfirmed(t *testing.T) {
 		{Check: "goals", State: "done", From: "aaaaaaaa", To: "bbbbbbbb", Leads: []PanelLead{lead("1"), lead("2")}}}}, 1, 0, nil)
 	a.tick(2 * time.Minute)
 	created, _, _, _ := g.snapshot()
-	want := fmt.Sprintf("Haiku checks confirmed 2 problems against the code; audit #%d holds them (`wp audit show %d`)", audit, audit)
-	if len(created) != 1 || !strings.Contains(created[0].Body, want) {
-		t.Fatalf("the pull request's body lacks %q: %+v", want, created)
+	if len(created) != 0 {
+		t.Fatalf("opened %d unarmed PRs, want 0", len(created))
 	}
+	want := fmt.Sprintf("Haiku checks confirmed 2 problems against the code; audit #%d holds them (`wp audit show %d`)", audit, audit)
 	var comment string
-	_ = a.s.db.R.QueryRow(`SELECT body FROM comments WHERE issue_id = ? AND body LIKE 'No adversarial review ran%'`, first.ID).Scan(&comment)
+	_ = a.s.db.R.QueryRow(`SELECT body FROM comments WHERE issue_id = ? AND body LIKE 'Pre-PR adversarial review%'`, first.ID).Scan(&comment)
 	if !strings.Contains(comment, want) {
 		t.Errorf("the task's comment lacks %q: %q", want, comment)
 	}
 	if n := a.lastNotice(); !strings.Contains(n, want) {
 		t.Errorf("the notice lacks %q: %q", want, n)
 	}
+	var reqBody string
+	_ = a.s.db.R.QueryRow(`SELECT body FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, id)).Scan(&reqBody)
+	if !strings.Contains(reqBody, want) {
+		t.Errorf("the escalation request lacks %q: %q", want, reqBody)
+	}
 }
 
 // A ship held for its review that was stacked on an open parent: the
 // record says the base came from stacking, and when Waypoint opens it after
-// the parent merged in the meantime, it reads the parent again as a live
-// ship does and opens into the default branch, not the parent's branch the
-// merge may have deleted (WP-1670).
+// the review finishes and the parent merged in the meantime, it reads the
+// parent again as a live ship does and opens into the default branch, not the
+// parent's branch the merge may have deleted (WP-1670).
 func TestHeldStackedShipReadsItsParentAgain(t *testing.T) {
-	a, _, g := firstEnv(t)
-	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'auditbox'`)
+	a, box, g := firstEnv(t)
 	parent, err := a.s.OpenPullRequest(a.ctx, a.admin, OpenPRInput{Project: a.p.Key, Repo: "acme/app", Head: "gate-go", Title: "Gate", Base: "main"})
 	if err != nil || parent.Pull == nil {
 		t.Fatalf("parent = %+v, %v", parent, err)
@@ -1098,10 +1137,7 @@ func TestHeldStackedShipReadsItsParentAgain(t *testing.T) {
 	g.mu.Unlock()
 	a.stopWith("Waiting for the review.")
 	a.tick(61 * time.Second)
-	if len(a.jobs) != 1 {
-		t.Fatalf("jobs = %+v", a.jobs)
-	}
-	a.failJob(1, "failed", "tmux went away")
+	a.endAudit(box, "done")
 	a.tick(2 * time.Minute)
 	created, _, _, _ := g.snapshot()
 	if len(created) != 2 || created[1].Head != "wp-1-first" || created[1].Base != "main" {

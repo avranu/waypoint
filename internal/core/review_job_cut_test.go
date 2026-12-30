@@ -88,7 +88,7 @@ func TestReviewJobNeverClaimedIsRetried(t *testing.T) {
 }
 
 // Cut reviewJobTries times, the round fails, says how often and why, and
-// Waypoint opens the pull request.
+// Waypoint escalates without opening an unarmed PR (WP-2622, WP-ADR176).
 func TestReviewJobCutForGoodFailsTheRound(t *testing.T) {
 	a, g, round := reviewJobQueued(t)
 	for try := 1; try <= reviewJobTries; try++ {
@@ -110,8 +110,11 @@ func TestReviewJobCutForGoodFailsTheRound(t *testing.T) {
 	if r.state != RoundFailed || !strings.Contains(a.roundReason(round), "3 times") {
 		t.Fatalf("round = %s: %q", r.state, a.roundReason(round))
 	}
-	if len(g.created) != 1 {
-		t.Fatalf("opened %d pull requests", len(g.created))
+	if len(g.created) != 0 {
+		t.Fatalf("opened %d unarmed pull requests, want 0", len(g.created))
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, round); bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+		t.Fatalf("expected pre-PR fixer dispatched or round escalated, got %+v", bp)
 	}
 }
 

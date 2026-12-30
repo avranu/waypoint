@@ -51,6 +51,7 @@ type OpenPRInput struct {
 	// reviewFirstIntent fails closed if no review can be scheduled (WP-2834).
 	requireReview   bool
 	expectedHeadSHA string
+	roundID         int64
 	stillMay        func(context.Context) string
 	Force           bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
@@ -603,10 +604,6 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	var blockReason string
 	quotaHold := false
 	switch {
-	case in.facts != nil && in.facts.capUnarmed != 0:
-		blockRound = in.facts.capUnarmed
-		blockBlocking = in.facts.capBlocking
-		blockReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
 	case in.facts != nil && in.facts.uncheckedPostCheck != 0:
 		blockRound = in.facts.uncheckedPostCheck
 		blockReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"

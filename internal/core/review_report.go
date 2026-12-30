@@ -499,12 +499,20 @@ func (s *Service) ownReportCounts(ctx context.Context, q queryer, round int64) (
 	if err = q.QueryRowContext(ctx, `SELECT coalesce(`+againOwnSQL+`, 0) FROM work_log w WHERE w.id = ?`, round).Scan(&own); err != nil || own == 0 {
 		return 0, 0, 0, 0, err
 	}
+	total, fixed, rejected, err = s.auditReportCounts(ctx, q, round, own)
+	return own, total, fixed, rejected, err
+}
+
+// auditReportCounts returns the finding counts of a round's completed audit
+// (from review_again_decisions when already decided, else from
+// code_audit_findings for auditID).
+func (s *Service) auditReportCounts(ctx context.Context, q queryer, round, auditID int64) (total, fixed, rejected int, err error) {
 	err = q.QueryRowContext(ctx, `SELECT findings, fixed, rejected FROM review_again_decisions WHERE round_id = ?`, round).Scan(&total, &fixed, &rejected)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(state = 'fixed'), 0), coalesce(sum(state = 'rejected'), 0) FROM code_audit_findings WHERE audit_id = ?`, own).
+		err = q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(state = 'fixed'), 0), coalesce(sum(state IN ('rejected', 'dismissed')), 0) FROM code_audit_findings WHERE audit_id = ?`, auditID).
 			Scan(&total, &fixed, &rejected)
 	}
-	return own, total, fixed, rejected, err
+	return total, fixed, rejected, err
 }
 
 // reportRoundOf is the round a report lands on: the one wp ship --pr in the

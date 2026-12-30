@@ -62,11 +62,9 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 															if unshipped && !runOpen && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
 																t.Fatalf("a round of a held ship whose run ended stays %s: %s", state, name())
 															}
-															if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen && out.Do != doReleaseAfterRunEnded {
-																t.Fatalf("a round the ended run left unshipped isn't named for release: %s", name())
-															}
-															if out.Do == doReleaseAfterRunEnded && (runOpen || prOpen || !unshipped || (!over && state != RoundDone)) {
-																t.Fatalf("released after the run ended when it hadn't, or shipped: %s", name())
+															if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen &&
+																out.Do != doShip && out.Do != doShipCarried && out.Do != doFix && out.Do != doRecover && out.Do != doEscalate && out.Do != doWait {
+																t.Fatalf("a round the ended run left unshipped isn't handled: %s", name())
 															}
 															if runOpen && out.Do == doNothing {
 																t.Fatalf("an open run is left alone: %s", name())
@@ -83,13 +81,13 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 															if (out.Do == doTell || out.Do == doWait) && out.Until <= 0 {
 																t.Fatalf("a wait or a tell with no time left that doesn't end: %s", name())
 															}
-															if (out.Do == doRelease || out.Do == doShipCarried) && out.Why == "" {
-																t.Fatalf("a release says nothing: %s", name())
+															if (out.Do == doFix || out.Do == doRecover || out.Do == doEscalate || out.Do == doShipCarried) && out.Why == "" {
+																t.Fatalf("a fix/recover/escalate/carried outcome says nothing: %s", name())
 															}
 															if (check == checkDisagreed || check == checkResolvedFixed) && (out.Do == doShip) {
 																t.Fatalf("shipped clean around a disagreeing or fixed-after-check check: %s", name())
 															}
-															if (check == checkQueued || check == checkRunning) && (out.Do == doShip || out.Do == doRelease) && since < 48*time.Hour {
+															if (check == checkQueued || check == checkRunning) && (out.Do == doShip || out.Do == doFix || out.Do == doRecover || out.Do == doEscalate) && since < 48*time.Hour && change < 48*time.Hour {
 																t.Fatalf("ended a round whose check is going: %s", name())
 															}
 															if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed || check == checkResolvedNoFix) && out.Do == doShip {
@@ -149,14 +147,22 @@ func TestDecideRoundCells(t *testing.T) {
 		in   roundIn
 		do   int
 	}{
-		{"done round, check disagreed, session gone: released, not shipped clean",
-			roundIn{State: RoundDone, Read: readDone, Audit: AuditDone, Check: checkDisagreed, CheckMarks: 1, RunOpen: true}, doRelease},
+		{"done round, check disagreed, session gone: dispatches pre-PR fixer, never opens unarmed",
+			roundIn{State: RoundDone, Read: readDone, Audit: AuditDone, Check: checkDisagreed, CheckMarks: 1, RunOpen: true}, doFix},
+		{"done round, check disagreed, session gone, fixer attempts exhausted: escalates",
+			roundIn{State: RoundDone, Read: readDone, Audit: AuditDone, Check: checkDisagreed, CheckMarks: 1, RunOpen: true, FixAttempts: prePRFixMaxAttempts}, doEscalate},
 		{"done round, check disagreed, session live and in time: the session has it",
 			roundIn{State: RoundDone, Read: readDone, Audit: AuditDone, Check: checkDisagreed, CheckMarks: 1, Session: true, RunOpen: true}, doTell},
 		{"running round, check agreed after the session ended: ships",
 			roundIn{State: RoundRunning, Check: checkAgreed, RunOpen: true}, doShip},
-		{"read gave up: released",
-			roundIn{State: RoundDone, Read: readFailed, Audit: AuditDone, RunOpen: true}, doRelease},
+		{"read gave up on audit-backed round with undecided findings: tells live session (WP-2758)",
+			roundIn{State: RoundDone, Read: readFailed, Audit: AuditDone, Undecided: 2, Session: true, RunOpen: true}, doTell},
+		{"read gave up on audit-backed round with all findings decided: ships cleanly (WP-2758)",
+			roundIn{State: RoundDone, Read: readFailed, Audit: AuditDone, RunOpen: true}, doShip},
+		{"read gave up on prose-only round (no structured audit): recovers on pushed branch",
+			roundIn{State: RoundDone, Read: readFailed, Decisions: 1, RunOpen: true, Unshipped: true}, doRecover},
+		{"read gave up on prose-only round after recovery cap: escalates",
+			roundIn{State: RoundDone, Read: readFailed, Decisions: 1, RunOpen: true, Unshipped: true, RecoveryAttempts: prePRRecoveryMaxAttempts}, doEscalate},
 		{"a check going for hours is not a report that never came",
 			roundIn{State: RoundRunning, Check: checkRunning, RunOpen: true, SinceStart: 5 * time.Hour, SinceChange: time.Minute}, doWait},
 		{"no check, no report after the limit: the round fails (the release is of a failed round)",
@@ -179,7 +185,7 @@ func TestDecideRoundCells(t *testing.T) {
 		{"a held ship's round running when its run ended: interrupted", roundIn{State: RoundRunning, Unshipped: true, Session: true}, doEnd},
 		{"superseded, still within the wait: waits", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: time.Minute}, doWait},
 		{"superseded, successor still live past the wait: waits", roundIn{State: RoundDone, Superseded: true, SuccessorLive: true, RunOpen: true, Unshipped: true, SinceChange: 48 * time.Hour}, doWait},
-		{"superseded and the wait is over with no live successor: released unarmed, never shipped as reviewed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doRelease},
+		{"superseded and the wait is over with no live successor: escalates, never opens unarmed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doEscalate},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
 		// c8217: Stopped branch bounds checkResolvedFixed/checkResolvedNoFix/checkAgreed by heldScreenWait.
 		{"stopped while checkResolvedFixed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedFixed, SinceChange: time.Minute}, doWait},
@@ -235,10 +241,12 @@ func TestDecideRoundReleaseOrHold(t *testing.T) {
 		do   int
 		why  string
 	}{
-		{"failed with a reason", roundIn{State: RoundFailed, RunOpen: true, Unshipped: true, Release: "tmux went away"}, doRelease, "tmux went away"},
+		{"failed with a reason: recovers automatically", roundIn{State: RoundFailed, RunOpen: true, Unshipped: true, Release: "tmux went away"}, doRecover, "tmux went away"},
+		{"failed with a reason after recovery cap: escalates", roundIn{State: RoundFailed, RunOpen: true, Unshipped: true, Release: "tmux went away", RecoveryAttempts: prePRRecoveryMaxAttempts}, doEscalate, "tmux went away"},
 		{"cancelled by a person", roundIn{State: RoundFailed, RunOpen: true, Unshipped: true}, doHold, ""},
 		{"replaced or asked again", roundIn{State: RoundInterrupted, RunOpen: true, Unshipped: true}, doHold, ""},
-		{"interrupted for the last time", roundIn{State: RoundInterrupted, RunOpen: true, Unshipped: true, Release: "interrupted 3 times"}, doRelease, "interrupted 3 times"},
+		{"interrupted for the last time: recovers automatically", roundIn{State: RoundInterrupted, RunOpen: true, Unshipped: true, Release: "interrupted 3 times"}, doRecover, "interrupted 3 times"},
+		{"interrupted with completed audit and undecided findings: dispatches fixer", roundIn{State: RoundInterrupted, Audit: AuditDone, Undecided: 2, RunOpen: true, Unshipped: true, Release: "interrupted 3 times"}, doFix, "interrupted 3 times"},
 	} {
 		out := decideRound(tc.in)
 		if out.Do != tc.do || (tc.why != "" && out.Why != tc.why) {
@@ -293,16 +301,17 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 							if out.To == "" || out.Why == "" {
 								t.Fatalf("an end that says nothing: %s", name())
 							}
-						case doReleaseAfterRunEnded:
+						case doFix, doRecover, doEscalate:
 							if !in.Unshipped || in.PROpen || in.PRGone || in.Linked || in.Resolved || in.Superseded || in.Newer || in.Taken || in.SinceEnd > strandedShipWindow || out.Why == "" {
-								t.Fatalf("released a round that is left alone: %s", name())
+								t.Fatalf("handled a round that is left alone: %s", name())
 							}
 						}
 						free := in.Unshipped && !in.PROpen && !in.PRGone && !in.Linked && !in.Resolved && !in.Superseded && !in.Newer && !in.Taken && in.SinceEnd <= strandedShipWindow
 						over := state == RoundSkipped || state == RoundFailed || state == RoundInterrupted
 						unreviewed := state == RoundDone && !in.reviewed()
-						if free && out.Do != doEnd && (!unreviewed || (out.Do != doTell && out.Do != doWait)) && (state == RoundDone || (over && in.Release != "")) && out.Do != doReleaseAfterRunEnded {
-							t.Fatalf("an unshipped round of an ended run isn't released: %s", name())
+						handled := out.Do == doShip || out.Do == doShipCarried || out.Do == doFix || out.Do == doRecover || out.Do == doEscalate || out.Do == doWait
+						if free && out.Do != doEnd && (!unreviewed || (out.Do != doTell && out.Do != doWait)) && (state == RoundDone || (over && in.Release != "")) && !handled {
+							t.Fatalf("an unshipped round of an ended run isn't handled: %s", name())
 						}
 						if free && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
 							t.Fatalf("an unshipped round of an ended run keeps going: %s", name())
@@ -312,8 +321,8 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 			}
 		}
 	}
-	// Verify ended rounds remain invariant to Read and Check across every state,
-	// audit value, and representative flag masks across the 11-bit space.
+	// Verify ended rounds handle every Read x Check combination without stranding
+	// or returning an empty wait/settled reason.
 	sampleMasks := []int{0, 1 << 0, 1 << 9, (1 << 0) | (1 << 9), (1 << 2) | (1 << 3), (1 << 4) | (1 << 9), (1 << 5) | (1 << 6), (1 << 7) | (1 << 8) | (1 << 9), (1 << 10) | (1 << 9), (1 << 11) - 1}
 	for _, state := range states {
 		for _, audit := range audits {
@@ -327,14 +336,25 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 				if state == RoundSkipped || state == RoundFailed || state == RoundInterrupted {
 					base.Release = "the review " + state
 				}
-				want := decideRound(base)
 				for _, read := range reads {
 					for _, check := range checks {
 						alt := base
 						alt.Read, alt.Check = read, check
 						n++
-						if got := decideRound(alt); got != want {
-							t.Fatalf("ended round varied with read=%q check=%q: %+v -> %+v, want %+v", read, check, alt, got, want)
+						out := decideRound(alt)
+						switch out.Do {
+						case doNothing:
+							if out.Settled == "" {
+								t.Fatalf("ended round left alone without reason: %+v -> %+v", alt, out)
+							}
+						case doWait, doTell:
+							if out.For == "" || out.Until <= 0 {
+								t.Fatalf("ended round waits with no time left: %+v -> %+v", alt, out)
+							}
+						case doFix, doRecover, doEscalate:
+							if out.Why == "" {
+								t.Fatalf("ended round fix/recover/escalate without reason: %+v -> %+v", alt, out)
+							}
 						}
 					}
 				}

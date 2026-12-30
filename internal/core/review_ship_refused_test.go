@@ -142,26 +142,37 @@ func TestHeldShipStopsImmediatelyWhenStructuredRequiresShipReview(t *testing.T) 
 				t.Fatalf("opened %d PRs for structured-review-required task without review, want 0", n)
 			}
 			bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-			if bp == nil || bp.ShipStop == "" {
-				t.Fatalf("expected held ship to stop immediately, got bp=%+v", bp)
-			}
-			if !strings.Contains(bp.ShipStop, "wp ship --review") || !strings.Contains(bp.ShipStop, e.task.Key) {
-				t.Fatalf("ship_stop = %q, want task key %s and wp ship --review", bp.ShipStop, e.task.Key)
+			// WP-2622: an unsettled round with a completed audit dispatches the
+			// bounded pre-PR fixer (never opening an unreviewed PR); once
+			// fixer/recovery cannot complete, it stops cleanly with ShipStop.
+			if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") {
+				t.Fatalf("expected pre-PR fixer dispatch or immediate stop, got bp=%+v", bp)
 			}
 			if bp.ShipTries != 0 {
-				t.Fatalf("ship_tries = %d, want 0 (stopped cleanly before retrying)", bp.ShipTries)
+				t.Fatalf("ship_tries = %d, want 0 (never retries unreviewed ShipSkip)", bp.ShipTries)
+			}
+			// Escalating when recovery/fixer exhausts stops cleanly with 0 PRs
+			// and notifies the person.
+			if bp.ShipStop == "" {
+				if err := e.s.escalateUnsettledRound(e.ctx, r1, nil, "pre-PR review did not settle"); err != nil {
+					t.Fatal(err)
+				}
+				bp = roundBeforePR(e.ctx, e.s.db.R, r1)
+			}
+			if bp == nil || bp.ShipStop == "" {
+				t.Fatalf("expected ShipStop set after escalation, got bp=%+v", bp)
+			}
+			if n := len(e.g.created); n != 0 {
+				t.Fatalf("opened %d PRs after escalation, want 0", n)
 			}
 			var title, body string
-			if err := e.s.db.R.QueryRow(`SELECT title, body FROM notifications WHERE title LIKE '%pull request not opened%' ORDER BY id DESC LIMIT 1`).Scan(&title, &body); err != nil {
-				t.Fatalf("expected stop notification: %v", err)
-			}
-			if !strings.Contains(body, "wp ship --review") {
-				t.Errorf("notice body = %q, want wp ship --review guidance", body)
+			if err := e.s.db.R.QueryRow(`SELECT title, body FROM notifications WHERE title LIKE '%did not settle%' ORDER BY id DESC LIMIT 1`).Scan(&title, &body); err != nil {
+				t.Fatalf("expected escalation notification: %v", err)
 			}
 			if strings.Contains(body, "the forge refused it") {
 				t.Errorf("notice body = %q, must not mislabel policy stop as forge refusal", body)
 			}
-			if n := e.noticeCount("%pull request not opened%"); n != 1 {
+			if n := e.noticeCount("%did not settle%"); n != 1 {
 				t.Fatalf("told %d times, want 1", n)
 			}
 
@@ -173,7 +184,7 @@ func TestHeldShipStopsImmediatelyWhenStructuredRequiresShipReview(t *testing.T) 
 			if n := len(e.g.created); n != 0 {
 				t.Fatalf("opened %d PRs after stop, want 0", n)
 			}
-			if n := e.noticeCount("%pull request not opened%"); n != 1 {
+			if n := e.noticeCount("%did not settle%"); n != 1 {
 				t.Fatalf("told %d times after subsequent ticks, want 1", n)
 			}
 			if n := e.noticeCount("Waypoint can't open%"); n != 0 {
@@ -334,20 +345,31 @@ func TestHeldShipAlsoAndDirectPersonExemption(t *testing.T) {
 			t.Fatalf("opened %d PRs, want 0", n)
 		}
 		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-		if bp == nil || bp.ShipStop == "" || !strings.Contains(bp.ShipStop, other.Key) || !strings.Contains(bp.ShipStop, "wp ship --review") {
-			t.Fatalf("expected immediate stop naming %s, got bp=%+v", other.Key, bp)
+		// WP-2622: never falls back to ShipSkip; dispatches the pre-PR fixer on
+		// the completed audit (0 PRs opened, 0 ShipTries), and direct shipOpen
+		// with !reviewed still refuses with structuredReviewRequiredKey naming
+		// the Also key.
+		if bp == nil || (bp.FixJobID == 0 && bp.ShipStop == "") || bp.ShipTries != 0 {
+			t.Fatalf("expected pre-PR fixer or stop with 0 ship_tries, got bp=%+v", bp)
 		}
-		if bp.ShipTries != 0 {
-			t.Fatalf("ship_tries = %d, want 0", bp.ShipTries)
+		r, err := roundByID(e.ctx, e.s.db.R, r1)
+		if err != nil || r == nil {
+			t.Fatal(err)
+		}
+		if reqKey, err := e.s.structuredReviewRequiredKey(e.ctx, r, bp); err != nil || reqKey != other.Key {
+			t.Fatalf("structuredReviewRequiredKey = (%q, %v), want %q", reqKey, err, other.Key)
 		}
 	})
 
 	t.Run("bp.Also with unresolvable key stops cleanly without looping", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical"})
 		r1 := e.review("Merge loses an update")
-		e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.also', json('["APP-99999"]')) WHERE id = ?`, r1)
+		// Cleanly finish the round with 0 findings so the server actually tries
+		// to ship it and hits permanent refusal on the unresolvable Also key.
+		e.exec(`DELETE FROM code_audit_findings WHERE audit_id = (SELECT audit_id FROM work_log WHERE id = ?)`, r1)
+		e.exec(`UPDATE work_log SET state = 'done', read_state = 'done', ended_at = ?, before_pr = json_set(before_pr, '$.also', json('["APP-99999"]')) WHERE id = ?`,
+			e.clockNow().UnixMilli(), r1)
 		e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'released' WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`, e.clockNow().UnixMilli(), r1)
-		e.exec(`UPDATE work_log SET state = 'failed', reason = 'no report came back', ended_at = ? WHERE id = ?`, e.clockNow().UnixMilli(), r1)
 		e.tickAll(time.Minute)
 		e.s.Wait()
 

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -254,6 +255,11 @@ func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	rows, err := s.db.R.QueryContext(ctx, cancelRoundAuditsSQL,
 		AuditReview, k1, k2, k3, famLo, famHi, roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
+	recLo, recHi := roundRecoveryRange(roundID)
+	recRows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key >= ? AND a.request_key < ?`,
+		AuditReview, recLo, recHi)
+	s.cancelAuditRows(ctx, recRows, rerr, "cancel the recovery audit of a replaced round", "round", roundID)
 	checkBase := fmt.Sprintf(checkAuditKey, roundID)
 	checkRows, cerr := s.db.R.QueryContext(ctx, cancelRoundCheckAuditsSQL,
 		AuditCheck, checkBase, checkBase+";", checkBase, checkBase+":")
@@ -2717,12 +2723,7 @@ func findingLine(id, severity, path string, line int, title string) string {
 
 // untrustedBlock puts model-written lines where a session reads them as
 // data: between untrusted tags the text can't close (empty stays empty).
-func untrustedBlock(lines string) string {
-	if strings.TrimSpace(lines) == "" {
-		return ""
-	}
-	return "<untrusted>\n" + untrusted(lines) + "\n</untrusted>"
-}
+func untrustedBlock(lines string) string { return kernel.UntrustedBlock(lines) }
 
 // findingLines lists findings one to a line (findingLine).
 func findingLines(list []CodeAuditFinding) string {

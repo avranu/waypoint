@@ -14,6 +14,9 @@ const (
 	// babysitHeldSource is the source of the runner job that applies a held
 	// change, apart from the babysit's rounds.
 	babysitHeldSource = "babysit_held"
+	// prePRFixSource tags runner jobs dispatched to address open pre-PR review
+	// findings on the pushed branch before opening an armed pull request (WP-2622).
+	prePRFixSource = "review_fix"
 )
 
 // jobTokenPermissions is what a job's token may do: the work an agent does
@@ -30,10 +33,11 @@ var jobTokenPermissions = []Permission{
 }
 
 // babysitJobTokenPermissions is the least-privilege permission set granted to
-// babysitter rounds (source == babysitSource / babysitHeldSource): enough to
-// read context, answer review comments, file follow-up tasks/requests, and
-// report session progress, without merge, design-write, or pages-write
-// authority (WP-2709).
+// babysitter rounds (source == babysitSource / babysitHeldSource) and pre-PR
+// review fixer rounds (source == prePRFixSource): enough to read context,
+// answer review comments or mark round audit findings, file follow-up
+// tasks/requests, and report session progress, without merge, design-write, or
+// pages-write authority (WP-2709, WP-2622).
 var babysitJobTokenPermissions = []Permission{
 	PermIssuesRead, PermIssuesCreate, PermIssuesComment,
 	PermSearch, PermPagesRead, PermGlossaryRead, PermDesignRead,
@@ -132,14 +136,15 @@ func jobAgentID(cli, model string) string {
 }
 
 // jobTokenPermissionsFor computes the read-only flag and permission list for a
-// runner job token, scoping babysitter jobs to least-privilege permissions
-// without merge, design-write, or pages-write authority (WP-2709).
+// runner job token, scoping babysitter and pre-PR review fixer jobs to
+// least-privilege permissions without merge, design-write, or pages-write
+// authority (WP-2709, WP-2622).
 func jobTokenPermissionsFor(kind, source string, input json.RawMessage) (readOnly bool, perms []Permission) {
 	if jobTokenReadOnly(kind, input) {
 		return true, jobTokenReadPermissions
 	}
 	base := jobTokenPermissions
-	if source == babysitSource || source == babysitHeldSource {
+	if source == babysitSource || source == babysitHeldSource || source == prePRFixSource {
 		base = babysitJobTokenPermissions
 	}
 	if jobTokenUnreported(kind, input) {

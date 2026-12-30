@@ -564,7 +564,8 @@ func TestReviewLineageTransientForgeErrorWhileWorkingRetriesViaSweep(t *testing.
 // WP-2119 (Sonnet B & C + Gemini #4): A superseded Round 1 whose Round 2 is
 // still pending/running past 2h (without touching updated_at, e.g. a 3h audit)
 // must stay doWait with 0 PRs opened and 0 ship_tries; and if Round 2 is
-// skipped, Round 1 must NEVER ship armed as reviewed (only unarmed release).
+// skipped, Round 1 must NEVER ship armed or open an unarmed PR — it escalates
+// cleanly (WP-2622, WP-ADR176).
 func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -595,20 +596,18 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	}
 
 	// Now skip Round 2 and stop its step: even 3h later, Round 1 must NEVER
-	// ship armed/reviewed (any fallback release opens unarmed).
+	// ship armed or open an unarmed PR — it escalates cleanly (WP-2622).
 	e.exec(`UPDATE work_log SET state = ?, reason = 'skipped by test' WHERE id = ?`, RoundSkipped, r2)
 	e.exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, r2)
 	e.setClock(e.clockNow().Add(3 * time.Hour))
 	e.s.shipSettledRounds(e.ctx)
 	e.s.Wait()
 
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d pull requests once Round 2 was skipped, want Round 1's one, unarmed", len(e.g.created))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests once Round 2 was skipped, want 0 (never open unarmed)", len(e.g.created))
 	}
-	var armed int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
-	if armed != 0 {
-		t.Fatalf("armed %d pull requests when Round 2 was skipped, want 0 (never arm when successor didn't finish)", armed)
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 == nil || bp1.ShipStop == "" {
+		t.Fatalf("expected round 1 ShipStop set after successor skipped, got %+v", bp1)
 	}
 }
 

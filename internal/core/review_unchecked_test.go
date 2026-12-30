@@ -176,14 +176,19 @@ func TestRunEndedUnderAHeldShipEndsItsRound(t *testing.T) {
 	}
 }
 
-// The session ended with the run open: the pull request opens, and the
-// babysit and the pull request's claim aren't recorded for a dead session.
+// The session ended with the run open while a cleanly reviewed round settled:
+// the pull request opens armed, and the babysit and the pull request's claim
+// aren't recorded for a dead session.
 func TestServerShipForAnEndedSessionRecordsNoDeadSession(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
-	e.shipAndCheck(r1, []string{"rejected"}, "[x.1] Merge loses an update")
+	e.mark(r1, "rejected")
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || !e.heldForCheck(res) {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for the check of my marks.")
 	e.endSession()
-	e.tickAll(heldScreenWait + 10*time.Minute)
+	e.endCheck(e.box, "done")
 	e.s.Wait()
 	if len(e.g.created) != 1 {
 		t.Fatalf("opened %d pull requests; round %s", len(e.g.created), e.round(r1).state)

@@ -13,7 +13,7 @@ import (
 // dropped hides a round that didn't move.
 func TestRoundWritesGoThroughServiceWrite(t *testing.T) {
 	files := []string{"review_audit.go", "review_stakes.go", "review_ship_actor.go", "review_held.go", "review_decide.go",
-		"review_again.go", "review_first.go", "review_ship.go", "rewrites.go", "autopilot_step.go", "code_audits.go"}
+		"review_again.go", "review_first.go", "review_ship.go", "review_prepr_fix.go", "rewrites.go", "autopilot_step.go", "code_audits.go"}
 	direct := regexp.MustCompile(`s\.db\.W\.Exec`)
 	dropped := regexp.MustCompile(`_, _ = s\.[a-zA-Z.]*Exec|_ = s\.db\.W`)
 	for _, f := range files {
