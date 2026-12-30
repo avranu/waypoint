@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -340,33 +341,6 @@ func parseOpenCodeSessionRef(ref string) (dbPath, sessionID string, ok bool) {
 	return rest[:i], rest[i+1:], true
 }
 
-type openCodeSchema int
-
-const (
-	openCodeSchemaNone openCodeSchema = iota
-	openCodeSchemaLegacy
-	openCodeSchemaV2
-)
-
-func detectOpenCodeSchema(db *sql.DB) (openCodeSchema, error) {
-	var name string
-	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'`).Scan(&name)
-	if err == nil && name == "session_v2" {
-		return openCodeSchemaV2, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return openCodeSchemaNone, err
-	}
-	err = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='session'`).Scan(&name)
-	if err == nil && name == "session" {
-		return openCodeSchemaLegacy, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return openCodeSchemaNone, err
-	}
-	return openCodeSchemaNone, nil
-}
-
 func openCodeSessionExists(dbPath, id string) bool {
 	if dbPath == "" || id == "" {
 		return false
@@ -381,14 +355,14 @@ func openCodeSessionExists(dbPath, id string) bool {
 	}
 	defer func() { _ = db.Close() }()
 	var got string
-	schema, err := detectOpenCodeSchema(db)
+	schema, err := detectOpenCodeSchema(context.Background(), db)
 	if err != nil {
 		return false
 	}
 	switch schema {
 	case openCodeSchemaV2:
 		return db.QueryRow(`SELECT id FROM session_v2 WHERE id = ? LIMIT 1`, id).Scan(&got) == nil && got == id
-	case openCodeSchemaLegacy:
+	case openCodeSchemaV1:
 		return db.QueryRow(`SELECT id FROM session WHERE id = ? LIMIT 1`, id).Scan(&got) == nil && got == id
 	default:
 		return false
@@ -720,7 +694,7 @@ func newestOpenCodeSessionAtCwd(dbPath, cleanCwd string) (string, time.Time) {
 	// Filter by directory in SQL (matching both exact and trailing-slash forms)
 	// and pick the root session whose subtree (parent + descendants) has the
 	// freshest effective update timestamp across session + messages + parts.
-	schema, err := detectOpenCodeSchema(db)
+	schema, err := detectOpenCodeSchema(context.Background(), db)
 	if err != nil {
 		return "", time.Time{}
 	}
@@ -733,7 +707,7 @@ func newestOpenCodeSessionAtCwd(dbPath, cleanCwd string) (string, time.Time) {
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_message GROUP BY session_id) m ON m.session_id = s.id
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_part GROUP BY session_id) p ON p.session_id = s.id
 			WHERE rtrim(coalesce(s.directory,''), '/') = rtrim(?, '/')`, cleanCwd)
-	case openCodeSchemaLegacy:
+	case openCodeSchemaV1:
 		rows, err = db.Query(`SELECT s.id, coalesce(s.parent_id,''),
 				MAX(coalesce(s.time_updated,0), coalesce(s.time_created,0), coalesce(m.max_u,0), coalesce(p.max_u,0)) AS eff_updated
 			FROM session s
@@ -834,11 +808,11 @@ func harnessOfTranscriptPath(p string) string {
 	}
 	if hf, ok := harnessFileOfPath(p); ok {
 		switch hf.Kind {
-		case "antigravity", "antigravity_compact":
+		case "antigravity", "antigravity_compact", "antigravity_subagent":
 			return "antigravity"
-		case "codex":
+		case "codex", "codex_subagent":
 			return "codex"
-		case "opencode":
+		case "opencode", "opencode_subagent":
 			return "opencode"
 		}
 	}
@@ -875,7 +849,7 @@ func harnessOfTranscriptPath(p string) string {
 					return "antigravity"
 				case (env.Type == "session_meta" || env.Type == "turn_context" || env.Type == "response_item" || env.Type == "event_msg") && len(env.Payload) > 0:
 					return "codex"
-				case env.Type == "opencode_session" || env.Type == "opencode_message" || env.Type == "opencode_part":
+				case env.Type == "opencode_session" || env.Type == "opencode_session_init" || env.Type == "opencode_session_meta" || env.Type == "opencode_message" || env.Type == "opencode_part":
 					return "opencode"
 				case env.Type == "gemini" || env.Tokens != nil || (env.SessionID != "" && len(env.Messages) > 0):
 					return "gemini-cli"
@@ -1934,7 +1908,7 @@ type ocPartData struct {
 	State *struct {
 		Status   string          `json:"status"`
 		Input    json.RawMessage `json:"input"`
-		Error    string          `json:"error"`
+		Error    json.RawMessage `json:"error"`
 		Metadata *struct {
 			Exit *int `json:"exit"`
 		} `json:"metadata"`
@@ -1949,7 +1923,7 @@ func ocPartOutcome(pd ocPartData) string {
 	if st == "pending" || st == "running" || st == "" {
 		return "unknown"
 	}
-	if st == "error" || st == "failed" || strings.TrimSpace(pd.State.Error) != "" {
+	if st == "error" || st == "failed" || ocErrorText(pd.State.Error) != "" {
 		return "error"
 	}
 	if pd.State.Metadata != nil && pd.State.Metadata.Exit != nil && *pd.State.Metadata.Exit != 0 {
@@ -1971,7 +1945,7 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 	}
 	defer func() { _ = db.Close() }()
 
-	schema, err := detectOpenCodeSchema(db)
+	schema, err := detectOpenCodeSchema(context.Background(), db)
 	if err != nil {
 		return err
 	}
@@ -1999,7 +1973,7 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 			FROM session_v2 s
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_message GROUP BY session_id) m ON m.session_id = s.id
 			LEFT JOIN (SELECT session_id, MAX(time_updated) AS max_u FROM session_part GROUP BY session_id) p ON p.session_id = s.id`)
-	case openCodeSchemaLegacy:
+	case openCodeSchemaV1:
 		srows, err = db.Query(`SELECT s.id, coalesce(s.parent_id,''), coalesce(s.directory,''), coalesce(s.title,''),
 			coalesce(s.agent,''), coalesce(s.model,''), coalesce(s.cost,0),
 			coalesce(s.tokens_input,0), coalesce(s.tokens_output,0), coalesce(s.tokens_reasoning,0),
@@ -2331,7 +2305,9 @@ func parseOpenCodeDB(dbPath, onlySession string, sinceMS int64, emit func(harnes
 }
 
 // parseOpenCodeJSONLFile parses an exported OpenCode JSONL transcript (as
-// written by archiveOpenCode / wp transcript).
+// written by archiveOpenCode / wp transcript), supporting both legacy
+// opencode_session snapshots and append-only opencode_session_init v2 delta
+// streams via last-wins-by-ID semantics.
 func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
@@ -2340,19 +2316,27 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 	defer func() { _ = fh.Close() }()
 	type msgItem struct {
 		id      string
+		role    string
 		created int64
 		updated int64
 		data    ocMsgData
 	}
-	var msgs []msgItem
-	toolsByMsg := map[string][]harnessToolCall{}
-	textByMsg := map[string]string{}
+	type partItem struct {
+		messageID string
+		partType  string
+		data      ocPartData
+	}
+	var msgOrder []string
+	msgsByID := map[string]msgItem{}
+	var partOrder []string
+	partsByID := map[string]partItem{}
 	sessID := f.Session
 	cwd := f.Cwd
 	title := f.Title
 	defaultModel := ""
 	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
+	lineSeq := 0
 	for {
 		line, rerr := br.ReadSlice('\n')
 		if errors.Is(rerr, bufio.ErrBufferFull) {
@@ -2362,11 +2346,16 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 		if len(long) > 0 {
 			line, long = append(long, line...), nil
 		}
+		lineSeq++
 		if len(line) > 0 {
 			var env struct {
 				Type        string          `json:"type"`
 				ID          string          `json:"id"`
 				MessageID   string          `json:"message_id"`
+				Role        string          `json:"role"`
+				MsgType     string          `json:"msg_type"`
+				PartType    string          `json:"part_type"`
+				Ordinal     *int            `json:"ordinal"`
 				Directory   string          `json:"directory"`
 				Title       string          `json:"title"`
 				Model       json.RawMessage `json:"model"`
@@ -2376,7 +2365,7 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			}
 			if json.Unmarshal(line, &env) == nil {
 				switch env.Type {
-				case "opencode_session":
+				case "opencode_session", "opencode_session_init", "opencode_session_meta":
 					if env.ID != "" {
 						sessID = sanitizeTranscriptSession(env.ID)
 					}
@@ -2386,27 +2375,44 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 					if env.Title != "" {
 						title = env.Title
 					}
-					defaultModel = parseOpenCodeModel(env.Model, "", "")
+					if m := parseOpenCodeModel(env.Model, "", ""); m != "" {
+						defaultModel = m
+					}
 				case "opencode_message":
 					var md ocMsgData
 					_ = json.Unmarshal(env.Data, &md)
-					msgs = append(msgs, msgItem{id: env.ID, created: env.TimeCreated, updated: env.TimeUpdated, data: md})
+					id := env.ID
+					if id == "" {
+						id = fmt.Sprintf("oc-msg-%d", lineSeq)
+					}
+					if _, exists := msgsByID[id]; !exists {
+						msgOrder = append(msgOrder, id)
+					}
+					msgsByID[id] = msgItem{
+						id:      id,
+						role:    strings.ToLower(strings.TrimSpace(cmpStr(env.Role, env.MsgType))),
+						created: env.TimeCreated,
+						updated: env.TimeUpdated,
+						data:    md,
+					}
 				case "opencode_part":
 					var pd ocPartData
 					if json.Unmarshal(env.Data, &pd) == nil {
-						switch pd.Type {
-						case "tool":
-							if name := cmpStr(pd.Name, pd.Tool); name != "" {
-								var in json.RawMessage
-								if pd.State != nil {
-									in = pd.State.Input
-								}
-								toolsByMsg[env.MessageID] = append(toolsByMsg[env.MessageID], normalizeOpenCodeTool(name, in, ocPartOutcome(pd)))
+						pid := env.ID
+						if pid == "" {
+							if env.MessageID != "" && env.Ordinal != nil {
+								pid = fmt.Sprintf("%s:%d", env.MessageID, *env.Ordinal)
+							} else {
+								pid = fmt.Sprintf("oc-part-%d", lineSeq)
 							}
-						case "text":
-							if txt := strings.TrimSpace(pd.Text); txt != "" && textByMsg[env.MessageID] == "" {
-								textByMsg[env.MessageID] = txt
-							}
+						}
+						if _, exists := partsByID[pid]; !exists {
+							partOrder = append(partOrder, pid)
+						}
+						partsByID[pid] = partItem{
+							messageID: env.MessageID,
+							partType:  strings.ToLower(strings.TrimSpace(env.PartType)),
+							data:      pd,
 						}
 					}
 				}
@@ -2419,11 +2425,34 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			return rerr
 		}
 	}
+
+	toolsByMsg := map[string][]harnessToolCall{}
+	textByMsg := map[string]string{}
+	for _, pid := range partOrder {
+		p := partsByID[pid]
+		kindPart := strings.ToLower(strings.TrimSpace(cmpStr(p.partType, p.data.Type)))
+		switch kindPart {
+		case "tool":
+			if name := cmpStr(p.data.Name, p.data.Tool); name != "" {
+				var in json.RawMessage
+				if p.data.State != nil {
+					in = p.data.State.Input
+				}
+				toolsByMsg[p.messageID] = append(toolsByMsg[p.messageID], normalizeOpenCodeTool(name, in, ocPartOutcome(p.data)))
+			}
+		case "text":
+			if txt := strings.TrimSpace(p.data.Text); txt != "" && textByMsg[p.messageID] == "" {
+				textByMsg[p.messageID] = txt
+			}
+		}
+	}
+
 	prompt := ""
 	trig := ""
 	lastTool := ""
-	for i, m := range msgs {
-		role := strings.ToLower(m.data.Role)
+	for i, mid := range msgOrder {
+		m := msgsByID[mid]
+		role := strings.ToLower(strings.TrimSpace(cmpStr(m.role, m.data.Role)))
 		ts := m.data.Time.Completed
 		if ts == 0 {
 			ts = m.data.Time.Created
@@ -2434,21 +2463,28 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 		if ts == 0 {
 			ts = m.created
 		}
-		if role == "user" {
-			if t := strings.TrimSpace(cmpStr(m.data.Text, textByMsg[m.id])); t != "" && prompt == "" {
-				prompt = t
-			}
-			trig = "typed prompt"
-			lastTool = ""
+		switch role {
+		case "compaction":
+			emit(harnessCall{
+				Session: sessID, AgentID: "main", Kind: "main", Main: true,
+				Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Compact: true,
+			})
+			trig = "compaction/resume"
 			continue
-		}
-		if role == "error" || role == "idle" {
+		case "error", "idle":
 			if errText := ocErrorText(m.data.Error); errText != "" {
 				emit(harnessCall{
 					Session: sessID, AgentID: "main", Kind: "main", Desc: title, Main: true,
 					Harness: "opencode", File: f.Path, Cwd: cwd, TS: ts, Error: errText,
 				})
 			}
+			continue
+		case "user":
+			if t := strings.TrimSpace(cmpStr(m.data.Text, textByMsg[m.id])); t != "" && prompt == "" {
+				prompt = t
+			}
+			trig = "typed prompt"
+			lastTool = ""
 			continue
 		}
 		if role != "assistant" {
@@ -2495,6 +2531,7 @@ func parseOpenCodeJSONLFile(f usageFile, emit func(harnessCall)) error {
 			Session:  sessID,
 			AgentID:  "main",
 			Kind:     "main",
+			Desc:     title,
 			Main:     true,
 			Harness:  "opencode",
 			File:     f.Path,

@@ -41,6 +41,7 @@ func TestArchiveRedactionCoversWhatRedactDoes(t *testing.T) {
 		{"credential=abcd12345", "abcd12345"}, {"my_token = abcd1234", "abcd1234"}, {"secret: abcd1234", "abcd1234"},
 		{"curl --token abc12345", "abc12345"}, {"run --secret abcd1234", "abcd1234"}, {"x --password hunter22", "hunter22"},
 		{"x --passwd hunter22", "hunter22"}, {"x --api-key abcd1234", "abcd1234"}, {"x --auth abcd1234", "abcd1234"},
+		{"x --auth=abcd1234", "abcd1234"}, {"password='my secret phrase'", "secret phrase"},
 		{"x --access-key abcd1234", "abcd1234"}, {"Bearer abcdef123456", "abcdef123456"},
 		{"postgres://admin:pw1234@db/app", "pw1234"},
 		{`Authorization: Digest username="u", response="deadbeefcafe"`, "deadbeefcafe"},

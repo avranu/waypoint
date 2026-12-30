@@ -311,3 +311,62 @@ func TestParseEvents_FullPendingTableKeepsInFlightTestRun(t *testing.T) {
 		t.Fatalf("an evicted run must be unsettled, not a pass; got %+v", res)
 	}
 }
+
+func TestParseEvents_OpenCodeDeduplicatesStreamedTextAndReasoningParts(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_stream","time_created":1000}`,
+		`{"type":"opencode_message","id":"m1","session_id":"ses_stream","time_created":1000,"data":{"role":"assistant"}}`,
+		`{"type":"opencode_part","id":"p_reason","message_id":"m1","session_id":"ses_stream","time_created":1100,"data":{"type":"reasoning","text":"thinking part 1"}}`,
+		`{"type":"opencode_part","id":"p_reason","message_id":"m1","session_id":"ses_stream","time_created":1200,"data":{"type":"reasoning","text":"thinking part 1 + final"}}`,
+		`{"type":"opencode_part","id":"p_text","message_id":"m1","session_id":"ses_stream","time_created":1300,"data":{"type":"text","text":"draft reply"}}`,
+		`{"type":"opencode_part","id":"p_text","message_id":"m1","session_id":"ses_stream","time_created":1400,"data":{"type":"text","text":"final reply"}}`,
+	}, "\n") + "\n"
+	ev, err := ParseEvents(strings.NewReader(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	var reasons []Event
+	for _, e := range ev {
+		if e.Kind == KindReasoning {
+			reasons = append(reasons, e)
+		}
+	}
+	if len(reasons) != 2 {
+		t.Fatalf("expected 2 deduplicated reasoning events (1 reasoning + 1 text), got %d: %+v", len(reasons), reasons)
+	}
+	if reasons[0].Text != "thinking part 1 + final" || reasons[1].Text != "final reply" {
+		t.Fatalf("last-wins text not preserved: %+v", reasons)
+	}
+}
+
+func TestParseEvents_OpenCodeV2PartTypeRowIDAndPathKey(t *testing.T) {
+	// Proves OpenCode v2 envelope part_type fallback (c12545), row-ID preference
+	// over provider-reused data.id call IDs (c12546), and v2 "path" key on
+	// edit/write/patch tools (c12547).
+	raw := strings.Join([]string{
+		`{"type":"opencode_session_init","id":"ses_v2","directory":"/repo","time_created":1000}`,
+		`{"type":"opencode_session_meta","id":"ses_v2","title":"v2 test","time_updated":2000}`,
+		`{"type":"opencode_message","id":"m1","session_id":"ses_v2","role":"assistant","time_created":1000,"data":{}}`,
+		// No data.type (only envelope part_type="tool"), uses v2 "path" key and data.id="call_1".
+		`{"type":"opencode_part","id":"m1:0","message_id":"m1","session_id":"ses_v2","part_type":"tool","time_created":1100,"data":{"id":"call_1","name":"edit","state":{"status":"completed","input":{"path":"internal/app/foo.go"}}}}`,
+		// Second message reuses data.id="call_1" with a distinct row id "m2:0" and uses write with "path".
+		`{"type":"opencode_message","id":"m2","session_id":"ses_v2","role":"assistant","time_created":1200,"data":{}}`,
+		`{"type":"opencode_part","id":"m2:0","message_id":"m2","session_id":"ses_v2","part_type":"tool","time_created":1300,"data":{"id":"call_1","name":"write","state":{"status":"completed","input":{"path":"internal/app/foo_test.go"}}}}`,
+		// Third part uses patch with "path".
+		`{"type":"opencode_part","id":"m2:1","message_id":"m2","session_id":"ses_v2","part_type":"tool","time_created":1400,"data":{"id":"call_2","name":"patch","state":{"status":"completed","input":{"path":"internal/app/bar.go"}}}}`,
+	}, "\n") + "\n"
+	ev, err := ParseEvents(strings.NewReader(raw), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	var edited []string
+	for _, e := range ev {
+		if e.Kind == KindEdit {
+			edited = append(edited, e.File)
+		}
+	}
+	want := []string{"internal/app/foo.go", "internal/app/foo_test.go", "internal/app/bar.go"}
+	if !slices.Equal(edited, want) {
+		t.Fatalf("v2 edited files = %v, want %v", edited, want)
+	}
+}

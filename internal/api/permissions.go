@@ -408,6 +408,7 @@ var routePermissions = map[string]core.Permission{
 	"POST /api/v1/usage/transcript/status":          core.PermSessionsReport,
 	"GET /api/v1/usage/transcripts":                 core.PermUsageRead,
 	"GET /api/v1/usage/facts":                       core.PermUsageRead,
+	"GET /api/v1/usage/facts/query":                 core.PermUsageRead,
 	"GET /api/v1/usage/transcript":                  core.PermUsageRead,
 	"GET /api/v1/usage/machines":                    core.PermUsageRead,
 	"POST /api/v1/slot-holds":                       core.PermSessionsReport,

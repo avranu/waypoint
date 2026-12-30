@@ -1091,3 +1091,69 @@ func TestAntigravityNormalizeFinishTool(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityMCPNameUnchangedAndLargeIntPreserved(t *testing.T) {
+	// MCP server names may contain underscores; NormalizeTool must leave raw
+	// mcp_* names unchanged rather than guessing a first-underscore split (c12426).
+	raw := json.RawMessage(`{"id":9007199254740993}`)
+	for _, name := range []string{"mcp_my_server_tool", "mcp_t3-code_pull_request_list", "mcp__x__y"} {
+		gotTool, gotArgs := NormalizeTool("antigravity", name, raw)
+		if gotTool != name {
+			t.Errorf("NormalizeTool(antigravity, %q) = %q, want %q", name, gotTool, name)
+		}
+		if string(gotArgs) != string(raw) {
+			t.Errorf("NormalizeTool(antigravity, %q) args = %s, want %s", name, gotArgs, raw)
+		}
+	}
+	// OpenCode read offset/limit must preserve >2^53 integers without float64 rounding (c12427).
+	ocTool, ocArgs := NormalizeTool("opencode", "read", json.RawMessage(`{"filePath":"a.go","offset":9007199254740993,"limit":10}`))
+	if ocTool != ToolRead || !strings.Contains(string(ocArgs), "9007199254740993") {
+		t.Fatalf("NormalizeTool(opencode, read) = (%q, %s), want ToolRead with exact offset", ocTool, ocArgs)
+	}
+}
+
+func TestOpenCodeAndAntigravityReconciledNormalization(t *testing.T) {
+	// OpenCode transcript-fact additions (WP-2845) alongside security-critical normalization (origin/main).
+	if tool, args := NormalizeTool("opencode", "view", json.RawMessage(`{"path":"a.go","offset":5,"limit":20}`)); tool != ToolRead || !strings.Contains(string(args), `"file_path":"a.go"`) || !strings.Contains(string(args), `"offset":5`) {
+		t.Fatalf("opencode view = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "skill", json.RawMessage(`{"name":"pr-workflow"}`)); tool != "Skill" || !strings.Contains(string(args), `"skill":"pr-workflow"`) {
+		t.Fatalf("opencode skill = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "list", json.RawMessage(`{"path":"internal/"}`)); tool != ToolGlob || !strings.Contains(string(args), `"pattern":"internal/"`) {
+		t.Fatalf("opencode list = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "grep", json.RawMessage(`{"query":"TODO"}`)); tool != ToolGrep || !strings.Contains(string(args), `"pattern":"TODO"`) {
+		t.Fatalf("opencode grep = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "webfetch", json.RawMessage(`{"URL":"https://example.com"}`)); tool != ToolWebFetch || !strings.Contains(string(args), `"url":"https://example.com"`) {
+		t.Fatalf("opencode webfetch = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "websearch", json.RawMessage(`{"query":"go 1.27"}`)); tool != ToolWebSearch || !strings.Contains(string(args), `"query":"go 1.27"`) {
+		t.Fatalf("opencode websearch = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "task", json.RawMessage(`{"agent":"research","prompt":"inspect","model":"sonnet"}`)); tool != ToolAgent || !strings.Contains(string(args), `"subagent_type":"research"`) || !strings.Contains(string(args), `"description":"inspect"`) || !strings.Contains(string(args), `"prompt":"inspect"`) || !strings.Contains(string(args), `"model":"sonnet"`) {
+		t.Fatalf("opencode task = (%q, %s)", tool, args)
+	}
+	patch := "*** Begin Patch\n*** Update File: x.go\n-old\n+new\n*** End Patch"
+	if tool, args := NormalizeTool("opencode", "patch", json.RawMessage(`{"input":`+mustJSON(t, patch)+`}`)); tool != ToolEdit || !strings.Contains(string(args), `"file_path":"x.go"`) || !strings.Contains(string(args), `"edits":[`) {
+		t.Fatalf("opencode patch(input) = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "write", json.RawMessage(`{"filePath":"empty.txt","content":""}`)); tool != ToolWrite || !strings.Contains(string(args), `"content":""`) {
+		t.Fatalf("opencode write(empty) = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("opencode", "question", json.RawMessage(`{"questions":[{"question":"Pick","multiple":true}]}`)); tool != ToolAskUserQuestion || !strings.Contains(string(args), `"multiSelect":true`) {
+		t.Fatalf("opencode question = (%q, %s)", tool, args)
+	}
+
+	// Antigravity transcript-fact additions (WP-2845) alongside edit/write normalization.
+	if tool, args := NormalizeTool("antigravity", "search_web", json.RawMessage(`{"Query":"waypoint"}`)); tool != ToolWebSearch || !strings.Contains(string(args), `"query":"waypoint"`) {
+		t.Fatalf("antigravity search_web = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("antigravity", "read_url_content", json.RawMessage(`{"Url":"https://example.com"}`)); tool != ToolWebFetch || !strings.Contains(string(args), `"url":"https://example.com"`) {
+		t.Fatalf("antigravity read_url_content = (%q, %s)", tool, args)
+	}
+	if tool, args := NormalizeTool("antigravity", "send_message", json.RawMessage(`{"Recipient":"sub-1","RecipientKind":"subagent","Message":"hi"}`)); tool != "SendMessage" || !strings.Contains(string(args), `"to":"sub-1"`) || !strings.Contains(string(args), `"recipient_kind":"subagent"`) {
+		t.Fatalf("antigravity send_message = (%q, %s)", tool, args)
+	}
+}

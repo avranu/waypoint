@@ -986,6 +986,164 @@ func TestReportUsagePanelBoundariesAndErrors(t *testing.T) {
 	})
 }
 
+func TestReconciledMultiHarnessContracts(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now.Add(-10 * time.Minute)
+	tsMS := ts.UnixMilli()
+	tsStr := ts.Format(time.RFC3339)
+
+	// (a) Antigravity subagent paths (kind="antigravity_subagent" from harnessFileOfPath)
+	//     must still be accepted by antigravityUsageFileOfPath and classified by harnessOfTranscriptPath.
+	t.Run("antigravity_subagent_usage_and_classification", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+
+		brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+		rootCompact := filepath.Join(brain, "conv-root", ".system_generated", "logs", "transcript.jsonl")
+		subCompact := filepath.Join(brain, "conv-child", ".system_generated", "logs", "transcript.jsonl")
+		subFull := filepath.Join(brain, "conv-child", ".system_generated", "logs", "transcript_full.jsonl")
+		grandFull := filepath.Join(brain, "conv-grand", ".system_generated", "logs", "transcript_full.jsonl")
+		for _, p := range []string{rootCompact, subCompact, subFull, grandFull} {
+			whWrite(t, p, `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"`+tsStr+`","model":"gemini-3.8-flash","input_tokens":10000,"output_tokens":500}`+"\n")
+		}
+		db, err := sql.Open("sqlite", filepath.Join(filepath.Dir(brain), "conversation_summaries.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, workspace_uris text, parent_conversation_id text, agent_name text)`); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-root', 'Root', '["file:///work/proj"]', '', '')`)
+		_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-child', 'Child', '["file:///work/proj"]', 'conv-root', 'research')`)
+		_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-grand', 'Grand', '["file:///work/proj"]', 'conv-child', 'scout')`)
+		_ = db.Close()
+
+		hf, ok := harnessFileOfPath(subFull)
+		if !ok || hf.Kind != "antigravity_subagent" {
+			t.Fatalf("harnessFileOfPath(subFull) = (%+v, %v), want kind=antigravity_subagent", hf, ok)
+		}
+		af, ok := antigravityUsageFileOfPath(subFull)
+		if !ok || af.Path != subCompact || af.Session != "conv-root" || af.Kind != "research" || af.Main || af.Harness != "antigravity" {
+			t.Fatalf("antigravityUsageFileOfPath(subFull) = (%+v, %v), want canonical compact subagent under conv-root", af, ok)
+		}
+		gf, ok := antigravityUsageFileOfPath(grandFull)
+		if !ok || gf.Path != grandFull || gf.Session != "conv-root" || gf.Kind != "scout" || gf.Main {
+			t.Fatalf("antigravityUsageFileOfPath(grandFull) = (%+v, %v), want grandchild under conv-root", gf, ok)
+		}
+		for _, p := range []string{subFull, subCompact, grandFull} {
+			if got := harnessOfTranscriptPath(p); got != "antigravity" {
+				t.Fatalf("harnessOfTranscriptPath(%s) = %q, want antigravity", p, got)
+			}
+		}
+	})
+
+	// (b) Append-only OpenCode v2 delta JSONL (opencode_session_init + top-level role/msg_type/part_type
+	//     + appended duplicate message/part IDs) must classify as opencode and settle last-wins-by-ID
+	//     without double-counting tokens or duplicating tool calls.
+	t.Run("opencode_session_init_append_only_v2_last_wins", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+
+		p := filepath.Join(t.TempDir(), "archived-oc-delta.jsonl")
+		lines := []string{
+			`{"type":"opencode_session_init","id":"ses_v2_delta","directory":"/work/oc-v2","time_created":` + jsonInt(tsMS) + `}`,
+			`{"type":"opencode_session_meta","id":"ses_v2_delta","directory":"/work/oc-v2","title":"Delta V2 Title","model":"gpt-5","time_updated":` + jsonInt(tsMS+500) + `}`,
+			`{"type":"opencode_message","id":"m_user","session_id":"ses_v2_delta","role":"user","msg_type":"user","time_created":` + jsonInt(tsMS) + `,"time_updated":` + jsonInt(tsMS) + `,"data":{"text":"fix delta dedupe"}}`,
+			`{"type":"opencode_message","id":"m_asst1","session_id":"ses_v2_delta","role":"assistant","msg_type":"assistant","time_created":` + jsonInt(tsMS+1000) + `,"time_updated":` + jsonInt(tsMS+1000) + `,"data":{"model":{"id":"gemini-4-neon-high","providerID":"google"},"tokens":{"input":10000,"output":100,"reasoning":50,"cache":{"read":0,"write":0}}}}`,
+			`{"type":"opencode_part","id":"m_asst1:0","message_id":"m_asst1","session_id":"ses_v2_delta","ordinal":0,"part_type":"tool","time_created":` + jsonInt(tsMS+1100) + `,"time_updated":` + jsonInt(tsMS+1100) + `,"data":{"name":"bash","state":{"status":"pending","input":{"command":"go test ./cmd/wp"}}}}`,
+			`{"type":"opencode_message","id":"m_asst2","session_id":"ses_v2_delta","msg_type":"assistant","time_created":` + jsonInt(tsMS+2000) + `,"time_updated":` + jsonInt(tsMS+2000) + `,"data":{"model":{"id":"gemini-3.8-flash","providerID":"google"},"tokens":{"input":100000,"output":2000,"reasoning":0,"cache":{"read":0,"write":0}}}}`,
+			// Appended updates for m_asst1 and m_asst1:0 (must overwrite earlier rows in place, not duplicate).
+			`{"type":"opencode_message","id":"m_asst1","session_id":"ses_v2_delta","role":"assistant","msg_type":"assistant","time_created":` + jsonInt(tsMS+1000) + `,"time_updated":` + jsonInt(tsMS+3000) + `,"data":{"model":{"id":"gemini-4-neon-high","providerID":"google"},"tokens":{"input":100000,"output":1000,"reasoning":2000,"cache":{"read":50000,"write":0}}}}`,
+			`{"type":"opencode_part","id":"m_asst1:0","message_id":"m_asst1","session_id":"ses_v2_delta","ordinal":0,"part_type":"tool","time_created":` + jsonInt(tsMS+1100) + `,"time_updated":` + jsonInt(tsMS+3100) + `,"data":{"name":"bash","state":{"status":"completed","input":{"command":"go test ./cmd/wp"},"metadata":{"exit":0}}}}`,
+		}
+		whWrite(t, p, strings.Join(lines, "\n")+"\n")
+
+		if got := harnessOfTranscriptPath(p); got != "opencode" {
+			t.Fatalf("harnessOfTranscriptPath(opencode_session_init) = %q, want opencode", got)
+		}
+
+		var got []harnessCall
+		if err := parseOpenCodeJSONLFile(usageFile{Path: p, Harness: "opencode", Main: true}, func(hc harnessCall) {
+			got = append(got, hc)
+		}); err != nil {
+			t.Fatalf("parseOpenCodeJSONLFile failed: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("parseOpenCodeJSONLFile emitted %d calls, want 2: %+v", len(got), got)
+		}
+		// Order preserved: m_asst1 first (with final settled tokens & 1 completed Bash tool), m_asst2 second.
+		c0 := got[0]
+		if c0.Session != "ses_v2_delta" || c0.Cwd != "/work/oc-v2" || c0.Prompt != "fix delta dedupe" || c0.Desc != "Delta V2 Title" {
+			t.Fatalf("call[0] metadata = %+v", c0)
+		}
+		if c0.Input != 100000 || c0.Output != 3000 || c0.CR != 50000 {
+			t.Fatalf("call[0] tokens = (in=%d out=%d cr=%d), want (100000, 3000, 50000)", c0.Input, c0.Output, c0.CR)
+		}
+		if len(c0.Tools) != 1 || c0.Tools[0].Name != "Bash" || c0.Tools[0].Outcome != "ok" {
+			t.Fatalf("call[0] tools = %+v, want 1 completed Bash tool", c0.Tools)
+		}
+		c1 := got[1]
+		if c1.Input != 100000 || c1.Output != 2000 || c1.Model != "google/gemini-3.8-flash" {
+			t.Fatalf("call[1] = %+v, want google/gemini-3.8-flash 100000/2000", c1)
+		}
+
+		// End-to-end --session against the delta JSONL file must match settled non-duplicated totals.
+		var out bytes.Buffer
+		c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+		if err := cmdReportUsage(c, []string{"--session", p, "--json"}); err != nil {
+			t.Fatalf("--session on opencode_session_init JSONL failed: %v", err)
+		}
+		var rep burnReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		// m_asst1 (gemini-4-neon): 100k*2.5/1M + 3k*15/1M + 50k*0.25/1M = 0.25 + 0.045 + 0.0125 = 0.3075
+		// m_asst2 (gemini-3.8-flash): 100k*0.3/1M + 2k*2.5/1M = 0.03 + 0.005 = 0.035
+		wantCost := 0.3425
+		if rep.Calls != 2 || math.Abs(rep.Cost-wantCost) > 1e-6 {
+			t.Fatalf("--session opencode delta: calls=%d cost=%.6f, want 2 / %.6f", rep.Calls, rep.Cost, wantCost)
+		}
+	})
+
+	// (c) Corrupt OpenCode DB propagates SQLite errors in both wp report usage and archiveOpenCode
+	//     (counting unreadable_file per ADR145 Rule 5 rather than silently treating it as empty).
+	t.Run("corrupt_opencode_db_report_and_archive", func(t *testing.T) {
+		home := t.TempDir()
+		isolateHarnessEnv(t, home)
+
+		corruptDB := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+		for _, body := range []string{"SQLite format 3\x00corrupt-garbage-bytes", "not-a-sqlite-db"} {
+			whWrite(t, corruptDB, body)
+
+			// 1. wp report usage surfaces corrupt DB in unreadable_files.
+			var out bytes.Buffer
+			c := &cli{out: &out, dir: t.TempDir(), asJSON: true}
+			if err := cmdReportUsage(c, []string{"--since", "2h", "--json"}); err != nil {
+				t.Fatalf("wp report usage on corrupt DB (%q) failed: %v", body, err)
+			}
+			var rep whReport
+			if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+				t.Fatal(err)
+			}
+			if rep.NotKnown.UnreadableCnt != 1 {
+				t.Fatalf("wp report usage corrupt DB (%q) unreadable_count = %d, want 1", body, rep.NotKnown.UnreadableCnt)
+			}
+
+			// 2. archiveOpenCode counts unreadable_file instead of silently returning.
+			a := &archiver{
+				c:        &cli{dir: t.TempDir()},
+				st:       archiveState{Files: map[string]*archiveFileState{}, OpenCode: map[string]*archiveOpenCodeState{}, Dropped: map[string]int64{}},
+				res:      &archiveResult{Dropped: map[string]int64{}},
+				deadline: time.Now().Add(30 * time.Second),
+			}
+			a.archiveOpenCode(usageSyncOptions{}, 2*time.Hour)
+			if a.st.Dropped["unreadable_file"] != 1 || a.res.Dropped["unreadable_file"] != 1 {
+				t.Fatalf("archiveOpenCode corrupt DB (%q) dropped[unreadable_file] = (st=%d, res=%d), want (1, 1)", body, a.st.Dropped["unreadable_file"], a.res.Dropped["unreadable_file"])
+			}
+		}
+	})
+}
+
 func TestAntigravitySubagentBurnTextNoCorruption(t *testing.T) {
 	home := t.TempDir()
 	isolateHarnessEnv(t, home)
