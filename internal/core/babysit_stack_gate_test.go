@@ -305,6 +305,30 @@ func TestBabysitStackGateFullStateMatrix(t *testing.T) {
 	if n != 56 || !strings.Contains(why, "unreadable") {
 		t.Fatalf("DB error reading parent babysit must fail closed, got #%d %q", n, why)
 	}
+
+	// G. Stack deeper than 16 ancestors fails closed with a warning log instead of failing open silently (7406.1).
+	prevRef := "main"
+	var deepLeafPR *PullRequest
+	for i := 0; i < 18; i++ {
+		ci := CIPassed
+		if i == 0 {
+			ci = CIFailed // 17th ancestor behind the leaf
+		}
+		head := fmt.Sprintf("feat/deep17-%d", i)
+		deepLeafPR = insertPR(300+i, "draft", prevRef, head, fmt.Sprintf("sha300-%d", i), ci, true, nil, false, "[]")
+		prevRef = head
+	}
+	var depthLog bytes.Buffer
+	origLog := be.s.log
+	be.s.log = slog.New(slog.NewTextHandler(&depthLog, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	dn, dwhy := be.s.stackedParentUnstable(be.ctx, deepLeafPR)
+	be.s.log = origLog
+	if dn == 0 || !strings.Contains(dwhy, "stack depth limit") {
+		t.Fatalf("stack deeper than depth cap must fail closed, got #%d %q", dn, dwhy)
+	}
+	if !strings.Contains(depthLog.String(), "stack depth exceeds limit") {
+		t.Fatalf("expected warning log when stack depth cap is exceeded, got %q", depthLog.String())
+	}
 }
 
 func TestBabysitStackGateRunsAfterBaseRedRecovery(t *testing.T) {
@@ -376,7 +400,7 @@ func TestBabysitStackGateWakesHeldChildrenOnParentEventsWithoutParentBabysit(t *
 		cID, BabysitWatching, stackedParentHoldWait(70, "CI failed"), be.admin.User.ID, now, now, now); err != nil {
 		t.Fatal(err)
 	}
-	// Sibling child #76 is NOT in a stacked-parent hold (parked on manual review); heldOnly=true must leave it untouched (7346.4).
+	// Sibling child #76 is NOT in a stacked-parent hold (parked on manual review); stacked-parent wake must leave it untouched (7346.4).
 	resC76, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests
 		(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, url, author, ci_state, ci_sha, armed_at, opened_at, created_at, updated_at)
 		VALUES (?, 'me/app', 76, 'Sibling non-held', 'draft', 'feat/p70', 'feat/c76', 'sha76', 'https://forge/me/app/pulls/76', 'alice', 'passed', 'sha76', ?, ?, ?, ?)`,
@@ -406,7 +430,7 @@ func TestBabysitStackGateWakesHeldChildrenOnParentEventsWithoutParentBabysit(t *
 	}
 	after76, _ := be.s.activeBabysit(be.ctx, be.s.db.R, c76ID)
 	if after76 == nil || after76.State != BabysitNeedsPerson || after76.Wait != "manual review requested" {
-		t.Fatalf("non-held sibling #76 must not be disturbed by heldOnly wake, got %+v", after76)
+		t.Fatalf("non-held sibling #76 must not be disturbed by stacked-parent wake, got %+v", after76)
 	}
 
 	// Superseded child parked in BabysitNeedsPerson must also wake when parent's supersede clears (EvPRUpdated, 7346.2, 7346.4).

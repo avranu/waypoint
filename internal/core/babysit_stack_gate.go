@@ -11,6 +11,7 @@ import (
 const (
 	stackedParentHoldPrefix       = "waiting for stacked parent #"
 	stackedSupersededParentPrefix = "stacked on superseded pull request #"
+	stackedParentMaxDepth         = 16
 	stackedNudgeMaxNodes          = 64
 )
 
@@ -80,7 +81,7 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 	}
 	seen := map[int64]bool{pr.ID: true}
 	cur := pr
-	for range 16 {
+	for depth := 0; ; depth++ {
 		if cur.BaseRef == "" {
 			return 0, ""
 		}
@@ -106,13 +107,16 @@ func (s *Service) stackedParentUnstable(ctx context.Context, pr *PullRequest) (i
 		if endedBefore(parent, cur) {
 			return 0, ""
 		}
+		if depth >= stackedParentMaxDepth {
+			s.log.WarnContext(ctx, "stacked-parent gate: stack depth exceeds limit; failing closed", "pr", pr.ID, "ancestor", parent.ID, "depth", stackedParentMaxDepth)
+			return parent.Number, "stack depth limit reached"
+		}
 		seen[parent.ID] = true
 		if why := s.stackAncestorUnstableReason(ctx, parent); why != "" {
 			return parent.Number, why
 		}
 		cur = parent
 	}
-	return 0, ""
 }
 
 func (s *Service) stackAncestorUnstableReason(ctx context.Context, parent *PullRequest) string {
