@@ -935,6 +935,13 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if id == 0 {
 		return
 	}
+	// Wake any stacked children held behind this PR when its CI, arming,
+	// conflict/mergeability, supersede, or open/closed state changes — even
+	// when the parent itself has no active babysit row (Audit #7340.1).
+	switch e.Kind {
+	case EvPRCI, EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed:
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(context.WithoutCancel(ctx), id) })
+	}
 	var n int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
 		return
@@ -2636,6 +2643,12 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
 		return
 	}
+	// Stacked-parent hold runs AFTER waitForBaseRed so children in a base-red
+	// hold still refresh base tips and recover when base turns green first
+	// (Audit #7340.6).
+	if forced == nil && s.shouldHoldForStackedParent(ctx, b, pr) {
+		return
+	}
 	stuck := false
 	recoveringSession := false
 	recoveredFromRound := 0
@@ -3876,6 +3889,7 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	// rewrite of it is the same hold, not a new one.
 	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson ||
 		b.NeedsPersonReasonKind != "" && b.NeedsPersonReasonKind != reasonKind)
+	prevState := b.State
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
@@ -3931,6 +3945,10 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, triggerSite
 	if stampDefer {
 		b.liveDeferSHA, b.liveDeferAt = newDeferSHA, newDeferAt
+	}
+	if pr != nil && ((isUnstableParentBabysitState(prevState) && !isUnstableParentBabysitState(state)) || (prevState != BabysitReady && state == BabysitReady)) {
+		pCopy := *pr
+		s.goBG(func() { s.nudgeStackedChildren(context.WithoutCancel(ctx), &pCopy) })
 	}
 	if enteredNeedsPerson {
 		cat := needsperson.CategoryFor(reasonKind)
