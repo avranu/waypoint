@@ -37,8 +37,9 @@ func (se *stackEnv) madeHeads() []string {
 	return out
 }
 
-// Three settled armed pull requests get their candidates together: main + #7,
-// main + #7 + #8, main + #7 + #8 + #9. None is brought up to date.
+// Settled armed pull requests join a batch-first merge train capped at
+// maxSpeculativeTrains (primary + 1 lookahead) instead of fanning out 3
+// overlapping runs for every arrival (WP-ADR179). None is brought up to date.
 func TestLineStartsCandidatesTogether(t *testing.T) {
 	se := newStackEnv(t)
 	se.draftGreen(head7s, 5)
@@ -46,7 +47,7 @@ func TestLineStartsCandidatesTogether(t *testing.T) {
 	se.draftGreen(head9s, 9)
 	se.step()
 	se.line()
-	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 7,8,9" {
+	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8" {
 		t.Fatalf("candidates made: %q (%+v)", got, se.made)
 	}
 	if u := se.sg.updatedPRs(); len(u) != 0 {
@@ -56,13 +57,13 @@ func TestLineStartsCandidatesTogether(t *testing.T) {
 		t.Errorf("#8 waits %q", w)
 	}
 	se.line()
-	if len(se.made) != 3 {
+	if len(se.made) != 2 {
 		t.Errorf("candidates made again: %d", len(se.made))
 	}
 }
 
-// The candidates pass and all three merge in order, each on its own
-// candidate: no update of a branch, no further run, no further candidate.
+// Passed candidates merge all three PRs in order with at most 2 concurrent
+// trains (primary + lookahead): once #7 merges, #8/#9 ride the next batch.
 func TestLineMergesThreeOnTheirCandidates(t *testing.T) {
 	se := newStackEnv(t)
 	se.draftGreen(head7s, 5)
@@ -70,13 +71,12 @@ func TestLineMergesThreeOnTheirCandidates(t *testing.T) {
 	se.draftGreen(head9s, 9)
 	se.step()
 	se.line()
-	if len(se.made) != 3 {
+	if len(se.made) != 2 {
 		t.Fatalf("candidates made: %v", se.madeHeads())
 	}
 	h7, h8, h9 := "7 "+head7s, "8 "+head8s, "9 "+head9s
 	se.stackRun(0, CheckSuccess, treeA, h7)
 	se.stackRun(1, CheckSuccess, treeB, h7, h8)
-	se.stackRun(2, CheckSuccess, strings.Repeat("c", 40), h7, h8, h9)
 	se.sg.trees = map[string]string{"3e7000000": treeA, "3e8000000": treeB, "3e9000000": strings.Repeat("c", 40)}
 	se.line()
 	if pr := se.pr(7); pr.State != "open" || pr.ReadyAt == nil {
@@ -94,6 +94,9 @@ func TestLineMergesThreeOnTheirCandidates(t *testing.T) {
 		t.Fatalf("merges %+v (%q)", m, se.babysitOf(8).Wait)
 	}
 	se.line()
+	// After #7 and #8 merge, #9 gets its candidate and merges too.
+	se.stackRun(len(se.made)-1, CheckSuccess, strings.Repeat("c", 40), h9)
+	se.line()
 	se.editSkipped(head9s, 50)
 	se.step()
 	if m := se.sg.merged(); len(m) != 3 || m[2].HeadSHA != head9s {
@@ -101,9 +104,6 @@ func TestLineMergesThreeOnTheirCandidates(t *testing.T) {
 	}
 	if u := se.sg.updatedPRs(); len(u) != 0 {
 		t.Errorf("branches updated %v", u)
-	}
-	if len(se.made) != 3 {
-		t.Errorf("candidates made: %v", se.madeHeads())
 	}
 	for _, st := range se.stacks() {
 		if st.EndReason != endMerged {
@@ -114,7 +114,7 @@ func TestLineMergesThreeOnTheirCandidates(t *testing.T) {
 
 // The front's candidate fails, runs its failed jobs once more and fails
 // again: #7 is ejected with a round for the failed check of its candidate's
-// run, and the two behind it get candidates without it.
+// run, and the two behind it get a single batch candidate without it.
 func TestLineFrontFailsTwiceIsEjected(t *testing.T) {
 	se := newStackEnv(t)
 	se.draftGreen(head7s, 5)
@@ -146,18 +146,16 @@ func TestLineFrontFailsTwiceIsEjected(t *testing.T) {
 		!strings.Contains(todo.Text, "merged onto main at tip-1") || !strings.Contains(todo.Text, "Merge main into the branch first") {
 		t.Errorf("packet of #7: %v %+v", err, todo)
 	}
-	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 7,8,9 8 8,9" {
+	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 8 8,9" {
 		t.Errorf("candidates made: %q", got)
 	}
-	for _, st := range sts[1:3] {
-		if !st.Ended || st.EndReason != endHeadLeftLine {
-			t.Errorf("%s ended %q (note %q), want %q", st.name(), st.EndReason, st.Note, endHeadLeftLine)
-		}
+	if !sts[1].Ended || sts[1].EndReason != endHeadLeftLine {
+		t.Errorf("%s ended %q (note %q), want %q", sts[1].name(), sts[1].EndReason, sts[1].Note, endHeadLeftLine)
 	}
 }
 
-// A PR whose checks haven't passed isn't an entry; it joins, and gets its
-// candidate, when they pass.
+// A PR whose checks haven't passed isn't an entry; it joins once settled and
+// rides the next available train slot.
 func TestLineUnsettledJoinsWhenSettled(t *testing.T) {
 	se := newStackEnv(t)
 	se.draftGreen(head7s, 5)
@@ -173,7 +171,12 @@ func TestLineUnsettledJoinsWhenSettled(t *testing.T) {
 	se.draftGreen(head9s, 9)
 	se.step()
 	se.line()
-	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 7,8,9" {
+	if pr := se.pr(9); pr.QueuedAt == nil {
+		t.Errorf("#9 did not join the line after its checks passed")
+	}
+	// With 2 trains already running (7 and 7,8), #9 does not spawn a 3rd
+	// overlapping candidate until a train finishes.
+	if got := strings.Join(se.madeHeads(), " "); got != "7 7,8" {
 		t.Errorf("candidates made: %q", got)
 	}
 }
@@ -1671,7 +1674,7 @@ func TestLineBatchDepthFromTheLastEndedBatch(t *testing.T) {
 		{"merged 8", []end{{stackMerged, 8}}, 8},
 		{"conflict of 5", []end{{stackConflict, 5}}, 5},
 		{"conflict of 2", []end{{stackConflict, 2}}, 2},
-		{"failed", []end{{stackFailed, 6}}, 2},
+		{"failed", []end{{stackFailed, 6}}, 3},
 		{"the newest decides", []end{{stackMerged, 4}, {stackFailed, 4}}, 2},
 	}
 	for _, c := range cases {
@@ -1874,7 +1877,7 @@ func TestLineExactCancellationReasons(t *testing.T) {
 		}
 	})
 
-	t.Run("head_added_ahead", func(t *testing.T) {
+	t.Run("head_added_ahead_pinned_vs_urgent", func(t *testing.T) {
 		se := newStackEnv(t)
 		// Start with only #8 settled so candidate [#8] runs.
 		se.draftGreen(head8s, 7)
@@ -1883,9 +1886,16 @@ func TestLineExactCancellationReasons(t *testing.T) {
 		if got := strings.Join(se.madeHeads(), " "); got != "8" {
 			t.Fatalf("candidates made: %q", got)
 		}
-		// Now #7 (armed earlier) settles and joins ahead of #8.
+		// Now #7 (older-armed normal PR) settles: #8 stays pinned so in-flight
+		// CI is not destroyed; #7 rides the speculative lookahead [#8, #7].
 		se.draftGreen(head7s, 5)
 		se.step()
+		se.line()
+		if sts := se.stacks(); sts[0].Ended {
+			t.Errorf("cand 0 (%s) was preempted by older-armed normal PR: reason=%q", sts[0].name(), sts[0].EndReason)
+		}
+		// If #7 becomes ci-urgent, it preempts non-urgent [#8] with head_added_ahead.
+		se.labelUrgent(7)
 		se.line()
 		sts := se.stacks()
 		if !sts[0].Ended || sts[0].EndReason != endHeadAddedAhead || !strings.Contains(sts[0].Note, "#7 joined the line ahead") {
@@ -2555,16 +2565,14 @@ func TestLineUrgentPRUsesUrgentCandidateBranch(t *testing.T) {
 		se.draftGreen(head9s, 9)
 		se.step()
 		se.line()
-		if got := strings.Join(se.madeHeads(), " "); got != "7 7,8 7,8,9" {
+		if got := strings.Join(se.madeHeads(), " "); got != "7 7,8" {
 			t.Fatalf("candidates made: %q (%+v)", got, se.made)
 		}
 		if b := se.made[0].Branch; !strings.HasPrefix(b, "wp-queue/") || !strings.HasSuffix(b, "-urgent") {
 			t.Errorf("urgent front candidate branch = %q, want wp-queue/...-urgent", b)
 		}
-		for _, idx := range []int{1, 2} {
-			if b := se.made[idx].Branch; strings.HasSuffix(b, "-urgent") {
-				t.Errorf("non-urgent speculative candidate %d branch = %q, must not steal urgent lane", idx, b)
-			}
+		if b := se.made[1].Branch; strings.HasSuffix(b, "-urgent") {
+			t.Errorf("non-urgent speculative candidate branch = %q, must not steal urgent lane", b)
 		}
 	})
 	t.Run("saturated_isolates_urgent_prefix", func(t *testing.T) {

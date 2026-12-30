@@ -612,7 +612,7 @@ func gatewayExcludeFor(author string) []string {
 // except at trustedAuditBar, where the bar is what trusts the reviewer and
 // any family may answer (WP-1752, WP-ADR102).
 func auditFamilyExclude(weakest, author string) []string {
-	if weakest == trustedAuditBar {
+	if isTrustedAuditBar(weakest) {
 		return nil
 	}
 	return gatewayExcludeFor(author)

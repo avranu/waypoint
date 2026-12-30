@@ -166,6 +166,19 @@ func setPRBase(ctx context.Context, t *tx, prID int64, base string, at time.Time
 	return closeLineSpan(ctx, t, prID, at, "base changed")
 }
 
+// retargetStackChildBase records a stacked child's move onto its merged
+// parent's base. When preserveQueue is true (the child is armed and riding a
+// live candidate on the root merge line), it keeps or sets queued_at so the
+// child stays in the root merge line and burst-lands on the passed candidate
+// instead of being dropped and cancelled (WP-ADR153 pt 3, WP-2589).
+func retargetStackChildBase(ctx context.Context, t *tx, prID int64, base string, preserveQueue bool, at time.Time) error {
+	if !preserveQueue {
+		return setPRBase(ctx, t, prID, base, at)
+	}
+	_, err := t.ExecContext(ctx, `UPDATE pull_requests SET base_ref = ?, queued_at = COALESCE(queued_at, ?) WHERE id = ?`, base, at.UnixMilli(), prID)
+	return err
+}
+
 func (c *httpForgeClient) EditPRBody(ctx context.Context, f *Forge, repo string, number int, body string) error {
 	if f.Kind == "gitlab" {
 		return c.do(ctx, f, http.MethodPut, fmt.Sprintf("%s/merge_requests/%d", glProject(repo), number), map[string]string{"description": body}, nil)

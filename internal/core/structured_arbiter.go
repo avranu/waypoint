@@ -463,7 +463,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			// If the gateway served a model that Waypoint ranks below the bar
 			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
 			// gateway bar to Tier-3 flagship on retry so it selects a stronger model.
-			if routing.weakest == trustedAuditBar || isReviewFloorBar(routing.weakest) {
+			if isTrustedAuditBar(routing.weakest) || isReviewFloorBar(routing.weakest) {
 				routing.weakest = strongVerifierBar
 			}
 			continue
