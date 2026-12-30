@@ -3184,7 +3184,11 @@ func TestRequestReviewFloorMissDoesNotParkCodeReview(t *testing.T) {
 	if w := r.s.askParkedTask(gwID, freeBarParkNames(requestReviewAITask, "review,free"), "", requestReviewAITask); w == nil {
 		t.Fatalf("expected request_review to be parked after no_model_at_bar + Retry-After")
 	}
-	if w := r.s.requestReviewAIWait(r.ctx, []ChainModel{{ProviderID: gwID, Model: gatewayReviewRoute}}); w == nil {
+	chain, err := r.s.requestReviewChain(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := r.s.requestReviewAIWait(r.ctx, chain); w == nil {
 		t.Fatalf("expected requestReviewAIWait to report the floor-miss wait")
 	}
 	// Code review sharing "review,free" at reviewFloorBar MUST NOT be parked!

@@ -663,8 +663,19 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 			w.why = "busy"
 			if !wildcard {
 				names := strings.Join(asked, ",")
-				for _, keyName := range []string{names, freeBarParkNames(task, names)} {
-					if bp, ok := b.busy[askPark{pid: pid, names: keyName}]; ok && now.Before(bp.until) && bp.until.After(w.until) {
+				keys := []askPark{{pid: pid, names: names}}
+				if task != "" {
+					keys = append(keys, askPark{pid: pid, names: names, floorTask: task})
+				}
+				if !cm.Paid {
+					fbName := freeBarParkNames(task, names)
+					keys = append(keys, askPark{pid: pid, names: fbName})
+					if task != "" {
+						keys = append(keys, askPark{pid: pid, names: fbName, floorTask: task})
+					}
+				}
+				for _, k := range keys {
+					if bp, ok := b.busy[k]; ok && now.Before(bp.until) && bp.until.After(w.until) {
 						w.until = bp.until
 					}
 				}
@@ -676,6 +687,9 @@ func (s *Service) taskChainWait(ctx context.Context, task string, chain []ChainM
 				prefix := freeBarParkPrefix(task)
 				for k, bp := range b.busy {
 					if k.pid != pid || k.priority != "" || !now.Before(bp.until) {
+						continue
+					}
+					if k.floorTask != "" && k.floorTask != task {
 						continue
 					}
 					candidate := k.names
