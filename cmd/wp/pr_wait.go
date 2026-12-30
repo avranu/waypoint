@@ -81,17 +81,19 @@ type prLogs struct {
 	Number  int    `json:"number"`
 	HeadSHA string `json:"head_sha"`
 	Checks  []struct {
-		Name    string `json:"name"`
-		State   string `json:"state"`
-		Excerpt string `json:"excerpt"`
-		Log     string `json:"log"`
-		Lines   int    `json:"lines"`
-		Shown   int    `json:"shown"`
-		Cut     bool   `json:"cut"`
-		Found   bool   `json:"found"`
-		From    string `json:"from"`
-		Error   string `json:"error"`
-		Fault   *struct {
+		Name        string `json:"name"`
+		State       string `json:"state"`
+		Description string `json:"description"`
+		URL         string `json:"url"`
+		Excerpt     string `json:"excerpt"`
+		Log         string `json:"log"`
+		Lines       int    `json:"lines"`
+		Shown       int    `json:"shown"`
+		Cut         bool   `json:"cut"`
+		Found       bool   `json:"found"`
+		From        string `json:"from"`
+		Error       string `json:"error"`
+		Fault       *struct {
 			What   string `json:"what"`
 			Kind   string `json:"kind"`
 			Runner string `json:"runner"`
@@ -126,6 +128,9 @@ func (l *prLogs) text(full bool) string {
 			head += fmt.Sprintf("  [%d of %d lines%s; wp pr log %d --check %q --full for all]", c.Shown, c.Lines, more, l.Number, c.Name)
 		}
 		b.WriteString(head + "\n")
+		if c.Description != "" {
+			b.WriteString(c.Description + "\n")
+		}
 		if c.Error != "" {
 			b.WriteString("(" + c.Error + ")\n")
 		}

@@ -2116,6 +2116,9 @@ func (t *PRTodo) render() string {
 			if c.URL != "" {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
+			if desc := strings.TrimSpace(c.Description); desc != "" {
+				b.WriteString("Description:\n<untrusted>\n" + untrusted(desc) + "\n</untrusted>\n")
+			}
 			if c.Fault != nil {
 				if c.Fault.Kind == faultTimeLimit && t.timeLimitReruns > 0 {
 					if t.timeLimitConsecutive {
@@ -2265,7 +2268,7 @@ func kindName(kind string) string {
 // code scanning runs on the forge, not in the repo's CI (WP-251).
 func reproduceHint(check string) string {
 	if strings.Contains(strings.ToLower(check), "codeql") {
-		return "Reproduce it with `wp codeql scan` (the same scan, on the languages that failed, a few minutes each; `wp upgrade` if wp lacks it; it needs the CodeQL image your check runs, named by `--image IMAGE` or `WP_CODEQL_IMAGE`). Exit 0 means nothing blocking; exit 2 means it couldn't run here (no image named, or no docker); exit 3 means the scan itself failed."
+		return "Reproduce it with `wp codeql scan` (the same scan, on the languages that failed, a few minutes each; `wp upgrade` if wp lacks it; it needs the CodeQL image your check runs, named by `--image IMAGE` or `WP_CODEQL_IMAGE`). Exit 0 means nothing blocking; exit 2 means it couldn't run here (no image named, missing local image, or no docker — do not try to download CodeQL from GitHub; fix from the report above or `wp pr log` and note the scan was unverified locally); exit 3 means the scan itself failed."
 	}
 	return ""
 }

@@ -33,6 +33,8 @@ services:
       WAYPOINT_ASSISTANT_KEY_HEADER: ${WAYPOINT_ASSISTANT_KEY_HEADER:-}
       WAYPOINT_ASSISTANT_AGENT_URL: ${WAYPOINT_ASSISTANT_AGENT_URL:-}
       WAYPOINT_CHAT_URL: ${WAYPOINT_CHAT_URL:-}
+      # Comma-separated trusted check-status report URL prefixes (e.g. http://10.2.0.246:15380/reports/) for wp pr log (WP-2058).
+      WAYPOINT_CHECK_REPORT_URLS: ${WAYPOINT_CHECK_REPORT_URLS:-}
     volumes:
       - waypoint-data:/data
     healthcheck:

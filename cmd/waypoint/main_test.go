@@ -203,3 +203,39 @@ func TestLegacyEscalationEnvVarsWarnAndIgnore(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckReportURLs(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+
+	t.Setenv("WAYPOINT_CHECK_REPORT_URLS", "")
+	if got := checkReportURLs(log); len(got) != 0 {
+		t.Errorf("empty = %v, want nil", got)
+	}
+
+	t.Setenv("WAYPOINT_CHECK_REPORT_URLS", "http://10.2.0.246:15380/reports/, https://checks.example.com/reports")
+	if got := checkReportURLs(log); strings.Join(got, ",") != "http://10.2.0.246:15380/reports,https://checks.example.com/reports" {
+		t.Errorf("valid = %v", got)
+	}
+
+	for _, tc := range []struct {
+		in     string
+		secret string
+	}{
+		{"http://user:hunter2@10.2.0.246:15380/reports", "hunter2"},
+		{"http://user:badpass@bad host:15380/reports", "badpass"},
+		{"http://169.254.169.254/latest/meta-data/", ""},
+	} {
+		logs.Reset()
+		t.Setenv("WAYPOINT_CHECK_REPORT_URLS", tc.in)
+		if got := checkReportURLs(log); len(got) != 0 {
+			t.Errorf("checkReportURLs(%q) = %v, want nil", tc.in, got)
+		}
+		if !strings.Contains(logs.String(), "WAYPOINT_CHECK_REPORT_URLS") {
+			t.Errorf("checkReportURLs(%q): expected startup warning, got %q", tc.in, logs.String())
+		}
+		if tc.secret != "" && strings.Contains(logs.String(), tc.secret) {
+			t.Errorf("checkReportURLs warning leaked secret %q in %q", tc.secret, logs.String())
+		}
+	}
+}

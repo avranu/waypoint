@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -947,6 +948,7 @@ type runnerInfo struct {
 	Version     string   `json:"version"`
 	Labels      []string `json:"labels"`
 	AllowedDirs []string `json:"allowed_dirs"`
+	Features    []string `json:"features"`
 	CLIs        []struct {
 		Name     string `json:"name"`
 		SignedIn *bool  `json:"signed_in"`
@@ -1066,6 +1068,9 @@ func cmdRunnerStatus(c *cli, args []string) error {
 				clis = append(clis, cl.Name+" ("+mark+")")
 			}
 			fmt.Fprintf(&b, "  CLIs:    %s\n", orDash(strings.Join(clis, ", ")))
+			if slices.Contains(r.Features, core.FeatureCodeqlMissingImage) {
+				b.WriteString("  codeql:  WP_CODEQL_IMAGE is missing from Docker or Docker is unusable (run wp codeql doctor)\n")
+			}
 			if r.Running > 0 {
 				fmt.Fprintf(&b, "  running: %d job%s\n", r.Running, pluralS(r.Running))
 			}

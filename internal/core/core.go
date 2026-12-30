@@ -22,6 +22,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/bugreports"
 	"git.jmann.me/claude/waypoint/internal/core/decide"
+	"git.jmann.me/claude/waypoint/internal/core/egress"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -60,6 +61,10 @@ type Config struct {
 	MaxAttachmentMB int
 	// Egress limits where webhooks, Gotify and automation calls may go.
 	Egress EgressPolicy
+	// CheckReportURLs is an explicit allowlist of trusted check-status report
+	// URL prefixes (WAYPOINT_CHECK_REPORT_URLS). Empty disables external check
+	// report fetching.
+	CheckReportURLs []string
 	// Logs keeps the recent log records for `wp server log` (WP-375); nil
 	// keeps none.
 	Logs *LogRing
@@ -119,12 +124,13 @@ type Service struct {
 	*slotService
 	*bugreportsService
 
-	db       *db.DB
-	cfg      Config
-	log      *slog.Logger
-	http     *http.Client
-	pushHTTP *http.Client
-	Hub      *Hub
+	db           *db.DB
+	cfg          Config
+	log          *slog.Logger
+	http         *http.Client
+	pushHTTP     *http.Client
+	checkReports atomic.Pointer[egress.CheckReportFetcher]
+	Hub          *Hub
 
 	// threadLocks orders forge resolve/unresolve calls on a pull request's
 	// finding threads against the findings' state changes (lockThreads).
@@ -606,6 +612,13 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	pushEgress := cfg.Egress
 	pushEgress.BlockPrivate = true
 	s.pushHTTP = pushEgress.Client(15 * time.Second)
+	if len(cfg.CheckReportURLs) > 0 {
+		if f, err := egress.NewCheckReportFetcher(cfg.CheckReportURLs, cfg.Egress); err != nil {
+			s.log.Warn("invalid CheckReportURLs; external check report fetching disabled", "err", err)
+		} else if f != nil {
+			s.checkReports.Store(f)
+		}
+	}
 	return s
 }
 

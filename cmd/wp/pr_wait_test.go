@@ -289,3 +289,27 @@ func TestPRLogRunnerFault(t *testing.T) {
 		t.Errorf("text:\n%s", out)
 	}
 }
+
+// WP-2058: wp pr log preserves check descriptions both alongside a fetched
+// report and when there is no log.
+func TestPRLogCheckDescriptionAndReport(t *testing.T) {
+	var withReport prLogs
+	raw := `{"number":47,"head_sha":"abc1234","checks":[{"name":"forge-checks/codeql","state":"failed","description":"4 new (4 blocking), 5 in all","from":"report","excerpt":"# CodeQL on Homelab/egress#47\n\n## 4 new, 4 blocking\n","lines":10,"shown":10,"found":true}]}`
+	if err := json.Unmarshal([]byte(raw), &withReport); err != nil {
+		t.Fatal(err)
+	}
+	out := withReport.text(false)
+	if !strings.Contains(out, "== forge-checks/codeql\n4 new (4 blocking), 5 in all\n# CodeQL on Homelab/egress#47") {
+		t.Errorf("with report:\n%s", out)
+	}
+
+	var noLog prLogs
+	rawNoLog := `{"number":47,"head_sha":"abc1234","checks":[{"name":"forge-checks/codeql","state":"failed","description":"0 new (0 blocking), 0 in all; go failed","error":"the forge keeps no job log for this check"}]}`
+	if err := json.Unmarshal([]byte(rawNoLog), &noLog); err != nil {
+		t.Fatal(err)
+	}
+	outNoLog := noLog.text(false)
+	if !strings.Contains(outNoLog, "== forge-checks/codeql\n0 new (0 blocking), 0 in all; go failed\n(the forge keeps no job log for this check)\n") {
+		t.Errorf("without log:\n%s", outNoLog)
+	}
+}

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/egress"
 )
 
 // maxLogChecks bounds how many logs one request reads from the forge.
@@ -12,13 +15,15 @@ const maxLogChecks = 10
 
 // CheckLog is one check's log: the failing part, or all of it.
 type CheckLog struct {
-	Name  string `json:"name"`
-	State string `json:"state"`
-	URL   string `json:"url,omitempty"`
+	Name        string `json:"name"`
+	State       string `json:"state"`
+	Description string `json:"description,omitempty"`
+	URL         string `json:"url,omitempty"`
 	LogExcerpt
 	Log string `json:"log,omitempty"` // with full: the whole log, cleaned
-	// From: "forge" (read now), or "kept" (the end of the log Waypoint
-	// kept when the check failed, when the forge can't be read now).
+	// From: "forge" (read now), "report" (fetched from a trusted check report
+	// URL), or "kept" (the part of the log Waypoint kept when the check failed,
+	// when the forge or report server can't be read now).
 	From  string `json:"from,omitempty"`
 	Error string `json:"error,omitempty"` // why there is no log
 }
@@ -100,28 +105,51 @@ func (s *Service) PRCheckLogs(ctx context.Context, actor *Actor, prID int64, che
 	}
 	f, ferr := s.forgeByID(ctx, pr.ForgeID)
 	cl, ok := s.Forges.(ForgeJobLogs)
+	reports := s.checkReports.Load()
 	for _, r := range pick {
-		cg := CheckLog{Name: r.c.Name, State: r.c.State, URL: r.c.URL}
+		cg := CheckLog{Name: r.c.Name, State: r.c.State, Description: r.c.Description, URL: r.c.URL}
 		var log string
 		var why error
-		switch {
-		case ferr != nil:
-			why = ferr
-		case !ok:
-			why = errors.New("this forge client can't read job logs")
-		case f.token == "":
-			why = errors.New("the forge has no API token, so Waypoint can't read its logs")
-		default:
-			log, why = cl.JobLog(ctx, f, pr.Repo, pr.HeadSHA, r.c)
+		isReport := false
+		if r.c.URL != "" && r.c.JobID == "" && !fgActionsURL.MatchString(r.c.URL) && reports.Match(r.c.URL) {
+			isReport = true
+			log, why = reports.Fetch(ctx, r.c.URL)
+		} else {
+			switch {
+			case ferr != nil:
+				why = ferr
+			case !ok:
+				why = errors.New("this forge client can't read job logs")
+			case f.token == "":
+				why = errors.New("the forge has no API token, so Waypoint can't read its logs")
+			default:
+				log, why = cl.JobLog(ctx, f, pr.Repo, pr.HeadSHA, r.c)
+				if errors.Is(why, errNoJobLog) && r.c.URL != "" && reports.Match(r.c.URL) {
+					isReport = true
+					log, why = reports.Fetch(ctx, r.c.URL)
+				}
+			}
+		}
+		errMsg := func(err error) string {
+			if isReport {
+				return reportLogError(err)
+			}
+			return logError(err)
 		}
 		switch {
+		case why == nil && isReport:
+			cg.From = "report"
 		case why == nil:
 			cg.From = "forge"
 		case r.kept != "":
 			log, cg.From = r.kept, "kept"
-			cg.Error = "read the end Waypoint kept: " + logError(why)
+			if isReport {
+				cg.Error = "read what Waypoint kept: " + errMsg(why)
+			} else {
+				cg.Error = "read the end Waypoint kept: " + errMsg(why)
+			}
 		default:
-			cg.Error = logError(why)
+			cg.Error = errMsg(why)
 		}
 		if log != "" {
 			if full {
@@ -129,6 +157,8 @@ func (s *Service) PRCheckLogs(ctx context.Context, actor *Actor, prID int64, che
 				cg.Log = strings.Join(lines, "\n") + "\n"
 				cg.Lines, cg.Shown = len(lines), len(lines)
 				cg.Fault = findRunnerFault(lines)
+			} else if isReport {
+				cg.LogExcerpt = reportExcerpt(log, 0)
 			} else {
 				cg.LogExcerpt = failingExcerpt(log, 0)
 			}
@@ -136,6 +166,47 @@ func (s *Service) PRCheckLogs(ctx context.Context, actor *Actor, prID int64, che
 		out.Checks = append(out.Checks, cg)
 	}
 	return out, nil
+}
+
+// SetCheckReportURLs replaces the service's trusted check-report URL allowlist.
+func (s *Service) SetCheckReportURLs(urls []string) error {
+	f, err := egress.NewCheckReportFetcher(urls, s.cfg.Egress)
+	if err != nil {
+		return err
+	}
+	s.checkReports.Store(f)
+	return nil
+}
+
+// keepReportPrefix keeps up to maxBytes from the start of a check report on a
+// UTF-8 boundary, preserving the summary and new-findings table at the top.
+func keepReportPrefix(report string, maxBytes int) string {
+	if len(report) <= maxBytes {
+		return report
+	}
+	b := []byte(report[:maxBytes])
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
+}
+
+// reportLogError explains why a trusted check report could not be fetched
+// without echoing internal addresses or raw transport errors.
+func reportLogError(err error) string {
+	var he *HTTPStatusError
+	switch {
+	case errors.Is(err, egress.ErrReportRedirect):
+		return "the check report server redirected"
+	case errors.Is(err, egress.ErrReportContentType):
+		return "the check report is not plain text or markdown"
+	case errors.Is(err, egress.ErrReportUntrusted), errors.Is(err, egress.ErrBlocked):
+		return "the check report address is not allowed"
+	case errors.As(err, &he):
+		return fmt.Sprintf("the check report server answered %d", he.Code)
+	default:
+		return "the check report could not be read: " + egress.PublicError(err)
+	}
 }
 
 // logError says why a log can't be read, without the forge's internals.

@@ -50,10 +50,11 @@ func (s *Service) ciHostRuns(ctx context.Context, since time.Time) ([]ciHostRun,
 	return out, rows.Err()
 }
 
-// doctorRunnerFindings are the hosts that make no progress or run slow. The
-// jobs that ran out of time are their own step (timeLimitFindings), so a
-// failed read is put down to what it read.
-func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
+// doctorRunnerFindings are the hosts that make no progress or run slow, plus
+// online Waypoint runners whose configured WP_CODEQL_IMAGE is missing from
+// local Docker (WP-2058). The jobs that ran out of time are their own step
+// (timeLimitFindings), so a failed read is put down to what it read.
+func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
 	runs, err := s.ciHostRuns(ctx, now.Add(-doctorHostHistory))
 	if err != nil {
 		return nil, fmt.Errorf("read the hosts' runs: %w", err)
@@ -63,7 +64,41 @@ func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, n
 		return nil, fmt.Errorf("read the hosts: %w", err)
 	}
 	out := noProgressFindings(runs, hosts, pool, now, show)
-	return append(out, slowHostFindings(runs, show)...), nil
+	out = append(out, slowHostFindings(runs, show)...)
+	codeqlFindings, err := s.doctorCodeqlRunnerFindings(ctx, actor)
+	if err != nil {
+		return out, fmt.Errorf("read the runners' CodeQL health: %w", err)
+	}
+	return append(out, codeqlFindings...), nil
+}
+
+// doctorCodeqlRunnerFindings flags online Waypoint runners that have
+// WP_CODEQL_IMAGE configured in their environment but lack that image in local
+// Docker (or cannot reach Docker), which causes `wp codeql scan` to exit 2
+// mid-babysit round (WP-2058).
+func (s *Service) doctorCodeqlRunnerFindings(ctx context.Context, actor *Actor) ([]CIFinding, error) {
+	if actor == nil || actor.User == nil {
+		return nil, nil
+	}
+	runners, err := s.ListRunners(ctx, actor, actor.IsAdmin())
+	if err != nil {
+		return nil, err
+	}
+	var out []CIFinding
+	for _, r := range runners {
+		if !r.Online || !slices.Contains(r.Features, FeatureCodeqlMissingImage) {
+			continue
+		}
+		out = append(out, CIFinding{
+			Level:  "warn",
+			Kind:   "runner_codeql_image",
+			Title:  fmt.Sprintf("Runner %s has WP_CODEQL_IMAGE set, but the image is missing or Docker is unusable", r.Name),
+			Detail: "Local `wp codeql scan` checks on this runner exit 2 until the configured image is pulled/built or WP_CODEQL_IMAGE is updated.",
+			Next:   fmt.Sprintf("on %s: wp codeql doctor", r.Name),
+			Key:    "runner_codeql_image:" + strings.ToLower(r.Name),
+		})
+	}
+	return out, nil
 }
 
 // noProgressFindings: a host with jobs running where every one of them has

@@ -33,7 +33,7 @@ var codeqlCmd = &command{
 	about: `Runs CodeQL here, in docker, so a fix for a finding of a pull request's
 CodeQL check can be confirmed before pushing. Name the image the check
 runs (a CodeQL CLI image) with --image or WP_CODEQL_IMAGE.`,
-	examples: []string{"wp codeql scan"},
+	examples: []string{"wp codeql scan", "wp codeql doctor"},
 	subs: []*command{
 		{name: "scan", args: "[--lang LANG] [--image IMAGE] [--steps N] [--all] [DIR]", summary: "scan DIR (default .) with CodeQL; exit 1 on a blocking finding",
 			about: `Scans DIR (default .) with CodeQL in docker, in IMAGE (--image, else
@@ -58,7 +58,46 @@ same image fails the same way), 3 the scan failed. Go takes about 3
 minutes, every language about 7.`,
 			examples: []string{"wp codeql scan --lang go ."},
 			run:      cmdCodeqlScan},
+		codeqlDoctorCmd,
 	},
+}
+
+var codeqlDoctorCmd = &command{
+	name:    "doctor",
+	summary: "check WP_CODEQL_IMAGE and docker availability for local CodeQL scans",
+	about: `Checks whether WP_CODEQL_IMAGE is set and available in local Docker so
+wp codeql scan can verify fixes locally without failing mid-round (exit 2).
+Changes nothing. Exits 1 if WP_CODEQL_IMAGE is set but missing or unusable.`,
+	examples: []string{"wp codeql doctor", "wp codeql doctor --json"},
+	run:      cmdCodeqlDoctor,
+}
+
+func cmdCodeqlDoctor(c *cli, args []string) error {
+	pos, err := c.parse(c.flags(), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
+	}
+	var checks []doctorCheck
+	add := func(state, name, format string, a ...any) {
+		checks = append(checks, doctorCheck{state, name, fmt.Sprintf(format, a...)})
+	}
+	img := strings.TrimSpace(os.Getenv("WP_CODEQL_IMAGE"))
+	if img == "" {
+		add(checkWarn, "WP_CODEQL_IMAGE", "not set; set WP_CODEQL_IMAGE (or pass --image IMAGE to wp codeql scan) to run local CodeQL scans")
+		return c.reportChecks(checks, "")
+	}
+	add(checkOK, "WP_CODEQL_IMAGE", "%s", img)
+	ctx, cancel := context.WithTimeout(context.Background(), doctorCallTimeout)
+	defer cancel()
+	if err := codeqlDockerClient.HasImage(ctx, img); err != nil {
+		add(checkFail, "docker image", "%v", err)
+	} else {
+		add(checkOK, "docker image", "%s is available locally", img)
+	}
+	return c.reportChecks(checks, "")
 }
 
 // codeqlMinBytes is how much code a language needs to be scanned.
@@ -645,9 +684,15 @@ func (c *cli) codeqlPRLangs(dir string) (langs []string, why string) {
 	case check.State != "failed":
 		return nil, fmt.Sprintf("every language here (#%d's %s is %s, not failed)", d.Number, check.Name, check.State)
 	}
-	report, err := codeqlFetchReport(context.Background(), check.URL)
-	if err != nil {
-		return nil, fmt.Sprintf("every language here (couldn't read #%d's %s report: %v)", d.Number, check.Name, err)
+	var report string
+	var rerr error
+	if _, logs, lerr := c.prLogs(d.ID, check.Name, true); lerr == nil && logs != nil && len(logs.Checks) == 1 && logs.Checks[0].Log != "" {
+		report = logs.Checks[0].Log
+	} else {
+		report, rerr = codeqlFetchReport(context.Background(), check.URL)
+	}
+	if rerr != nil {
+		return nil, fmt.Sprintf("every language here (couldn't read #%d's %s report: %v)", d.Number, check.Name, rerr)
 	}
 	langs, rules, ok := codeqlReportLangs(report)
 	switch {

@@ -120,7 +120,8 @@ func (c *cli) setupChecks() []doctorCheck {
 	c.checkHooks(add)
 	c.checkGuardLog(add)
 	c.checkMemoryHealth(add)
-	c.checkRunner(signedIn, add)
+	runnerInstalled := c.checkRunner(signedIn, add)
+	checkCodeql(runnerInstalled, add)
 	checkAgentCLIs(add)
 	return checks
 }
@@ -495,15 +496,15 @@ func isMarkdownTableRule(s string) bool {
 	return true
 }
 
-func (c *cli) checkRunner(signedIn bool, add addCheck) {
+func (c *cli) checkRunner(signedIn bool, add addCheck) bool {
 	installed, running, service := runnerServiceFn()
 	switch {
 	case !installed:
 		add(checkInfo, "runner", "none on this machine: wp setup")
-		return
+		return false
 	case !running:
 		add(checkWarn, "runner", "%s: wp runner install", service)
-		return
+		return true
 	}
 	name := machineName()
 	if c.state.Runner != nil && c.state.Runner.Name != "" {
@@ -513,10 +514,30 @@ func (c *cli) checkRunner(signedIn bool, add addCheck) {
 	if signedIn && c.do("GET", "/api/v1/runners", nil, &rs) == nil {
 		if i := slices.IndexFunc(rs, func(r runnerInfo) bool { return r.Name == name }); i >= 0 && !rs[i].Online {
 			add(checkWarn, "runner", "%s, but the server has %s offline: wp runner status", service, name)
-			return
+			return true
 		}
 	}
 	add(checkOK, "runner", "%s", service)
+	return true
+}
+
+// checkCodeql surfaces a missing or unusable WP_CODEQL_IMAGE on this machine
+// before a babysit round fails mid-run with exit 2 (WP-2058).
+func checkCodeql(runnerInstalled bool, add addCheck) {
+	img := strings.TrimSpace(os.Getenv("WP_CODEQL_IMAGE"))
+	if img == "" {
+		if runnerInstalled {
+			add(checkInfo, "codeql", "WP_CODEQL_IMAGE is not set; local `wp codeql scan` won't run until set")
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), doctorCallTimeout)
+	defer cancel()
+	if err := codeqlDockerClient.HasImage(ctx, img); err != nil {
+		add(checkWarn, "codeql", "WP_CODEQL_IMAGE=%s: %v", img, err)
+		return
+	}
+	add(checkOK, "codeql", "WP_CODEQL_IMAGE=%s is available in docker", img)
 }
 
 func checkAgentCLIs(add addCheck) {

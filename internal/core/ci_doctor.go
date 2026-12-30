@@ -646,7 +646,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	side(func() {
 		t.step(s, ctx, "runners", "the hosts' runs", bud.Runners, func(c context.Context) error {
 			var err error
-			runnerFindings, err = s.doctorRunnerFindings(c, d.Pool, now, shown(c))
+			runnerFindings, err = s.doctorRunnerFindings(c, actor, d.Pool, now, shown(c))
 			return err
 		})
 	})

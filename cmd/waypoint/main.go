@@ -96,6 +96,7 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 		TranscriptDir:   transcriptDir(path),
 		TranscriptMaxMB: transcriptMaxMB(log),
 		Egress:          core.EgressPolicy{BlockPrivate: envBool("WAYPOINT_EGRESS_BLOCK_PRIVATE")},
+		CheckReportURLs: checkReportURLs(log),
 
 		MaxAttachmentMB: maxAttachmentMB(log),
 		Logs:            logs,
@@ -128,6 +129,24 @@ func preDeployBackupKeep(log *slog.Logger) int {
 		return db.DefaultPreDeployBackupKeep
 	}
 	return keep
+}
+
+// checkReportURLs reads WAYPOINT_CHECK_REPORT_URLS, a comma-separated list of
+// trusted check-status report URL prefixes (for example,
+// http://10.2.0.246:15380/reports/). Invalid values log a warning and leave
+// external check report fetching disabled.
+func checkReportURLs(log *slog.Logger) []string {
+	raw := strings.TrimSpace(os.Getenv("WAYPOINT_CHECK_REPORT_URLS"))
+	if raw == "" {
+		return nil
+	}
+	urls, err := core.ParseCheckReportURLs(raw)
+	if err != nil {
+		// Do not log the raw value: rejected values may hold embedded credentials.
+		log.Warn("WAYPOINT_CHECK_REPORT_URLS is invalid; external check report fetching disabled", "err", err)
+		return nil
+	}
+	return urls
 }
 
 // chatURL reads WAYPOINT_CHAT_URL, the origin of a self-hosted wp-chat instance

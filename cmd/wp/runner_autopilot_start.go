@@ -133,6 +133,16 @@ func runnerFeatureList() []string {
 	if _, err := resolveOpenLLMsConfig(); err == nil {
 		out = append(out, core.FeatureOpenLLMs)
 	}
+	if img := strings.TrimSpace(os.Getenv("WP_CODEQL_IMAGE")); img != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := codeqlDockerClient.HasImage(ctx, img)
+		cancel()
+		if err == nil {
+			out = append(out, core.FeatureCodeql)
+		} else {
+			out = append(out, core.FeatureCodeqlMissingImage)
+		}
+	}
 	return out
 }
 

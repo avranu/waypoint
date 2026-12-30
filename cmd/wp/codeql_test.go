@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -705,5 +706,110 @@ func TestCodeqlTriagedPathsExist(t *testing.T) {
 		if st, err := os.Stat(filepath.Join(root, filepath.FromSlash(e.Path))); err != nil || st.IsDir() {
 			t.Errorf("%s: %s is not a file in the repo", e.Rule, e.Path)
 		}
+	}
+}
+
+// WP-2058: wp codeql doctor / wp doctor codeql, runnerFeatureList, and jobEnv
+// surface missing or present WP_CODEQL_IMAGE cleanly without failing mid-round.
+func TestCodeqlDoctorAndRunnerFeature(t *testing.T) {
+	oldDocker := codeqlDockerClient
+	t.Cleanup(func() { codeqlDockerClient = oldDocker })
+
+	e := newEnv(t)
+	e.login()
+
+	// Unset WP_CODEQL_IMAGE: doctor warns (exit 0) and runner advertises neither CodeQL feature.
+	t.Setenv("WP_CODEQL_IMAGE", "")
+	out, code := e.run("codeql", "doctor")
+	if code != 0 || !strings.Contains(out, "warn  WP_CODEQL_IMAGE") {
+		t.Errorf("unset codeql doctor: exit %d\n%s", code, out)
+	}
+	if feats := runnerFeatureList(); slices.Contains(feats, "codeql") || slices.Contains(feats, "codeql_missing_image") {
+		t.Errorf("unset runnerFeatureList unexpectedly advertised codeql: %v", feats)
+	}
+
+	// Set WP_CODEQL_IMAGE, image missing in local Docker: doctor fails (exit 1)
+	// and runner advertises codeql_missing_image so wp ci doctor flags it.
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-job:2.27.2-2")
+	codeqlDockerClient = &fakeDocker{missing: codeqlUnavailable{`docker has no image "codeql-job:2.27.2-2"`}}
+	out, code = e.run("codeql", "doctor")
+	if code != 1 || !strings.Contains(out, "FAIL  docker image") || !strings.Contains(out, "codeql-job:2.27.2-2") {
+		t.Errorf("missing image codeql doctor: exit %d\n%s", code, out)
+	}
+	if feats := runnerFeatureList(); !slices.Contains(feats, "codeql_missing_image") || slices.Contains(feats, "codeql") {
+		t.Errorf("missing image runnerFeatureList = %v, want codeql_missing_image", feats)
+	}
+
+	// Set WP_CODEQL_IMAGE, image present: doctor passes (exit 0) and runner advertises codeql.
+	codeqlDockerClient = &fakeDocker{}
+	out, code = e.run("codeql", "doctor")
+	if code != 0 || !strings.Contains(out, "ok    docker image") {
+		t.Errorf("present image codeql doctor: exit %d\n%s", code, out)
+	}
+	if feats := runnerFeatureList(); !slices.Contains(feats, "codeql") || slices.Contains(feats, "codeql_missing_image") {
+		t.Errorf("present image runnerFeatureList = %v, want codeql", feats)
+	}
+
+	// jobEnv preserves WP_CODEQL_IMAGE for child runner jobs.
+	env := jobEnv([]string{"PATH=/usr/bin", "WP_CODEQL_IMAGE=codeql-job:2.27.2-2", "WAYPOINT_TOKEN=secret"}, nil, false)
+	if !slices.Contains(env, "WP_CODEQL_IMAGE=codeql-job:2.27.2-2") {
+		t.Errorf("jobEnv dropped WP_CODEQL_IMAGE: %v", env)
+	}
+}
+
+// WP-2058: When Waypoint's /pulls/{id}/logs returns the CodeQL report,
+// wp codeql scan uses it without needing direct LAN HTTP access.
+func TestCodeqlScanReadsReportThroughWaypointLogs(t *testing.T) {
+	e := newEnvServing(t, nil, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/3") {
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "repo": "robin/waypoint", "number": 3, "state": "open", "head_ref": "b3",
+					"shipping": map[string]any{"checks": []map[string]any{{"name": "forge-checks/codeql", "state": "failed", "url": "http://10.2.0.246:15380/reports/robin/waypoint/abc.md"}}}})
+				return
+			}
+			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/1/logs") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"number": 3, "head_sha": "abc1233def",
+					"checks": []map[string]any{{"name": "forge-checks/codeql", "state": "failed", "from": "report", "log": codeqlChecksReport}},
+				})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	me := e.login()
+	prRepo(t, e, me)
+	dir := gitRepo(t, "git@git.example.com:robin/waypoint.git")
+	for p, text := range map[string]string{"main.go": "package main\n" + strings.Repeat("// x\n", 400), "web/a.ts": strings.Repeat("// x\n", 400)} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"}, {"checkout", "-q", "-b", "b3"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-test:1")
+	defer func(d codeqlDocker, f func(context.Context, string) (string, error)) {
+		codeqlDockerClient, codeqlFetchReport = d, f
+	}(codeqlDockerClient, codeqlFetchReport)
+	directCalls := 0
+	codeqlFetchReport = func(_ context.Context, _ string) (string, error) {
+		directCalls++
+		return "", errors.New("direct fetch blocked by guard")
+	}
+	fd := &fakeDocker{sarif: map[string]string{"go": `{"runs":[]}`}}
+	codeqlDockerClient = fd
+	out := e.wp("codeql", "scan")
+	if directCalls != 0 {
+		t.Errorf("codeqlFetchReport called %d times, want 0 when server returns report", directCalls)
+	}
+	if !strings.Contains(out, "codeql: languages go: what #3's forge-checks/codeql failed on (go/email-injection)") {
+		t.Errorf("unexpected output:\n%s", out)
 	}
 }
