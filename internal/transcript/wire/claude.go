@@ -168,18 +168,19 @@ func (d *claudeDecoder) feed(seq int, line []byte, emit func(Block) error) error
 			uid = fmt.Sprintf("claude-sys-%d", seq)
 		}
 		return emit(Block{
-			Kind:    BlockSystem,
-			Harness: HarnessClaude,
-			Role:    RoleSystem,
-			Seq:     seq,
-			At:      ts,
-			UID:     uid,
-			Thread:  thread,
-			RawType: "system/" + r.Subtype,
-			System:  &SystemBlock{Subtype: r.Subtype},
+			Kind:      BlockSystem,
+			Harness:   HarnessClaude,
+			Role:      RoleSystem,
+			Seq:       seq,
+			At:        ts,
+			UID:       uid,
+			Thread:    thread,
+			Sidechain: sidechain,
+			RawType:   "system/" + r.Subtype,
+			System:    &SystemBlock{Subtype: r.Subtype},
 		})
 	case "attachment":
-		return d.decodeAttachment(seq, &r, ts, thread, emit)
+		return d.decodeAttachment(seq, &r, ts, thread, sidechain, emit)
 	default:
 		if r.Type == "" {
 			d.st.Unknown["(no type)"]++
@@ -287,6 +288,7 @@ func (d *claudeDecoder) decodeUser(seq int, r *claudeRec, ts *int64, thread stri
 				Sidechain: sidechain,
 				Text:      outText,
 				Cwd:       r.Cwd,
+				GitBranch: r.GitBranch,
 				RawType:   "tool_result",
 				Result:    res,
 			}); err != nil {
@@ -467,7 +469,7 @@ func (d *claudeDecoder) decodeAssistant(seq int, r *claudeRec, ts *int64, thread
 	return nil
 }
 
-func (d *claudeDecoder) decodeAttachment(seq int, r *claudeRec, ts *int64, thread string, emit func(Block) error) error {
+func (d *claudeDecoder) decodeAttachment(seq int, r *claudeRec, ts *int64, thread string, sidechain bool, emit func(Block) error) error {
 	var a struct {
 		Type   string `json:"type"`
 		Skills []struct {
@@ -489,15 +491,16 @@ func (d *claudeDecoder) decodeAttachment(seq int, r *claudeRec, ts *int64, threa
 				sz = &n
 			}
 			if err := emit(Block{
-				Kind:    BlockSystem,
-				Harness: HarnessClaude,
-				Role:    RoleSystem,
-				Seq:     seq,
-				At:      ts,
-				UID:     fmt.Sprintf("%s#%d", baseUID, i),
-				Thread:  thread,
-				RawType: "attachment/invoked_skills",
-				System:  &SystemBlock{Subtype: "skill", SkillName: sk.Name, Bytes: sz},
+				Kind:      BlockSystem,
+				Harness:   HarnessClaude,
+				Role:      RoleSystem,
+				Seq:       seq,
+				At:        ts,
+				UID:       fmt.Sprintf("%s#%d", baseUID, i),
+				Thread:    thread,
+				Sidechain: sidechain,
+				RawType:   "attachment/invoked_skills",
+				System:    &SystemBlock{Subtype: "skill", SkillName: sk.Name, Bytes: sz},
 			}); err != nil {
 				return err
 			}
@@ -505,15 +508,16 @@ func (d *claudeDecoder) decodeAttachment(seq int, r *claudeRec, ts *int64, threa
 		return nil
 	}
 	return emit(Block{
-		Kind:    BlockSystem,
-		Harness: HarnessClaude,
-		Role:    RoleSystem,
-		Seq:     seq,
-		At:      ts,
-		UID:     baseUID,
-		Thread:  thread,
-		RawType: "attachment/" + a.Type,
-		System:  &SystemBlock{Subtype: a.Type, FilePath: a.Filename},
+		Kind:      BlockSystem,
+		Harness:   HarnessClaude,
+		Role:      RoleSystem,
+		Seq:       seq,
+		At:        ts,
+		UID:       baseUID,
+		Thread:    thread,
+		Sidechain: sidechain,
+		RawType:   "attachment/" + a.Type,
+		System:    &SystemBlock{Subtype: a.Type, FilePath: a.Filename},
 	})
 }
 
@@ -559,16 +563,15 @@ func claudeResultText(raw json.RawMessage) (*int64, string) {
 	var blocks []claudeBlock
 	if json.Unmarshal(raw, &blocks) == nil {
 		var sb strings.Builder
-		var total int64
 		for _, b := range blocks {
 			if b.Text != "" {
 				if sb.Len() > 0 {
 					sb.WriteByte('\n')
 				}
 				sb.WriteString(b.Text)
-				total += int64(len(b.Text))
 			}
 		}
+		total := int64(sb.Len())
 		return &total, sb.String()
 	}
 	return nil, ""
