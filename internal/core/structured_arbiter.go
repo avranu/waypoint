@@ -214,6 +214,9 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 func arbiterWeakestModelName(reviewerModel string) string {
 	s := strength.StripProviderPrefixes(reviewerModel)
 	s = strength.NormalizeClaudeDots(strength.StripBedrockClaude(s))
+	if i := strings.IndexByte(s, '['); i > 0 && strings.HasSuffix(s, "]") {
+		s = strings.TrimSpace(s[:i])
+	}
 	if !opencode.IsValidWeakestModel(s) {
 		return ""
 	}

@@ -1162,3 +1162,65 @@ func TestCrossFamilyVerificationMissingDirectFindingReturnsNotFound(t *testing.T
 		})
 	}
 }
+
+// WP-3014: when the gateway returns an under-bar model (e.g. sonnet 5.5 medium
+// for a sonnet 5.6 high or flagship finder), cross-family rejection
+// verification excludes it and retries instead of immediately failing closed.
+func TestCrossFamilyVerificationUnderBarRetryAndEffortWP3014(t *testing.T) {
+	re := newRejectionEnv(t, "claude-sonnet-5-6-high")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "antigravity-claude/claude-sonnet-5-5-medium"
+		if attempt >= 2 {
+			mod = "gpt-5.2-codex"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wp3014-reject",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed after under-bar first reply: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v, want verified by gpt-5.2-codex", f)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2", len(bodies))
+	}
+	rt, _ := bodies[0]["routing"].(map[string]any)
+	if rt["weakest"] != "claude-sonnet-5-6-high" {
+		t.Fatalf("attempt 1 weakest = %v, want claude-sonnet-5-6-high", rt["weakest"])
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "antigravity-claude/claude-sonnet-5-5-medium") || !slices.Contains(ex2, "*sonnet-5-5*") {
+		t.Fatalf("attempt 2 excludes = %v, want rejected sonnet-5-5-medium and *sonnet-5-5*", ex2)
+	}
+}

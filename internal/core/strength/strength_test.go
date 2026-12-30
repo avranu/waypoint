@@ -268,21 +268,36 @@ func TestVerifierBar(t *testing.T) {
 	bare := func(s string) string { return StripProviderPrefixes(s) }
 	for _, c := range []struct {
 		name               string
-		finder, bar        string
+		finder, effort     string
+		bar                string
 		trusted, floor, fl string
 		want               string
 	}{
-		{"grok high keeps grok high", "cursor/grok-4.7-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
-		{"gemini-4-neon keeps gemini-4-neon", "opencode/openllms/google/gemini-4-neon", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"free unranked uses trusted", "gateway/opencode/muse-ember-1.1-free", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"non-free unranked uses flagship", "vendor/qwen3-coder-480b", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"unranked with floor bar uses trusted", "opencode/openllms/crowllm/muse", "deepseek-v4.1-flash", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "gemini-4-neon", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
-		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"haiku default uses floor", "claude-haiku-4-5", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
-		{"unrecorded uses flagship", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"grok high keeps grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		{"gemini-4-neon keeps gemini-4-neon", "opencode/openllms/google/gemini-4-neon", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"free unranked uses trusted", "gateway/opencode/muse-ember-1.1-free", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"non-free unranked uses flagship", "vendor/qwen3-coder-480b", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"unranked with floor bar uses trusted", "opencode/openllms/crowllm/muse", "", "deepseek-v4.1-flash", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"unranked with flagship bar uses flagship", "opencode/openllms/crowllm/muse", "", "gemini-4-neon", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"haiku default uses floor", "claude-haiku-4-5", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
+		{"unrecorded uses flagship", "", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		// WP-3014: separate observed effort must not be dropped from routing.weakest.
+		{"sonnet 5.6 with observed high preserves high", "claude-sonnet-5-6", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-6-high"},
+		{"sonnet 5.5 medium upgraded by observed high", "claude-sonnet-5-5-medium", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5-high"},
+		{"gemini-4-neon with observed high preserves high", "gemini-4-neon", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
+		{"sonnet low stays at trusted not tier-1 floor", "claude-sonnet-5-5", "low", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"bare sonnet high escalates to flagship", "claude/sonnet", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"bare opus high keeps flagship high", "claude/opus", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
 	} {
-		got := VerifierBar(Parse(c.finder, ""), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
+		bareOrEmpty := func(s string) string {
+			b := bare(s)
+			if b == "sonnet" || b == "opus" {
+				return ""
+			}
+			return b
+		}
+		got := VerifierBar(Parse(c.finder, c.effort), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bareOrEmpty)
 		if got != c.want {
 			t.Errorf("%s: VerifierBar = %q, want %q", c.name, got, c.want)
 		}

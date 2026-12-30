@@ -250,11 +250,11 @@ func (s *Service) crossFamilyWithdrawAssessChain(ctx context.Context, withdrawer
 			if sameModelFamily(AgentModel{CLI: m.CLI, Model: m.Model}, withdrawerModel) {
 				continue
 			}
-			if !isGateway {
-				if strength.IsFreeModel(m.Model) {
-					continue
-				}
-				parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
+			if !isGateway && strength.IsFreeModel(m.Model) {
+				continue
+			}
+			parsed := s.resolveStrengthAt(ctx, strength.Parse(m.Model, ""), time.Time{})
+			if !isGateway || parsed.Known() {
 				if ok, _ := withdrawassess.AssessorMeetsStrength(parsed, barFiler); !ok {
 					continue
 				}
@@ -338,34 +338,82 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 
 	prompt := withdrawassess.BuildPrompt(ac)
 	barName := strength.VerifierBar(barFiler, strength.Model{}, trustedAuditBar, trustedAuditBar, "gemini-4-neon", arbiterWeakestModelName)
-	callCtx := withGatewayExclude(
-		withGatewayRouting(aiContext(ctx, "request_withdraw_assess"), &gatewayRouting{
-			prefix:  fmt.Sprintf("wp-req-withdraw-%d", r.ID),
-			paid:    "allowed",
-			weakest: barName,
-		}),
-		rejectionGatewayExclude(withdrawer.Name),
-	)
+	familyExcludes := rejectionGatewayExclude(withdrawer.Name)
+	minTier := verifierMinTier(barFiler, strength.Model{})
+	subTierExcludes := subTierGatewayExcludes(minTier, familyExcludes)
+	exID := s.gatewayWith(ctx, GatewayExclude)
 
-	var ans withdrawassess.Answer
-	used, _, err := s.runChain(callCtx, filtered, withdrawassess.SystemPrompt, prompt, requestWithdrawAssessSchema, &ans, withdrawAssessTimeout)
-	if err != nil {
-		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s (assessment unavailable: %s): %w", r.Code, kernel.Excerpt(err.Error(), 160), ErrForbidden)
+	// safetyFloor + perRequestExclude: weakest here is a hard floor an
+	// assessor must meet to count, and a no_model_at_bar answer under these
+	// per-request excludes must not park the shared gateway route (WP-3014).
+	baseCtx := withGatewayRouting(aiContext(ctx, "request_withdraw_assess"), &gatewayRouting{
+		prefix:            fmt.Sprintf("wp-req-withdraw-%d", r.ID),
+		paid:              "allowed",
+		weakest:           barName,
+		safetyFloor:       true,
+		perRequestExclude: true,
+	})
+
+	activeChain := slices.Clone(filtered)
+	var retryExcludes []string
+	var seenRejectedModels []string
+	var lastRejectWhy string
+
+	for attempt := 0; attempt < maxQualifyAssessorAttempts && len(activeChain) > 0; attempt++ {
+		callCtx := withGatewayExclude(baseCtx, orderedGatewayExcludes(familyExcludes, retryExcludes, subTierExcludes))
+		var ans withdrawassess.Answer
+		used, end, attempts, err := s.runChainAt(callCtx, activeChain, withdrawassess.SystemPrompt, prompt, requestWithdrawAssessSchema, &ans, withdrawAssessTimeout)
+		if err != nil {
+			if lastRejectWhy != "" {
+				return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: %s (retry unavailable: %s): %w", r.Code, lastRejectWhy, kernel.Excerpt(err.Error(), 120), ErrForbidden)
+			}
+			return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s (assessment unavailable: %s): %w", r.Code, kernel.Excerpt(err.Error(), 160), ErrForbidden)
+		}
+		var rejectWhy string
+		var familyViolation bool
+		var assessorStrength strength.Model
+		if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, withdrawer.Name) {
+			familyViolation = true
+			rejectWhy = fmt.Sprintf("assessor answered from the withdrawing agent's own model family (%s)", used.Model)
+		} else {
+			assessorStrength = s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
+			if ok, why := withdrawassess.AssessorMeetsStrength(assessorStrength, barFiler); !ok {
+				rejectWhy = why
+			}
+		}
+		if rejectWhy == "" {
+			verdict := ans.Settle(used.Model)
+			if !verdict.Approved {
+				return verdict, assessorStrength, fmt.Errorf("withdrawal of %s rejected by safety/reason assessor (%s): %s: %w", r.Code, used.Model, verdict.Assessment, ErrForbidden)
+			}
+			s.log.InfoContext(ctx, "cross-agent request withdrawal approved by assessor",
+				"request", r.Ref, "kind", r.Kind, "withdrawer", withdrawer.String(), "filer", filer.String(), "assessor", used.Model)
+			return verdict, assessorStrength, nil
+		}
+
+		lastRejectWhy = rejectWhy
+		normUsed := strings.ToLower(strings.TrimSpace(used.Model))
+		alreadyExcluded := slices.ContainsFunc(gatewayExcludeOf(callCtx), func(g string) bool {
+			return gatewayGlobMatch(g, used.Model)
+		})
+		if exID != 0 && used.ProviderID == exID && normUsed != "" && !alreadyExcluded && !slices.Contains(seenRejectedModels, normUsed) {
+			seenRejectedModels = append(seenRejectedModels, normUsed)
+			for _, ex := range underBarRetryExcludes(used.Model, assessorStrength, barFiler, minTier, familyViolation) {
+				if !slices.Contains(retryExcludes, ex) {
+					retryExcludes = append(retryExcludes, ex)
+				}
+			}
+			s.log.InfoContext(ctx, "cross-agent withdrawal assessor failed eligibility check; excluding and retrying",
+				"request", r.Ref, "model", used.Model, "why", rejectWhy)
+			continue
+		}
+		from := end - 1
+		if len(attempts) > 0 {
+			from = attempts[len(attempts)-1].chainFrom
+		}
+		activeChain = pruneWeakChainSpan(activeChain, from, end, used)
 	}
-	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, withdrawer.Name) {
-		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: assessor answered from the withdrawing agent's own model family (%s): %w", r.Code, used.Model, ErrForbidden)
-	}
-	assessorStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
-	if ok, why := withdrawassess.AssessorMeetsStrength(assessorStrength, barFiler); !ok {
-		return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: %s: %w", r.Code, why, ErrForbidden)
-	}
-	verdict := ans.Settle(used.Model)
-	if !verdict.Approved {
-		return verdict, assessorStrength, fmt.Errorf("withdrawal of %s rejected by safety/reason assessor (%s): %s: %w", r.Code, used.Model, verdict.Assessment, ErrForbidden)
-	}
-	s.log.InfoContext(ctx, "cross-agent request withdrawal approved by assessor",
-		"request", r.Ref, "kind", r.Kind, "withdrawer", withdrawer.String(), "filer", filer.String(), "assessor", used.Model)
-	return verdict, assessorStrength, nil
+	return withdrawassess.Verdict{}, strength.Model{}, fmt.Errorf("cannot verify withdrawal of %s: %s: %w", r.Code, kernel.FirstNonEmpty(lastRejectWhy, "no qualifying cross-family assessor model answered"), ErrForbidden)
 }
 
 // verifyWithdrawalAssessorInvariant re-checks cross-family independence and

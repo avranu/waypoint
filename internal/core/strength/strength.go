@@ -503,29 +503,78 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
 }
 
+func bareModelWithEffort(m Model, bareModel func(string) string) string {
+	if bareModel == nil {
+		return ""
+	}
+	bare := bareModel(m.Name)
+	if bare == "" {
+		return ""
+	}
+	if m.Effort != "" && !strings.ContainsAny(bare, "[:@") {
+		base, suff := SplitEffort(bare)
+		mIdx := slices.Index(Efforts, m.Effort)
+		sIdx := slices.Index(Efforts, suff)
+		medIdx := slices.Index(Efforts, "medium")
+		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
+			if withEff := bareModel(base + "-" + m.Effort); withEff != "" {
+				return withEff
+			}
+		}
+	}
+	return bare
+}
+
+func flagshipBarWithEffort(flagshipBar string, m Model, bareModel func(string) string) string {
+	if flagshipBar == "" {
+		return ""
+	}
+	if m.Tier() >= TierFlagship && m.Effort != "" && !strings.ContainsAny(flagshipBar, "[:@") {
+		base, suff := SplitEffort(flagshipBar)
+		mIdx := slices.Index(Efforts, m.Effort)
+		sIdx := slices.Index(Efforts, suff)
+		medIdx := slices.Index(Efforts, "medium")
+		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
+			cand := base + "-" + m.Effort
+			if bareModel == nil {
+				return cand
+			}
+			if valid := bareModel(cand); valid != "" {
+				return valid
+			}
+		}
+	}
+	return flagshipBar
+}
+
 // VerifierBar chooses the gateway routing.weakest model bar needed for an
 // independent verifier or stage arbiter to be at least as strong as finder
 // (given optional recorded audit bar). bareModel turns a model name into a
 // concrete gateway-safe model identifier (or "" when none applies).
 func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, bareModel func(string) string) string {
 	trusted := Parse(trustedBar, "")
+	medIdx := slices.Index(Efforts, "medium")
 	if finder.Known() {
 		if v, _ := Compare(trusted, finder); v == Weaker {
-			if bareModel != nil {
-				if bare := bareModel(finder.Name); bare != "" {
-					return bare
-				}
+			if bare := bareModelWithEffort(finder, bareModel); bare != "" {
+				return bare
 			}
 			if finder.Tier() >= TierFlagship {
+				return flagshipBarWithEffort(flagshipBar, finder, bareModel)
+			}
+			if flagshipBar != "" && slices.Index(Efforts, finder.Effort) > medIdx {
 				return flagshipBar
 			}
 			return trustedBar
 		}
 		if v, _ := Compare(finder, trusted); v == Weaker {
+			if finder.Tier() >= trusted.Tier() {
+				return trustedBar
+			}
 			// Tier-1 high/xhigh/max finders ask for trustedBar (Tier 2),
 			// which outranks Tier 1 at any effort without sending unrated
 			// effort-suffixed Tier-1 names to the gateway.
-			if finder.Effort != "" && finder.Effort != "minimal" && finder.Effort != "low" && finder.Effort != "medium" {
+			if slices.Index(Efforts, finder.Effort) > medIdx {
 				return trustedBar
 			}
 			if floorBar != "" {
@@ -544,12 +593,13 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 	if IsFreeModel(finder.Name) || bar.Known() {
 		if bar.Known() {
 			if v, _ := Compare(trusted, bar); v == Weaker {
-				if bareModel != nil {
-					if bare := bareModel(bar.Name); bare != "" {
-						return bare
-					}
+				if bare := bareModelWithEffort(bar, bareModel); bare != "" {
+					return bare
 				}
 				if bar.Tier() >= TierFlagship {
+					return flagshipBarWithEffort(flagshipBar, bar, bareModel)
+				}
+				if flagshipBar != "" && slices.Index(Efforts, bar.Effort) > medIdx {
 					return flagshipBar
 				}
 			}
