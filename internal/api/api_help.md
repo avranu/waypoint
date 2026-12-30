@@ -1089,9 +1089,19 @@ steers or clears one in effect.
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
-                                     reasons[], sha}. Editors (agents too) may arm with when_ready; agents
-                                     merge immediately only pull requests they wrote or own. Audited
+                                     reasons[], sha}. Editors (agents too) may arm with when_ready; competent
+                                     agents (>= sonnet 5.5 medium) may merge any ready visible pull request
+                                     where the repo allows automatic merging. Audited
     DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
+    POST /pulls/{id}/close {reason}  close a pull request without merging (disarms, stops babysitting,
+                                     cancels automatic audits/bot runs, posts reason, closes on forge).
+                                     Agents must give a concrete reason and pass independent cross-family
+                                     adversarial review (disagreement or unavailability leaves it open and
+                                     files a Request for a person)
+    POST /pulls/{id}/ready           mark a draft pull request ready for review (people and competent agents)
+    POST /pulls/{id}/draft           mark an open pull request as a draft (people and competent agents)
+    POST /pulls/{id}/labels {add[], remove[]}
+                                     add and/or remove labels on a pull request (people and competent agents)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
                                      forge) has merged, or drop that (WP-912; wp pr after) → the detail, with

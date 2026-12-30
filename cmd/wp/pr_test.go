@@ -90,10 +90,23 @@ func TestCLIPullRequests(t *testing.T) {
 	if out, code := e.run("pr", "show", "abc"); code != 2 || !strings.Contains(out, "isn't a pull request number") {
 		t.Errorf("bad number: %d %s", code, out)
 	}
-	// Immediate merge still requires owning or having authored the PR.
-	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
-		t.Errorf("an agent immediately merged a person's pull request: %d %s", code, out)
+	// Competent agents (>= sonnet 5.5 medium; e.login() uses opus 5.5) are no
+	// longer blocked by PR authorship on immediate merge (WP-2987): this reaches
+	// the forge check instead of failing with an ownership refusal.
+	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "no API token") {
+		t.Errorf("competent agent immediate merge should reach forge check without ownership refusal: %d %s", code, out)
 	}
+	// Sub-floor agent token (haiku) is refused immediate merge with the competence floor message (#7228.25).
+	weakTok, _, err := e.svc.CreateToken(ctx, me, core.TokenSpec{Name: "weak-agent", Agent: "anthropic/claude-haiku-5-5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("sub-floor agent refused immediate merge via CLI", func(t *testing.T) {
+		t.Setenv("WAYPOINT_TOKEN", weakTok)
+		if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "requires a model at least as capable as") {
+			t.Errorf("sub-floor agent immediate merge = %d %s; want competence floor refusal", code, out)
+		}
+	})
 	// An agent can reorder, disarm, arm (--when-ready), link/unlink, and comment
 	// on pull requests it didn't author.
 	if out := e.wp("pr", "after", "4", "--pr", "3"); !strings.Contains(out, "robin/waypoint#3 merges after #4.") {

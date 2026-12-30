@@ -366,6 +366,9 @@ func TestTimeLimitRerunningHoldsFixCI(t *testing.T) {
 	if !rerunning() {
 		t.Fatal("a new streak: not held")
 	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := be.s.StopBabysit(be.ctx, be.agent, be.pr(7).ID); err != nil {
 		t.Fatal(err)
 	}

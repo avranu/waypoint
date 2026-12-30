@@ -577,7 +577,7 @@ func (s *Service) prShipping(ctx context.Context, actor *Actor, pr *PullRequest)
 	if sh.Holds, err = s.prHolds(ctx, pr.ID); err != nil {
 		return nil, err
 	}
-	sh.CanMerge = s.mayMerge(ctx, actor, pr) == nil
+	sh.CanMerge = s.mayMergeReadOnly(ctx, actor, pr) == nil
 	return sh, nil
 }
 
@@ -593,31 +593,54 @@ func (s *Service) mayEditPRIn(ctx context.Context, actor *Actor, pr *PullRequest
 	return s.prAuthority(ctx, actor, pr, RoleEditor)
 }
 
-// mayMerge says whether the actor may merge or arm a pull request: editors
-// of a project that has its repo, and agents only for pull requests they
-// wrote or own.
+// mayMerge says whether the actor may immediately merge a pull request:
+// editors of a project that has its repo, with coding agents held to the
+// competence floor (>= sonnet 5.5 medium) rather than PR authorship or
+// ownership (WP-2987). Refusals on mutating calls are audited.
 func (s *Service) mayMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
-	_, err := s.mayMergeIn(ctx, actor, pr)
+	_, err := s.mayMergeIn(ctx, actor, pr, true)
+	return err
+}
+
+// mayMergeReadOnly checks merge eligibility without emitting refusal audit
+// entries (used to populate PRShipping.CanMerge on GET /pulls/{id}).
+func (s *Service) mayMergeReadOnly(ctx context.Context, actor *Actor, pr *PullRequest) error {
+	_, err := s.mayMergeIn(ctx, actor, pr, false)
 	return err
 }
 
 // mayMergeIn is mayMerge and also says which project lets the actor merge:
-// the first that has the repo and gives them editor rights (WP-999).
-func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest) (int64, error) {
+// the first that has the repo and gives them editor rights (WP-999, WP-2987).
+func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest, auditRefusal bool) (int64, error) {
 	pid, err := s.mayEditPRIn(ctx, actor, pr)
 	if err != nil {
 		return 0, err
 	}
-	if actor.IsAgent() {
-		own, err := s.agentOwnsPR(ctx, actor, pr)
-		if err != nil {
-			return 0, err
-		}
-		if !own {
-			return 0, forbidden("agents merge only the pull requests they wrote or own")
-		}
+	if _, err := s.requireCompetentPRAgent(ctx, actor, pid, pr, "merging a pull request directly", auditRefusal); err != nil {
+		return 0, err
 	}
 	return pid, nil
+}
+
+// agentMergePolicyRefusal returns a human-readable refusal reason when pr's
+// repository policy requires manual (person-only) merging for pr's base branch,
+// or "" when agents are allowed to merge/arm it (WP-520, WP-2987).
+func (s *Service) agentMergePolicyRefusal(ctx context.Context, pr *PullRequest) (string, error) {
+	pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
+	if err != nil || !ok {
+		return "", err
+	}
+	if !pol.AutoMerge {
+		return pr.Repo + " merges by hand (Merge automatically is off): a person merges it", nil
+	}
+	why, known := s.autoMergeBaseSkip(ctx, pr, pol, false)
+	switch {
+	case !known:
+		return pr.Repo + " merges automatically only " + pol.scopeText("") + ", and the forge didn't say which is its default branch: a person merges it", nil
+	case why != "":
+		return pr.Repo + " merges " + why + " by hand (Merge automatically arms only pull requests " + pol.scopeText(s.defaultBranchKnown(pr)) + "): a person merges it", nil
+	}
+	return "", nil
 }
 
 // MergeInput says how to merge.
@@ -705,8 +728,9 @@ func (s *Service) refuseDiagnoseMerge(ctx context.Context, pr *PullRequest) erro
 
 // MergePR merges a pull request that is ready, or with WhenReady arms it to
 // merge when it becomes ready (at once if it already is). Any editor (agents
-// included) may arm a pull request to merge when ready; agents merge
-// immediately only the pull requests they wrote or own. Merges are audited.
+// included) may arm a pull request to merge when ready; competent agents
+// (>= sonnet 5.5 medium) may also immediately merge any ready visible pull
+// request where the repo allows automatic merging (WP-2987). Merges are audited.
 func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in MergeInput) (res *MergeResult, err error) {
 	if err := actor.Need(PermPullsMerge); err != nil {
 		return nil, err
@@ -731,7 +755,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	if pr.SupersededAt != nil {
 		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
 	}
-	if actor.IsAgent() {
+	if isPRGateAgent(actor) {
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
 			return nil, err
 		}
@@ -763,7 +787,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if pr.Outside {
 			return nil, errPROutside(pr)
 		}
-		if actor.IsAgent() {
+		if isPRGateAgent(actor) {
 			if roundID, blk, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 				return nil, cerr
 			} else if why != "" {
@@ -790,23 +814,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 					Reasons: []string{reason},
 				}, nil
 			}
-			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
+			byHand, err := s.agentMergePolicyRefusal(ctx, pr)
 			if err != nil {
 				return nil, err
-			}
-			byHand := ""
-			switch {
-			case !ok:
-			case !pol.AutoMerge:
-				byHand = pr.Repo + " merges by hand (Merge automatically is off): a person merges it"
-			default:
-				why, known := s.autoMergeBaseSkip(ctx, pr, pol, false)
-				switch {
-				case !known:
-					byHand = pr.Repo + " merges automatically only " + pol.scopeText("") + ", and the forge didn't say which is its default branch: a person merges it"
-				case why != "":
-					byHand = pr.Repo + " merges " + why + " by hand (Merge automatically arms only pull requests " + pol.scopeText(s.defaultBranchKnown(pr)) + "): a person merges it"
-				}
 			}
 			if byHand != "" {
 				if pr.ArmedAt != nil {
@@ -820,11 +830,16 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		}
 		return s.armMerge(ctx, actor, pr, in.Style, in.AllowDuplicate)
 	}
-	if actor.IsAgent() {
+	if isPRGateAgent(actor) {
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			return nil, cerr
 		} else if why != "" {
 			return nil, invalid("%s; a person must review and merge this pull request", why)
+		}
+		if byHand, err := s.agentMergePolicyRefusal(ctx, pr); err != nil {
+			return nil, err
+		} else if byHand != "" {
+			return nil, invalid("%s", byHand)
 		}
 	}
 	s.settleStack(ctx, pr, false)
@@ -1212,6 +1227,17 @@ func (s *Service) mergeNow(ctx context.Context, actor *Actor, pr *PullRequest, i
 	if cur, err = s.prByID(ctx, s.db.R, pr.ID); err != nil {
 		return "", err
 	}
+	// The read above may have found the pull request retargeted onto a base
+	// agents don't merge into, since MergePR checked the stored one.
+	if !in.armed && isPRGateAgent(actor) {
+		byHand, err := s.agentMergePolicyRefusal(ctx, cur)
+		if err != nil {
+			return "", s.heldRead(ctx, pr, "check whether the repo merges by hand", "the repo's merge policy couldn't be read", err)
+		}
+		if byHand != "" {
+			return "", invalid("%s", byHand)
+		}
+	}
 	// a review or comment whose sync is still waiting for the rest of its
 	// burst holds the merge like any other
 	if unread, _ := s.reviewNews(cur.ID); unread {
@@ -1223,12 +1249,12 @@ func (s *Service) mergeNow(ctx context.Context, actor *Actor, pr *PullRequest, i
 	if err != nil {
 		return "", s.heldRead(ctx, pr, "work out whether a pull request may merge", "whether it may merge couldn't be read", err)
 	}
-	if !in.armed && !actor.IsAgent() {
+	if !in.armed && !isPRGateAgent(actor) {
 		if rd.Reasons = withoutMergeWaits(rd.Reasons); len(rd.Reasons) == 0 {
 			rd.Ready = true
 		}
 	}
-	if !in.armed && actor.IsAgent() {
+	if !in.armed && isPRGateAgent(actor) {
 		if why, _ := s.driftHold(ctx, cur, true); why != "" && !slices.Contains(rd.Reasons, why) {
 			rd.Reasons = append(rd.Reasons, why)
 			rd.Ready = false

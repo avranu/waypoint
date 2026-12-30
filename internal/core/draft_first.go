@@ -23,8 +23,8 @@ const (
 	reasonDraft = "still a draft"
 )
 
-// cleanTitle drops the forge's "WIP:" prefix: Waypoint's records keep the
-// clean title, whether the pull request is a draft is its state.
+// cleanTitle drops the forge's "WIP:" or "Draft:" prefix: Waypoint's records
+// keep the clean title, whether the pull request is a draft is its state.
 func stripWIP(t string) string {
 	t = strings.TrimSpace(t)
 	for {
@@ -34,9 +34,65 @@ func stripWIP(t string) string {
 			t = strings.TrimSpace(t[4:])
 		case strings.HasPrefix(l, "[wip]"):
 			t = strings.TrimSpace(t[5:])
+		case strings.HasPrefix(l, "draft:"):
+			t = strings.TrimSpace(t[6:])
+		case strings.HasPrefix(l, "[draft]"):
+			t = strings.TrimSpace(t[7:])
 		default:
 			return t
 		}
+	}
+}
+
+// ForgePRDraftToggler changes a pull request's draft status on the forge
+// (Forgejo WIP title, GitLab Draft title, or GitHub GraphQL draft mutations).
+type ForgePRDraftToggler interface {
+	SetPRDraft(ctx context.Context, f *Forge, repo string, number int, cleanTitle string, draft bool) error
+}
+
+// draftTitleForForge formats a clean PR/MR title with the forge's draft prefix
+// (or strips it when draft is false). Used by both httpForgeClient.SetPRDraft
+// and SetPRDraft fallback title edits (#7228.26).
+func draftTitleForForge(kind, cleanTitle string, draft bool) string {
+	if !draft {
+		return cleanTitle
+	}
+	if kind == "gitlab" {
+		return "Draft: " + cleanTitle
+	}
+	return wipPrefix + cleanTitle
+}
+
+func (c *httpForgeClient) SetPRDraft(ctx context.Context, f *Forge, repo string, number int, cleanTitle string, draft bool) error {
+	switch f.Kind {
+	case "github":
+		owner, name, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || name == "" {
+			return fmt.Errorf("invalid GitHub repo %q", repo)
+		}
+		var qres struct {
+			Repository struct {
+				PullRequest struct {
+					ID string `json:"id"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		if err := c.graphql(ctx, f, `query($owner:String!,$name:String!,$num:Int!){repository(owner:$owner,name:$name){pullRequest(number:$num){id}}}`,
+			map[string]any{"owner": owner, "name": name, "num": number}, &qres); err != nil {
+			return err
+		}
+		nodeID := strings.TrimSpace(qres.Repository.PullRequest.ID)
+		if nodeID == "" {
+			return fmt.Errorf("GitHub pull request %s#%d has no GraphQL node id", repo, number)
+		}
+		if draft {
+			return c.graphql(ctx, f, `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){pullRequest{isDraft}}}`,
+				map[string]any{"id": nodeID}, nil)
+		}
+		return c.graphql(ctx, f, `mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}`,
+			map[string]any{"id": nodeID}, nil)
+	default:
+		return c.EditPRTitle(ctx, f, repo, number, draftTitleForForge(f.Kind, cleanTitle, draft))
 	}
 }
 
@@ -183,6 +239,14 @@ func (s *Service) markReady(ctx context.Context, pr *PullRequest) error {
 // recorded as the draft tier's, so none newer have to pass, and the run for
 // the edit skips its checks (the head has waypoint/stack).
 func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueStack) error {
+	return s.markReadyWith(ctx, pr, st, SystemActor(), false)
+}
+
+// markReadyWith performs the Forgejo draft-to-open transition. When manual is
+// true (called by SetPRDraft for an explicit person/agent `wp pr ready`), it
+// records a single accurate pr.ready audit entry under actor instead of
+// claiming draft checks were green under "Waypoint" (#7228.17).
+func (s *Service) markReadyWith(ctx context.Context, pr *PullRequest, st *queueStack, actor *Actor, manual bool) error {
 	if pr.Outside {
 		return errPROutside(pr)
 	}
@@ -280,7 +344,11 @@ func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueSta
 		}
 		return err
 	}
-	return s.write(ctx, SystemActor(), func(t *tx) error {
+	writeActor := SystemActor()
+	if manual && actor != nil {
+		writeActor = actor
+	}
+	err = s.write(ctx, writeActor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET state = 'open',
 			ci_state = CASE WHEN ? THEN 'pending' ELSE ci_state END, ci_announced_sha = CASE WHEN ? THEN '' ELSE ci_announced_sha END
 			WHERE id = ? AND state IN ('draft', 'open') AND ready_sha = ? AND superseded_at IS NULL`, onEdit, onEdit, pr.ID, pr.HeadSHA); err != nil {
@@ -294,15 +362,29 @@ func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueSta
 		if err != nil {
 			return err
 		}
-		detail := "marked “" + excerpt(pr.Title, 120) + "” ready at " + short(pr.HeadSHA) + ": draft checks green, the full run starts"
-		if st != nil {
+		var detail, about, auditActor string
+		switch {
+		case manual:
+			detail = "marked “" + excerpt(pr.Title, 120) + "” ready for review at " + short(pr.HeadSHA)
+			if actor != nil {
+				about = actor.AgentName()
+			}
+		case st != nil:
 			detail = "marked “" + excerpt(pr.Title, 120) + "” ready at " + short(pr.HeadSHA) + " on its passed merge queue stack (" + st.name() + "): no update or full run"
+			about, auditActor = pr.Agent, "Waypoint"
+		default:
+			detail = "marked “" + excerpt(pr.Title, 120) + "” ready at " + short(pr.HeadSHA) + ": draft checks green, the full run starts"
+			about, auditActor = pr.Agent, "Waypoint"
 		}
 		t.audit(AuditEntry{Action: "pr.ready", Category: AuditControl, ProjectID: pid, TargetType: "pr", TargetID: pr.ID,
-			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: pr.Agent, Actor: "Waypoint"})
+			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: about, Actor: auditActor})
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: pid, New: "ready", Data: map[string]any{"pr_id": pr.ID, "head_sha": pr.HeadSHA}})
 		return nil
 	})
+	if err != nil {
+		s.reconcilePRFromForgeAsync(ctx, f, pr.Repo, pr.Number, "ready", err, nil)
+	}
+	return err
 }
 
 func ownDraftKey(forgeID int64, repo, head string) string {

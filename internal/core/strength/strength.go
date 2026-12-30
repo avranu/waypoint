@@ -30,13 +30,13 @@ const (
 // same provider lineage, and reasoning effort compared across any pair in the
 // same tier).
 //
-// Tier 1 (fast/small):  haiku, gemini-flash, gemini-helium, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
-// Tier 2 (mid/pro):     sonnet, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
+// Tier 1 (fast/small):  haiku, gemini-flash, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
+// Tier 2 (mid/pro):     sonnet, gemini-helium, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
 // Tier 3 (flagship):    opus, gemini-neon, gemini-hydrogen, gpt (GPT-5+ / Codex), o-series (o3/o4)
 // Tier 4 (apex):        fable, mythos
 var tiers = [][]string{
-	{"haiku", "gemini-flash", "gemini-helium", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
-	{"sonnet", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
+	{"haiku", "gemini-flash", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
+	{"sonnet", "gemini-helium", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
 	{"opus", "gemini-neon", "gemini-hydrogen", "gpt", "o-series"},
 	{"fable", "mythos"},
 }

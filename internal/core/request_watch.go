@@ -813,6 +813,7 @@ func (s *Service) closeStaleRequests(ctx context.Context) int {
 	n += s.closeStaleSucceededCommands(ctx)
 	n += s.closeStaleMootOpenRequests(ctx)
 	n += s.closeStaleBabysitRequests(ctx)
+	n += s.closeStalePRCloseRequests(ctx)
 	n += s.expireClearedLines(ctx)
 	return n
 }

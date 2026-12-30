@@ -882,3 +882,47 @@ func TestOpenLLMsSmallModelUsesFreeRouteAndNeverPaid(t *testing.T) {
 		t.Errorf("primary openllms/free dropped exclude = %v", reqs[0].Exclude)
 	}
 }
+
+func TestInjectOpenLLMsRoutingFamilies(t *testing.T) {
+	r := openLLMsRouting{
+		PrimaryModel:    "audit",
+		Weakest:         core.ReviewFloorBar,
+		Paid:            "allowed",
+		Families:        []string{"gemini"},
+		ExcludeFamilies: []string{"claude"},
+	}
+	if !r.active() {
+		t.Fatal("openLLMsRouting with families should be active")
+	}
+	out, smallModel, err := injectOpenLLMsRouting([]byte(`{"model":"audit","messages":[]}`), r)
+	if err != nil || smallModel {
+		t.Fatalf("injectOpenLLMsRouting(audit) = (small=%v, err=%v), want (false, nil)", smallModel, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rt, _ := doc["routing"].(map[string]any)
+	fams, _ := rt["families"].([]any)
+	exFams, _ := rt["exclude_families"].([]any)
+	if len(fams) != 1 || fams[0] != "gemini" || len(exFams) != 1 || exFams[0] != "claude" {
+		t.Fatalf("routing = %+v, want families=[gemini] exclude_families=[claude]", rt)
+	}
+
+	// Small-model "free" calls must never inherit primary families/exclude_families.
+	outFree, smallFree, errFree := injectOpenLLMsRouting([]byte(`{"model":"free","messages":[]}`), r)
+	if errFree != nil || !smallFree {
+		t.Fatalf("injectOpenLLMsRouting(free) = (small=%v, err=%v), want (true, nil)", smallFree, errFree)
+	}
+	var freeDoc map[string]any
+	if err := json.Unmarshal(outFree, &freeDoc); err != nil {
+		t.Fatal(err)
+	}
+	freeRT, _ := freeDoc["routing"].(map[string]any)
+	if _, has := freeRT["families"]; has {
+		t.Errorf("free small-model leaked families: %v", freeRT["families"])
+	}
+	if _, has := freeRT["exclude_families"]; has {
+		t.Errorf("free small-model leaked exclude_families: %v", freeRT["exclude_families"])
+	}
+}

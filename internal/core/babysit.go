@@ -115,6 +115,7 @@ type Babysit struct {
 	liveDeferSHA    string
 	liveDeferAt     int64
 	liveCapReleased bool
+	StoppedByAgent  bool `json:"stopped_by_agent,omitempty"`
 }
 
 // dependencyAgeRule is told to every round, the assessor's too: a version
@@ -336,7 +337,7 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.cli_limits, b.fault_until, coalesce(b.prev_streaks, ''), b.author_handoffs, b.owner_project_id, b.live_defer_sha, b.live_defer_at, b.needs_person_reason_kind, b.needs_person_trigger_site`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.cli_limits, b.fault_until, coalesce(b.prev_streaks, ''), b.author_handoffs, b.owner_project_id, b.live_defer_sha, b.live_defer_at, b.needs_person_reason_kind, b.needs_person_trigger_site, b.stopped_by_agent`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
@@ -345,11 +346,13 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var streaks, rounds, limits string
 	var created, updated, waitAt int64
 	var ended sql.NullInt64
+	var stoppedByAgent int
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &limits, &b.faultUntil, &b.prevStreaks, &b.handoffs, &b.ownerProject, &b.liveDeferSHA, &b.liveDeferAt, &b.NeedsPersonReasonKind, &b.NeedsPersonTriggerSite); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &limits, &b.faultUntil, &b.prevStreaks, &b.handoffs, &b.ownerProject, &b.liveDeferSHA, &b.liveDeferAt, &b.NeedsPersonReasonKind, &b.NeedsPersonTriggerSite, &stoppedByAgent); err != nil {
 		return nil, err
 	}
+	b.StoppedByAgent = stoppedByAgent != 0
 	b.Owner.ID = b.ownerID
 	b.CreatedAt, b.UpdatedAt, b.WaitSince = msTime(created), msTime(updated), msTime(waitAt)
 	if ended.Valid {
@@ -394,22 +397,32 @@ func (s *Service) latestBabysit(ctx context.Context, q queryer, prID int64) (*Ba
 	return b, err
 }
 
+// isAgentStoppedHold reports whether b is a stopped babysit whose review-comment
+// merge hold remains active because an agent stopped it without a person waiving
+// remaining comments (#7228.23).
+func (b *Babysit) isAgentStoppedHold() bool {
+	return b != nil && b.State == BabysitStopped && b.StoppedByAgent
+}
+
+// holdsReviewComments reports whether b keeps open review comments blocking
+// merge: active babysit, gave-up babysit, or agent-stopped babysit (#7228.23).
+func (b *Babysit) holdsReviewComments() bool {
+	return b != nil && (b.Active || b.State == BabysitGaveUp || b.isAgentStoppedHold())
+}
+
 // babysitBlocks says whether review comments hold the pull request's merge:
-// it is babysat, or its babysit gave up and no person has stopped it.
+// it is babysat, its babysit gave up and no person has stopped it, or an
+// agent stopped the babysit without a person waiving remaining comments
+// (WP-2987).
 func (s *Service) babysitBlocks(ctx context.Context, prID int64) bool {
-	var state string
-	var ended sql.NullInt64
-	err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at FROM babysits WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, prID).Scan(&state, &ended)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false
-	}
+	b, err := s.latestBabysit(ctx, s.db.R, prID)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read babysit blocks", "prID", prID, "err", err)
 		}
 		return true
 	}
-	return (!ended.Valid || state == BabysitGaveUp)
+	return b.holdsReviewComments()
 }
 
 // StartBabysit starts babysitting a pull request (`wp pr babysit`, `wp
@@ -699,9 +712,10 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 		startedAgent := babysitStartedAgent(actor)
 		var id int64
 		if err := t.QueryRowContext(ctx, `INSERT INTO babysits(pr_id, state, max_rounds, max_repeats, model, owner_id, owner_project_id, started_by, started_agent, started_via, session_id,
-			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking, stopped_by_agent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+			coalesce((SELECT stopped_by_agent FROM babysits WHERE pr_id = ? ORDER BY id DESC LIMIT 1), 0)) RETURNING id`,
 			pr.ID, BabysitWatching, babysitMaxRounds, babysitMaxRepeats, model, owner, ownerProject, by, startedAgent, via, session, pr.HeadSHA,
-			"starting", now, now, now, notify, blocking).Scan(&id); err != nil {
+			"starting", now, now, now, notify, blocking, pr.ID).Scan(&id); err != nil {
 			return err
 		}
 		if started, err = scanBabysit(t.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, id)); err != nil {
@@ -730,8 +744,12 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 }
 
 // StopBabysit stops a pull request's babysitting (`wp pr babysit --stop`,
-// the web's Stop): a round's agent still at work is stopped too. A babysit
-// that gave up is cleared, so its comments no longer hold the merge.
+// the web's Stop): a round's agent still at work is stopped too. Both people
+// and agents may stop a babysit at any time (even when open review comments
+// remain, WP-2987). A person stopping it clears the comment merge hold
+// (including clearing a hold left after an earlier agent stop); an agent
+// stopping it halts rounds and jobs immediately while leaving any undealt
+// review comments holding merge until dealt with or cleared by a person.
 func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*Babysit, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
@@ -740,7 +758,11 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+	projectID, err := s.prAuthority(ctx, actor, pr, RoleEditor)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.requireCompetentPRAgent(ctx, actor, projectID, pr, "stopping pull request babysitting", true); err != nil {
 		return nil, err
 	}
 	unlock := s.babysitLocks.lock(prID)
@@ -749,17 +771,30 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	if err != nil {
 		return nil, err
 	}
-	if b == nil || (!b.Active && b.State != BabysitGaveUp) {
+	asAgent := isPRGateAgent(actor)
+	personClearingAgentHold := !asAgent && b.isAgentStoppedHold()
+	if b == nil || (!b.Active && b.State != BabysitGaveUp && !personClearingAgentHold) {
 		return nil, invalid("this pull request isn't babysat")
 	}
-	if actor.IsAgent() {
-		list, err := s.reviewComments(ctx, s.db.R, prID)
-		if err != nil {
+	// Clearing an agent-stop comment hold on an already-stopped babysit only
+	// resets stopped_by_agent without re-running endBabysit or resending a
+	// "stopped" tell (#7134.23), while emitting EvBabysit so live UI/prWait
+	// refresh and waking maybeAutoMerge for armed PRs (#7260.10).
+	if personClearingAgentHold {
+		if err := s.write(ctx, actor, func(t *tx) error {
+			if _, err := t.ExecContext(ctx, `UPDATE babysits SET stopped_by_agent = 0, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
+				return err
+			}
+			t.audit(AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "cleared agent-stop comment hold"})
+			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: BabysitStopped, New: BabysitStopped, Data: prEventData(pr, map[string]any{"babysit": b.ID, "reason": "cleared agent-stop comment hold"})})
+			return nil
+		}); err != nil {
 			return nil, err
 		}
-		if n := len(slices.DeleteFunc(list, func(rc *PRReviewComment) bool { return rc.Dealt })); n > 0 {
-			return nil, invalid("%d review comment%s still to deal with: a person stops this babysit, or deal with them (wp pr todo %d)", n, plural(n), pr.Number)
-		}
+		latest, err := s.latestBabysit(ctx, s.db.R, prID)
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() { s.maybeAutoMerge(bg, pr.ID) })
+		return latest, err
 	}
 	who := actorName(actor)
 	if b.JobID != 0 {
@@ -767,7 +802,7 @@ func (s *Service) StopBabysit(ctx context.Context, actor *Actor, prID int64) (*B
 	}
 	// Its news goes too: nothing more is waiting for the author's fix.
 	s.settleHandoffs(ctx, b, pr, handoffCleared)
-	if err := s.endBabysit(ctx, b, pr, BabysitStopped, "stopped by "+who); err != nil {
+	if err := s.endBabysitWithStopper(ctx, b, pr, BabysitStopped, "stopped by "+who, asAgent); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, actor, AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "stopped"})
@@ -3940,8 +3975,13 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 // a Claude quota hold, WP-2460), it would run once the hold clears, and left
 // running it would burn tokens on a pull request nobody babysits any more and
 // post verdicts nobody reads (WP-2620). A job already ended is left as it is,
-// so ending twice cancels nothing twice.
+// so ending twice cancels nothing twice. An agent stop's comment hold that the
+// babysit carries stays: only a person clears it.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
+	return s.endBabysitWithStopper(ctx, b, pr, state, reason, b.StoppedByAgent)
+}
+
+func (s *Service) endBabysitWithStopper(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string, stoppedByAgent bool) error {
 	var cancelledJob int64
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		cancelledJob = 0
@@ -3957,8 +3997,8 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 			}
 			cancelledJob = active
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, needs_person_reason_kind = '', needs_person_trigger_site = '', updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
-			state, reason, now, now, now, b.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, needs_person_reason_kind = '', needs_person_trigger_site = '', stopped_by_agent = ?, updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
+			state, reason, boolInt(stoppedByAgent), now, now, now, b.ID); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET queued_at = NULL WHERE id = ?`, pr.ID); err != nil {
@@ -3975,7 +4015,7 @@ func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, s
 			return err
 		}
 		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: state, Data: prEventData(pr, map[string]any{"babysit": b.ID, "reason": reason})})
-		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = state, reason, "", ""
+		b.State, b.EndReason, b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite, b.StoppedByAgent = state, reason, "", "", stoppedByAgent
 		return nil
 	})
 	if err == nil && cancelledJob != 0 {

@@ -164,6 +164,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"mergeOrder", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onMergeOrderEvent(ctx, e) }},
 				{"objective", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onObjectiveEvent(ctx, e) }},
 				{"requestReview", kinds(EvRequestCreated, EvRequestUpdated), func(ctx context.Context, _ *Actor, e *Event) { s.onRequestReviewEvent(ctx, e) }},
+				{"prCloseAnswered", kinds(EvRequestUpdated), func(ctx context.Context, actor *Actor, e *Event) { s.onPRCloseRequestAnswered(ctx, actor, e) }},
 			}},
 		},
 		after: []batchSpec{

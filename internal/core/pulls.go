@@ -587,8 +587,12 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	}
 	if err == nil && ended && out != nil {
 		s.clearPRAuditDeferred(ctx, out.ID)
-		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
-		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
+		bg, endedPR := withoutLineLocks(context.WithoutCancel(ctx)), out
+		s.goBG(func() { s.nudgeMergeWaiters(bg, endedPR) })
+		s.goBG(func() {
+			note := fmt.Sprintf("Closed automatically: pull request %s#%d is %s, so this close review request is moot.", endedPR.Repo, endedPR.Number, endedPR.State)
+			s.closeOpenPRCloseRequests(bg, endedPR.ID, note)
+		})
 	}
 	if err == nil && (ended || headChanged) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))

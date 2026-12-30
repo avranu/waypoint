@@ -322,9 +322,16 @@ func TestMergeAgentsAndLabels(t *testing.T) {
 	if pr := armedPR(t, se); pr.ArmedAgent != "anthropic/claude-opus-5-5" {
 		t.Errorf("armed agent = %q", pr.ArmedAgent)
 	}
-	// Immediate merge still requires matching the PR's author family.
-	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
-		t.Errorf("an agent immediately merged another agent's pull request: %v", err)
+	// Immediate merge is gated on competence (>= sonnet 5.5 medium), not PR
+	// authorship (WP-2987): opus is allowed to merge codex's PR (refused here
+	// only because CI checks haven't reported yet), while weak or unidentified
+	// agents are forbidden.
+	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{}); !IsInvalid(err) || !strings.Contains(err.Error(), "checks haven't reported yet") {
+		t.Errorf("competent agent (opus) immediate merge err = %v, want invalid mentioning checks haven't reported yet", err)
+	}
+	haiku := agentActorFor(se.admin, "anthropic/claude-haiku-5-5")
+	if _, err := se.s.MergePR(se.ctx, haiku, se.pr(5).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+		t.Errorf("weak agent (haiku) immediately merged: %v", err)
 	}
 	mcp := &Actor{User: se.admin.User, MCP: true}
 	if _, err := se.s.MergePR(se.ctx, mcp, se.pr(5).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
