@@ -3553,4 +3553,60 @@ func TestPROverlapRefusesStackingOrOrderingUrgentBehindNonUrgent(t *testing.T) {
 			t.Fatal("expected #51 to be ci-urgent after unlock")
 		}
 	})
+
+	orderBehind50 := func(t *testing.T, be *bsEnv, p50, p51 *PullRequest) {
+		t.Helper()
+		unlabel(t, be, p51)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR REPLACE INTO pr_merge_after(pr_id, after_id, created_at, created_agent)
+			VALUES (?, ?, ?, 'waypoint/pr-reconcile')`, p51.ID, p50.ID, be.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ordered := func(t *testing.T, be *bsEnv, p50, p51 *PullRequest) bool {
+		t.Helper()
+		var n int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM pr_merge_after WHERE pr_id = ? AND after_id = ?`, p51.ID, p50.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n > 0
+	}
+
+	t.Run("urgent_label_added_on_forge_clears_ordering", func(t *testing.T) {
+		be, p50, p51, _, _ := setupPair(t, false)
+		orderBehind50(t, be, p50, p51)
+		be.pullHook("labeled", ForgePR{
+			Number: 51, Title: "Urgent PR 51", Author: "claude", Body: p51.Title,
+			BaseRef: "main", HeadRef: "feat-51", HeadRepo: "me/app", HeadSHA: "51bbb", State: "draft",
+			Labels: []string{"ci-urgent"},
+		})
+		be.s.Wait()
+		if ordered(t, be, p50, p51) {
+			t.Fatal("expected the reconcile merge_after to be cleared once #51 was labelled ci-urgent on the forge")
+		}
+	})
+
+	t.Run("urgent_cleanup_waits_for_overlap_action", func(t *testing.T) {
+		be, p50, p51, _, _ := setupPair(t, false)
+		orderBehind50(t, be, p50, p51)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE id = ?`, p51.ID); err != nil {
+			t.Fatal(err)
+		}
+		unlock := be.s.lockUrgency(p50.ID, p51.ID)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			be.s.clearReconcileMergeAfterForUrgentPR(be.ctx, p51.ID)
+		}()
+		select {
+		case <-done:
+			unlock()
+			t.Fatal("ordering cleared during a locked overlap action")
+		case <-time.After(200 * time.Millisecond):
+		}
+		unlock()
+		<-done
+		if ordered(t, be, p50, p51) {
+			t.Fatal("expected the reconcile merge_after to be cleared after unlock")
+		}
+	})
 }

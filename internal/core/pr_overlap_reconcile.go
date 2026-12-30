@@ -3015,39 +3015,57 @@ func (s *Service) clearReconcileMergeAfterForUrgentPR(ctx context.Context, prID 
 	}
 	cleared := false
 	for _, afterID := range afterIDs {
-		parent, perr := s.prByID(ctx, s.db.R, afterID)
-		if perr != nil || parent.urgent() {
-			continue
-		}
-		explicit, eerr := s.hasExplicitPrerequisiteForPRs(ctx, parent, pr)
-		if eerr != nil {
-			s.log.WarnContext(ctx, "check explicit prerequisite before clearing reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", eerr)
-			continue
-		}
-		if explicit {
-			continue
-		}
-		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-			res, derr := t.ExecContext(ctx, `DELETE FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND created_agent = ?`,
-				pr.ID, afterID, "waypoint/pr-reconcile")
-			if derr != nil {
-				return derr
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				cleared = true
-			}
-			return nil
-		}); werr != nil {
-			s.log.WarnContext(ctx, "delete stale reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", werr)
-		} else if cleared {
-			s.log.InfoContext(ctx, "cleared stale waypoint/pr-reconcile merge_after behind non-urgent parent after PR became ci-urgent",
-				"pr", pr.Number, "parent", parent.Number)
+		if s.dropInvertedReconcileMergeAfter(ctx, pr.ID, afterID) {
+			cleared = true
 		}
 	}
 	if cleared {
 		s.nudgeLine(ctx, pr)
 		s.nudgeBabysit(pr.ID, false)
 	}
+}
+
+// dropInvertedReconcileMergeAfter deletes the reconcile merge_after row
+// ordering ci-urgent prID behind non-urgent afterID, unless an explicit
+// prerequisite requires it. It holds lockUrgency, like the insert in
+// setReconcileMergeAfter, so neither label changes between check and delete.
+func (s *Service) dropInvertedReconcileMergeAfter(ctx context.Context, prID, afterID int64) bool {
+	defer s.lockUrgency(prID, afterID)()
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || !pr.urgent() {
+		return false
+	}
+	parent, err := s.prByID(ctx, s.db.R, afterID)
+	if err != nil || parent.urgent() {
+		return false
+	}
+	explicit, err := s.hasExplicitPrerequisiteForPRs(ctx, parent, pr)
+	if err != nil {
+		s.log.WarnContext(ctx, "check explicit prerequisite before clearing reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", err)
+		return false
+	}
+	if explicit {
+		return false
+	}
+	cleared := false
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `DELETE FROM pr_merge_after WHERE pr_id = ? AND after_id = ? AND created_agent = ?`,
+			pr.ID, afterID, "waypoint/pr-reconcile")
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		cleared = n > 0
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "delete stale reconcile merge_after for urgent PR", "pr", pr.ID, "after", afterID, "err", err)
+		return false
+	}
+	if cleared {
+		s.log.InfoContext(ctx, "cleared stale waypoint/pr-reconcile merge_after behind non-urgent parent after PR became ci-urgent",
+			"pr", pr.Number, "parent", parent.Number)
+	}
+	return cleared
 }
 
 // prBlockedForAutoParent reports a reason why parent must not automatically

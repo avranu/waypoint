@@ -393,14 +393,14 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 	rels, err := s.issueRelationsBetweenPRsErr(ctx, low, high)
 	if err != nil {
 		s.log.WarnContext(ctx, "read issue relations between overlapping PRs", "low", low.ID, "high", high.ID, "err", err)
-		return nil
 	}
 	return rels
 }
 
 // issueRelationsBetweenPRsErr is issueRelationsBetweenPRs returning database
 // read errors so fail-closed policy guards can distinguish a transient DB error
-// from an absence of explicit relations (WP-2906).
+// from an absence of explicit relations (WP-2906). Relations it did read come
+// back alongside the error.
 func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
 	sys := SystemActor()
 	linksA, errA := s.prLinks(ctx, sys, []any{low.ID})
@@ -458,16 +458,17 @@ func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *Pu
 		  AND target_id IN (` + idList(len(allIDs)) + `)
 		  AND (kind != 'follows' OR (coalesce(basis, '') != 'inferred' AND coalesce(found, '') NOT IN ('session', 'files')))`
 	args := append(slices.Clone(allIDs), allIDs...)
+	var readErrs []error
 	rows, err := s.db.R.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		readErrs = append(readErrs, err)
 	}
-	for rows.Next() {
+	for err == nil && rows.Next() {
 		var srcID, dstID int64
 		var kind, subkind string
 		if scanErr := rows.Scan(&srcID, &dstID, &kind, &subkind); scanErr != nil {
-			_ = rows.Close()
-			return nil, scanErr
+			readErrs = append(readErrs, scanErr)
+			continue
 		}
 		srcKeyA, srcInA := aIssues[srcID]
 		dstKeyB, dstInB := bIssues[dstID]
@@ -496,22 +497,21 @@ func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *Pu
 			})
 		}
 	}
-	if rerr := rows.Err(); rerr != nil {
+	if err == nil {
+		readErrs = append(readErrs, rows.Err())
 		_ = rows.Close()
-		return nil, rerr
 	}
-	_ = rows.Close()
 
 	// #nosec G202 -- idList builds fixed ? placeholders; values are bound
 	pRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
 	if err != nil {
-		return nil, err
+		readErrs = append(readErrs, err)
 	}
-	for pRows.Next() {
+	for err == nil && pRows.Next() {
 		var childID, parentID int64
 		if scanErr := pRows.Scan(&childID, &parentID); scanErr != nil {
-			_ = pRows.Close()
-			return nil, scanErr
+			readErrs = append(readErrs, scanErr)
+			continue
 		}
 		if cKey, okC := aIssues[childID]; okC {
 			if pKey, okP := bIssues[parentID]; okP {
@@ -538,12 +538,11 @@ func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *Pu
 			}
 		}
 	}
-	if perr := pRows.Err(); perr != nil {
+	if err == nil {
+		readErrs = append(readErrs, pRows.Err())
 		_ = pRows.Close()
-		return nil, perr
 	}
-	_ = pRows.Close()
-	return out, nil
+	return out, errors.Join(readErrs...)
 }
 
 func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, low, high *PullRequest, sig *proverlap.OverlapSignal, forceRecheck bool) (*proverlap.Record, bool, error) {
