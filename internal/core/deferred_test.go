@@ -16,6 +16,7 @@ type deferredEnv struct {
 
 func newDeferredEnv(t *testing.T) *deferredEnv {
 	te := newTaskEnv(t, "")
+	te.s.AllowUnconfiguredSafetyClear = true // deferred fixture has no AI provider; safety fail-closed is tested in trust_boundary_p3_test.go
 	d := &deferredEnv{taskEnv: te, p: te.project(te.admin, "Deferred", "")}
 	if _, err := te.s.SetAutopilot(te.ctx, te.admin, d.p.Key, AutopilotSettingInput{Enabled: ptrOf(true)}); err != nil {
 		t.Fatal(err)

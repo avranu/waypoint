@@ -14,6 +14,7 @@ type fanoutEnv struct {
 
 func newFanoutEnv(t *testing.T) *fanoutEnv {
 	te := newTaskEnv(t, "")
+	te.s.AllowUnconfiguredSafetyClear = true // fanout fixture has no AI provider
 	return &fanoutEnv{taskEnv: te, p: te.project(te.admin, "Fan", "")}
 }
 

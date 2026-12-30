@@ -30,6 +30,9 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	if in.Confine && !confinedCLIs[in.CLI] {
 		return nil, fmt.Errorf("%s can't be confined to the checkout, so it isn't used on text others wrote (pull request reviews); use claude or opencode, or a provider model", in.CLI)
 	}
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("%s with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\" (OS-level Contained sandboxing is tracked in WP-2753)", in.CLI, in.perm())
+	}
 	switch in.CLI {
 	case "claude":
 		d, err := claudeDriver(in, prompt, work)
@@ -1114,6 +1117,9 @@ func claudeModelUsageMap(res *claudeEvent) map[string]map[string]any {
 }
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("claude with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\"", in.perm())
+	}
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
 		"--setting-sources", "user", "--strict-mcp-config",
 		"--disable-slash-commands", "--settings", claudeRunnerSettings(in)}
@@ -1430,6 +1436,9 @@ func opencodeOutOfUsage(line []byte) error {
 var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("opencode with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\"", in.perm())
+	}
 	flags := p.opencodeFlags(ctx, path)
 	args := []string{"run"}
 	if flags.standalone {
@@ -1495,7 +1504,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		args = append(args, "--title", "waypoint")
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
-	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs && in.perm() != "read", env: map[string]string{}}
 	if routingProxy != nil {
 		d.close = routingProxy.Close
 		d.servedModel = routingProxy.servedModel
@@ -1505,7 +1514,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		if in.NoTools {
 			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		} else {
-			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		}
 	case "edit":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`

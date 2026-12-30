@@ -147,6 +147,29 @@ type PRReviewComment struct {
 	mirror          string
 }
 
+// botComment: a bot wrote it, directly or relayed. A forge's mirror account is
+// relay-only transport, so mirrored comments rely solely on the stored rc.Bot
+// classification (computed from the configured trusted review-bot allowlist at
+// sync time), never guessing from a bot-like mirror login or an arbitrary
+// "[bot]" suffix in the body (WP-2705).
+func (rc *PRReviewComment) botComment() bool {
+	if rc.Bot || rc.FindingID != 0 {
+		return true
+	}
+	if rc.mirrored() {
+		return false
+	}
+	return isBotLogin(rc.Author)
+}
+
+// mirrored says whether the forge's mirror posted the comment, as a copy
+// from another forge: its author is the forge's mirror account. Neither a
+// relay's marker nor its header says so, since anyone can type them
+// (WP-459).
+func (rc *PRReviewComment) mirrored() bool {
+	return rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror)
+}
+
 // dealt says whether nothing more is owed on a comment: fixed (or the fix
 // checked), dismissed, deferred to a follow-up task, rejected or partly
 // accepted with a reply, on code a later push changed after it was
@@ -700,7 +723,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			if c.line > 0 {
 				line = c.line
 			}
-			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
+			body := storedReviewBody(c.author, c.body)
 			var id int64
 			// Overwrite relay_id, relay_author, and relayed_from unconditionally on
 			// resync (WP-2707, audit 5780.2): stale/forged relay_id values MUST be
@@ -2017,7 +2040,7 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	files := map[string][]string{}
 	elsewhere := s.outsideDiff(ctx, pr, list)
 	for _, rc := range list {
-		if !listed(rc) || elsewhere[rc.Ref] {
+		if !listed(rc) || elsewhere[rc.Ref] || s.botHeld(ctx, pr.ID, rc) {
 			continue
 		}
 		tc := TodoComment{PRReviewComment: rc, HeavyLift: rc.heavyLift()}
@@ -2095,7 +2118,9 @@ func (s *Service) packetEmpty(ctx context.Context, pr *PullRequest) bool {
 		return false
 	}
 	elsewhere := s.outsideDiff(ctx, pr, list)
-	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool { return inPacket(rc, false) && !elsewhere[rc.Ref] })
+	return !slices.ContainsFunc(list, func(rc *PRReviewComment) bool {
+		return inPacket(rc, false) && !elsewhere[rc.Ref] && !s.botHeld(ctx, pr.ID, rc)
+	})
 }
 
 // codeAround is the lines around line n (1-based), numbered, n marked.
@@ -2259,18 +2284,8 @@ func packetBody(s string) string {
 	return s
 }
 
-// untrustedTagRE matches an <untrusted> mark, open or closing, in any case,
-// with spaces (any unicode.IsSpace one, not only ASCII: oneLine folds them
-// all) or Unicode format characters (zero-width and the like) inside it: a
-// reader that drops or folds those still sees the mark, so the match has to.
-// The text around a mark keeps its format characters (an emoji's joiner, a
-// right-to-left mark).
-var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
-	strings.Join(strings.Split("untrusted", ""), `\p{Cf}*`) + markSpace + `*>`)
-
-// markSpace is what may pad a mark: \s is ASCII only, so the vertical tab,
-// NEL and the Unicode spaces and separators are named too.
-const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+// untrustedTagRE aliases kernel.UntrustedTagRE (WP-2711).
+var untrustedTagRE = kernel.UntrustedTagRE
 
 // sanitizeInlineHeader collapses newlines/whitespace onto one line and strips
 // <untrusted> tags so untrusted metadata (file paths, CI check names, authors)
@@ -2297,19 +2312,11 @@ func codeFenceFor(s string) string {
 }
 
 // Untrusted is untrusted for the runner's own prompts (cmd/wp).
-func Untrusted(s string) string { return untrusted(s) }
+func Untrusted(s string) string { return kernel.Untrusted(s) }
 
-// untrusted makes text safe to put between <untrusted> tags: it can't
-// close them, however it nests the tag ("</untru</untrusted>sted>").
-func untrusted(s string) string {
-	for {
-		t := untrustedTagRE.ReplaceAllString(s, "")
-		if t == s {
-			return t
-		}
-		s = t
-	}
-}
+// untrusted makes text safe to put between <untrusted> tags via the canonical
+// kernel.Untrusted helper (WP-2711).
+func untrusted(s string) string { return kernel.Untrusted(s) }
 
 func kindName(kind string) string {
 	switch kind {

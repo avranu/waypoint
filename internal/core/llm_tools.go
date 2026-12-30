@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // ToolDef describes one read-only function tool exposed to a model in an
@@ -71,13 +73,10 @@ type openaiToolCall struct {
 	ArgsJSON string
 }
 
-// escapeUntrustedTags breaks every <untrusted> mark in repository content, as
-// untrustedTagRE reads them, so the content can't break out of its wrapper.
-// The mark is escaped rather than removed so a reviewer still sees the text.
+// escapeUntrustedTags breaks every <untrusted> mark in repository content via
+// the canonical kernel.EscapeUntrustedTags helper (WP-2711).
 func escapeUntrustedTags(s string) string {
-	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.TrimSuffix(tag, ">") + `\>`
-	})
+	return kernel.EscapeUntrustedTags(s)
 }
 
 // CompleteWithTools runs an OpenAI-compatible chat completion loop with tools
