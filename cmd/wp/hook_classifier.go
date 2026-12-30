@@ -394,11 +394,11 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		return calls
 
 	case harness.ToolGrep:
-		searchPath := str("path", "file_path", "search_path", "dir_path", "directory")
+		searchPath := str(grepPathKeys...)
 		if searchPath == "" {
 			searchPath = strings.TrimSpace(ev.Cwd)
 		}
-		q := str("pattern", "query", "Query")
+		q := str(grepPatternKeys...)
 		if q == "" || searchPath == "" {
 			return nil
 		}
@@ -408,11 +408,11 @@ func canonicalClassifierCalls(ev harness.Event) []classifierToolCall {
 		}}
 
 	case harness.ToolGlob:
-		searchDir := str("path", "dir_path", "directory", "search_directory")
+		searchDir := str(globPathKeys...)
 		if searchDir == "" {
 			searchDir = strings.TrimSpace(ev.Cwd)
 		}
-		pat := str("pattern", "Pattern", "glob")
+		pat := str(globPatternKeys...)
 		if pat == "" || searchDir == "" {
 			return nil
 		}

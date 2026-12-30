@@ -204,18 +204,22 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 // calls ("free") never inherit the primary capability bar, paid policy, or
 // exclude list (WP-2870).
 type openLLMsRouting struct {
-	PrimaryModel string
-	Weakest      string
-	Paid         string
-	Priority     string
-	Exclude      []string
+	PrimaryModel    string
+	Weakest         string
+	Paid            string
+	Priority        string
+	Exclude         []string
+	Families        []string
+	ExcludeFamilies []string
 }
 
 func (r openLLMsRouting) active() bool {
 	return strings.TrimSpace(r.Weakest) != "" ||
 		strings.TrimSpace(r.Paid) != "" ||
 		strings.TrimSpace(r.Priority) != "" ||
-		len(r.Exclude) > 0
+		len(r.Exclude) > 0 ||
+		len(r.Families) > 0 ||
+		len(r.ExcludeFamilies) > 0
 }
 
 // openLLMsRoutingProxy is an ephemeral loopback HTTP proxy that injects
@@ -260,6 +264,9 @@ func writeOpenLLMsProxyError(w http.ResponseWriter, status int, msg string) {
 }
 
 func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting) (*openLLMsRoutingProxy, error) {
+	if _, err := opencode.WeakestJSONValue(routing.Weakest); err != nil {
+		return nil, err
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen for OpenLLMs routing proxy: %w", err)
@@ -355,10 +362,13 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
 	smallModel := false
 	if inference && len(bodyBytes) > 0 {
-		if injected, isSmall, ok := injectOpenLLMsRouting(bodyBytes, p.routing); ok {
-			bodyBytes = injected
-			smallModel = isSmall
+		injected, isSmall, err := injectOpenLLMsRouting(bodyBytes, p.routing)
+		if err != nil {
+			writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
+			return
 		}
+		bodyBytes = injected
+		smallModel = isSmall
 	}
 	trackPrimary := inference && !smallModel
 
@@ -557,10 +567,10 @@ func isOpenLLMsFreeModel(model string) bool {
 	return strings.EqualFold(m, freeID) || strings.EqualFold(m, opencode.OpenLLMsFree)
 }
 
-func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) {
+func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
-		return nil, false, false
+		return nil, false, fmt.Errorf("invalid JSON request body")
 	}
 	var reqModel string
 	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
@@ -583,8 +593,23 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) 
 		if pr := strings.TrimSpace(r.Priority); pr != "" {
 			routingMap["priority"] = pr
 		}
+		if smallModel {
+			delete(routingMap, "families")
+			delete(routingMap, "exclude_families")
+		} else {
+			if len(r.Families) > 0 {
+				routingMap["families"] = r.Families
+			}
+			if len(r.ExcludeFamilies) > 0 {
+				routingMap["exclude_families"] = r.ExcludeFamilies
+			}
+		}
 	} else {
-		if w := strings.TrimSpace(r.Weakest); w != "" {
+		w, err := opencode.WeakestJSONValue(r.Weakest)
+		if err != nil {
+			return nil, false, err
+		}
+		if w != nil {
 			routingMap["weakest"] = w
 		}
 		if p := strings.TrimSpace(r.Paid); p != "" {
@@ -593,24 +618,30 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) 
 		if pr := strings.TrimSpace(r.Priority); pr != "" {
 			routingMap["priority"] = pr
 		}
+		if len(r.Families) > 0 {
+			routingMap["families"] = r.Families
+		}
+		if len(r.ExcludeFamilies) > 0 {
+			routingMap["exclude_families"] = r.ExcludeFamilies
+		}
 	}
 	if len(routingMap) > 0 {
 		raw, err := json.Marshal(routingMap)
 		if err != nil {
-			return nil, false, false
+			return nil, false, err
 		}
 		doc["routing"] = raw
 	}
 	if !smallModel && len(r.Exclude) > 0 {
 		raw, err := json.Marshal(r.Exclude)
 		if err != nil {
-			return nil, false, false
+			return nil, false, err
 		}
 		doc["exclude"] = raw
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return nil, false, false
+		return nil, false, err
 	}
-	return out, smallModel, true
+	return out, smallModel, nil
 }

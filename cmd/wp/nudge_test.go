@@ -512,6 +512,27 @@ func TestBigReadAndChainNudgeReadOnlyRunner(t *testing.T) {
 			if strings.Contains(out.String(), "wp code") {
 				t.Errorf("no-Bash runner emitted chainNudge shell command: %q", out.String())
 			}
+
+			for _, toolCase := range []struct {
+				tool  string
+				input map[string]any
+			}{
+				{"Grep", map[string]any{"pattern": "MergeReady"}},
+				{"Glob", map[string]any{"pattern": "**/*.go"}},
+			} {
+				inSearch, _ := json.Marshal(map[string]any{
+					"hook_event_name": "PreToolUse",
+					"tool_name":       toolCase.tool,
+					"cwd":             dir,
+					"session_id":      "sess-ro-chain",
+					"tool_input":      toolCase.input,
+				})
+				out.Reset()
+				hookClaudeNudge(&cli{dir: cfgDir}, bytes.NewReader(inSearch), &out)
+				if strings.Contains(out.String(), "wp code") {
+					t.Errorf("no-Bash runner emitted chainNudge on %s: %q", toolCase.tool, out.String())
+				}
+			}
 		})
 	}
 }
