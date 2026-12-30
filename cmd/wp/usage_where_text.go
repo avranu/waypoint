@@ -43,6 +43,13 @@ func whereText(r *whReport) string {
 			whMoney(m.Read), whMoney(m.Write5m+m.Write1h), whMoney(m.Output), whMoney(m.Input))
 	}
 
+	if len(r.Harnesses) > 0 {
+		p("\nBy harness")
+		for _, g := range r.Harnesses {
+			p("  %-26s %10s %5s  %4d sessions  %6d calls", g.Name, whMoney(g.Cost), whPct(g.Cost, r.Cost), g.Sessions, g.Calls)
+		}
+	}
+
 	p("\nBy agent (runs; median / max cost per run)")
 	for _, a := range whMaxRows(r.Agents, 10) {
 		p("  %-26s %10s %5s  %5d runs  %8s / %s", a.Agent, whMoney(a.Cost), whPct(a.Cost, r.Cost), a.Runs, whMoney(a.Median), whMoney(a.Max))

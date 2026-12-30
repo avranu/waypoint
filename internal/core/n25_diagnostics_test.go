@@ -166,17 +166,17 @@ func TestDeriveSessionFactsSkipsNonClaudeHarnesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Waiting != 0 || run.Derived != 0 || run.Failed != 0 {
-		t.Fatalf("DeriveSessionFacts should skip non-Claude harnesses, got %+v", run)
+	if run.Derived != 4 || run.Failed != 0 {
+		t.Fatalf("DeriveSessionFacts should derive multi-harness files (antigravity, codex, opencode), got %+v", run)
 	}
 
-	// factsStatus must agree with factsWaitingSQL and not report non-Claude sessions as waiting.
+	// factsStatus must agree with factsWaitingSQL and report the derived OpenCode file accurately.
 	st := &FactsStatus{}
 	if err := e.s.factsStatus(e.ctx, []factScope{{userID: e.admin.User.ID, machine: "m1", session: "opencode-s1"}}, st); err != nil {
 		t.Fatal(err)
 	}
-	if st.FilesWaiting != 0 || st.FilesArchived != 0 {
-		t.Fatalf("factsStatus for opencode session = %+v, want 0 waiting/archived Claude files", st)
+	if st.FilesArchived != 1 || st.FilesDerived != 1 || st.FilesWaiting != 0 {
+		t.Fatalf("factsStatus for opencode session = %+v, want 1 archived / 1 derived / 0 waiting", st)
 	}
 
 	// A Claude Code subagent whose agentType happens to be "codex" is still derived.

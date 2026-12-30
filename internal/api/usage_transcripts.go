@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -20,6 +22,7 @@ func (s *Server) usageTranscriptRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/usage/transcripts", a(s.transcriptFiles))
 	mux.HandleFunc("GET /api/v1/usage/transcript", a(s.transcriptRead))
 	mux.HandleFunc("GET /api/v1/usage/facts", a(s.sessionFacts))
+	mux.HandleFunc("GET /api/v1/usage/facts/query", a(s.querySessionFacts))
 }
 
 // sessionFacts counts a session's per-event facts (derived from its archived
@@ -27,6 +30,68 @@ func (s *Server) usageTranscriptRoutes(mux *http.ServeMux) {
 func (s *Server) sessionFacts(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	return s.svc.SessionFacts(r.Context(), actorFrom(r), core.FactsQuery{Session: v.Get("session"), Task: v.Get("task"), User: v.Get("user"), Machine: v.Get("machine")})
+}
+
+// querySessionFacts filters and groups derived per-session facts across
+// sessions (WP-2386 Req 2, WP-2845).
+func (s *Server) querySessionFacts(w http.ResponseWriter, r *http.Request) (any, error) {
+	v := r.URL.Query()
+	kind := v.Get("session_kind")
+	if kind == "" {
+		kind = v.Get("kind")
+	}
+	q := core.CrossSessionFactsQuery{
+		User:        v.Get("user"),
+		Machine:     v.Get("machine"),
+		Harness:     v.Get("harness"),
+		SessionKind: kind,
+		Repo:        v.Get("repo"),
+		Tool:        v.Get("tool"),
+		Skill:       v.Get("skill"),
+		GroupBy:     v.Get("group_by"),
+	}
+	if raw := strings.TrimSpace(v.Get("by_script")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: by_script must be true or false", errBadRequest)
+		}
+		q.ByScript = &b
+	}
+	if raw := strings.TrimSpace(v.Get("since")); raw != "" {
+		ms, err := parseFactsTimeMS(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: since: %v", errBadRequest, err)
+		}
+		q.Since = &ms
+	}
+	if raw := strings.TrimSpace(v.Get("until")); raw != "" {
+		ms, err := parseFactsTimeMS(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: until: %v", errBadRequest, err)
+		}
+		q.Until = &ms
+	}
+	if raw := strings.TrimSpace(v.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("%w: limit must be a non-negative integer", errBadRequest)
+		}
+		q.Limit = n
+	}
+	return s.svc.QuerySessionFacts(r.Context(), actorFrom(r), q)
+}
+
+func parseFactsTimeMS(raw string) (int64, error) {
+	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		return ms, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UnixMilli(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("expected unix ms or RFC3339 timestamp")
 }
 
 // transcriptPiece takes one piece: the gzip bytes are the body, what they

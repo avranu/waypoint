@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
-	"git.jmann.me/claude/waypoint/internal/lazyre"
+	redactor "git.jmann.me/claude/waypoint/internal/redact"
 )
 
 const (
@@ -452,12 +452,14 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 			}
 		}
 	} else {
-		var err error
-		if files, err = discoverTranscripts(root, since, nil); err != nil {
-			if !includeHarnesses || !hasHarnessTranscriptSources() {
-				return err
+		if root != "" {
+			var err error
+			if files, err = discoverTranscripts(root, since, nil); err != nil {
+				if !includeHarnesses || !hasHarnessTranscriptSources() {
+					return err
+				}
+				files = nil
 			}
-			files = nil
 		}
 		if includeHarnesses {
 			files = append(files, discoverHarnessTranscripts(since)...)
@@ -558,7 +560,7 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 			res.PendingFiles++
 		}
 	}
-	if includeHarnesses {
+	if includeHarnesses || o.OpenCodeSession != "" {
 		a.archiveOpenCode(o, since)
 	}
 	res.OlderFiles, res.OlderBytes = 0, 0
@@ -572,9 +574,13 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 // uploaded (no state), so a manual pass can say they wait for --all. It only
 // stats files; the hook's pass never does it.
 func (a *archiver) countOlder(root string, seen map[string]bool, includeHarnesses bool) {
-	all, err := discoverTranscripts(root, 0, nil)
-	if err != nil && !includeHarnesses {
-		return
+	var all []usageFile
+	if root != "" {
+		var err error
+		all, err = discoverTranscripts(root, 0, nil)
+		if err != nil && !includeHarnesses {
+			return
+		}
 	}
 	if includeHarnesses {
 		all = append(all, discoverHarnessTranscripts(0)...)
@@ -920,7 +926,7 @@ func (a *archiver) postTranscriptPiece(session, fileKey, kind, fp string, off in
 	}
 	to := piece.end(off)
 	rc := piece.redactions()
-	rules, _ := json.Marshal(rc.rules())
+	rules, _ := json.Marshal(rc.Rules())
 	q := url.Values{
 		"machine": {machineName()}, "session": {session}, "file": {fileKey}, "kind": {kind},
 		"fp": {fp}, "from": {fmt.Sprint(off)}, "to": {fmt.Sprint(to)},
@@ -1010,7 +1016,7 @@ func (p *archivePiece) add(out []byte, to int64, reason string, dropped int64, r
 func (p archivePiece) redactions() redactCount {
 	var r redactCount
 	for _, l := range p.lines {
-		r.add(l.redact)
+		r.Add(l.redact)
 	}
 	return r
 }
@@ -1169,243 +1175,29 @@ func archiveDropText(reason string, n int64) string {
 	return fmt.Sprintf("%s x%d", reason, n)
 }
 
-// redactTranscriptLineWith redacts one JSONL line before it leaves the
-// machine. ok is false when the line could not be made safe and was replaced
-// by a stub that says so (counted as redaction_failed; the scanner below
-// cannot meet that on a line json.Valid accepts, so it is a guard that fails
-// closed). known are secrets to blank wherever they appear.
-//
-// It works on the line's string values, in place: every byte outside a
-// redacted string is the byte Claude Code wrote, so the line stays the same
-// valid JSON (numbers such as input_tokens are never touched, keys keep their
-// order) and a line with nothing to redact is returned as it was.
-//
-// A string value under a key that names a secret (secretKeyRE: token, secret,
-// password, api key, access key, private key, authorization, credential, auth,
-// cookie, jwt, bearer) is blanked whole whatever its length; when the value
-// is an array or an object, every string inside it is blanked (keys inside
-// stay). Numbers, true, false and null under such a key are left as they are:
-// blanking a number would turn "input_tokens": 120 into text and destroy the
-// counts. Every other string is checked for credentials of the shapes redact
-// knows.
-//
-// What it covers: the credentials wp's redact finds in text (NAME=value
-// where the name holds token, secret, password, api key, access key, private
-// key, authorization or credential; --password-style flags, --auth among
-// them; Bearer values; passwords in URLs; the shapes sk-, ghp_/gho_/ghu_/
-// ghs_/ghr_, glpat-, xox?-, AKIA and JWTs; Authorization schemes with their
-// credential, Basic, Token, Negotiate and Digest among them; PEM private
-// key blocks, body only), the strings under a secret-named
-// key, and this machine's own Waypoint token wherever it appears. A test
-// holds a row for each of redact's alternatives, so the prefilter below
-// cannot fall behind it. What it does not cover: secrets of no recognisable
-// shape, a password typed into a prompt, personal data, a number under a
-// secret-named key, and the contents of files and command output that are
-// private but carry no credential pattern. A line that is not JSON gets the
-// same checks as plain text. The archive is private to its owner (admins can
-// read any), like the rest of usage data.
+// Transcript JSONL redaction delegates to internal/redact (WP-2845).
+type redactCount = redactor.Count
+
 func redactTranscriptLineWith(line []byte, known []string) ([]byte, bool) {
-	out, ok, _ := redactTranscriptLineCounted(line, known)
-	return out, ok
+	return redactor.TranscriptLine(line, known)
 }
 
-// redactCount says how many string values redaction blanked in a line (or a
-// piece), and by which rule. A value two rules both changed counts once in
-// Total and once in each rule. Only counts: never the values or key names
-// (audit 1218.33).
-type redactCount struct {
-	Total   int64
-	Key     int64 // under a key that names a secret
-	Known   int64 // this machine's own secret
-	Pattern int64 // a credential of a known shape
-}
-
-func (r *redactCount) add(o redactCount) {
-	r.Total += o.Total
-	r.Key += o.Key
-	r.Known += o.Known
-	r.Pattern += o.Pattern
-}
-
-// rules is the by-rule map the server stores (rules that did nothing left out).
-func (r redactCount) rules() map[string]int64 {
-	m := map[string]int64{}
-	for k, n := range map[string]int64{"secret_key": r.Key, "known_value": r.Known, "pattern": r.Pattern} {
-		if n > 0 {
-			m[k] = n
-		}
-	}
-	return m
-}
-
-// redactTranscriptLineCounted is redactTranscriptLineWith that also counts
-// what it blanked.
 func redactTranscriptLineCounted(line []byte, known []string) ([]byte, bool, redactCount) {
-	var cnt redactCount
-	if !json.Valid(bytes.TrimSpace(line)) {
-		body, end := line, []byte(nil)
-		if n := len(bytes.TrimRight(line, "\r\n")); n < len(line) {
-			body, end = line[:n], line[n:]
-		}
-		r, kh, ph := redactTextCounted(string(body), known)
-		if kh || ph {
-			cnt.Total = 1
-			if kh {
-				cnt.Known = 1
-			}
-			if ph {
-				cnt.Pattern = 1
-			}
-		}
-		return append([]byte(r), end...), true, cnt
-	}
-	var out []byte
-	copied := 0
-	pendingSecret := false
-	depth := 0
-	for i := 0; i < len(line); {
-		c := line[i]
-		if c != '"' {
-			switch {
-			case pendingSecret && (c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r'):
-			case pendingSecret && (c == '[' || c == '{'):
-				pendingSecret, depth = false, 1
-			case pendingSecret:
-				pendingSecret = false
-			case depth > 0 && (c == '[' || c == '{'):
-				depth++
-			case depth > 0 && (c == ']' || c == '}'):
-				depth--
-			}
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(line) && line[j] != '"' {
-			if line[j] == '\\' {
-				j++
-			}
-			j++
-		}
-		if j >= len(line) {
-			return stubLine(), false, redactCount{}
-		}
-		lit := line[i+1 : j]
-		k := j + 1
-		for k < len(line) && (line[k] == ' ' || line[k] == '\t' || line[k] == '\n' || line[k] == '\r') {
-			k++
-		}
-		var repl []byte
-		switch {
-		case k < len(line) && line[k] == ':':
-			if depth == 0 {
-				pendingSecret = secretKeyRE.Match(lit)
-			}
-		case pendingSecret || depth > 0:
-			pendingSecret = false
-			if len(lit) > 0 && string(lit) != "***" {
-				repl = []byte("***")
-				cnt.Total++
-				cnt.Key++
-			}
-		case mayHoldSecret(lit, known):
-			var s string
-			if err := json.Unmarshal(line[i:j+1], &s); err != nil {
-				return stubLine(), false, redactCount{}
-			}
-			if r, kh, ph := redactTextCounted(s, known); r != s {
-				if kh {
-					cnt.Known++
-				}
-				if ph {
-					cnt.Pattern++
-				}
-				cnt.Total++
-				q, err := marshalString(r)
-				if err != nil {
-					return stubLine(), false, redactCount{}
-				}
-				repl = q[1 : len(q)-1]
-			}
-		}
-		if repl != nil {
-			out = append(out, line[copied:i+1]...)
-			out = append(out, repl...)
-			copied = j
-		}
-		i = j + 1
-	}
-	if out == nil {
-		return line, true, cnt
-	}
-	return append(out, line[copied:]...), true, cnt
+	return redactor.TranscriptLineCounted(line, known)
 }
 
 func stubLine() []byte {
-	return []byte(`{"type":"redaction-failed","note":"a line that redaction could not make safe was not sent"}` + "\n")
+	return redactor.StubLine()
 }
 
-// redactTextCounted also says whether a known secret and whether a pattern
-// changed the text.
 func redactTextCounted(s string, known []string) (out string, knownHit, patternHit bool) {
-	for _, k := range known {
-		if len(k) >= 8 && strings.Contains(s, k) {
-			s = strings.ReplaceAll(s, k, "***")
-			knownHit = true
-		}
-	}
-	r := redact(s)
-	return r, knownHit, r != s
+	return redactor.TextCounted(s, known)
 }
 
 func marshalString(s string) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+	return redactor.MarshalString(s)
 }
 
-// secretKeyRE: a key whose value is a secret. "auth" is a word of its own
-// (auth, x-auth, auth_token), so author and authority are not caught.
-var secretKeyRE = lazyre.New(`(?i)token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential|cookie|jwt|bearer|(?:^|[^a-z])auth(?:$|[^a-z])`)
-
-// secretHints are what a string must contain (lower case) for redact to have
-// any chance of finding something: checking them first keeps the cost of
-// redaction off the large part of a transcript that is plain text. Every
-// alternative of redact's patterns (usage_heads.go) has a hint here; the test
-// TestArchiveRedactionCoversWhatRedactDoes holds a row for each.
-var secretHints = []string{"token", "secret", "passw", "apikey", "api_key", "api-key", "access_key", "access-key",
-	"accesskey", "private_key", "private-key", "privatekey", "authorization", "credential", "bearer", "://", "--auth",
-	"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox", "akia", "eyj", "private key",
-	"sk_live_", "sk_test_", "rk_live_", "rk_test_", "aiza", "npm_", "pypi-", "xapp-"}
-
-// mayHoldSecret says whether a string's text, still JSON-escaped, might hold a
-// secret. A literal with a backslash is decoded first: a hint written with
-// escapes (":\/\/", \u0074oken) is still a hint.
 func mayHoldSecret(lit []byte, known []string) bool {
-	if len(lit) < 4 {
-		return false
-	}
-	s := string(lit)
-	if bytes.IndexByte(lit, '\\') >= 0 {
-		var d string
-		if json.Unmarshal(append(append([]byte{'"'}, lit...), '"'), &d) == nil {
-			s = d
-		}
-	}
-	for _, k := range known {
-		if len(k) >= 8 && strings.Contains(s, k) {
-			return true
-		}
-	}
-	l := strings.ToLower(s)
-	for _, h := range secretHints {
-		if strings.Contains(l, h) {
-			return true
-		}
-	}
-	return false
+	return redactor.MayHoldSecret(lit, known)
 }

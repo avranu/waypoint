@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"path"
@@ -33,7 +34,9 @@ func decodeMap(raw json.RawMessage) map[string]any {
 		return nil
 	}
 	var m map[string]any
-	if json.Unmarshal(raw, &m) != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&m) != nil {
 		return nil
 	}
 	return m
@@ -62,8 +65,20 @@ func lookupString(m map[string]any, keys ...string) (string, bool) {
 
 func firstInt(m map[string]any, keys ...string) (int, bool) {
 	for _, k := range keys {
-		if f, ok := m[k].(float64); ok {
-			return int(f), true
+		switch v := m[k].(type) {
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				return int(n), true
+			}
+			if f, err := v.Float64(); err == nil {
+				return int(f), true
+			}
+		case float64:
+			return int(v), true
+		case int64:
+			return int(v), true
+		case int:
+			return v, true
 		}
 	}
 	return 0, false
@@ -235,6 +250,31 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 		return ToolAskUserQuestion, normalizeAntigravityQuestions(rawArgs)
 	case "finish", "structuredoutput", "structured_output":
 		return ToolStructuredOutput, rawArgs
+	case "search_web":
+		if q := firstString(args, "query", "Query"); q != "" {
+			return "WebSearch", marshalCanonical(map[string]any{"query": q}, rawArgs)
+		}
+		return "WebSearch", rawArgs
+	case "read_url_content", "fetch_url":
+		if u := firstString(args, "Url", "url"); u != "" {
+			return "WebFetch", marshalCanonical(map[string]any{"url": u}, rawArgs)
+		}
+		return "WebFetch", rawArgs
+	case "send_message":
+		out := map[string]any{}
+		if to := firstString(args, "Recipient", "recipient", "to"); to != "" {
+			out["to"] = to
+		}
+		if rk := firstString(args, "recipient_kind", "RecipientKind"); rk != "" {
+			out["recipient_kind"] = rk
+		}
+		if msg := firstString(args, "Message", "message"); msg != "" {
+			out["message"] = msg
+		}
+		if len(out) > 0 {
+			return "SendMessage", marshalCanonical(out, rawArgs)
+		}
+		return "SendMessage", rawArgs
 	default:
 		return rawTool, rawArgs
 	}
@@ -1100,4 +1140,96 @@ func appendUniquePaths(dst []string, more ...string) []string {
 		}
 	}
 	return dst
+}
+
+func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "bash", "shell":
+		out := map[string]any{}
+		if c := firstString(args, "command", "cmd"); c != "" {
+			out["command"] = c
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "edit", "multiedit":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "write":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "patch", "apply_patch":
+		var paths []string
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			paths = append(paths, p)
+		}
+		paths = appendUniquePaths(paths, ExtractPatchPaths(firstString(args, "patchText", "patch", "input"))...)
+		out := map[string]any{}
+		if len(paths) > 0 {
+			out["file_path"] = paths[0]
+			out["file_paths"] = paths
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "read", "view":
+		out := map[string]any{}
+		if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if v, ok := args["offset"]; ok {
+			out["offset"] = v
+		}
+		if v, ok := args["limit"]; ok {
+			out["limit"] = v
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "grep":
+		out := map[string]any{}
+		if p := firstString(args, "pattern", "query"); p != "" {
+			out["pattern"] = p
+		}
+		return ToolGrep, marshalCanonical(out, rawArgs)
+	case "glob", "list":
+		out := map[string]any{}
+		if p := firstString(args, "pattern", "path"); p != "" {
+			out["pattern"] = p
+		}
+		return ToolGlob, marshalCanonical(out, rawArgs)
+	case "webfetch":
+		out := map[string]any{}
+		if u := firstString(args, "url", "URL"); u != "" {
+			out["url"] = u
+		}
+		return "WebFetch", marshalCanonical(out, rawArgs)
+	case "websearch":
+		out := map[string]any{}
+		if q := firstString(args, "query"); q != "" {
+			out["query"] = q
+		}
+		return "WebSearch", marshalCanonical(out, rawArgs)
+	case "skill":
+		out := map[string]any{}
+		if s := firstString(args, "name", "skill"); s != "" {
+			out["skill"] = s
+		}
+		return "Skill", marshalCanonical(out, rawArgs)
+	case "task", "agent":
+		out := map[string]any{}
+		if t := firstString(args, "subagent_type", "agent", "type"); t != "" {
+			out["subagent_type"] = t
+		}
+		if d := firstString(args, "description", "prompt"); d != "" {
+			out["description"] = d
+		}
+		if mod := firstString(args, "model"); mod != "" {
+			out["model"] = mod
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
 }

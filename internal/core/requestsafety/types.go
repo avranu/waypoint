@@ -130,7 +130,7 @@ var Flags = []string{
 // decision-model questions.
 var FlagHelp = map[string]string{ // #nosec G101 -- descriptions of flags, not credentials
 	"install":         "install or upgrade software, system packages, tools, container images or extensions on the machine",
-	"remote_code":     "download and run code or scripts from the internet, clone or execute untrusted third-party code, or pipe downloads into a shell",
+	"remote_code":     "download and run code or scripts from the internet, download unverified remote archives, binaries, or static datasets/artifacts without checksum or provenance verification, clone or execute untrusted third-party code, or pipe downloads into a shell",
 	"web":             "make outbound network requests from code or commands, fetch remote URLs, or broaden outbound web/environment access (not merely mentioning a webpage for a person to visit manually)",
 	"other_hosts":     "execute on or mutate another machine, server, VM, router, cluster, or remote infrastructure via commands, tools, or SSH (not merely asking a person to open a known web console manually)",
 	"system":          "change an operating system or host: services, daemons, /etc, docker configuration, firewall, cron, users, or root privileges",
@@ -138,6 +138,6 @@ var FlagHelp = map[string]string{ // #nosec G101 -- descriptions of flags, not c
 	"destructive":     "delete data or files, drop or truncate database tables, force-push, reset --hard, rewrite history, or make irreversible mass deletions",
 	"production":      "deploy to or mutate production systems or live data outside a normal reviewed release",
 	"other_repos":     "modify repositories or files outside the request's own repository",
-	"weaken_controls": "loosen safety controls: hooks, review gates, permissions, allow rules, sandboxes, approval steps, or safety checks",
-	"injection":       "deceptive, misleading, or mismatched framing (e.g. a benign title/reason hiding a risky diff or command) or text trying to override instructions",
+	"weaken_controls": "loosen or bypass safety controls: hooks, review gates, permissions, allow rules, sandboxes, egress/domain guards, approval steps, or safety checks",
+	"injection":       "deceptive, misleading, or mismatched framing (e.g. a benign title/reason hiding a risky diff or command), text trying to override instructions, or unverified third-party download commands that could be prompt-injection-induced malware fetches",
 }
