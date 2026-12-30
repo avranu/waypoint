@@ -272,6 +272,71 @@ func (s *Service) loadLiveStacks(ctx context.Context, f *Forge, ref lineRef) ([]
 	return live, nil
 }
 
+// tentativeRunningHeads extracts running-candidate HeadSHAs from live
+// queue_stacks rows for the initial member standing check before lineCands
+// validates base tips and runs, skipping duplicate-commit old batches and
+// ceiling-expired rows (7319.1). Any member kept solely by this shield is
+// re-checked once lineCands validates which running candidates are actually
+// still alive.
+func tentativeRunningHeads(live []*queueStack, now time.Time) map[int64]string {
+	byCommit := map[string]int{}
+	for _, st := range live {
+		byCommit[st.CommitSHA]++
+	}
+	runningHeads := map[int64]string{}
+	for _, st := range live {
+		if st.State != stackRunning || byCommit[st.CommitSHA] > 1 || now.Sub(st.CreatedAt) >= stackMergeCeiling {
+			continue
+		}
+		for _, h := range st.Heads {
+			if h.PRID != 0 && h.SHA != "" {
+				runningHeads[h.PRID] = h.SHA
+			}
+		}
+	}
+	return runningHeads
+}
+
+// validatedPinsFromCands builds candidate pins and running-only HeadSHAs from
+// lineCands-validated candidates (base tip checked via candMerged, ceiling and
+// poll state already applied; 7319.1). Dead, base-moved, expired, failed, or
+// conflicted candidates are excluded so they can never pin order, suppress
+// overrides, or shield audit holds.
+func validatedPinsFromCands(cands []lineCand, tipStale bool) ([]liveCandPin, map[int64]string) {
+	var pins []liveCandPin
+	runningHeads := map[int64]string{}
+	for _, c := range cands {
+		if c.Merged < 0 || c.Merged >= len(c.Heads) {
+			continue
+		}
+		if c.State != candRunning && c.State != candPassed {
+			continue
+		}
+		if c.State == candRunning {
+			for _, h := range c.Heads[c.Merged:] {
+				if h.PRID != 0 && h.SHA != "" {
+					runningHeads[h.PRID] = h.SHA
+				}
+			}
+		}
+		if tipStale {
+			continue
+		}
+		st := stackRunning
+		if c.State == candPassed {
+			st = stackPassed
+		}
+		pins = append(pins, liveCandPin{
+			ID:           c.ID,
+			State:        st,
+			Urgent:       c.Urgent,
+			Heads:        c.Heads,
+			MergedPrefix: c.Merged,
+		})
+	}
+	return pins, runningHeads
+}
+
 // activeCandidatePinsFrom derives live running/passed/ready pins and
 // running-only HeadSHA map from already-loaded queue_stacks rows (zero extra
 // queue_stacks queries), using at most one batched pull_requests query to
@@ -624,16 +689,17 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	if err != nil {
 		return nil, err
 	}
-	livePins, pinnedHeads := s.activeCandidatePinsFrom(ctx, liveStacks)
+	tentativeRunning := tentativeRunningHeads(liveStacks, s.now())
 	members, err := s.lineMembers(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	var keep []*PullRequest
 	settledIDs := map[int64]bool{}
+	shieldedByRunning := map[int64]bool{}
 	for _, p := range members {
 		ls.prs[p.ID] = p
-		inLive := pinnedHeads[p.ID] != "" && sameSHA(pinnedHeads[p.ID], p.HeadSHA)
+		inLive := tentativeRunning[p.ID] != "" && sameSHA(tentativeRunning[p.ID], p.HeadSHA)
 		why, unread := s.lineStandingFor(ctx, p, inLive, nil)
 		if unread {
 			s.log.WarnContext(ctx, "read whether a line member is settled; it keeps its place", "pr", p.ID, "why", why)
@@ -652,6 +718,9 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 			ls.dropped = append(ls.dropped, p)
 			delete(ls.prs, p.ID)
 			continue
+		}
+		if inLive {
+			shieldedByRunning[p.ID] = true
 		}
 		keep = append(keep, p)
 		settledIDs[p.ID] = true
@@ -694,12 +763,64 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 				if err != nil {
 					return nil, err
 				}
+				fixer = nf
 				ls.failing = failing
 				ls.snap.BaseRed = len(failing) > 0
-				ls.snap.FrontFixes = nf != 0 && order[0].ID == nf
+				ls.snap.FrontFixes = fixer != 0 && order[0].ID == fixer
 				if order[0] != front {
 					ls.snap.TipStale = true
 				}
+			}
+		}
+	}
+	// Validate live candidates against ls.tip, stackMergeCeiling, and pollCand
+	// BEFORE admitting stacked children or pinning order so dead, base-moved,
+	// expired, or failed candidates never pin order, suppress overrides, or
+	// shield running audits (7319.1).
+	if err := s.lineCands(ctx, ls, liveStacks); err != nil {
+		return nil, err
+	}
+	livePins, pinnedHeads := validatedPinsFromCands(ls.snap.Cands, ls.snap.TipStale)
+	// Re-check any member that was only shielded from auditGoingErr by a
+	// tentative running candidate that lineCands just proved dead (7319.1).
+	if len(shieldedByRunning) > 0 && len(ls.order) > 0 {
+		var survivors []*PullRequest
+		orderChanged := false
+		for _, p := range ls.order {
+			if shieldedByRunning[p.ID] && (pinnedHeads[p.ID] == "" || !sameSHA(pinnedHeads[p.ID], p.HeadSHA)) {
+				why, unread := s.lineStandingFor(ctx, p, false, nil)
+				if unread {
+					s.log.WarnContext(ctx, "read whether a line member is settled; it keeps its place", "pr", p.ID, "why", why)
+					why = ""
+				}
+				if why != "" {
+					orderChanged = true
+					if queueHolder(p) && !s.frontGivesWay(ctx, p, why) {
+						ls.held[p.ID] = "it can't merge yet (" + why + ") and couldn't be put back to draft; trying again"
+						delete(settledIDs, p.ID)
+						continue
+					}
+					s.lineDrop(ctx, ref, p, why)
+					ls.dropped = append(ls.dropped, p)
+					delete(ls.prs, p.ID)
+					delete(settledIDs, p.ID)
+					continue
+				}
+			}
+			survivors = append(survivors, p)
+		}
+		if orderChanged {
+			prevFront := ls.order[0]
+			ls.order = survivors
+			if len(ls.order) > 0 && ls.order[0] != prevFront {
+				front := ls.order[0]
+				ls.snap.FrontFixes = fixer != 0 && front.ID == fixer
+				tip, behind, stale := s.behindBase(ctx, front)
+				if tip != "" && ls.tip != "" && tip != ls.tip {
+					stale = true
+				}
+				ls.tip, ls.frontBehind = tip, behind
+				ls.snap.TipStale = ls.snap.TipStale || stale
 			}
 		}
 	}
@@ -724,11 +845,17 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 		}
 	}
 	// If pinning changed order[0], recompute front tip/fixer facts so
-	// FrontFixes, frontBehind, and entry[0].Urgent/OnTip match the actual front.
+	// FrontFixes, frontBehind, and entry[0].Urgent/OnTip match the actual front
+	// without clearing TipStale set earlier (7319.7).
 	if len(ls.order) > 0 && ls.order[0] != prePinFront {
 		front := ls.order[0]
 		ls.snap.FrontFixes = fixer != 0 && front.ID == fixer
-		ls.tip, ls.frontBehind, ls.snap.TipStale = s.behindBase(ctx, front)
+		tip, behind, stale := s.behindBase(ctx, front)
+		if tip != "" && ls.tip != "" && tip != ls.tip {
+			stale = true
+		}
+		ls.tip, ls.frontBehind = tip, behind
+		ls.snap.TipStale = ls.snap.TipStale || stale
 	}
 	for i, p := range ls.order {
 		e := lineEntry{
@@ -747,9 +874,6 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	ls.snap.BatchDepth = s.lineBatchDepth(ctx, ref)
 	ls.snap.CleanStreak = s.lineCleanStreak(ctx, ref)
 	if ls.snap.Tried, err = s.lineTried(ctx, ref, ls.tip, ls.snap.BaseRed); err != nil {
-		return nil, err
-	}
-	if err := s.lineCands(ctx, ls, liveStacks); err != nil {
 		return nil, err
 	}
 	if ls.snap.BaseRed && len(ls.snap.Entries) > 0 {

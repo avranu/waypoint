@@ -319,13 +319,17 @@ func planLine(s lineSnap) []lineAction {
 			}
 		}
 	}
-	cancelSupersets := func(failedN int, endReason, why string, failedUrgent bool) {
+	cancelSupersets := func(failedN int, endReason, why string, deferToUrgentUpgrade bool) {
 		for k := failedN + 1; k <= len(s.Entries); k++ {
 			if sup, ok := by[k]; ok {
-				// Preserve WP-2851 saturated urgent-lane upgrade semantics:
-				// when an urgent prefix fails under saturation alongside a
-				// non-urgent batch, let Step 1 handle urgent_lane upgrades.
-				if failedUrgent && !sup.Urgent && s.Saturated {
+				// Preserve WP-2851 saturated urgent-lane upgrade semantics on
+				// batch splits: when an urgent prefix batch splits under
+				// saturation alongside a non-urgent superset, let Step 1 handle
+				// urgent_lane upgrades (or keep the running batch when no
+				// urgent replacement can start). On ejections (lineEject /
+				// candConflict), Step 1 never runs so deferToUrgentUpgrade is
+				// false and doomed supersets are cancelled immediately (7319.3).
+				if deferToUrgentUpgrade && !sup.Urgent {
 					continue
 				}
 				delete(pendingRerun, k)
@@ -342,7 +346,7 @@ func planLine(s lineSnap) []lineAction {
 		switch {
 		case c.State == candConflict:
 			acts = append(acts, lineAction{Kind: lineEject, PR: c.ConflictPR, Cand: c.ID, Conflict: true, Why: "its head doesn't merge onto the pull requests ahead of it or the base"})
-			cancelSupersets(n, endHeadLeftLine, "a candidate ahead conflicted; cancelling larger speculative train", c.Urgent)
+			cancelSupersets(n, endHeadLeftLine, "a candidate ahead conflicted; cancelling larger speculative train", false)
 			ejected = true
 		case c.State == candFailed && c.BaseOnly && s.BaseRed && !s.FrontFixes:
 			acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "it failed only what fails on the base's tip", End: endBaseRed})
@@ -357,13 +361,13 @@ func planLine(s lineSnap) []lineAction {
 			switch {
 			case n == 1:
 				acts = append(acts, lineAction{Kind: lineEject, PR: s.Entries[n-1].PRID, Cand: c.ID, Why: "the line's candidate failed on the base's tip with only its head merged"})
-				cancelSupersets(n, endHeadLeftLine, "the front candidate failed; cancelling larger speculative train", c.Urgent)
+				cancelSupersets(n, endHeadLeftLine, "the front candidate failed; cancelling larger speculative train", false)
 				ejected = true
 			case has:
 			default:
 				acts = append(acts, lineAction{Kind: lineEnd, Cand: c.ID, Why: "the batch failed; bisecting to isolate the failing change", End: endBatchSplit})
 				delete(by, n)
-				cancelSupersets(n, endBatchSplit, "a prefix batch failed; cancelling larger speculative train to bisect", c.Urgent)
+				cancelSupersets(n, endBatchSplit, "a prefix batch failed; cancelling larger speculative train to bisect", c.Urgent && s.Saturated)
 				split[candKey(c.Heads[c.Merged:])] = true
 				mid := max(1, n/2)
 				if bisectMax == 0 || mid < bisectMax {

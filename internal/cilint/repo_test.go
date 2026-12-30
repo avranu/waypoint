@@ -1126,6 +1126,11 @@ func TestRepoAudit7262_ConflictGateAndDraftScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur := wf.Jobs["current"]
+	// 7319.2: jobs.current.if must NOT gate opened/synchronized/reopened behind
+	// WIP:, otherwise steps.conflict is unreachable on non-draft PR pushes.
+	if strings.Contains(cur.If, "('opened'") || strings.Contains(cur.If, "reopened') && startsWith(github.event.pull_request.title, 'WIP:')") {
+		t.Errorf("jobs.current.if must allow non-WIP opened/synchronized/reopened PR events so steps.conflict runs on non-draft PRs (7319.2): %s", cur.If)
+	}
 	var foundConflict, foundTested bool
 	for _, s := range cur.Steps {
 		if s.ID == "conflict" {

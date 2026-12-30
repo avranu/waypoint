@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -959,5 +960,381 @@ func TestAudit7278_DoctorReportsStacksChurning(t *testing.T) {
 		if f.Kind == "stacks_churning" {
 			t.Fatalf("did not expect stacks_churning finding on healthy line, got %+v", f)
 		}
+	}
+}
+
+// TestAudit7319_1_DeadPassedCandidateDoesNotPinAheadOfUrgent verifies 7319.1:
+// when a live passed candidate on [#7, #8] is already invalidated by main
+// advancing to a new tip outside its chain (candMerged == -1), lineStep must
+// end the dead candidate and NOT pin [#7, #8] ahead of a ci-urgent PR #9 (nor
+// shield a dead running candidate's members from a running audit).
+func TestAudit7319_1_DeadPassedCandidateDoesNotPinAheadOfUrgent(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.step()
+	se.line()
+	// Pass the [7, 8] candidate (in hedged mode, candidate 1 is [7, 8] or candidate 0 is [7]).
+	cands := se.stacks()
+	batchIdx := -1
+	for i, st := range cands {
+		if len(st.Heads) == 2 {
+			batchIdx = i
+			break
+		}
+	}
+	if batchIdx < 0 {
+		t.Fatalf("expected 2-head batch candidate, got %+v", cands)
+	}
+	// Mark [7, 8] as stackPassed in DB (and end any solo [7] so only [7, 8] is live).
+	for i, st := range cands {
+		if i == batchIdx {
+			if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ? WHERE id = ?`, stackPassed, st.ID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ?, ended_at = ? WHERE id = ?`, stackCancelled, se.clockNow().UnixMilli(), st.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Mark #9 urgent and settle it on the line BEFORE advancing main outside [7,8]'s chain,
+	// so the single se.line() call below sees live passed [7,8] alongside urgent #9 on the new tip.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET labels = '["ci-urgent"]' WHERE number = 9`); err != nil {
+		t.Fatal(err)
+	}
+	// Advance main outside the candidate's chain so candMerged returns -1, then settle #9.
+	se.sg.baseTip = "tip-outside-2"
+	se.sg.parents["tip-outside-2"] = []string{"tip-1"}
+	se.sg.behind = map[string]bool{head7s: true, head8s: true, head9s: true}
+	beforeMade := len(se.made)
+	se.draftGreen(head9s, 9)
+	se.step()
+	se.line()
+
+	// Dead [7, 8] must be ended (endBaseMoved), and newly started candidate(s)
+	// must start with urgent #9 at index 0 (NOT pinned [7, 8] ahead of #9).
+	if len(se.made) <= beforeMade {
+		t.Fatalf("expected a new candidate to start after ending dead [7,8]")
+	}
+	gotNew := se.madeHeads()[beforeMade:]
+	if gotNew[0] != "9" && !strings.HasPrefix(gotNew[0], "9 ") {
+		t.Fatalf("dead passed candidate pinned [7,8] ahead of urgent #9! newly started candidates=%v", gotNew)
+	}
+}
+
+// TestAudit7319_1_DeadRunningCandidateDoesNotShieldAuditHold verifies the second
+// half of 7319.1: when a running candidate is already dead (base moved outside
+// its chain), its member must NOT be shielded from an active running audit or
+// immediately get a brand-new candidate started while the audit is running.
+func TestAudit7319_1_DeadRunningCandidateDoesNotShieldAuditHold(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.step()
+	se.line()
+	if got := se.madeHeads(); len(got) != 1 || got[0] != "7" {
+		t.Fatalf("expected initial [7] candidate, got %v", got)
+	}
+	p7 := se.pr(7)
+	now := se.clockNow().UnixMilli()
+	res, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO runner_jobs(owner_id, kind, state, timeout, started_at, created_at, input)
+		VALUES (?, ?, 'running', 3600, ?, ?, '{}')`, se.admin.User.ID, JobAudit, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := res.LastInsertId()
+	var projID int64
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT id FROM projects LIMIT 1`).Scan(&projID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO code_audits(project_id, pr_id, pr_number, forge_id, repo, target, ref, title, instructions, prompt, models, owner_id, blocking, status, job_id, created_at, request_key)
+		VALUES (?, ?, 7, ?, ?, 'pr', ?, 't', 'i', 'p', '[]', ?, 1, 'running', ?, ?, ?)`,
+		projID, p7.ID, p7.ForgeID, p7.Repo, p7.HeadSHA, se.admin.User.ID, jobID, now, "pr-audit:7:"+p7.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	// Advance main outside the candidate's chain so the running [7] candidate is dead.
+	se.sg.baseTip = "tip-outside-dead-running"
+	se.sg.parents["tip-outside-dead-running"] = []string{"tip-1"}
+	se.sg.behind = map[string]bool{head7s: true}
+	beforeMade := len(se.made)
+	se.line()
+
+	// Dead candidate must end AND no brand-new candidate may start on #7 while
+	// its audit is still running.
+	if len(se.made) != beforeMade {
+		t.Fatalf("dead running candidate shielded #7 from its running audit and started new candidate(s): %v", se.madeHeads()[beforeMade:])
+	}
+	if p7After := se.pr(7); p7After.QueuedAt != nil {
+		t.Fatalf("expected #7 to drop from line once its running candidate died while audit is running")
+	}
+}
+
+// TestAudit7319_3_SaturatedUrgentEjectCancelsNonUrgentSuperset verifies 7319.3:
+// on lineEject (solo failure or conflict) under saturation, cancelSupersets
+// must cancel doomed non-urgent supersets even when the failing/conflicting
+// prefix candidate is urgent (because planLine returns early before Step 1).
+func TestAudit7319_3_SaturatedUrgentEjectCancelsNonUrgentSuperset(t *testing.T) {
+	u1 := e(1)
+	u1.Urgent = true
+	// Case 1: rerun-exhausted urgent solo front failure + running non-urgent superset under saturation.
+	c10 := cand(10, candFailed, 1)
+	c10.Reran = true
+	c10.Urgent = true
+	got := planLine(lineSnap{
+		Saturated:  true,
+		BatchDepth: 4,
+		Entries:    []lineEntry{u1, e(2), e(3)},
+		Cands: []lineCand{
+			c10,
+			cand(11, candRunning, 1, 2, 3),
+		},
+	})
+	var ejected10, ended11 bool
+	for _, a := range got {
+		if a.Kind == lineEject && a.Cand == 10 {
+			ejected10 = true
+		}
+		if a.Kind == lineEnd && a.Cand == 11 && a.End == endHeadLeftLine {
+			ended11 = true
+		}
+	}
+	if !ejected10 || !ended11 {
+		t.Fatalf("saturated urgent solo eject must also cancel doomed non-urgent superset 11, got %+v", got)
+	}
+
+	// Case 2: urgent conflict on [1,2] + running non-urgent superset [1,2,3] under saturation.
+	conf := cand(20, candConflict, 1, 2)
+	conf.Urgent = true
+	conf.ConflictPR = 20
+	got2 := planLine(lineSnap{
+		Saturated:  true,
+		BatchDepth: 4,
+		Entries:    []lineEntry{u1, e(2), e(3)},
+		Cands:      []lineCand{conf, cand(21, candRunning, 1, 2, 3)},
+	})
+	var ejected20, ended21 bool
+	for _, a := range got2 {
+		if a.Kind == lineEject && a.Cand == 20 {
+			ejected20 = true
+		}
+		if a.Kind == lineEnd && a.Cand == 21 && a.End == endHeadLeftLine {
+			ended21 = true
+		}
+	}
+	if !ejected20 || !ended21 {
+		t.Fatalf("saturated urgent conflict eject must also cancel doomed non-urgent superset 21, got %+v", got2)
+	}
+}
+
+// TestAudit7319_4_DoctorLinesFoldsStackedNeedsPersonFindings verifies 7319.4:
+// when an ephemeral stack branch is folded into its root merge line, CIDoctor
+// preserves NeedsPerson, GaveUp, NoBabysitter, Resting, Unwatched, and Moving
+// (so doctorFindings still surfaces needs_person / gave_up / armed_no_babysitter).
+func TestAudit7319_4_DoctorLinesFoldsStackedNeedsPersonFindings(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM pull_requests WHERE repo = 'me/app'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 310, 'parent', 'https://git.example.com/me/app/pulls/310', 'draft', 'feat-a', 'main', 'sha-a', ?, ?, ?)`,
+		be.f.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, armed_at, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 311, 'child', 'https://git.example.com/me/app/pulls/311', 'draft', 'feat-b', 'feat-a', 'sha-b', ?, ?, ?, ?)`,
+		be.f.ID, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, _ := res.LastInsertId()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, wait, created_at, updated_at)
+		VALUES (?, ?, ?, 'waiting for human decision', ?, ?)`,
+		childID, be.admin.User.ID, BabysitNeedsPerson, now, now); err != nil {
+		t.Fatal(err)
+	}
+	d := &CIDoctor{}
+	vis := func(int64, string) (string, bool) { return "APP", true }
+	if err := be.s.doctorLines(be.ctx, d, be.clockNow(), vis, map[string]*ciRepoData{}); err != nil {
+		t.Fatal(err)
+	}
+	doctorFindings(d, &CIBoard{}, be.clockNow())
+	var sawNeedsPersonLine, sawNeedsPersonFinding bool
+	for _, l := range d.Lines {
+		if l.Base == "main" && len(l.NeedsPerson) == 1 && l.NeedsPerson[0].Number == 311 {
+			sawNeedsPersonLine = true
+		}
+	}
+	for _, f := range d.Findings {
+		if f.Kind == "needs_person" && strings.Contains(f.Detail, "#311") {
+			sawNeedsPersonFinding = true
+		}
+	}
+	if !sawNeedsPersonLine || !sawNeedsPersonFinding {
+		t.Fatalf("expected folded root line main to preserve NeedsPerson #311 and emit needs_person finding; lines=%+v findings=%+v", d.Lines, d.Findings)
+	}
+}
+
+// TestAudit7319_5_StackRootChainStopsAtHistoricalMergedPR verifies 7319.5:
+// stackRootChain must NOT walk through a historical merged PR whose merged_at
+// predates the child PR's opened_at (matching withStackWait), while still
+// walking through a parent that merged after the child opened.
+func TestAudit7319_5_StackRootChainStopsAtHistoricalMergedPR(t *testing.T) {
+	be := newBabysitEnv(t)
+	t1 := be.clockNow().Add(-2 * time.Hour).UnixMilli()
+	t2 := be.clockNow().Add(-1 * time.Hour).UnixMilli()
+	t3 := be.clockNow().UnixMilli()
+
+	// Historical merged PR #50 (head_ref='staging', base_ref='main', merged at t1).
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, merged_at, created_at, updated_at)
+		VALUES (?, 'me/app', 50, 'old staging', 'https://git.example.com/me/app/pulls/50', 'merged', 'staging', 'main', 'sha-50', ?, ?, ?, ?)`,
+		be.f.ID, t1-1000, t1, t1-1000, t1); err != nil {
+		t.Fatal(err)
+	}
+	// New PR #200 targeting 'staging' opened at t2 > t1: must stay on 'staging'.
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 200, 'fix staging', 'https://git.example.com/me/app/pulls/200', 'open', 'fix-staging', 'staging', 'sha-200', ?, ?, ?)`,
+		be.f.ID, t2, t2, t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p200ID, _ := res.LastInsertId()
+	p200, err := be.s.prByID(be.ctx, be.s.db.R, p200ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root := be.s.rootLineOf(be.ctx, p200); root.base != "staging" {
+		t.Fatalf("expected rootLineOf(#200) = staging (not walking historical merged #50), got %q", root.base)
+	}
+
+	// Positive control: PR #201 stacked on 'feat-parent' that merged at t3 > t2 (after #201 opened) MUST still resolve to 'main'.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, merged_at, created_at, updated_at)
+		VALUES (?, 'me/app', 51, 'parent merged late', 'https://git.example.com/me/app/pulls/51', 'merged', 'feat-parent', 'main', 'sha-51', ?, ?, ?, ?)`,
+		be.f.ID, t1, t3, t1, t3); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, opened_at, created_at, updated_at)
+		VALUES (?, 'me/app', 201, 'stacked child', 'https://git.example.com/me/app/pulls/201', 'open', 'feat-child', 'feat-parent', 'sha-201', ?, ?, ?)`,
+		be.f.ID, t2, t2, t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p201ID, _ := res2.LastInsertId()
+	p201, err := be.s.prByID(be.ctx, be.s.db.R, p201ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root := be.s.rootLineOf(be.ctx, p201); root.base != "main" {
+		t.Fatalf("expected rootLineOf(#201) = main when parent merged after child opened, got %q", root.base)
+	}
+}
+
+// TestAudit7319_6_StacksChurningIgnoresBaseRedAndHeadMoved verifies 7319.6:
+// stacksChurning must NOT emit a false-positive "0% line_changed/batch_split"
+// stacks_churning finding when candidates only ended due to base_red or
+// author pushes (head_moved).
+func TestAudit7319_6_StacksChurningIgnoresBaseRedAndHeadMoved(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		reasons map[string]int
+	}{
+		{name: "base_red only", reasons: map[string]int{endBaseRed: 6}},
+		{name: "head_moved only", reasons: map[string]int{endHeadMoved: 6}},
+	} {
+		d := &CIDoctor{
+			Lines: []CILine{{
+				Repo: "me/app", Base: "main", Project: "APP",
+				Stacks: CIStackStats{
+					Tried:     6,
+					Passed:    0,
+					Cancelled: 6,
+					Reasons:   tc.reasons,
+				},
+			}},
+		}
+		doctorFindings(d, &CIBoard{}, now)
+		for _, f := range d.Findings {
+			if f.Kind == "stacks_churning" {
+				t.Fatalf("%s: did not expect stacks_churning finding, got %+v", tc.name, f)
+			}
+		}
+	}
+}
+
+// TestAudit7319_7_LineGatherUpdatesFixerAndPreservesTipStale verifies 7319.7:
+// when pinning changes order[0] in lineGather, TipStale from an earlier tip
+// change must not be clobbered, and when ls.tip != askedTip, the recomputed
+// fixer must propagate to pinActiveCandidates and FrontFixes.
+func TestAudit7319_7_LineGatherUpdatesFixerAndPreservesTipStale(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.draftGreen(head8s, 7)
+	se.draftGreen(head9s, 9)
+	se.step()
+	se.line()
+	// Ensure a live running candidate exists on [8] (so pinning wants to move #8 ahead of #7).
+	p7 := se.pr(7)
+	p8 := se.pr(8)
+	p9 := se.pr(9)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ?, ended_at = ? WHERE ended_at IS NULL`, stackCancelled, se.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal([]stackHead{{PRID: p8.ID, Number: 8, SHA: p8.HeadSHA}})
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, branch, commit_sha, state, created_at)
+		VALUES (?, ?, 'main', ?, ?, ?, 'wp-queue/main/8-pin', '5ac999', ?, ?)`,
+		p8.ForgeID, p8.Repo, p8.ID, cmp(se.sg.baseTip, "tip-1"), string(raw), stackRunning, se.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Make #7 fail behindBase? Instead, make tip change between asked (#7) and front (#9)
+	// by setting #7 conflict-ahead so front becomes #9, and make base red on tip-2 with #9 fixing it.
+	// Simpler direct behavioral check: mark base red on tip-2 with #9 fixing it, and advance
+	// se.sg.baseTip on the 2nd BehindBase call (after asked=#7 read tip-1, front=#8 reads tip-2).
+	tipCalls := 0
+	se.sg.baseTip = "tip-1"
+	se.sg.behind = map[string]bool{head7s: true, head8s: true, head9s: true}
+	// Mark #7 as ready-to-conflict-ahead is complex; instead mark #7 as behind with an older
+	// conflict_ahead row? No, #7 is index 0 so lineConflictAhead skips i==0.
+	// Make #9 urgent so lineOrder puts #9 at index 0 (front != asked, since asked was #7 from lineSort(keep, 0) wait:
+	// lineSort(keep, 0) puts urgent #9 first, so asked == #9!).
+	// To get front != asked: make tip-1 red and #9 fix tip-1! Then asked = #7 (lineSort(keep,0)),
+	// lineOrder(keep, tip-1) puts fixer #9 at index 0 (front = #9 != asked = #7)!
+	// Then on BehindBase for front (#9), baseTip is already tip-2 (ls.tip != askedTip) where #7 is the fixer!
+	_ = tipCalls
+	_ = p7
+	_ = p9
+	// Record failing check on tip-1 and tip-2 via se.sg.checks so baseFailingAt sees baseRed on both tips.
+	se.sg.checks["tip-1"] = []CommitCheck{{Name: "ci / lint (push)", State: CheckFailed}}
+	se.sg.checks["tip-2"] = []CommitCheck{{Name: "ci / lint (push)", State: CheckFailed}}
+	se.sg.checks[head9s] = []CommitCheck{{Name: "ci / lint (pull_request)", State: CheckSuccess, Description: "Successful in 1m"}}
+	se.sg.checks[head7s] = []CommitCheck{{Name: "ci / lint (pull_request)", State: CheckSuccess, Description: "Successful in 1m"}}
+	se.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		return (sha == "tip-1" && headSHA == head9s) || (sha == "tip-2" && headSHA == head7s), nil
+	})
+	defer se.sg.setContainsFn(nil)
+	// On the 1st BehindBase call (asked=#7) return tip-1; on the 2nd (front=#9)
+	// and subsequent calls return tip-2 via shipForge.tipThen.
+	se.sg.tipReads = 0
+	se.sg.baseTip = "tip-1"
+	se.sg.tipThen = "tip-2"
+	// Keep the running pin on [8] anchored on tip-2 so it remains valid after
+	// lineCands validation (7319.1) and exercises pinActiveCandidates changing order[0].
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET base_sha = 'tip-2' WHERE branch = 'wp-queue/main/8-pin'`); err != nil {
+		t.Fatal(err)
+	}
+
+	ls, err := se.s.lineGather(se.ctx, lineOf(p7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On tip-2, #7 is the fixer (order[0] became #7 != front #9), so TipStale MUST remain true
+	// even if pinActiveCandidates moves #8 to order[0].
+	if !ls.snap.TipStale {
+		t.Fatalf("expected TipStale=true to be preserved when tip changed from tip-1 to tip-2 and fixer changed order[0] (even after pinning), got TipStale=false (order=%v)", ls.order)
+	}
+	// Also verify fixer was updated to #7 on tip-2 (not stale #9 from tip-1):
+	// since #7 is the red-base fixer on tip-2, pinActiveCandidates must put #7 ahead of running pin #8!
+	if len(ls.order) == 0 || ls.order[0].Number != 7 {
+		t.Fatalf("expected recomputed tip-2 fixer #7 to stay at order[0] ahead of running pin #8 (not stale tip-1 fixer #9), got order[0]=#%d", ls.order[0].Number)
 	}
 }

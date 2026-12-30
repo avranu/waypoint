@@ -822,7 +822,17 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	var deferredStacked []struct {
 		ref     lineRef
 		project string
-		armed   int
+		line    *CILine
+	}
+	foldStacked := func(dst, src *CILine) {
+		dst.Armed += src.Armed
+		dst.Moving += src.Moving
+		dst.Resting += src.Resting
+		dst.Unwatched += src.Unwatched
+		dst.NeedsPerson = append(dst.NeedsPerson, src.NeedsPerson...)
+		dst.GaveUp = append(dst.GaveUp, src.GaveUp...)
+		dst.NoBabysitter = append(dst.NoBabysitter, src.NoBabysitter...)
+		dst.Drain = int64(dst.Moving) * dst.PerMerge
 	}
 	for _, ref := range refs {
 		key, ok := visible(ref.forge, ref.repo)
@@ -839,15 +849,16 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 		}
 		// Stacked PRs whose base is another open/draft PR's ephemeral head
 		// branch ride the root base's merge line (WP-ADR153 pt 3, WP-ADR179);
-		// fold their armed count into their root merge line instead of
-		// reporting each ephemeral parent branch as a separate stalled line.
+		// fold their armed counts and parked/babysitter findings into their
+		// root merge line instead of reporting each ephemeral parent branch as
+		// a separate stalled line (7319.4).
 		if l.Merges7d == 0 && s.isEphemeralStackBranch(ctx, ref) {
 			if root := s.rootLineOf(ctx, ref.stub()); root.base != "" && root.base != ref.base {
 				deferredStacked = append(deferredStacked, struct {
 					ref     lineRef
 					project string
-					armed   int
-				}{ref: root, project: key, armed: l.Armed})
+					line    *CILine
+				}{ref: root, project: key, line: l})
 				continue
 			}
 		}
@@ -856,17 +867,17 @@ func (s *Service) doctorLines(ctx context.Context, d *CIDoctor, now time.Time, v
 	}
 	for _, st := range deferredStacked {
 		if idx, ok := byKey[st.ref.key()]; ok {
-			d.Lines[idx].Armed += st.armed
+			foldStacked(&d.Lines[idx], st.line)
 			continue
 		}
 		// Root branch had 0 direct armed PRs and 0 merges in 24h; materialize
-		// it so armed stacked PRs in quiet repos are never dropped (7262.17).
+		// it so armed stacked PRs in quiet repos are never dropped (7262.17, 7319.4).
 		l, fixerErr, err := s.doctorLine(ctx, st.ref, st.project, now, hist[ciRepoKey(st.ref.forge, st.ref.repo)])
 		if err != nil {
 			return err
 		}
 		firstFixerErr = firstErr(firstFixerErr, fixerErr)
-		l.Armed += st.armed
+		foldStacked(l, st.line)
 		byKey[st.ref.key()] = len(d.Lines)
 		d.Lines = append(d.Lines, *l)
 	}
@@ -1282,15 +1293,24 @@ func stacksFailing(st CIStackStats) bool {
 
 // stacksChurning reports when a line's merge-train candidate health targets
 // regress (high line_changed/batch_split churn or low candidate pass survival
-// over at least 6 ended candidates; WP-2589, 7262.25/7278.1).
+// with meaningful churn over at least 6 non-external ended candidates;
+// WP-2589, 7262.25/7278.1/7319.6). External cancellations (base_red,
+// head_moved/head_moved_ahead) are excluded so red-base or author-push episodes
+// never emit false-positive "0% line_changed/batch_split" churning warnings.
 func stacksChurning(st CIStackStats) (lineChanged, batchSplit, ended int, ok bool) {
 	ended = st.Passed + st.Failed + st.Conflicts + st.Cancelled
-	if ended < 6 {
+	external := st.Reasons[endBaseRed] + st.Reasons[endHeadMoved] + st.Reasons[endHeadMovedAhead]
+	denom := ended - external
+	if denom < 6 {
 		return 0, 0, ended, false
 	}
 	lineChanged = st.Reasons[endLineChanged] + st.Reasons[endHeadAddedAhead] + st.Reasons[endHeadLeftLine] + st.Reasons[endReordered]
 	batchSplit = st.Reasons[endBatchSplit]
-	if (lineChanged+batchSplit)*2 >= ended || st.Passed*4 < ended {
+	churn := lineChanged + batchSplit
+	if churn == 0 {
+		return 0, 0, ended, false
+	}
+	if churn*2 >= denom || (churn*4 >= denom && st.Passed*4 < denom) {
 		return lineChanged, batchSplit, ended, true
 	}
 	return lineChanged, batchSplit, ended, false

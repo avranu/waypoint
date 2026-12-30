@@ -454,9 +454,15 @@ func (s *Service) stackRootChain(ctx context.Context, q queryer, pr *PullRequest
 			break
 		}
 		if parent.State == "merged" {
-			// Parent already merged (e.g., outside Waypoint or pending retarget);
-			// continue walking through its base so the child still resolves to
-			// the true root base instead of the stale parent head branch.
+			// A historical PR that merged before cur even opened is not an
+			// active stack parent (matches withStackWait; 7319.5).
+			if endedBefore(parent, cur) {
+				break
+			}
+			// Parent already merged after cur opened (e.g., outside Waypoint or
+			// pending retarget); continue walking through its base so the child
+			// still resolves to the true root base instead of the stale parent
+			// head branch.
 			seen[parent.ID] = true
 			cur = parent
 			continue

@@ -49,7 +49,7 @@ jobs:
   # ask for it: `release` and `deploy` take 6 to 17 minutes and stay on
   # forgejo-ci.
   current:
-    if: github.event_name == 'push' || (github.event.action == 'edited' && !startsWith(github.event.pull_request.title, 'WIP:')) || ((github.event.action == 'opened' || github.event.action == 'synchronized' || github.event.action == 'reopened') && startsWith(github.event.pull_request.title, 'WIP:'))
+    if: github.event_name == 'push' || (github.event.action == 'edited' && !startsWith(github.event.pull_request.title, 'WIP:')) || github.event.action == 'opened' || github.event.action == 'synchronized' || github.event.action == 'reopened'
     runs-on: ${{ (contains(github.event.pull_request.labels.*.name, 'ci-urgent') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/wp-queue/') && endsWith(github.ref, '-urgent'))) && 'forgejo-ci-urgent' || 'forgejo-ci-priority' }}
     # The main-push path's tested step waits up to a minute for the merge's
     # status; the merge-only step bounds itself (WP-1808).
@@ -353,12 +353,13 @@ jobs:
       #    commit (the same tests), and its first parent is asked the same, up
       #    to 10 steps back: a chain of skipped merges is only as good as its
       #    root.
-      # Only drafts get here (the job's `if`), and only on opened, synchronized
-      # and reopened: dropping "WIP: " is an `edited` event and the `tested`
-      # step above decides it, which a skipped draft run never satisfies. A
-      # ready pull request's push does not run `current` at all. The step
-      # never fails the job: any error, or a timeout, is a doubt and the
-      # checks run (the git commands are bounded, and so is the step).
+      # Only drafts take mergeonly (its own `if`), and only on opened,
+      # synchronized and reopened: dropping "WIP: " is an `edited` event and the
+      # `tested` step above decides it, which a skipped draft run never
+      # satisfies. A ready pull request's push skips `mergeonly` and only runs
+      # `conflict` in `current` (7319.2). The step never fails the job: any
+      # error, or a timeout, is a doubt and the checks run (the git commands are
+      # bounded, and so is the step).
       - id: mergeonly
         if: github.event_name == 'pull_request' && github.event.action != 'edited' && startsWith(github.event.pull_request.title, 'WIP:')
         timeout-minutes: 3
