@@ -1224,3 +1224,141 @@ func TestCrossFamilyVerificationUnderBarRetryAndEffortWP3014(t *testing.T) {
 		t.Fatalf("attempt 2 excludes = %v, want rejected sonnet-5-5-medium and *sonnet-5-5*", ex2)
 	}
 }
+
+// Audit #7331.4, #7331.7, #7331.8, #7331.10: verify subTierFamilyGlobs and
+// subTierGatewayExcludes stay synchronized with strength.RankedFamilyModels,
+// match versioned Tier-1 models (grok-3-mini), never emit overly broad *flash*
+// globs, and never exclude qualifying Tier-3+ models such as
+// gemini-pro-orchestrator-neon.
+func TestSubTierGatewayExcludesInvariants(t *testing.T) {
+	// Families intentionally left without broad wildcard globs because their
+	// keywords appear inside higher-tier composite model names (e.g.
+	// "gemini-pro-orchestrator-neon" parses as Tier-3 gemini-neon).
+	unscopedComposite := map[string]bool{
+		"gemini-orchestrator": true,
+		"gemini-pro":          true,
+	}
+	for _, rep := range strength.RankedFamilyModels() {
+		if rep.Tier() >= strength.TierApex || unscopedComposite[rep.Family] {
+			continue
+		}
+		globs := subTierFamilyGlobs(rep.Family)
+		if len(globs) == 0 {
+			t.Errorf("ranked family %q (tier %d) missing from subTierFamilyGlobs", rep.Family, rep.Tier())
+			continue
+		}
+		if rep.Family != "o-series" && !slices.ContainsFunc(globs, func(g string) bool { return gatewayGlobMatch(g, rep.Name) }) {
+			t.Errorf("subTierFamilyGlobs(%q) = %v does not match representative %q", rep.Family, globs, rep.Name)
+		}
+	}
+
+	// Tier-1 globs must catch versioned grok-3-mini, gpt-5-mini, and
+	// deepseek-v4.1-flash without using an unscoped cross-family "*flash*" glob.
+	tierMidEx := subTierGatewayExcludes(strength.TierMid, nil)
+	if slices.Contains(tierMidEx, "*flash*") {
+		t.Fatalf("subTierGatewayExcludes(TierMid) emitted overly broad *flash*: %v", tierMidEx)
+	}
+	for _, sample := range []string{"grok-3-mini", "gpt-5-mini", "deepseek-v4.1-flash", "gemini-3-flash", "claude-haiku-5-5"} {
+		if !slices.ContainsFunc(tierMidEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
+			t.Errorf("subTierGatewayExcludes(TierMid) = %v missed Tier-1 sample %q", tierMidEx, sample)
+		}
+	}
+
+	// No sub-tier glob for minTier may exclude any qualifying model at >= minTier,
+	// including composite Tier-3 names like gemini-pro-orchestrator-neon.
+	extraQualifying := []string{
+		"gemini-pro-orchestrator-neon",
+		"gemini-4-neon",
+		"gemini-4-hydrogen",
+		"claude-opus-5-5",
+		"gpt-5.2-codex",
+		"claude-sonnet-5-6-high",
+		"grok-4.7-high",
+		"claude-fable-5-2",
+	}
+	for _, minTier := range []int{strength.TierMid, strength.TierFlagship, strength.TierApex} {
+		globs := subTierGatewayExcludes(minTier, []string{"*claude*"})
+		if _, err := cleanGatewayExclude(globs); err != nil {
+			t.Fatalf("cleanGatewayExclude(minTier=%d, %v): %v", minTier, globs, err)
+		}
+		for _, rep := range strength.RankedFamilyModels() {
+			if rep.Tier() < minTier || modelFamilyOf(rep.Name) == "claude" {
+				continue
+			}
+			for _, g := range globs {
+				if gatewayGlobMatch(g, rep.Name) {
+					t.Errorf("minTier=%d glob %q wrongly excludes qualifying representative %q (tier %d)", minTier, g, rep.Name, rep.Tier())
+				}
+			}
+		}
+		for _, sample := range extraQualifying {
+			parsed := strength.Parse(sample, "")
+			if parsed.Tier() < minTier || modelFamilyOf(sample) == "claude" {
+				continue
+			}
+			for _, g := range globs {
+				if gatewayGlobMatch(g, sample) {
+					t.Errorf("minTier=%d glob %q wrongly excludes qualifying model %q (tier %d)", minTier, g, sample, parsed.Tier())
+				}
+			}
+		}
+	}
+}
+
+// Audit #7331.6 and #7331.11: verify all branches of pruneWeakChainSpan,
+// including preserving untouched concrete siblings when a batched span
+// contains only concrete models and none matched used's bare name.
+func TestPruneWeakChainSpan(t *testing.T) {
+	// 1. Single-entry span deletes that entry.
+	got := pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "gpt-5.2"},
+		{ProviderID: 2, Model: "claude-opus-5-5"},
+	}, 0, 1, ChainModel{ProviderID: 1, Model: "gpt-5.2"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("single-entry prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 2. Mixed virtual + concrete span drops virtual routes and keeps untouched concrete models.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "review"},
+		{ProviderID: 1, Model: "free"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 3, ChainModel{ProviderID: 1, Model: "antigravity-claude/claude-sonnet-5-5-medium"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("mixed span prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 3. Matching concrete entry drops only the matching model.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "claude-sonnet-5-5"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 2, ChainModel{ProviderID: 1, Model: "anthropic/claude-sonnet-5.5"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("matching concrete prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 4. All-concrete span where gateway remapped the served id (dropped == 0)
+	// drops only chain[from] so remaining concrete siblings still get a turn.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "gpt-5.2"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 2, ChainModel{ProviderID: 1, Model: "openai/gpt-5.2-2026-01-01"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("all-concrete remapped prune = %+v, want untouched sibling [claude-opus-5-5]", got)
+	}
+}
+
+// Audit #7331.16: verify bracket stripping in arbiterWeakestModelName and
+// stageArbiterBarWith handles context-window suffixes like [1m].
+func TestArbiterWeakestModelNameBrackets(t *testing.T) {
+	if got := arbiterWeakestModelName("claude-sonnet-5-6[1m]"); got != "claude-sonnet-5-6" {
+		t.Fatalf("arbiterWeakestModelName(claude-sonnet-5-6[1m]) = %q, want claude-sonnet-5-6", got)
+	}
+	bar := stageArbiterBarWith("claude-sonnet-5-6[1m]", func(m strength.Model) strength.Model {
+		m.Effort = "high"
+		return m
+	})
+	if bar != "claude-sonnet-5-6-high" {
+		t.Fatalf("stageArbiterBarWith(claude-sonnet-5-6[1m], high) = %q, want claude-sonnet-5-6-high", bar)
+	}
+}
