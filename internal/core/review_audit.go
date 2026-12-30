@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
@@ -2722,12 +2723,7 @@ func findingLine(id, severity, path string, line int, title string) string {
 
 // untrustedBlock puts model-written lines where a session reads them as
 // data: between untrusted tags the text can't close (empty stays empty).
-func untrustedBlock(lines string) string {
-	if strings.TrimSpace(lines) == "" {
-		return ""
-	}
-	return "<untrusted>\n" + untrusted(lines) + "\n</untrusted>"
-}
+func untrustedBlock(lines string) string { return kernel.UntrustedBlock(lines) }
 
 // findingLines lists findings one to a line (findingLine).
 func findingLines(list []CodeAuditFinding) string {
