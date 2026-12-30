@@ -30,6 +30,9 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	if in.Confine && !confinedCLIs[in.CLI] {
 		return nil, fmt.Errorf("%s can't be confined to the checkout, so it isn't used on text others wrote (pull request reviews); use claude or opencode, or a provider model", in.CLI)
 	}
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("%s with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\" (OS-level Contained sandboxing is tracked in WP-2753)", in.CLI, in.perm())
+	}
 	switch in.CLI {
 	case "claude":
 		d, err := claudeDriver(in, prompt, work)
@@ -47,7 +50,14 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	case "cursor":
 		return cursorDriver(in, prompt, work)
 	case "antigravity":
-		return antigravityDriver(in, prompt, work)
+		d, err := antigravityDriver(in, prompt, work)
+		if err != nil {
+			return nil, err
+		}
+		if p.agyDisableSlashFor(in) {
+			d.args = append(d.args, "--disable-slash-commands")
+		}
+		return d, nil
 	}
 	return nil, fmt.Errorf("unknown CLI %q", in.CLI)
 }
@@ -1114,6 +1124,9 @@ func claudeModelUsageMap(res *claudeEvent) map[string]map[string]any {
 }
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("claude with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\"", in.perm())
+	}
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
 		"--setting-sources", "user", "--strict-mcp-config",
 		"--disable-slash-commands", "--settings", claudeRunnerSettings(in)}
@@ -1430,6 +1443,9 @@ func opencodeOutOfUsage(line []byte) error {
 var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
+	if in.Confine && in.perm() != "read" {
+		return nil, fmt.Errorf("opencode with %q permission can't be confined to the checkout by CLI rules alone; read-only confinement requires permission \"read\"", in.perm())
+	}
 	flags := p.opencodeFlags(ctx, path)
 	args := []string{"run"}
 	if flags.standalone {
@@ -1497,7 +1513,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		args = append(args, "--title", "waypoint")
 	}
 	prompt = askForJSON(prompt, in.JSONSchema)
-	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs, env: map[string]string{}}
+	d := &cliDriver{args: args, stdin: prompt, keepKeys: !useOpenLLMs && in.perm() != "read", env: map[string]string{}}
 	if routingProxy != nil {
 		d.close = routingProxy.Close
 		d.servedModel = routingProxy.servedModel
@@ -1507,7 +1523,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		if in.NoTools {
 			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		} else {
-			d.env["OPENCODE_PERMISSION"] = `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
+			d.env["OPENCODE_PERMISSION"] = `{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`
 		}
 	case "edit":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"deny","webfetch":"deny"}`
@@ -1990,6 +2006,17 @@ var agyReadGuard = func() error {
 	return nil
 }
 
+// agyDisableSlashFor reports whether the runner's detected agy CLI supports
+// --disable-slash-commands and this job is a non-plan edit job (in plan mode,
+// --disable-slash-commands disables --mode plan in agy).
+func (p *runnerProc) agyDisableSlashFor(in agentJob) bool {
+	if p == nil || in.perm() == "read" {
+		return false
+	}
+	c := p.cliInfo("antigravity")
+	return c != nil && c.disableSlash
+}
+
 // antigravityDriver runs agy in print mode. The prompt goes in on stdin, as
 // one stream-json user message, not as --print's argument: a process's
 // arguments are readable by every user of the machine, and a job's prompt
@@ -2005,6 +2032,12 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 	if in.Effort != "" {
 		args = append(args, "--effort", in.Effort)
+	}
+	if in.perm() == "read" && in.ResumeSession != "" {
+		if !validResumeSessionID(in.ResumeSession) {
+			return nil, fmt.Errorf("invalid resume session id %q", in.ResumeSession)
+		}
+		args = append(args, "--resume", in.ResumeSession)
 	}
 	if in.JSONSchema != "" {
 		f := in.SchemaFile
@@ -2035,6 +2068,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 
 	var res *antigravityResult
 	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: env}
+	if in.perm() == "read" && in.ResumeSession != "" {
+		d.sessionID = in.ResumeSession
+	}
 	feed := callFeed{clock: d.calls}
 	d.line = func(line []byte, out *logSink) {
 		var ev antigravityStreamEvent
@@ -2042,7 +2078,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			fmt.Fprintf(out, "%s\n", line)
 			return
 		}
-		if ev.ConversationID != "" {
+		// Only take top-level conversation_id from init/empty events so
+		// subagent step_updates can never overwrite the root session ID.
+		if ev.ConversationID != "" && (ev.Event == "init" || ev.Event == "") {
 			d.sessionID = ev.ConversationID
 		}
 		switch ev.Event {
@@ -2051,7 +2089,11 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			if u == nil {
 				return
 			}
-			if u.ConversationID != "" {
+			// Only fall back to step_update.ConversationID when no top-level
+			// or init conversation ID has been seen yet: subagent step_updates
+			// carry the subagent's ConversationID and must never overwrite the
+			// root session ID retained for warm audit --resume.
+			if u.ConversationID != "" && d.sessionID == "" {
 				d.sessionID = u.ConversationID
 			}
 			if u.TextDelta != "" {

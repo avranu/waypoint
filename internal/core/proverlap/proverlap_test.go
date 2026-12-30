@@ -1836,3 +1836,129 @@ func TestDetectHunkConflictsIdenticalResultIsClean(t *testing.T) {
 		t.Fatalf("5980.2: distinct abbreviated binary blobs must conflict, got %+v", hc)
 	}
 }
+
+// Stage-1 overlap assessment prompts must place project-wide static sections
+// (instructions, Goals, Decisions) before pair-specific PR numbers, branches,
+// and evidence so back-to-back assessments in the same project share a
+// byte-identical cacheable prefix.
+func TestRenderReconcilePromptStaticPrefixIdenticalAcrossPairs(t *testing.T) {
+	goals := []GoalContext{
+		{ID: 1, Code: "G1", Title: "Keep architecture modular", Body: strings.Repeat("Maintain strict layer boundaries. ", 40), LinkedIssues: []string{"WP-101"}},
+		{ID: 2, Code: "G2", Title: "Preserve quality", Body: "Never weaken checks.", LinkedIssues: nil},
+	}
+	// Pass goals in opposite order (as loadOverlapGoals does when pair 2 links G2 first).
+	goals2 := []GoalContext{
+		{ID: 2, Code: "G2", Title: "Preserve quality", Body: "Never weaken checks.", LinkedIssues: []string{"WP-202"}},
+		{ID: 1, Code: "G1", Title: "Keep architecture modular", Body: strings.Repeat("Maintain strict layer boundaries. ", 40), LinkedIssues: nil},
+	}
+	decisions := []DecisionContext{
+		{ID: 7, Code: "ADR7", Title: "Core layers", Body: strings.Repeat("Domain packages import only kernel. ", 40)},
+		{ID: 12, Code: "ADR12", Title: "Fail closed", Body: "Delay instead of weakening review."},
+	}
+	decisions2 := []DecisionContext{decisions[1], decisions[0]}
+	ctx1 := ReconcileContext{
+		Repo: "me/app", BaseRef: "main",
+		PRA:   PRSummary{ID: 1, Number: 101, State: "open", BaseRef: "main", HeadRef: "feat-101"},
+		PRB:   PRSummary{ID: 2, Number: 102, State: "open", BaseRef: "main", HeadRef: "feat-102"},
+		Goals: goals, Decisions: decisions,
+		Signal:       OverlapSignal{Severity: SeverityMedium, Reasons: []string{ReasonFileOverlap}, SharedFiles: []string{"a.go"}},
+		CheckedOutPR: 101, CheckedOutBranch: "feat-101", OtherPR: 102, OtherBranch: "feat-102",
+	}
+	ctx2 := ReconcileContext{
+		Repo: "me/app", BaseRef: "main",
+		PRA:   PRSummary{ID: 3, Number: 201, State: "draft", BaseRef: "main", HeadRef: "feat-201"},
+		PRB:   PRSummary{ID: 4, Number: 202, State: "open", BaseRef: "main", HeadRef: "feat-202"},
+		Goals: goals2, Decisions: decisions2,
+		Signal:       OverlapSignal{Severity: SeverityHigh, Reasons: []string{ReasonHunkConflict}, SharedFiles: []string{"b.go"}},
+		CheckedOutPR: 201, CheckedOutBranch: "feat-201", OtherPR: 202, OtherBranch: "feat-202",
+	}
+	p1 := RenderReconcilePrompt(ctx1, ModeAssessAndApply, nil)
+	p2 := RenderReconcilePrompt(ctx2, ModeAssessAndApply, nil)
+	pre1, _, ok1 := strings.Cut(p1, "## Target Pull Requests:")
+	pre2, _, ok2 := strings.Cut(p2, "## Target Pull Requests:")
+	if !ok1 || !ok2 {
+		t.Fatalf("missing Target Pull Requests delimiter")
+	}
+	if pre1 != pre2 {
+		t.Fatalf("project-static prefix differs across PR pairs:\n--- pair1 ---\n%s\n--- pair2 ---\n%s", pre1, pre2)
+	}
+	for _, want := range []string{"Keep architecture modular", "ADR7", "Domain packages import only kernel."} {
+		if !strings.Contains(pre1, want) {
+			t.Errorf("static prefix missing %q", want)
+		}
+	}
+	if !strings.Contains(p1, "Goal G1 directly linked to: WP-101") || !strings.Contains(p2, "Goal G2 directly linked to: WP-202") {
+		t.Errorf("pair-specific linked issues missing from overlap evidence")
+	}
+	// Stage-2 ModeExecutePlan keeps concrete plan and PR numbers at the very top.
+	ctxExec := ctx1
+	ctxExec.PriorDecision = &ReconcileDecision{
+		Action: ActionStack, ParentPRNumber: 101, ChildPRNumber: 102,
+		GoalAlignment: "Stack cleanly.", ArchitecturePlan: "Merge #101 into #102.",
+	}
+	pExec := RenderReconcilePrompt(ctxExec, ModeExecutePlan, nil)
+	if !strings.HasPrefix(pExec, "Execute the approved architectural reconciliation plan for overlapping pull requests #101 and #102") {
+		t.Errorf("ModeExecutePlan must lead with concrete PR numbers and plan, got:\n%.180s", pExec)
+	}
+}
+
+func TestProductionDiffHashStabilityAndSensitivity(t *testing.T) {
+	sharedA := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n@@ -1,3 +1,4 @@\n+var a = 1\n"
+	sharedB := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n@@ -20,3 +20,4 @@\n+var b = 2\n"
+	testOnly := "diff --git a/other_test.go b/other_test.go\n--- a/other_test.go\n+++ b/other_test.go\n@@ -1,2 +1,3 @@\n+func TestX(t *testing.T) {}\n"
+	prodOther := "diff --git a/other.go b/other.go\n--- a/other.go\n+++ b/other.go\n@@ -1,2 +1,3 @@\n+var x = 9\n"
+	sharedFiles := []string{"shared.go"}
+
+	h1 := ProductionDiffHash(sharedFiles, sharedA, sharedB)
+	h2 := ProductionDiffHash(sharedFiles, sharedA+"\n"+testOnly, sharedB)
+	if h1 == "" || h1 != h2 {
+		t.Fatalf("test-only file changed ProductionDiffHash: h1=%q h2=%q", h1, h2)
+	}
+
+	// Adding or editing ANY non-test production file must change the hash.
+	h3 := ProductionDiffHash(sharedFiles, sharedA+"\n"+prodOther, sharedB)
+	if h3 == "" || h3 == h1 {
+		t.Fatalf("new production file did not change ProductionDiffHash: h1=%q h3=%q", h1, h3)
+	}
+
+	sharedAEdited := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n@@ -1,3 +1,4 @@\n+var a = 2\n"
+	h4 := ProductionDiffHash(sharedFiles, sharedAEdited, sharedB)
+	if h4 == "" || h4 == h1 {
+		t.Fatalf("shared file edit did not change ProductionDiffHash: h1=%q h4=%q", h1, h4)
+	}
+
+	// Renaming a production file into a test file must change the hash (oldPath is prod).
+	renameProdToTest := "diff --git a/core.go b/core_test.go\nsimilarity index 90%\nrename from core.go\nrename to core_test.go\n@@ -1,2 +1,2 @@\n-var keep = 1\n+var keep = 2\n"
+	h5 := ProductionDiffHash(sharedFiles, sharedA+"\n"+renameProdToTest, sharedB)
+	if h5 == "" || h5 == h1 {
+		t.Fatalf("rename prod->test did not change ProductionDiffHash: h1=%q h5=%q", h1, h5)
+	}
+
+	// c12608: Git-quoted pure rename between two test files must decode both paths
+	// so ProductionDiffHash preserves the production-only hash.
+	quotedTestRename := "diff --git \"a/caf\\303\\251_test.go\" \"b/r\\303\\251sum\\303\\251_test.go\"\nsimilarity index 100%\nrename from \"caf\\303\\251_test.go\"\nrename to \"r\\303\\251sum\\303\\251_test.go\"\n"
+	hQuotedRename := ProductionDiffHash(sharedFiles, sharedA+"\n"+quotedTestRename, sharedB)
+	if hQuotedRename != h1 {
+		t.Fatalf("Git-quoted pure test rename changed ProductionDiffHash: h1=%q got=%q", h1, hQuotedRename)
+	}
+
+	// Editing a shared test file MUST change the hash (shared files are never ignored).
+	sharedTestA := "diff --git a/suite_test.go b/suite_test.go\n--- a/suite_test.go\n+++ b/suite_test.go\n@@ -1,2 +1,3 @@\n+func TestA(t *testing.T) {}\n"
+	sharedTestB := "diff --git a/suite_test.go b/suite_test.go\n--- a/suite_test.go\n+++ b/suite_test.go\n@@ -10,2 +10,3 @@\n+func TestB(t *testing.T) {}\n"
+	ht1 := ProductionDiffHash([]string{"suite_test.go"}, sharedTestA, sharedTestB)
+	ht2 := ProductionDiffHash([]string{"suite_test.go"}, sharedTestA+"+var z = 1\n", sharedTestB)
+	if ht1 == "" || ht2 == "" || ht1 == ht2 {
+		t.Fatalf("shared test file edit did not change ProductionDiffHash: ht1=%q ht2=%q", ht1, ht2)
+	}
+
+	// Collapsed/header-only diff (e.g. GitLab empty hunk) must fail closed (return "").
+	collapsed := "diff --git a/shared.go b/shared.go\n--- a/shared.go\n+++ b/shared.go\n"
+	if got := ProductionDiffHash(sharedFiles, collapsed, sharedB); got != "" {
+		t.Errorf("collapsed header-only diff returned %q, want empty", got)
+	}
+
+	// Empty diff fails closed (returns "").
+	if got := ProductionDiffHash(sharedFiles, "", sharedB); got != "" {
+		t.Errorf("empty diff returned %q, want empty", got)
+	}
+}

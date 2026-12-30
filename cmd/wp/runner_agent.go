@@ -30,13 +30,14 @@ import (
 // Input includes the cache writes (CacheWrite, and its 5m and 1h parts): a
 // total is Input + Output + CacheRead.
 type tokenUse struct {
-	Input        int64   `json:"input"`
-	Output       int64   `json:"output"`
-	CacheRead    int64   `json:"cache_read,omitempty"`
-	CacheWrite   int64   `json:"cache_write,omitempty"`
-	CacheWrite5m int64   `json:"cache_write_5m,omitempty"`
-	CacheWrite1h int64   `json:"cache_write_1h,omitempty"`
-	CostUSD      float64 `json:"cost_usd,omitempty"`
+	Input         int64   `json:"input"`
+	Output        int64   `json:"output"`
+	CacheRead     int64   `json:"cache_read,omitempty"`
+	CacheWrite    int64   `json:"cache_write,omitempty"`
+	CacheWrite5m  int64   `json:"cache_write_5m,omitempty"`
+	CacheWrite1h  int64   `json:"cache_write_1h,omitempty"`
+	CostUSD       float64 `json:"cost_usd,omitempty"`
+	claudeCostUSD float64
 }
 
 func (t *tokenUse) add(o tokenUse) {
@@ -47,6 +48,7 @@ func (t *tokenUse) add(o tokenUse) {
 	t.CacheWrite5m += o.CacheWrite5m
 	t.CacheWrite1h += o.CacheWrite1h
 	t.CostUSD += o.CostUSD
+	t.claudeCostUSD += o.claudeCostUSD
 }
 
 // cliDriver is how one CLI is run and its output read.
@@ -196,7 +198,36 @@ func (p *runnerProc) ensureClone(ctx context.Context, run *jobRun, repo string) 
 		return "", err
 	}
 	_, err := p.gitIn(ctx, bare, nil, env, "fetch", "--quiet", "--prune", "--force", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
-	return bare, err
+	if err != nil {
+		return bare, err
+	}
+	p.syncDefaultBranch(ctx, bare, env)
+	return bare, nil
+}
+
+// syncDefaultBranch refreshes the bare clone's HEAD symref to match origin's
+// current default branch so renamed defaults are picked up after initial clone
+// (audit 5780.5).
+func (p *runnerProc) syncDefaultBranch(ctx context.Context, bare string, env []string) {
+	out, err := p.gitIn(ctx, bare, nil, env, "ls-remote", "--symref", "origin", "HEAD")
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(line, "ref: refs/heads/") {
+			continue
+		}
+		ref, sym, ok := strings.Cut(strings.TrimPrefix(line, "ref: "), "\t")
+		if !ok || strings.TrimSpace(sym) != "HEAD" {
+			continue
+		}
+		branch := strings.TrimPrefix(ref, "refs/heads/")
+		if branch == "" || strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, " \t\r\n") {
+			return
+		}
+		_, _ = p.gitIn(ctx, bare, nil, env, "symbolic-ref", "HEAD", "refs/heads/"+branch)
+		return
+	}
 }
 
 // resolveBase finds the commit a job starts from: the named branch, tag or
@@ -510,6 +541,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if kind != "audit" {
 		in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude = "", 0, nil, nil
 	}
+	if kind != "review" {
+		in.ReviewDiff = nil
+	}
 	if kind != "audit" || in.DiffFrom == "" {
 		in.DiffOver, in.OverPrompt = "", ""
 	}
@@ -664,6 +698,18 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
 		}
 	}
+	if kind == "review" && len(in.ReviewDiff) > 0 {
+		perFile, err := writeReviewChange(work, in.ReviewDiff)
+		if err != nil {
+			return failed("can't put the pull request diff in the checkout: %v", err)
+		}
+		if perFile {
+			fmt.Fprintf(run.out, "Wrote %d pull request diff file%s into %s\n", len(in.ReviewDiff), map[bool]string{true: "", false: "s"}[len(in.ReviewDiff) == 1], reviewChangeDir)
+		} else {
+			fmt.Fprintf(run.out, "Wrote %d pull request diff file%s into %s/change.diff (per-file diffs omitted)\n", len(in.ReviewDiff), map[bool]string{true: "", false: "s"}[len(in.ReviewDiff) == 1], reviewChangeDir)
+			in.Prompt += fmt.Sprintf("\nNote: per-file diff files under %s/diff/ could not be written in this checkout; read %s/change.diff and %s/files.txt instead.\n", reviewChangeDir, reviewChangeDir, reviewChangeDir)
+		}
+	}
 	origPrompt := in.Prompt
 	var diffFrom, change, sinceSection, overMade, overWhy string
 	var changeRange *auditRange
@@ -713,8 +759,13 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			ch.commits, map[bool]string{true: "", false: "s"}[ch.commits == 1], len(change))
 	}
 	fullPrompt := in.Prompt
+	var changeSymCtx string
+	if (kind == "audit" || kind == "review") && in.perm() == "read" && !in.NoTools && change != "" {
+		changeSymCtx = buildDiffSymbolContext(ctx, work, change)
+	}
 	if in.Helpers != nil {
 		hx = p.newHelpers(run, in.Helpers, work)
+		hx.diffSymCtx = changeSymCtx
 		hx.startPanel(ctx, change, changeRange)
 		defer func() {
 			if !handedOff {
@@ -758,6 +809,27 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return out
 	}
 
+	appendSymbolContext := func(target *agentJob) {
+		if (kind != "review" && kind != "audit") || target.perm() != "read" || target.NoTools {
+			return
+		}
+		var symCtx string
+		switch {
+		case kind == "review":
+			// Strictly isolate the diff portion after the LAST "\nThe diff:\n"
+			// so quoted diff snippets inside untrusted PR descriptions/comments
+			// can never spoof or evict changed files.
+			symCtx = buildDiffSymbolContext(ctx, work, extractReviewDiffSection(target.Prompt))
+		case overMade != "" && sinceSection != "":
+			symCtx = buildDiffSymbolContext(ctx, work, sinceSection)
+		case changeSymCtx != "":
+			symCtx = changeSymCtx
+		default:
+			symCtx = buildDiffSymbolContext(ctx, work, change)
+		}
+		appendSymbolContextToJob(target, symCtx)
+	}
+
 	attemptIn := in
 	if warmReused {
 		attemptIn.ResumeSession = warmSessionID
@@ -766,6 +838,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}
 	} else {
 		attemptIn.ResumeSession = ""
+		appendSymbolContext(&attemptIn)
 	}
 	attempt := p.runAgentCLI(ctx, run, attemptIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, warmReused)
 	jobDrv = attempt.drv
@@ -821,6 +894,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		coldIn := in
 		coldIn.Prompt = fullPrompt
 		coldIn.ResumeSession = ""
+		appendSymbolContext(&coldIn)
 		attempt = p.runAgentCLI(ctx, run, coldIn, bin, path, bare, work, env, baseSHA, workStartSHA, clock, preConflict, &pushed, false)
 		jobDrv = attempt.drv
 	}
@@ -966,7 +1040,7 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 				delete(result, "pre_round_merged")
 			}
 		}
-		ctx, cancel := p.prePush(ctx, run, in, work, baseSHA, chk, result)
+		ctx, cancel := p.prePush(ctx, run, in, bare, work, env, baseSHA, chk, result)
 		defer cancel()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return outcome{State: "cancelled", Error: "Stopped."}
@@ -1120,6 +1194,11 @@ const auditStatMax = 12 << 10
 // diff/<path>.diff for each file. It is hidden, so a search of the
 // repository finds the code, not these copies.
 const auditChangeDir = ".waypoint-audit"
+
+// reviewChangeDir is where in a pull request review's checkout the runner
+// writes the full annotated PR diff when it exceeds the inline prompt budget
+// (WP-2862): change.diff, files.txt, and diff/<path>.diff for each file.
+const reviewChangeDir = ".waypoint-review"
 
 // auditNoise are files a diff for a model leaves out, the ones a pull
 // request review leaves out (core.NoisePaths, WP-936): lockfiles, generated
@@ -1348,6 +1427,61 @@ func writeAuditChange(work, diff, stat string, names []string) (perFile bool, er
 		}
 		if root.MkdirAll(filepath.Dir(file), 0o750) != nil || root.WriteFile(file, []byte(strings.TrimRight(parts[i], "\n")+"\n"), 0o600) != nil {
 			_ = root.RemoveAll(filepath.Join(auditChangeDir, "diff"))
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// writeReviewChange writes a pull request review's per-file annotated diffs
+// into the checkout's reviewChangeDir, replacing anything previously there and
+// never escaping work (WP-2862). perFile reports whether per-file
+// `diff/<path>.diff` files were written alongside `change.diff` and `files.txt`.
+func writeReviewChange(work string, files []reviewDiffFile) (perFile bool, err error) {
+	root, err := os.OpenRoot(work)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.RemoveAll(reviewChangeDir); err != nil {
+		return false, err
+	}
+	if err := root.MkdirAll(reviewChangeDir, 0o750); err != nil {
+		return false, err
+	}
+	var list, full strings.Builder
+	for _, f := range files {
+		if !filepath.IsLocal(f.Path) || strings.ContainsAny(f.Path, "\\") ||
+			strings.ContainsFunc(f.Path, func(r rune) bool { return r < ' ' || r == 0x7f }) ||
+			slices.ContainsFunc(strings.Split(f.Path, "/"), func(seg string) bool {
+				return seg == "" || seg == "." || seg == ".." || strings.EqualFold(seg, ".git")
+			}) {
+			return false, fmt.Errorf("review diff path %q isn't a safe repository path", f.Path)
+		}
+		fmt.Fprintf(&list, "%s (%d bytes)\n", f.Path, len(f.Diff))
+		full.WriteString(strings.TrimRight(f.Diff, "\n") + "\n")
+	}
+	if err := root.WriteFile(filepath.Join(reviewChangeDir, "files.txt"), []byte(list.String()), 0o600); err != nil {
+		return false, err
+	}
+	if err := root.WriteFile(filepath.Join(reviewChangeDir, "change.diff"), []byte(full.String()), 0o600); err != nil {
+		return false, err
+	}
+	for _, f := range files {
+		file := filepath.Join(reviewChangeDir, "diff", filepath.FromSlash(f.Path)+".diff")
+		if root.MkdirAll(filepath.Dir(file), 0o750) != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
+			return false, nil
+		}
+		out, oerr := root.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if oerr != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
+			return false, nil
+		}
+		_, werr := out.WriteString(strings.TrimRight(f.Diff, "\n") + "\n")
+		cerr := out.Close()
+		if werr != nil || cerr != nil {
+			_ = root.RemoveAll(filepath.Join(reviewChangeDir, "diff"))
 			return false, nil
 		}
 	}

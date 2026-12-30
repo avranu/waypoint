@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -35,6 +36,7 @@ type llmToolConfig struct {
 	exec         ToolExec
 	toolSystem   string // system prompt when provider-side tools are attached
 	runnerSystem string // system prompt when a runner CLI provides native checkout tools
+	runnerPrompt string // optional prompt override for checkout-capable runners (omits redundant pre-dumped file bodies)
 }
 
 type llmToolsKey struct{}
@@ -73,13 +75,10 @@ type openaiToolCall struct {
 	ArgsJSON string
 }
 
-// escapeUntrustedTags breaks every <untrusted> mark in repository content, as
-// untrustedTagRE reads them, so the content can't break out of its wrapper.
-// The mark is escaped rather than removed so a reviewer still sees the text.
+// escapeUntrustedTags breaks every <untrusted> mark in repository content via
+// the canonical kernel.EscapeUntrustedTags helper (WP-2711).
 func escapeUntrustedTags(s string) string {
-	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.TrimSuffix(tag, ">") + `\>`
-	})
+	return kernel.EscapeUntrustedTags(s)
 }
 
 // CompleteWithTools runs an OpenAI-compatible chat completion loop with tools

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -496,5 +497,349 @@ func TestHelperCombineNoToolsPassesOpencodeDenyAllOnOpenLLMs(t *testing.T) {
 	}
 	if !strings.Contains(string(gotPerm), `"*":"deny"`) {
 		t.Fatalf("OPENCODE_PERMISSION = %q, want \"*\":\"deny\" for NoTools OpenLLMs helper", string(gotPerm))
+	}
+}
+
+// TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs proves that when
+// an OpenLLMs-primary helper falls back to Claude at startup (e.g. opencode
+// binary absent or OpenLLMs unavailable), newHelpers rewrites e.h.CLI to
+// "claude" AND e.h.Model to the Claude fallback model ("haiku"), never leaving
+// "openllms/review-verify" for `claude -p --model ...`.
+func TestNewHelpersStartupClaudeFallbackRewritesModelFromOpenLLMs(t *testing.T) {
+	// Put only a fake claude binary on PATH (no opencode).
+	binDir := t.TempDir()
+	claudeBin := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("OPENLLMS_BASE_URL", "")
+	t.Setenv("OPENLLMS_API_KEY", "")
+
+	p := newTestProc(t)
+	h := &auditHelpers{
+		CLI:           "opencode",
+		Model:         "openllms/review-verify",
+		FallbackCLI:   "claude",
+		FallbackModel: "haiku",
+		Weakest:       core.ReviewFloorBar,
+		Panel: []panelCheck{
+			{Name: "openllms_check", Ask: "a", Model: "openllms/review-verify", JudgeModel: "openllms/review"},
+			{Name: "claude_check", Ask: "b", Model: "sonnet", JudgeModel: "opus"},
+		},
+	}
+	e := p.newHelpers(newRun(time.Minute), h, t.TempDir())
+	if e.skip != "" {
+		t.Fatalf("newHelpers skipped unexpectedly: %q", e.skip)
+	}
+	if e.h.CLI != "claude" || e.h.Model != "haiku" {
+		t.Fatalf("startup Claude fallback helper = CLI=%q Model=%q, want claude/haiku", e.h.CLI, e.h.Model)
+	}
+	// c12599: startup Claude fallback maps non-Claude panel and judge overrides
+	// while preserving valid Claude overrides and leaving the caller slice untouched.
+	if e.h.Panel[0].Model != "haiku" || e.h.Panel[0].JudgeModel != core.PipelineDefaultJudgmentModel {
+		t.Fatalf("panel[0] after startup fallback = %+v, want Model=haiku JudgeModel=%q", e.h.Panel[0], core.PipelineDefaultJudgmentModel)
+	}
+	if e.h.Panel[1].Model != "sonnet" || e.h.Panel[1].JudgeModel != "opus" {
+		t.Fatalf("panel[1] valid Claude overrides clobbered = %+v, want sonnet/opus", e.h.Panel[1])
+	}
+	// Original caller struct and slice must not be mutated.
+	if h.CLI != "opencode" || h.Model != "openllms/review-verify" || h.Panel[0].Model != "openllms/review-verify" || h.Panel[0].JudgeModel != "openllms/review" {
+		t.Fatalf("caller auditHelpers was mutated: %+v", h)
+	}
+
+	// Tier-4 models (fable, mythos) are treated as Sonnet-tier (never downgraded),
+	// and non-Claude custom slugs map to FallbackModel instead of failing claude --model.
+	for _, m := range []string{"sonnet", "opus", "fable", "mythos", "claude-sonnet-5-6"} {
+		if !isSonnetTierHelperCall(m, panelLeadSchema) {
+			t.Errorf("isSonnetTierHelperCall(%q) = false, want true", m)
+		}
+	}
+	if got := e.claudeFallbackModelFor("deepseek-v4.1-flash"); got != "haiku" {
+		t.Errorf("claudeFallbackModelFor(non-claude) = %q, want haiku", got)
+	}
+	if got := e.claudeFallbackModelFor("opus[1m]"); got != "opus[1m]" {
+		t.Errorf("claudeFallbackModelFor(opus[1m]) = %q, want opus[1m]", got)
+	}
+
+	// Audit 6989.6: splitTokens must split claudeCostUSD proportionally alongside CostUSD.
+	shares := splitTokens(tokenUse{Input: 300, CostUSD: 0.30, claudeCostUSD: 0.30}, 3)
+	for i, sh := range shares {
+		if sh.claudeCostUSD < 0.099 || sh.claudeCostUSD > 0.101 {
+			t.Fatalf("splitTokens share[%d].claudeCostUSD = %v, want 0.10", i, sh.claudeCostUSD)
+		}
+	}
+
+	// Audit 6989.7 & 7119.4: openLLMsRouteAndBar and helperGatewayRole must both
+	// treat fable/mythos/sonnet/opus panel checks as elevated judge-tier.
+	for _, m := range []string{"fable", "mythos", "sonnet", "opus"} {
+		_, bar := e.openLLMsRouteAndBar(m, panelLeadSchema)
+		if bar != core.ElevatedAuditBar {
+			t.Errorf("openLLMsRouteAndBar(%q, panelLeadSchema) bar = %q, want %q", m, bar, core.ElevatedAuditBar)
+		}
+		if role := helperGatewayRole(m, panelLeadSchema); role != "judge" {
+			t.Errorf("helperGatewayRole(%q, panelLeadSchema) = %q, want judge", m, role)
+		}
+	}
+}
+
+// Audit 6989.8, 6989.15, 6989.18, 6989.26: exercises runHelperModelUntil directly:
+//  1. Sonnet/fable/mythos tier on OpenLLMs-primary helpers tries Claude first;
+//  2. Transient non-limit Claude error on fable/mythos does NOT downgrade to OpenLLMs;
+//  3. Transient non-limit Claude error on haiku rescues on OpenLLMs and logs the rescue;
+//  4. Failed transient OpenLLMs fallback still preserves its token spend in metrics.
+func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
+	t.Run("sonnet_tier_tries_claude_first_on_openllms_primary", func(t *testing.T) {
+		claudeCalls := 0
+		binDir := t.TempDir()
+		claudeLog := filepath.Join(binDir, "claude.log")
+		claudeScript := "#!/bin/sh\necho called >> " + claudeLog + "\n" +
+			`printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.05,"structured_output":{"leads":[]}}\n'` + "\n"
+		if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir)
+		p := newTestProc(t)
+		h := &auditHelpers{
+			CLI: "opencode", Model: "openllms/review",
+			FallbackCLI: "claude", FallbackModel: "haiku",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := &helperEnv{
+			run: newRun(time.Minute), h: h, work: t.TempDir(), p: p,
+			bin: filepath.Join(binDir, "claude"),
+		}
+		e.useOpenLLMs.Store(true)
+		res, err := e.runHelperModelUntil(context.Background(), "fable", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err != nil {
+			t.Fatalf("runHelperModelUntil(fable) err = %v", err)
+		}
+		raw, _ := os.ReadFile(claudeLog)
+		claudeCalls = strings.Count(string(raw), "called")
+		if claudeCalls != 1 {
+			t.Fatalf("expected Claude to handle fable first (calls=%d), got res=%+v", claudeCalls, res)
+		}
+		if res.tokens.claudeCostUSD < 0.049 {
+			t.Errorf("expected claudeCostUSD=0.05, got %v", res.tokens.claudeCostUSD)
+		}
+	})
+
+	t.Run("transient_claude_error_does_not_downgrade_fable_but_rescues_haiku_and_logs", func(t *testing.T) {
+		var openLLMsCalls int
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			openLLMsCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`))
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+		fakeCLI(t, "claude", "#!/bin/sh\necho 'transient crash' >&2\nexit 1\n")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		h := &auditHelpers{
+			CLI: "claude", Model: "haiku",
+			FallbackCLI: "opencode", FallbackModel: "openllms/review",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := p.newHelpers(run, h, t.TempDir())
+		if e.skip != "" {
+			t.Fatalf("newHelpers skipped: %q", e.skip)
+		}
+
+		// Fable transient error must NOT silently fall back to OpenLLMs.
+		if _, err := e.runHelperModelUntil(context.Background(), "fable", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true); err == nil {
+			t.Fatal("fable transient Claude error unexpectedly succeeded via OpenLLMs downgrade")
+		}
+		if openLLMsCalls != 0 {
+			t.Fatalf("fable transient error hit OpenLLMs %d time(s), want 0", openLLMsCalls)
+		}
+
+		// Haiku transient error rescues via OpenLLMs and logs the rescue without tripping claudeExhausted.
+		res, err := e.runHelperModelUntil(context.Background(), "haiku", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err != nil || len(res.out) == 0 {
+			t.Fatalf("haiku transient rescue failed: res=%+v err=%v", res, err)
+		}
+		if e.claudeExhausted.Load() {
+			t.Error("transient non-limit error must not mark claudeExhausted")
+		}
+		if !strings.Contains(string(run.out.raw), "transient error") {
+			t.Errorf("expected rescue warning logged to run.out, got %q", string(run.out.raw))
+		}
+	})
+
+	// Audit 7051.7: when OpenLLMs is primary and Claude fallback hits a usage limit,
+	// runHelperModelUntil must return the original OpenLLMs error (NOT errHelperLimit)
+	// so batch verify/read splits into individual OpenLLMs calls instead of aborting.
+	t.Run("openllms_primary_claude_fallback_limit_does_not_return_errHelperLimit", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad batch output"}}`))
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+		fakeCLI(t, "claude", "#!/bin/sh\necho \"You've hit your limit\" >&2\nexit 1\n")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\necho 'invalid json response'\nexit 1\n")
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		h := &auditHelpers{
+			CLI: "opencode", Model: "openllms/review",
+			FallbackCLI: "claude", FallbackModel: "haiku",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := p.newHelpers(run, h, t.TempDir())
+		if e.skip != "" || !e.useOpenLLMs.Load() {
+			t.Fatalf("expected OpenLLMs primary, skip=%q useOpenLLMs=%v", e.skip, e.useOpenLLMs.Load())
+		}
+		_, err := e.runHelperModelUntil(context.Background(), "openllms/review-verify", "batch prompt", verifyBatchSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err == nil {
+			t.Fatal("expected error from failing OpenLLMs batch")
+		}
+		if errors.Is(err, errHelperLimit) {
+			t.Fatalf("OpenLLMs-primary batch returned errHelperLimit (%v), which aborts batch splitting even though OpenLLMs is primary", err)
+		}
+		if !e.claudeExhausted.Load() {
+			t.Error("expected claudeExhausted=true after Claude fallback hit usage limit")
+		}
+	})
+
+	// Audit 7051.9: failed transient OpenLLMs rescue preserves fallback tokens and logs failure.
+	t.Run("failed_transient_rescue_preserves_tokens_and_logs", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+		fakeCLI(t, "claude", "#!/bin/sh\n"+`printf '{"type":"result","subtype":"error","is_error":true,"result":"transient crash","total_cost_usd":0.02,"usage":{"input_tokens":100,"output_tokens":10}}\n'`+"\nexit 1\n")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\n"+`printf '{"type":"step_finish","part":{"tokens":{"input":250,"output":25},"cost":0.01}}\n'`+"\nexit 1\n")
+
+		p := newTestProc(t)
+		run := newRun(time.Minute)
+		h := &auditHelpers{
+			CLI: "claude", Model: "haiku",
+			FallbackCLI: "opencode", FallbackModel: "openllms/review",
+			Weakest: core.ReviewFloorBar,
+		}
+		e := p.newHelpers(run, h, t.TempDir())
+		res, err := e.runHelperModelUntil(context.Background(), "haiku", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
+		if err == nil {
+			t.Fatal("expected error when both Claude and fallback fail")
+		}
+		if res.tokens.Input < 350 || res.tokens.Output < 35 {
+			t.Errorf("failed transient rescue dropped tokens: got %+v, want input>=350 output>=35", res.tokens)
+		}
+		if res.tokens.claudeCostUSD < 0.019 || res.tokens.claudeCostUSD > 0.021 {
+			t.Errorf("claudeCostUSD = %v, want 0.02 (only Claude share)", res.tokens.claudeCostUSD)
+		}
+		if !strings.Contains(string(run.out.raw), "also failed") {
+			t.Errorf("expected failed rescue log line, got %q", string(run.out.raw))
+		}
+	})
+
+	// Audit 7051.11: helperRun.addMetrics nil->0->accumulate and reused-check preservation.
+	t.Run("addMetrics_claude_cost_accumulation_and_reuse", func(t *testing.T) {
+		var r helperRun
+		if r.ClaudeCostUSD != nil {
+			t.Fatalf("initial ClaudeCostUSD = %v, want nil", r.ClaudeCostUSD)
+		}
+		r.addMetrics(tokenUse{Input: 100, CostUSD: 0.05, claudeCostUSD: 0}, "open-1", 1)
+		if r.ClaudeCostUSD == nil || *r.ClaudeCostUSD != 0 {
+			t.Fatalf("after OpenLLMs call ClaudeCostUSD = %v, want pointer to 0", r.ClaudeCostUSD)
+		}
+		near := func(got, want float64) bool { return math.Abs(got-want) < 1e-9 }
+		r.addMetrics(tokenUse{Input: 200, CostUSD: 0.12, claudeCostUSD: 0.12}, "claude-1", 1)
+		if !near(r.CostUSD, 0.17) || !near(*r.ClaudeCostUSD, 0.12) {
+			t.Fatalf("after Claude judge CostUSD=%v ClaudeCostUSD=%v, want 0.17 / 0.12", r.CostUSD, *r.ClaudeCostUSD)
+		}
+		// A reused run that already carries an earlier Claude cost must keep it
+		// when the re-run aggregate is folded in (mirrors the reused[i].addMetrics path).
+		prior := 0.03
+		reused := helperRun{CostUSD: 0.03, ClaudeCostUSD: &prior}
+		reused.addMetrics(tokenUse{CostUSD: r.CostUSD, claudeCostUSD: *r.ClaudeCostUSD}, "", r.LLMCalls)
+		if reused.ClaudeCostUSD == nil || !near(*reused.ClaudeCostUSD, 0.15) || !near(reused.CostUSD, 0.20) {
+			t.Fatalf("reused CostUSD=%v ClaudeCostUSD=%v, want 0.20 / 0.15", reused.CostUSD, reused.ClaudeCostUSD)
+		}
+	})
+
+	// c12600 / Audit 7119.6: restoreLimit restores claudeExhausted independently
+	// of activateOpenLLMsFallback so OpenLLMs-primary jobs with FallbackCLI=="claude"
+	// stay off Claude after a checkpoint restart.
+	t.Run("restoreLimit_restores_claudeExhausted_when_openllms_primary_with_claude_fallback", func(t *testing.T) {
+		mk := func() *helperEnv {
+			e := &helperEnv{
+				h:                 &auditHelpers{CLI: core.GatewayCLI, Model: "openllms/review", FallbackCLI: "claude", FallbackModel: "haiku"},
+				bin:               "/usr/bin/claude",
+				gatewayProxyReady: true,
+			}
+			e.useGatewayProxy.Store(true)
+			return e
+		}
+		before := mk()
+		before.noteClaudeFallbackLimit(errors.New("account quota exceeded: upgrade your plan"))
+		hit, msg := before.snapshotLimit()
+		if !hit {
+			t.Fatal("expected snapshotLimit hit=true after noteClaudeFallbackLimit")
+		}
+		after := mk()
+		after.restoreLimit(hit, msg)
+		if !after.claudeExhausted.Load() || after.canFallbackToClaude() {
+			t.Fatalf("after restoreLimit: claudeExhausted=%v canFallbackToClaude=%v, want true/false", after.claudeExhausted.Load(), after.canFallbackToClaude())
+		}
+	})
+
+	// c12601 / Audit 7119.3: tryTransientOpenLLMsFallback falls through from
+	// server gateway (no_gateway/call_limit) to local opencode/openllms even
+	// though FallbackCLI=="gateway" (not "opencode").
+	for _, kind := range []string{"no_gateway", "call_limit"} {
+		t.Run("transient_fallback_gateway_"+kind+"_rescues_via_local_openllms", func(t *testing.T) {
+			var gwCalls, localCalls atomic.Int32
+			apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gwCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+					HTTPStatus: http.StatusServiceUnavailable,
+					ErrorKind:  kind,
+					Error:      kind,
+				})
+			}))
+			defer apiSrv.Close()
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				localCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+				_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}]}`))
+			}))
+			defer upstream.Close()
+			t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+			t.Setenv("OPENLLMS_API_KEY", "test-key")
+
+			fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+			p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+			e := p.newHelpers(&jobRun{id: 109, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+				CLI: "claude", Model: "haiku",
+				FallbackCLI: core.GatewayCLI, FallbackModel: "openllms/review",
+				Weakest: core.ReviewFloorBar,
+			}, t.TempDir())
+			e.gatewayProxyReady = true
+			e.openLLMsConfigured = true
+
+			res, rescued := e.tryTransientOpenLLMsFallback(context.Background(), "haiku", "prompt", panelLeadSchema, 15*time.Second, true, errors.New("transient claude crash"))
+			if !rescued || len(res.out) == 0 {
+				t.Fatalf("%s: expected local OpenLLMs rescue, got rescued=%v res=%+v", kind, rescued, res)
+			}
+			if gwCalls.Load() != 1 {
+				t.Errorf("%s: gateway calls = %d, want 1", kind, gwCalls.Load())
+			}
+		})
 	}
 }

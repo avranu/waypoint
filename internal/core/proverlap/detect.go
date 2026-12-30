@@ -1,6 +1,8 @@
 package proverlap
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path"
 	"slices"
@@ -97,6 +99,96 @@ func IsTestFile(p string) bool {
 		}
 	}
 	return strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")
+}
+
+// ProductionDiffHash computes a deterministic SHA-256 hex digest over ALL
+// non-test, non-noise, non-lockfile file diff sections AND all sharedFiles
+// (including shared test files) in both diffA and diffB. Both oldPath and
+// newPath of renames are checked so renaming a production file to a test/noise
+// file is never skipped. Returns "" when either diff is empty, contains
+// unparsed sections, or has a collapsed non-skipped section lacking hunks and
+// blob hashes (fail-closed, e.g. GitLab collapsed diffs).
+func ProductionDiffHash(sharedFiles []string, diffA, diffB string) string {
+	if strings.TrimSpace(diffA) == "" || strings.TrimSpace(diffB) == "" {
+		return ""
+	}
+	sharedSet := make(map[string]bool, len(sharedFiles))
+	for _, sf := range sharedFiles {
+		if sf = strings.TrimSpace(sf); sf != "" {
+			sharedSet[sf] = true
+		}
+	}
+	isIgnorable := func(p string) bool {
+		if p == "" {
+			return true
+		}
+		if sharedSet[p] {
+			return false
+		}
+		return IsTestFile(p) || IsNoisePath(p) || IsLockfile(p)
+	}
+	hasBodyOrBlob := func(text string) bool {
+		return strings.Contains(text, "\n@@ ") || strings.Contains(text, "\nindex ")
+	}
+	collectProd := func(diff string) (map[string]string, bool) {
+		sections := splitDiffSections(diff)
+		if len(sections) == 0 {
+			return nil, false
+		}
+		out := map[string]string{}
+		for _, sec := range sections {
+			t := strings.TrimRight(sec.text, "\n")
+			if t == "" {
+				continue
+			}
+			// Fail closed on unparsed sections (pure renames/binary/mode-only
+			// without ---/+++ headers) so we never silently ignore a file change.
+			if sec.path == "" {
+				return nil, false
+			}
+			// Skip only when EVERY non-empty side (oldPath and newPath) is a
+			// non-shared test/noise/lockfile.
+			if isIgnorable(sec.oldPath) && isIgnorable(sec.newPath) && isIgnorable(sec.path) {
+				continue
+			}
+			// Fail closed on collapsed diffs (e.g. GitLab empty d.Diff) that
+			// emit only file headers with neither hunks nor git index blobs.
+			if !hasBodyOrBlob(t) {
+				return nil, false
+			}
+			key := sec.path
+			if sec.oldPath != "" && sec.newPath != "" && sec.oldPath != sec.newPath {
+				key = sec.oldPath + "->" + sec.newPath
+			}
+			if prev, ok := out[key]; ok {
+				out[key] = prev + "\n" + t
+			} else {
+				out[key] = t
+			}
+		}
+		return out, true
+	}
+	secA, okA := collectProd(diffA)
+	secB, okB := collectProd(diffB)
+	if !okA || !okB || (len(secA) == 0 && len(secB) == 0) {
+		return ""
+	}
+	writeSide := func(h interface{ Write([]byte) (int, error) }, label string, m map[string]string) {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		fmt.Fprintf(h, "%s:%d\n", label, len(keys))
+		for _, k := range keys {
+			v := m[k]
+			fmt.Fprintf(h, "file:%d:%s:%d:%s\n", len(k), k, len(v), v)
+		}
+	}
+	h := sha256.New()
+	writeSide(h, "A", secA)
+	writeSide(h, "B", secB)
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // HasCandidateSharedFiles reports whether a and b share at least one

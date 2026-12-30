@@ -978,3 +978,62 @@ func TestGatewayHelperFreeOnlyNoModelAtBarDoesNotPoisonSharedPark(t *testing.T) 
 		t.Fatal("free-only request_review no_model_at_bar flipped normalWaits(pid) to true")
 	}
 }
+
+// TestGatewayHelperChatTopLevelExcludeDerivedFromPrimaryAudit proves that
+// GatewayHelperChat sends OpenLLMs family exclusion at top-level body["exclude"]
+// (never buried inside body["routing"]), gated on GatewayExclude, and derives
+// the primary audit's model family even when Helpers.Exclude was not persisted.
+func TestGatewayHelperChatTopLevelExcludeDerivedFromPrimaryAudit(t *testing.T) {
+	be := newBabysitEnv(t)
+	var gotBody map[string]any
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+		_, _ = io.WriteString(w, `{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"ok\":true}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}`)
+	}))
+	defer gw.Close()
+	setupHelperGateway(t, be.s, gw.URL, "olm_excl_key", []string{GatewayRoutes, GatewayFallbacks, GatewayRouting, GatewayExclude})
+
+	yes := true
+	r1, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+		Name: "runner-excl", Version: "test",
+		CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}},
+		Features: []string{FeatureAudit, FeatureGatewayHelpers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Helpers.Exclude intentionally empty: GatewayHelperChat must still derive
+	// Claude exclusion from the primary claude/sonnet audit job.
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI: claudeCLI, Model: "sonnet", Prompt: "Audit", Repo: "https://git.example.com/me/app.git",
+		Base: "main", ReadOnly: true, Permission: AgentRead,
+		Helpers: &AuditHelpers{CLI: GatewayCLI, Model: helperFallbackModel, Verify: true},
+	})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: be.admin.User.ID, Input: rawIn, Source: auditSource, SourceID: 205, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r1.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("poll = %+v, %v", w, err)
+	}
+
+	userMsg := json.RawMessage(`{"role":"user","content":"verify finding"}`)
+	resp, err := be.s.GatewayHelperChat(be.ctx, be.admin, job.ID, GatewayHelperChatRequest{Role: "verify", Messages: []json.RawMessage{userMsg}})
+	if err != nil || resp.ErrorKind != "" {
+		t.Fatalf("GatewayHelperChat(verify) = %+v, err=%v", resp, err)
+	}
+	topExcl, _ := gotBody["exclude"].([]any)
+	if len(topExcl) == 0 {
+		t.Fatalf("expected top-level body[\"exclude\"] populated from primary Claude audit, got body=%+v", gotBody)
+	}
+	if routing, ok := gotBody["routing"].(map[string]any); ok {
+		if _, leaked := routing["exclude"]; leaked {
+			t.Fatalf("exclude must be top-level, not inside body[\"routing\"]: %+v", routing)
+		}
+	}
+}

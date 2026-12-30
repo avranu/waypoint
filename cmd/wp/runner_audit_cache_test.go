@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestDriversResumeAndSessionCapture(t *testing.T) {
@@ -896,8 +898,15 @@ func TestWarmAuditRetentionNegativeGates(t *testing.T) {
 	if got := warmAuditTTL("cursor", -1); got != 0 {
 		t.Fatalf("warmAuditTTL(cursor, -1) = %v, want 0", got)
 	}
-	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") {
+	if warmAuditCLISupported("codex") || warmAuditCLISupported("gateway") || !warmAuditCLISupported("CURSOR") || !warmAuditCLISupported(" claude ") || !warmAuditCLISupported("antigravity") {
 		t.Fatal("warmAuditCLISupported mismatch with core.WarmAuditCLISupported")
+	}
+	// Audit 6989.22: warmAuditTTL default must match core.WarmAuditDefaultTTLSecs for every CLI.
+	for _, cli := range []string{"cursor", "claude", "antigravity", "other"} {
+		want := time.Duration(core.WarmAuditDefaultTTLSecs(cli)) * time.Second
+		if got := warmAuditTTL(cli, 0); got != want {
+			t.Errorf("warmAuditTTL(%q, 0) = %v, want %v (core.WarmAuditDefaultTTLSecs)", cli, got, want)
+		}
 	}
 }
 
@@ -1000,6 +1009,7 @@ func TestWarmAuditTTLBoundaries(t *testing.T) {
 		{"cursor", -5, 0},
 		{"cursor", 0, warmAuditDefaultCursorTTL},
 		{"claude", 0, warmAuditDefaultClaudeTTL},
+		{"antigravity", 0, warmAuditDefaultAntigravityTTL},
 		{"other", 0, warmAuditDefaultOtherTTL},
 		{"cursor", 900, 15 * time.Minute},
 		{"cursor", int((warmAuditMaxTTL + time.Hour) / time.Second), warmAuditMaxTTL},

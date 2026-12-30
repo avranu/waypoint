@@ -24,9 +24,11 @@ const legacyReviewFloorBar = "deepseek-v4.1-flash"
 const qwen4FloorModel = "qwen4-35b-a3b"
 
 // reviewFloorBar is the minimum of every code-review, audit, and safety-screen
-// request that has no higher one (WP-1440, WP-2977). It is a comma-separated
-// list of concrete model names the gateway rates (serialized to OpenLLMs as a
-// JSON array in routing.weakest), not a route.
+// request that has no higher one (WP-1440, WP-2977). Its canonical value lives
+// in contracts.go as ReviewFloorBar so lower coremap groups and cmd/wp share it
+// without upward edges; it is a comma-separated list of concrete model names
+// the gateway rates (serialized to OpenLLMs as a JSON array in
+// routing.weakest), not a route.
 //
 // Purposes intentionally left without a weakest bar (assessed in WP-2977):
 // prep/prep_trial (surplus exploration ranked by merged-diff hit feedback),
@@ -35,7 +37,7 @@ const qwen4FloorModel = "qwen4-35b-a3b"
 // tasks (title, pr_body, work_log, story, breakdown, estimate, automation) —
 // leaving them unbarred keeps both local Qwen4 and fast small free models
 // eligible without introducing unnecessary no_model_at_bar 503s.
-const reviewFloorBar = legacyReviewFloorBar + ", " + qwen4FloorModel
+const reviewFloorBar = ReviewFloorBar
 
 // canonicalWeakestKey returns an order-, case-, and whitespace-insensitive
 // canonical key for a weakest model bar (deduplicating repeated entries).
@@ -105,9 +107,6 @@ const trustedAuditBar = "grok-4.7-medium"
 // out for the few at Sonnet's level. Not "haiku", for the same reason as
 // trustedAuditBar: that is one of the gateway's routes.
 const elevatedAuditBar = "claude haiku"
-
-// ReviewFloorBar is the exported alias of reviewFloorBar for cmd/wp helpers.
-const ReviewFloorBar = reviewFloorBar
 
 // ElevatedAuditBar is the exported alias of elevatedAuditBar for cmd/wp helpers.
 const ElevatedAuditBar = elevatedAuditBar

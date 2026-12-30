@@ -60,7 +60,7 @@ func (s *Service) selectReconcileRunner(ctx context.Context, projectID int64, pr
 		{assessorCLI, assessorModel},                     // antigravity / gemini-4-neon-high
 		{assessorCLI, antigravitySonnetAuditModel.Model}, // antigravity / 3P sonnet fallback (WP-2514)
 		{"codex", ""},
-		{"opencode", opencode.OpenLLMsFree},
+		{"opencode", opencode.OpenLLMsReview},
 		{"cursor", ""},
 		{claudeCLI, "sonnet"},
 	}
@@ -489,6 +489,11 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 			KeepOnTimeout: false,
 			JSONSchema:    proverlap.DecisionSchemaJSON(),
 		}
+		if pick.cli == "opencode" && opencode.IsOpenLLMs(pick.model) {
+			aj.Model = opencode.OpenLLMsCode
+			aj.GatewayWeakest = reviewFloorBar
+			aj.GatewayPaid = "never"
+		}
 	} else {
 		// Stage 1: strictly read-only assessment so checkPreRoundConflict never
 		// forces a merge and deliver() never pushes unwanted commits.
@@ -502,6 +507,11 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 			Permission:  AgentRead,
 			WorkTimeout: prReconcileWorkTimeout,
 			JSONSchema:  proverlap.DecisionSchemaJSON(),
+		}
+		if pick.cli == "opencode" && opencode.IsOpenLLMs(pick.model) {
+			aj.Model = opencode.OpenLLMsReview
+			aj.GatewayWeakest = reviewFloorBar
+			aj.GatewayPaid = "never"
 		}
 	}
 	rawInput, err := json.Marshal(aj)

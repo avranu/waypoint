@@ -2524,6 +2524,7 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 	}
 	if permission == AgentRead {
 		in.ReadOnly = true
+		in.NoTools = true
 		in.TokenReadOnly = false
 	}
 	if strings.EqualFold(strings.TrimSpace(in.CLI), "opencode") && opencode.IsOpenLLMs(in.Model) {

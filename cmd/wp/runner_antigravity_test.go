@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestAntigravityDriver(t *testing.T) {
@@ -160,6 +163,74 @@ func TestAntigravityDriverRepeatedAnswer(t *testing.T) {
 	}
 }
 
+func TestAntigravityDriverResumeAndSlashCommandStripping(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "job4-work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := agyReadGuard
+	t.Cleanup(func() {
+		agyReadGuard = old
+	})
+	agyReadGuard = func() error { return nil }
+
+	pSupported := &runnerProc{clis: []runnerCLI{{Name: "antigravity", disableSlash: true, disableSlashKnown: true}}}
+	pOld := &runnerProc{clis: []runnerCLI{{Name: "antigravity", disableSlash: false, disableSlashKnown: true}}}
+
+	// Read-only resumes cleanly with --resume, seeds sessionID from ResumeSession,
+	// and keeps --mode plan intact (no --disable-slash-commands, which disables --mode plan in agy).
+	readIn := agentJob{CLI: "antigravity", Permission: "read", ResumeSession: "conv-agy-99"}
+	dRead, err := pSupported.buildDriver(context.Background(), readIn, "follow-up", work)
+	if err != nil {
+		t.Fatalf("buildDriver read resume: %v", err)
+	}
+	if dRead.sessionID != "conv-agy-99" {
+		t.Errorf("read driver initial sessionID = %q, want %q", dRead.sessionID, "conv-agy-99")
+	}
+	rIdx := slices.Index(dRead.args, "--resume")
+	if rIdx < 0 || rIdx+1 >= len(dRead.args) || dRead.args[rIdx+1] != "conv-agy-99" {
+		t.Errorf("read args missing --resume conv-agy-99: %v", dRead.args)
+	}
+	if slices.Contains(dRead.args, "--disable-slash-commands") {
+		t.Errorf("read --mode plan must not pass --disable-slash-commands: %v", dRead.args)
+	}
+
+	// Subagent step_update events (both nested step_update.conversation_id and
+	// top-level conversation_id on step_update) must not clobber the root sessionID.
+	dRead.line([]byte(`{"event":"init","conversation_id":"root-conv-1"}`), newLogSink())
+	dRead.line([]byte(`{"event":"step_update","conversation_id":"subagent-top-9","step_update":{"conversation_id":"subagent-conv-9","step_index":1,"step_type":"agent_response","text_delta":"hi"}}`), newLogSink())
+	if dRead.sessionID != "root-conv-1" {
+		t.Errorf("subagent step_update clobbered root sessionID: got %q, want %q", dRead.sessionID, "root-conv-1")
+	}
+
+	// Option-like ResumeSession must be rejected.
+	if _, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read", ResumeSession: "--danger"}, "hi", work); err == nil {
+		t.Error("expected error for option-like ResumeSession")
+	}
+
+	// Non-plan edit_run ignores ResumeSession and passes --disable-slash-commands when probed supported.
+	editIn := agentJob{CLI: "antigravity", Permission: "edit_run", ResumeSession: "conv-agy-99"}
+	dEdit, err := pSupported.buildDriver(context.Background(), editIn, "fix", work)
+	if err != nil {
+		t.Fatalf("buildDriver edit_run: %v", err)
+	}
+	if slices.Contains(dEdit.args, "--resume") {
+		t.Errorf("non-read-only antigravity must ignore ResumeSession: %v", dEdit.args)
+	}
+	if !slices.Contains(dEdit.args, "--disable-slash-commands") {
+		t.Errorf("non-plan antigravity should pass --disable-slash-commands when supported: %v", dEdit.args)
+	}
+
+	// When the installed agy binary predates --disable-slash-commands, omit it.
+	dOld, err := pOld.buildDriver(context.Background(), agentJob{CLI: "antigravity", Permission: "edit_run"}, "fix", work)
+	if err != nil {
+		t.Fatalf("buildDriver old agy: %v", err)
+	}
+	if slices.Contains(dOld.args, "--disable-slash-commands") {
+		t.Errorf("must omit --disable-slash-commands when agy probe reports unsupported: %v", dOld.args)
+	}
+}
+
 // WP-2840: agy reporting status=SUCCESS with empty/whitespace response and no
 // structured_output must fail with an answer-missing error (preserving tokens)
 // rather than succeeding with an empty answer.
@@ -241,5 +312,46 @@ func TestAntigravityDriverEmptyResultFails(t *testing.T) {
 	_, structured, _, err := d.finish(nil)
 	if err != nil || string(structured) != `{"summary":"ok"}` {
 		t.Fatalf("structured-only result: structured=%s err=%v, want {\"summary\":\"ok\"}", structured, err)
+	}
+}
+
+// c12596: refreshCLIsOnce must store capability-only updates when disableSlash
+// and disableSlashKnown become known on a later probe without a version change.
+func TestRefreshCLIsOnceStoresDisableSlashCapabilityChange(t *testing.T) {
+	yes := true
+	p := newTestProc(t)
+	p.setCLIs([]runnerCLI{{
+		Name:     "antigravity",
+		Version:  "1.5.18",
+		SignedIn: &yes,
+		Detail:   "2 models available",
+	}})
+
+	origDetect := detectCLIsFn
+	origT3 := detectT3ModelsFn
+	origRates := detectT3ModelRatesFn
+	t.Cleanup(func() {
+		detectCLIsFn = origDetect
+		detectT3ModelsFn = origT3
+		detectT3ModelRatesFn = origRates
+	})
+	detectCLIsFn = func(context.Context) []runnerCLI {
+		return []runnerCLI{{
+			Name:              "antigravity",
+			Version:           "1.5.18",
+			SignedIn:          &yes,
+			Detail:            "2 models available",
+			disableSlash:      true,
+			disableSlashKnown: true,
+		}}
+	}
+	detectT3ModelsFn = func() []core.RunnerT3Model { return nil }
+	detectT3ModelRatesFn = func() []core.ModelPrice { return nil }
+
+	p.refreshCLIsOnce(context.Background())
+
+	got := p.cliInfo("antigravity")
+	if got == nil || !got.disableSlashKnown || !got.disableSlash {
+		t.Fatalf("after capability-only refresh, cliInfo(antigravity) = %+v, want disableSlash=true disableSlashKnown=true", got)
 	}
 }
