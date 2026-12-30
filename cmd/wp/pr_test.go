@@ -24,7 +24,13 @@ func TestCLIPullRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forgePeople(t, e, me, f)
+	if _, err := e.svc.SetForgePeople(ctx, me, f.ID, []core.ForgePersonInput{
+		{Login: "robin", User: me.User.Username, PersonOnly: true},
+		{Login: "sam", User: me.User.Username, PersonOnly: true},
+		{Login: "claude", Agent: true}, // admin-listed agent account for PR #4 (WP-2706)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +62,7 @@ func TestCLIPullRequests(t *testing.T) {
 		e.svc.Wait()
 	}
 	hook(3, "A person's change.", "sam")
-	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>", "robin")
+	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>", "claude")
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 
 	out := e.wp("pr")
@@ -64,7 +70,7 @@ func TestCLIPullRequests(t *testing.T) {
 		t.Errorf("wp pr:\n%s", out)
 	}
 	out = e.wp("pr", "show", "3")
-	if !strings.Contains(out, "robin/waypoint#3  Change 3  [open]") || !strings.Contains(out, "Not ready:") || !strings.Contains(out, "checks haven't been read yet") {
+	if !strings.Contains(out, "robin/waypoint#3  <untrusted>Change 3</untrusted>  [open]") || !strings.Contains(out, "Not ready:") || !strings.Contains(out, "checks haven't been read yet") {
 		t.Errorf("wp pr show:\n%s", out)
 	}
 	if !strings.Contains(out, "Armed by Merge automatically (repo setting)") || !strings.Contains(out, "scanner/codeql on abc1233 until") {

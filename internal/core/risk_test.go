@@ -132,6 +132,7 @@ func TestDesignAndPRRisk(t *testing.T) {
 // review takes the factor away.
 func TestIssueRiskMatchesSearch(t *testing.T) {
 	e := newEnv(t)
+	e.s.AllowUnconfiguredSafetyClear = true // tests provenance risk factors without configuring an AI screen model
 	p := e.project(e.admin, "Risky", "")
 	agent := asAgent(e.admin, "anthropic/claude-opus-5-5")
 	mk := func(a *Actor, title string) string { return e.issue(a, IssueInput{Project: p.Key, Title: title}).Key }
@@ -307,6 +308,7 @@ func TestRiskOfOtherKinds(t *testing.T) {
 
 func TestPullRisk(t *testing.T) {
 	e := newEnv(t)
+	e.s.AllowUnconfiguredSafetyClear = true // tests pull provenance risk without configuring an AI screen model
 	p := e.project(e.admin, "Pulls", "")
 	agent := asAgent(e.admin, "anthropic/claude-opus-5-5")
 	f := e.forge("forgejo", "https://git.example.com", false)

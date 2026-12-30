@@ -54,6 +54,16 @@ type ForgePR struct {
 	// in the transaction that stores it: a head no review read is never an
 	// open row the setting could arm first (audit 5311.2).
 	declineArm bool
+	// botChecked, botHold, and botSkippedText: dependency-bot screening result
+	// computed by recordPR outside its transaction (the screen may call a model,
+	// WP-2710). If a dependency-bot PR reaches screenPull without botChecked,
+	// screenPull fails closed and holds it. botSkippedText is set when a
+	// settled dependency-bot PR records its state transition during a transient
+	// screen outage while keeping its previously-screened title, so callers
+	// must skip mention scanning on its unscreened body (audit 5940.2).
+	botChecked     bool
+	botHold        bool
+	botSkippedText bool
 }
 
 // LineComment is one line comment of a review, on the new side of the diff.
