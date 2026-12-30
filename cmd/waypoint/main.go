@@ -133,7 +133,7 @@ func preDeployBackupKeep(log *slog.Logger) int {
 
 // checkReportURLs reads WAYPOINT_CHECK_REPORT_URLS, a comma-separated list of
 // trusted check-status report URL prefixes (for example,
-// http://10.2.0.246:15380/reports/). Invalid values log a warning and leave
+// http://10.9.0.10:15380/reports/). Invalid values log a warning and leave
 // external check report fetching disabled.
 func checkReportURLs(log *slog.Logger) []string {
 	raw := strings.TrimSpace(os.Getenv("WAYPOINT_CHECK_REPORT_URLS"))

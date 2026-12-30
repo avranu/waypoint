@@ -295,12 +295,12 @@ func TestPRLogRunnerFault(t *testing.T) {
 // neutralizing hostile <untrusted> tags in descriptions and reports.
 func TestPRLogCheckDescriptionAndReport(t *testing.T) {
 	var withReport prLogs
-	raw := `{"number":47,"head_sha":"abc1234","checks":[{"name":"forge-checks/codeql","state":"failed","description":"4 new (4 blocking), 5 in all","from":"report","excerpt":"# CodeQL on Homelab/egress#47\n\n## 4 new, 4 blocking\n","lines":10,"shown":10,"found":true}]}`
+	raw := `{"number":47,"head_sha":"abc1234","checks":[{"name":"forge-checks/codeql","state":"failed","description":"4 new (4 blocking), 5 in all","from":"report","excerpt":"# CodeQL on robin/egress#47\n\n## 4 new, 4 blocking\n","lines":10,"shown":10,"found":true}]}`
 	if err := json.Unmarshal([]byte(raw), &withReport); err != nil {
 		t.Fatal(err)
 	}
 	out := withReport.text(false)
-	if !strings.Contains(out, "== forge-checks/codeql\n4 new (4 blocking), 5 in all\n<untrusted>\n# CodeQL on Homelab/egress#47") {
+	if !strings.Contains(out, "== forge-checks/codeql\n4 new (4 blocking), 5 in all\n<untrusted>\n# CodeQL on robin/egress#47") {
 		t.Errorf("with report:\n%s", out)
 	}
 

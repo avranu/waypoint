@@ -70,7 +70,7 @@ type checkReportPrefix struct {
 
 // ParseCheckReportURLs parses WAYPOINT_CHECK_REPORT_URLS: a comma-separated
 // list of trusted http(s) origins or path prefixes (for example,
-// "http://10.2.0.246:15380/reports/" or "https://checks.example.com"). Empty
+// "http://10.9.0.10:15380/reports/" or "https://checks.example.com"). Empty
 // input returns nil, nil.
 func ParseCheckReportURLs(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {

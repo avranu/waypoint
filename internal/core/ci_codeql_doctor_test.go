@@ -15,7 +15,7 @@ func TestCIDoctorSurfacesRunnerMissingCodeqlImage(t *testing.T) {
 
 	// Admin's runner with missing WP_CODEQL_IMAGE.
 	bad, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-		Name:        "legba-runner",
+		Name:        "runner1",
 		AllowedDirs: []string{"/srv/work"},
 		Features:    []string{FeatureCodeqlMissingImage},
 	})
@@ -53,8 +53,8 @@ func TestCIDoctorSurfacesRunnerMissingCodeqlImage(t *testing.T) {
 		}
 	}
 	slices.Sort(keys)
-	if strings.Join(keys, ",") != "runner_codeql_image:alice-box,runner_codeql_image:legba-runner" {
-		t.Fatalf("admin findings keys = %v, want alice-box and legba-runner", keys)
+	if strings.Join(keys, ",") != "runner_codeql_image:alice-box,runner_codeql_image:runner1" {
+		t.Fatalf("admin findings keys = %v, want alice-box and runner1", keys)
 	}
 
 	// Non-admin only sees their own runner.
@@ -81,7 +81,7 @@ func TestCIDoctorSurfacesRunnerMissingCodeqlImage(t *testing.T) {
 		t.Fatalf("CIDoctor after offline: %v", err)
 	}
 	for _, f := range d.Findings {
-		if f.Key == "runner_codeql_image:legba-runner" {
+		if f.Key == "runner_codeql_image:runner1" {
 			t.Errorf("offline runner still reported: %+v", f)
 		}
 	}

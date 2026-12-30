@@ -764,7 +764,7 @@ func TestCodeqlScanReadsReportThroughWaypointLogs(t *testing.T) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/3") {
 				_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "repo": "robin/waypoint", "number": 3, "state": "open", "head_ref": "b3",
-					"shipping": map[string]any{"checks": []map[string]any{{"name": "forge-checks/codeql", "state": "failed", "url": "http://10.2.0.246:15380/reports/robin/waypoint/abc.md"}}}})
+					"shipping": map[string]any{"checks": []map[string]any{{"name": "forge-checks/codeql", "state": "failed", "url": "http://10.9.0.10:15380/reports/robin/waypoint/abc.md"}}}})
 				return
 			}
 			if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pulls/1/logs") {

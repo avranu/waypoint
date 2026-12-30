@@ -213,8 +213,8 @@ func TestCheckReportURLs(t *testing.T) {
 		t.Errorf("empty = %v, want nil", got)
 	}
 
-	t.Setenv("WAYPOINT_CHECK_REPORT_URLS", "http://10.2.0.246:15380/reports/, https://checks.example.com/reports")
-	if got := checkReportURLs(log); strings.Join(got, ",") != "http://10.2.0.246:15380/reports,https://checks.example.com/reports" {
+	t.Setenv("WAYPOINT_CHECK_REPORT_URLS", "http://10.9.0.10:15380/reports/, https://checks.example.com/reports")
+	if got := checkReportURLs(log); strings.Join(got, ",") != "http://10.9.0.10:15380/reports,https://checks.example.com/reports" {
 		t.Errorf("valid = %v", got)
 	}
 
@@ -222,7 +222,7 @@ func TestCheckReportURLs(t *testing.T) {
 		in     string
 		secret string
 	}{
-		{"http://user:hunter2@10.2.0.246:15380/reports", "hunter2"},
+		{"http://user:hunter2@10.9.0.10:15380/reports", "hunter2"},
 		{"http://user:badpass@bad host:15380/reports", "badpass"},
 		{"http://169.254.169.254/latest/meta-data/", ""},
 	} {

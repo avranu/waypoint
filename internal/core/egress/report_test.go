@@ -12,11 +12,11 @@ import (
 )
 
 func TestParseCheckReportURLs(t *testing.T) {
-	got, err := ParseCheckReportURLs("http://10.2.0.246:15380/reports/, https://CHECKS.example.com:443/reports, http://10.2.0.246:15380/reports")
+	got, err := ParseCheckReportURLs("http://10.9.0.10:15380/reports/, https://CHECKS.example.com:443/reports, http://10.9.0.10:15380/reports")
 	if err != nil {
 		t.Fatalf("ParseCheckReportURLs valid: %v", err)
 	}
-	want := "http://10.2.0.246:15380/reports,https://checks.example.com/reports"
+	want := "http://10.9.0.10:15380/reports,https://checks.example.com/reports"
 	if strings.Join(got, ",") != want {
 		t.Errorf("got %v, want %s", got, want)
 	}
@@ -26,13 +26,13 @@ func TestParseCheckReportURLs(t *testing.T) {
 	}
 
 	for _, bad := range []string{
-		"ftp://10.2.0.246/reports",
+		"ftp://10.9.0.10/reports",
 		"file:///etc/passwd",
-		"http://user:pass@10.2.0.246:15380/reports",
-		"http://10.2.0.246:15380/reports?token=1",
-		"http://10.2.0.246:15380/reports#frag",
-		"http://10.2.0.246:15380/reports/../secret",
-		"http://10.2.0.246:15380/reports/%2e%2e/secret",
+		"http://user:pass@10.9.0.10:15380/reports",
+		"http://10.9.0.10:15380/reports?token=1",
+		"http://10.9.0.10:15380/reports#frag",
+		"http://10.9.0.10:15380/reports/../secret",
+		"http://10.9.0.10:15380/reports/%2e%2e/secret",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://100.100.100.200/latest/meta-data/",
 		"http://metadata.google.internal/computeMetadata/",
@@ -49,7 +49,7 @@ func TestParseCheckReportURLs(t *testing.T) {
 
 func TestCheckReportFetcherMatchAndSecurity(t *testing.T) {
 	f, err := NewCheckReportFetcher([]string{
-		"http://10.2.0.246:15380/reports/",
+		"http://10.9.0.10:15380/reports/",
 		"https://checks.example.com",
 	}, Policy{})
 	if err != nil {
@@ -57,8 +57,8 @@ func TestCheckReportFetcherMatchAndSecurity(t *testing.T) {
 	}
 
 	allowed := []string{
-		"http://10.2.0.246:15380/reports/Homelab/egress/abc123.md",
-		"http://10.2.0.246:15380/reports",
+		"http://10.9.0.10:15380/reports/robin/egress/abc123.md",
+		"http://10.9.0.10:15380/reports",
 		"https://checks.example.com/reports/a/b/c.md",
 		"https://CHECKS.EXAMPLE.COM:443/reports/a/b/c.md",
 	}
@@ -71,21 +71,21 @@ func TestCheckReportFetcherMatchAndSecurity(t *testing.T) {
 	rejected := []string{
 		"",
 		"/reports/owner/repo/sha.md",
-		"https://10.2.0.246:15380/reports/a/b/c.md",               // scheme mismatch
-		"http://10.2.0.246:15381/reports/a/b/c.md",                // port mismatch
-		"http://10.2.0.246:15380/reports-evil/a/b/c.md",           // path prefix boundary
-		"http://10.2.0.246:15380/journal",                         // outside /reports
-		"http://10.2.0.246:15380/reports/../health",               // traversal
-		"http://10.2.0.246:15380/reports/%2e%2e/health",           // encoded traversal
-		"http://10.2.0.246:15380/reports/a%2f..%2fhealth",         // encoded slash
-		"http://10.2.0.246:15380/reports/a\\..\\health",           // backslash
-		"http://user@10.2.0.246:15380/reports/a/b/c.md",           // userinfo
-		"http://10.2.0.246.evil.com:15380/reports/a/b/c.md",       // host suffix spoof
+		"https://10.9.0.10:15380/reports/a/b/c.md",               // scheme mismatch
+		"http://10.9.0.10:15381/reports/a/b/c.md",                // port mismatch
+		"http://10.9.0.10:15380/reports-evil/a/b/c.md",           // path prefix boundary
+		"http://10.9.0.10:15380/journal",                         // outside /reports
+		"http://10.9.0.10:15380/reports/../health",               // traversal
+		"http://10.9.0.10:15380/reports/%2e%2e/health",           // encoded traversal
+		"http://10.9.0.10:15380/reports/a%2f..%2fhealth",         // encoded slash
+		"http://10.9.0.10:15380/reports/a\\..\\health",           // backslash
+		"http://user@10.9.0.10:15380/reports/a/b/c.md",           // userinfo
+		"http://10.9.0.10.evil.com:15380/reports/a/b/c.md",       // host suffix spoof
 		"http://checks.example.com/reports/a/b/c.md",              // https downgrade
 		"http://169.254.169.254/latest/meta-data/",                // metadata IP
 		"http://127.0.0.1:8080/healthz",                           // loopback untrusted
 		"file:///etc/passwd",                                      // non-http scheme
-		"http://10.2.0.246:15380/reports/a.md\r\nX-Injected: yes", // control char
+		"http://10.9.0.10:15380/reports/a.md\r\nX-Injected: yes", // control char
 	}
 	for _, u := range rejected {
 		if f.Match(u) {
@@ -218,10 +218,10 @@ func TestReportAddrAllowedBlocksMetadataAndDNSRebinding(t *testing.T) {
 	if !reportAddrAllowed(netip.MustParseAddr("127.0.0.1"), true, false) {
 		t.Error("loopback refused when allowLoopback=true")
 	}
-	if reportAddrAllowed(netip.MustParseAddr("10.2.0.246"), false, true) {
+	if reportAddrAllowed(netip.MustParseAddr("10.9.0.10"), false, true) {
 		t.Error("private IP allowed when blockPrivate=true")
 	}
-	if !reportAddrAllowed(netip.MustParseAddr("10.2.0.246"), false, false) {
+	if !reportAddrAllowed(netip.MustParseAddr("10.9.0.10"), false, false) {
 		t.Error("private IP refused when blockPrivate=false")
 	}
 }
