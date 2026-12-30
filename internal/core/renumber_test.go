@@ -1136,3 +1136,180 @@ func TestRenumberStackedPRFailClosedAndMemoRefresh(t *testing.T) {
 		t.Errorf("already-merged %s was deleted", m420)
 	}
 }
+
+// WP-2589 + WP-3033: when a stacked child PR (stack-child -> stack-parent) is
+// routed into the root default-branch pass (ref.base == "main", so onDefault
+// is nil and onBase holds main's files), and the child merged main while its
+// open parent lagged main, already-merged main migrations in the child's diff
+// must stay untouched with zero renumber_clash findings, edits to the parent's
+// migration must not be treated as duplicate adds, and the child's own new
+// migration must be renumbered above both main and the parent (citing main,
+// not stack-parent, when moved for WhyBase).
+func TestRenumberRootLineStackedChildLaggingParent(t *testing.T) {
+	const (
+		stackParent = "stack-parent"
+		stackChild  = "stack-child"
+		mainTip     = "main-tip-1"
+	)
+	m402 := rnDir + "0402_model_registry.sql"
+	m421Parent := rnDir + "0421_parent.sql"
+
+	setup := func(t *testing.T, childMig, extraChildDiff string) *shipEnv {
+		t.Helper()
+		se := newShipEnv(t, "forgejo")
+		se.noWaits()
+
+		se.sg.union = unionFake{
+			blobs: true,
+			head: map[string]string{
+				m402:       "CREATE TABLE model_registry (id INTEGER);\n",
+				m421Parent: "CREATE TABLE parent (id INTEGER);\nALTER TABLE parent ADD COLUMN extra TEXT;\n",
+				childMig:   "CREATE TABLE child (id INTEGER);\n",
+			},
+		}
+		se.sg.fileAt[mainTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+		se.sg.fileAt[rnHead+":"+m421Parent] = "CREATE TABLE parent (id INTEGER);\n"
+		se.sg.fileAt[rnHd6+":"+m402] = se.sg.union.head[m402]
+		se.sg.fileAt[rnHd6+":"+m421Parent] = se.sg.union.head[m421Parent]
+		se.sg.fileAt[rnHd6+":"+childMig] = se.sg.union.head[childMig]
+
+		renumberBase.Store(se.sg, &renumberDir{
+			heads: map[string][]string{
+				mainTip: {rnDir + "0001_a.sql", rnDir + "0002_b.sql", m402},
+			},
+		})
+		se.sg.tips = map[string]string{
+			stackParent: rnHead,
+			stackChild:  rnHd6,
+			"main":      mainTip,
+		}
+
+		// PR #5: open parent (stack-parent -> main) lagging main, adds 0421_parent.sql.
+		pr5 := testPR
+		pr5.Number, pr5.HeadRef, pr5.HeadSHA, pr5.HeadRepo, pr5.Title, pr5.BaseRef = 5, stackParent, rnHead, "me/app", "Parent", "main"
+		// PR #6: open child (stack-child -> stack-parent) that merged main,
+		// modifies 0421_parent.sql, and adds childMig.
+		pr6 := testPR
+		pr6.Number, pr6.HeadRef, pr6.HeadSHA, pr6.HeadRepo, pr6.Title, pr6.BaseRef = 6, stackChild, rnHd6, "me/app", "Child", stackParent
+
+		se.sg.tipErr = errors.New("not yet")
+		se.pullHook("opened", pr5)
+		se.pullHook("opened", pr6)
+		se.s.Wait()
+		se.sg.tipErr = nil
+
+		modParent := "diff --git a/" + m421Parent + " b/" + m421Parent + "\n--- a/" + m421Parent + "\n+++ b/" + m421Parent + "\n@@ -1 +1,2 @@\n CREATE TABLE parent (id INTEGER);\n+ALTER TABLE parent ADD COLUMN extra TEXT;\n"
+		se.sg.mu.Lock()
+		se.sg.diffs[rnHead] = addDiff(m421Parent)
+		se.sg.diffs[rnHd6] = addDiff(m402, childMig) + modParent + extraChildDiff
+		se.sg.mu.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+			t.Fatal(err)
+		}
+		renumberSeen.Delete(se.s.lineRunKey(rnRef(se)))
+		return se
+	}
+
+	t.Run("child_below_main_cites_main_and_keeps_merged_untouched", func(t *testing.T) {
+		m401Child := rnDir + "0401_child.sql"
+		se := setup(t, m401Child, "")
+
+		se.s.renumberPass(se.ctx, rnRef(se), mainTip, nil)
+		se.s.Wait()
+
+		if len(se.sg.union.log) != 1 {
+			t.Fatalf("expected exactly 1 commit, got %q", se.sg.union.log)
+		}
+		want := "commit: Merge queue: renumber 0401_child.sql to 0422_child.sql (its number is not above the highest on main)"
+		if se.sg.union.log[0] != want {
+			t.Fatalf("commit = %q, want %q", se.sg.union.log[0], want)
+		}
+		h := se.sg.union.head
+		if _, ok := h[m402]; !ok {
+			t.Errorf("already-merged %s was deleted from child branch", m402)
+		}
+		if _, ok := h[m421Parent]; !ok {
+			t.Errorf("parent migration %s was deleted from child branch", m421Parent)
+		}
+		if _, ok := h[m401Child]; ok {
+			t.Errorf("old child migration %s was not removed", m401Child)
+		}
+		if h[rnDir+"0422_child.sql"] != "CREATE TABLE child (id INTEGER);\n" {
+			t.Errorf("renamed child migration missing or altered: %q", h[rnDir+"0422_child.sql"])
+		}
+		vis := func(int64, string) (string, bool) { return se.p.Key, true }
+		findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected zero renumber_clash findings, got %+v", findings)
+		}
+	})
+
+	t.Run("child_colliding_with_parent_renumbers_above_parent_and_keeps_merged_untouched", func(t *testing.T) {
+		m421Child := rnDir + "0421_child.sql"
+		se := setup(t, m421Child, "")
+
+		se.s.renumberPass(se.ctx, rnRef(se), mainTip, nil)
+		se.s.Wait()
+
+		if len(se.sg.union.log) != 1 {
+			t.Fatalf("expected exactly 1 commit, got %q", se.sg.union.log)
+		}
+		want := "commit: Merge queue: renumber 0421_child.sql to 0422_child.sql (its number is taken by #5)"
+		if se.sg.union.log[0] != want {
+			t.Fatalf("commit = %q, want %q", se.sg.union.log[0], want)
+		}
+		h := se.sg.union.head
+		if _, ok := h[m402]; !ok {
+			t.Errorf("already-merged %s was deleted from child branch", m402)
+		}
+		if _, ok := h[m421Parent]; !ok {
+			t.Errorf("parent migration %s was deleted from child branch", m421Parent)
+		}
+		if _, ok := h[m421Child]; ok {
+			t.Errorf("old child migration %s was not removed", m421Child)
+		}
+		if h[rnDir+"0422_child.sql"] != "CREATE TABLE child (id INTEGER);\n" {
+			t.Errorf("renamed child migration missing or altered: %q", h[rnDir+"0422_child.sql"])
+		}
+		vis := func(int64, string) (string, bool) { return se.p.Key, true }
+		findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 0 {
+			t.Fatalf("expected zero renumber_clash findings, got %+v", findings)
+		}
+	})
+
+	t.Run("child_different_number_duplicate_suffix_still_flagged", func(t *testing.T) {
+		m421Child := rnDir + "0421_child.sql"
+		m430Dup := rnDir + "0430_model_registry.sql"
+		se := setup(t, m421Child, addDiff(m430Dup))
+		se.sg.union.head[m430Dup] = "CREATE TABLE model_registry_dup (id INTEGER);\n"
+		se.sg.fileAt[rnHd6+":"+m430Dup] = se.sg.union.head[m430Dup]
+
+		se.s.renumberPass(se.ctx, rnRef(se), mainTip, nil)
+		se.s.Wait()
+
+		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_child.sql to 0431_child.sql") {
+			t.Fatalf("expected only 0421_child.sql to renumber above 0430, got %q", se.sg.union.log)
+		}
+		if _, ok := se.sg.union.head[m402]; !ok {
+			t.Errorf("already-merged %s was deleted from child branch", m402)
+		}
+		if _, ok := se.sg.union.head[m430Dup]; !ok {
+			t.Errorf("duplicate-suffix migration %s should not have been renamed/deleted", m430Dup)
+		}
+		vis := func(int64, string) (string, bool) { return se.p.Key, true }
+		findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || findings[0].PR != 6 || !strings.Contains(findings[0].Detail, "0430_model_registry.sql duplicates 0402_model_registry.sql already on main") {
+			t.Fatalf("expected duplicate-suffix clash finding against main for PR #6, got %+v", findings)
+		}
+	})
+}
