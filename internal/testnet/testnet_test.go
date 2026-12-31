@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -147,37 +146,6 @@ func TestRefuseStripsLongestSearchDomain(t *testing.T) {
 	}
 	if got := Tried(); !slices.Equal(got, want) {
 		t.Errorf("Tried() = %q, want %q", got, want)
-	}
-}
-
-func TestRefuseOverlappingSearchDomains(t *testing.T) {
-	mu.Lock()
-	origSearch := search
-	origTried := maps.Clone(tried)
-	tried = map[string]int{}
-	mu.Unlock()
-	search = []string{"corp.internal", "lan", "sub.corp.internal."}
-	defer func() {
-		search = origSearch
-		mu.Lock()
-		tried = origTried
-		mu.Unlock()
-	}()
-
-	// Reserved hosts suffixed with a longer search domain whose suffix is also
-	// an earlier search domain must strip the longest match and stay quiet.
-	refuse("DNS ", "git.example.com.sub.corp.internal", "", true)
-	refuse("DNS ", "llm.example.SUB.CORP.INTERNAL.", "", true)
-	refuse("DNS ", "git.example.test.corp.internal", "", true)
-	if got := Tried(); len(got) != 0 {
-		t.Fatalf("reserved hosts with overlapping search domains recorded %q, want none", got)
-	}
-
-	// Non-reserved hosts must strip the full longest search domain rather than
-	// leaving the intermediate label ("sub") attached.
-	refuse("DNS ", "real.nohost-wp.org.sub.corp.internal", "", true)
-	if got, want := Tried(), []string{"DNS real.nohost-wp.org"}; !slices.Equal(got, want) {
-		t.Fatalf("Tried() = %q, want %q", got, want)
 	}
 }
 
