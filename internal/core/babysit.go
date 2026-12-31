@@ -937,6 +937,13 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if id == 0 {
 		return
 	}
+	// Wake any stacked children held behind this PR when its CI, arming,
+	// conflict/mergeability, supersede, or open/closed state changes — even
+	// when the parent itself has no active babysit row (Audit #7340.1).
+	switch e.Kind {
+	case EvPRCI, EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed:
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(context.WithoutCancel(ctx), id) })
+	}
 	var n int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
 		return
@@ -1924,7 +1931,13 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 					}
 				}
 			}
-			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
+			wait := s.roundWait(ctx, b.Round, b.JobID)
+			if isAnyQuotaWait(wait) && pr.QueuedAt != nil {
+				s.leaveQueueWhy(ctx, pr, wait)
+				pr.QueuedAt = nil
+				s.nudgeLine(ctx, pr)
+			}
+			s.setState(ctx, b, pr, BabysitWorking, wait)
 			return
 		}
 		s.recordRoundOutcome(ctx, b.ID, b.JobID)
@@ -2210,6 +2223,24 @@ afterQueuedJob:
 		}
 		s.babysitTell(ctx, b, pr, key, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 	case pr.ArmedAt != nil && mergeWaitIn(rd.Reasons) != "":
+		if root := s.rootLineOf(ctx, pr); root.base != "" && root.base != pr.BaseRef &&
+			pr.CIState == CIPassed && sameSHA(pr.ciSHA, pr.HeadSHA) && !s.hasNonStackBlockingReason(pr, rd.Reasons) {
+			// Stacked PR whose own checks and reviews are settled: if it is
+			// actively riding a live candidate on the root merge line, reflect
+			// that state without kicking it out; otherwise wake the root line
+			// only on state/wait transitions so we don't spin gathers every tick
+			// while an unsettled parent blocks admission (WP-ADR153 pt 3).
+			if s.inLiveCandidate(ctx, pr, root.base) {
+				s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+root.base+" (stacked on "+pr.BaseRef+")")
+				return
+			}
+			wait := mergeWaitIn(rd.Reasons)
+			if b.State != BabysitWatching || b.Wait != wait {
+				s.lineChangedAsync(root)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
+			return
+		}
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, mergeWaitIn(rd.Reasons))
 			pr.QueuedAt = nil
@@ -2623,6 +2654,12 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		return
 	}
 	if forced == nil && b.early == nil && !conflict && len(comments) == 0 && len(findings) == 0 && !churnHold && s.waitForBaseRed(ctx, b, pr, failed, churn) {
+		return
+	}
+	// Stacked-parent hold runs AFTER waitForBaseRed so children in a base-red
+	// hold still refresh base tips and recover when base turns green first
+	// (Audit #7340.6).
+	if forced == nil && s.shouldHoldForStackedParent(ctx, b, pr) {
 		return
 	}
 	stuck := false
@@ -3875,6 +3912,7 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	// rewrite of it is the same hold, not a new one.
 	enteredNeedsPerson := state == BabysitNeedsPerson && (b.State != BabysitNeedsPerson ||
 		b.NeedsPersonReasonKind != "" && b.NeedsPersonReasonKind != reasonKind)
+	prevState := b.State
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
@@ -3930,6 +3968,10 @@ func (s *Service) setStateMeta(ctx context.Context, b *Babysit, pr *PullRequest,
 	b.NeedsPersonReasonKind, b.NeedsPersonTriggerSite = reasonKind, triggerSite
 	if stampDefer {
 		b.liveDeferSHA, b.liveDeferAt = newDeferSHA, newDeferAt
+	}
+	if pr != nil && ((isUnstableParentBabysitState(prevState) && !isUnstableParentBabysitState(state)) || (prevState != BabysitReady && state == BabysitReady)) {
+		pCopy := *pr
+		s.goBG(func() { s.nudgeStackedChildren(context.WithoutCancel(ctx), &pCopy) })
 	}
 	if enteredNeedsPerson {
 		cat := needsperson.CategoryFor(reasonKind)

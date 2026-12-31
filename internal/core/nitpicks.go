@@ -396,6 +396,15 @@ func (s *Service) waiveNitpicks(ctx context.Context, b *Babysit, pr *PullRequest
 	return arm == NitpickWaived
 }
 
+// markNitpickSweep records how a sweep ended: finished (nitpicks_swept_at),
+// or with a bot comment the safety screen failed to read, which
+// retryNitpickSweeps comes back for (nitpicks_retry_at). Its arguments are
+// skipped, now, skipped, now, pull request.
+const markNitpickSweep = `UPDATE pull_requests SET
+	nitpicks_swept_at = CASE WHEN ? THEN nitpicks_swept_at ELSE ? END,
+	nitpicks_retry_at = CASE WHEN ? THEN ? END
+	WHERE id = ?`
+
 // sweepNitpicks puts a merged pull request's bots' comments that didn't
 // hold its merge and are still open, waived nitpicks and late minor
 // findings, into one audit: its nitpick log. Waypoint's own findings go to
@@ -452,10 +461,7 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 		}
 	}
 	if len(found) == 0 {
-		if transientSkipped {
-			return 0, nil
-		}
-		_, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID)
+		_, err := s.db.W.ExecContext(ctx, markNitpickSweep, transientSkipped, s.nowMS(), transientSkipped, s.nowMS(), prID)
 		return 0, err
 	}
 	sevOf := func(rc *PRReviewComment) string {
@@ -480,10 +486,8 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 				open = append(open, rc)
 			}
 		}
-		if !transientSkipped {
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID); err != nil {
-				return err
-			}
+		if _, err := t.ExecContext(ctx, markNitpickSweep, transientSkipped, s.nowMS(), transientSkipped, s.nowMS(), prID); err != nil {
+			return err
 		}
 		if len(open) == 0 {
 			return nil

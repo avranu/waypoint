@@ -672,6 +672,10 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.skipStaleRuns(bg) })
 	}
+	if err == nil && out != nil && mergeableCleared {
+		bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(bg, prID) })
+	}
 	if err == nil && out != nil && (mergeableCleared || (headChanged && !ended && (out.State == "open" || out.State == "draft") && !out.Outside)) {
 		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {
 			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
