@@ -10,6 +10,7 @@ import {
 import {
   SANDBOX_MODES,
   WORKSPACE_ACCESS,
+  buildSanitizedWaypointEnv,
   buildSandboxInvocation,
   cleanupSandboxHome,
   isDockerAvailable,
@@ -115,6 +116,20 @@ export function resolveModelChain(modelSpec, { allowGoFallback = false } = {}) {
   return [...freeModels, ...paidModels];
 }
 
+const STALL_PROBE_FALLBACK_MODEL = 'basalt-eshu/qwen4-35b-a3b-abliterated';
+
+/**
+ * Full stall-investigator chain: every free model in order, always ending
+ * with the local basalt Qwen4 fallback (which needs no free-tier quota), so a
+ * rate-limited `opencode/deepseek-v4.1-flash-free` probe still gets a verdict.
+ */
+export function buildStallProbeChain(modelSpec) {
+  const { freeModels } = resolveModelTiers(modelSpec || {}, { allowGoFallback: false });
+  const chain = [...freeModels];
+  if (!chain.includes(STALL_PROBE_FALLBACK_MODEL)) chain.push(STALL_PROBE_FALLBACK_MODEL);
+  return chain;
+}
+
 function appendRollingTail(chunks, buf, maxBytes) {
   chunks.push(buf);
   let total = chunks.reduce((s, b) => s + b.length, 0);
@@ -183,6 +198,10 @@ async function runSingleAttempt({
       cpuLimit: config.dockerCpus || '2',
       hostHome: config.hostHome,
       dockerBin: config.dockerBin,
+      // LLM stages need host networking (local basalt/API); local basalt
+      // models NEVER receive opencode auth.json at all.
+      networkMode: 'host',
+      includeOpencodeAuth: !String(model || '').startsWith('basalt-'),
     });
     cmd = wrapped.cmd;
     args = wrapped.args;
@@ -195,17 +214,12 @@ async function runSingleAttempt({
         `Fail-closed sandbox error: sandboxMode=host cannot enforce workspaceAccess=${workspaceAccess}. Use --sandbox docker or explicitly pass --allow-unsafe-host.`
       );
     }
-    ephemeralSb = prepareSandboxHome(path.join(config.stateDir, '.sandbox-homes'), config.hostHome);
+    ephemeralSb = prepareSandboxHome(path.join(config.stateDir, '.sandbox-homes'), config.hostHome, {
+      includeOpencodeAuth: !String(model || '').startsWith('basalt-'),
+    });
     spawnEnv = {
       ...process.env,
-      HOME: ephemeralSb.sbHome,
-      XDG_CONFIG_HOME: ephemeralSb.xdgConfig,
-      XDG_DATA_HOME: ephemeralSb.xdgData,
-      XDG_CACHE_HOME: ephemeralSb.xdgCache,
-      XDG_STATE_HOME: ephemeralSb.xdgState,
-      WP_TOKEN: '',
-      WAYPOINT_TOKEN: '',
-      WAYPOINT_CONFIG_DIR: path.join(ephemeralSb.xdgConfig, 'waypoint-disabled'),
+      ...buildSanitizedWaypointEnv(ephemeralSb),
     };
   }
 
@@ -217,8 +231,11 @@ async function runSingleAttempt({
   let probeInFlight = false;
   let timedOut = false;
   let timeoutReason = '';
+  let workerExited = false;
+  let activeProbeCancel = null;
 
   const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+  logStream.on('error', () => {});
   logStream.write(
     `\n=== VERIFY WORKER START title=${title} model=${model} sandbox=${sandboxTag} stepDir=${stepDir} at ${new Date(startedAt).toISOString()} ===\n`
   );
@@ -251,6 +268,7 @@ async function runSingleAttempt({
   child.stderr?.on('data', onStderr);
 
   const terminate = (reason) => {
+    if (workerExited) return;
     timedOut = true;
     timeoutReason = reason;
     logStream.write(`\n=== WORKER KILLED (${reason}) ===\n`);
@@ -314,11 +332,11 @@ async function runSingleAttempt({
         probeInFlight = false;
         return;
       }
-      const { freeModels: invChain } = resolveModelTiers(config.models.stallInvestigator, {
-        allowGoFallback: false,
-      });
-      const invModel = invChain[0];
-      if (!invModel) {
+      // Walk the FULL stall-investigator chain: if the free-tier probe model
+      // (e.g. opencode/deepseek-v4.1-flash-free) is rate-limited, fall through
+      // the freeFallbacks to the local basalt Qwen4 probe instead of giving up.
+      const invChain = buildStallProbeChain(config.models.stallInvestigator);
+      if (invChain.length === 0) {
         probeInFlight = false;
         return;
       }
@@ -331,42 +349,73 @@ async function runSingleAttempt({
         procs: health.procs,
         logTail: readLogTail(logPath, 6000),
       });
-      runSingleAttempt({
-        config,
-        model: invModel,
-        prompt: stallPrompt,
-        stepDir: path.join(stepDir, 'stall-probe'),
-        workspaceAccess: WORKSPACE_ACCESS.NONE,
-        logPath: logPath.replace(/\.log$/, '.stall-probe.log'),
-        title: `probe-${title}`,
-        hardTimeoutMs: 2 * 60_000,
-        enableStallInvestigation: false,
-      })
-        .then((probeRes) => {
-          const parsed = readOrExtractJsonObject('', probeRes.outputTail);
-          const verdict = normalizeStallVerdict(parsed.ok ? parsed.value : null);
-          logStream.write(
-            `\n=== STALL PROBE stage2=${verdict.action} diagnosis=${JSON.stringify(verdict.diagnosis)} ===\n`
-          );
-          if (verdict.action === 'kill_and_retry' && !timedOut) {
-            terminate(`stall_diagnosed:${verdict.diagnosis.slice(0, 120)}`);
-          }
+      const probeController = new AbortController();
+      const cancelProbe = () => {
+        try {
+          probeController.abort();
+        } catch {
+          // Already aborted.
+        }
+      };
+      activeProbeCancel = cancelProbe;
+      const tryProbeModel = (idx) => {
+        if (workerExited || probeController.signal.aborted) return Promise.resolve();
+        const invModel = invChain[idx];
+        if (!invModel) return Promise.resolve();
+        return runSingleAttempt({
+          config,
+          model: invModel,
+          prompt: stallPrompt,
+          stepDir: path.join(stepDir, 'stall-probe'),
+          workspaceAccess: WORKSPACE_ACCESS.NONE,
+          logPath: logPath.replace(/\.log$/, '.stall-probe.log'),
+          title: `probe-${title}`,
+          hardTimeoutMs: 2 * 60_000,
+          enableStallInvestigation: false,
         })
+          .then((probeRes) => {
+            if (workerExited) return;
+            if (probeRes.rateLimited && idx < invChain.length - 1) return tryProbeModel(idx + 1);
+            const parsed = readOrExtractJsonObject('', probeRes.outputTail);
+            const verdict = normalizeStallVerdict(parsed.ok ? parsed.value : null);
+            logStream.write(
+              `\n=== STALL PROBE stage2=${verdict.action} diagnosis=${JSON.stringify(verdict.diagnosis)} ===\n`
+            );
+            if (verdict.action === 'kill_and_retry' && !timedOut) {
+              terminate(`stall_diagnosed:${verdict.diagnosis.slice(0, 120)}`);
+            }
+          })
+          .catch(() => {
+            if (workerExited) return;
+            if (idx < invChain.length - 1) return tryProbeModel(idx + 1);
+            // Fail open to continue.
+          });
+      };
+      tryProbeModel(0)
         .catch(() => {
+          if (workerExited) return;
           // Fail open to continue.
         })
         .finally(() => {
           probeInFlight = false;
+          if (activeProbeCancel === cancelProbe) activeProbeCancel = null;
         });
     }
   }, 15_000);
 
   const exitCode = await new Promise((resolve) => {
     child.on('error', (err) => {
+      workerExited = true;
+      if (activeProbeCancel) activeProbeCancel();
       logStream.write(`\n=== WORKER SPAWN ERROR: ${err.message} ===\n`);
       resolve(127);
     });
     child.on('close', (code, signal) => {
+      // Cancel any in-flight stall probe BEFORE the log stream is ended, so a
+      // late probe verdict can never write to a closed stream or terminate()
+      // an already-exited worker.
+      workerExited = true;
+      if (activeProbeCancel) activeProbeCancel();
       logStream.write(
         `\n=== WORKER EXIT code=${code} signal=${signal} duration=${Math.round((Date.now() - startedAt) / 1000)}s ===\n`
       );
@@ -456,7 +505,12 @@ export async function runValidatedStage({
         rubricWritable,
         logPath,
         title,
-        hardTimeoutMs: config.timeouts.stepTimeoutMs,
+        // Honor the hard backstop always: an explicitly shorter step timeout
+        // wins, but hardTimeoutMs caps even an over-long step timeout.
+        hardTimeoutMs: Math.min(
+          config.timeouts.stepTimeoutMs ?? config.timeouts.hardTimeoutMs,
+          config.timeouts.hardTimeoutMs ?? config.timeouts.stepTimeoutMs
+        ),
         onHeartbeat,
       });
       lastAttempt = attempt;
@@ -528,7 +582,11 @@ export async function runValidatedStage({
           rubricWritable,
           logPath,
           title: `${title}-recover`,
-          hardTimeoutMs: Math.min(config.timeouts.stepTimeoutMs, 5 * 60_000),
+          hardTimeoutMs: Math.min(
+            config.timeouts.stepTimeoutMs ?? 5 * 60_000,
+            config.timeouts.hardTimeoutMs ?? 5 * 60_000,
+            5 * 60_000
+          ),
           onHeartbeat,
           enableStallInvestigation: false,
         });

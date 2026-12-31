@@ -137,22 +137,35 @@ export function startDashboardServer({
   port = 21580,
 }) {
   const server = http.createServer((req, res) => {
-    const state = loadState(stateDir, adapterName);
-    const liveBeat = loadHeartbeat(stateDir);
-    if (liveBeat) state.heartbeat = liveBeat;
-    const summary = summarizeState(state, { knownBuckets, inProgressBuckets });
-    if (req.url === '/api/state') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ summary, state }));
-      return;
+    try {
+      const state = loadState(stateDir, adapterName);
+      const liveBeat = loadHeartbeat(stateDir);
+      if (liveBeat) state.heartbeat = liveBeat;
+      const summary = summarizeState(state, { knownBuckets, inProgressBuckets });
+      if (req.url === '/api/state') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ summary, state }));
+        return;
+      }
+      if (req.url === '/api/summary') {
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(summary));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(renderHtml(state, summary, { stageIds, summarizeStage0, bucketTones }));
+    } catch (err) {
+      // Corrupt/unreadable state.json must return HTTP 500, never crash the server.
+      if (String(req.url || '').startsWith('/api/')) {
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: err.message }));
+      } else {
+        res.writeHead(500, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          `<!doctype html><html><head><meta charset="utf-8"><title>Verify Loop error</title></head><body><h1>Verify Loop state error</h1><pre>${esc(err.message)}</pre></body></html>`
+        );
+      }
     }
-    if (req.url === '/api/summary') {
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(summary));
-      return;
-    }
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(renderHtml(state, summary, { stageIds, summarizeStage0, bucketTones }));
   });
   server.listen(port, host);
   return server;

@@ -24,49 +24,106 @@ export function lockFilePath(stateDir) {
 export function acquireStateLock(stateDir) {
   fs.mkdirSync(stateDir, { recursive: true });
   const file = lockFilePath(stateDir);
-  if (fs.existsSync(file)) {
+  const holdsLock = (pid, startedAt) =>
+    new Error(
+      `Another verify-loop process (pid=${pid}, started=${startedAt}) holds lock ${file}`
+    );
+
+  // Try exclusive creation FIRST (up to 3 attempts). Only on EEXIST do we
+  // inspect the incumbent; reclaims go through an atomic rename so two
+  // reclaimers can never unlink each other's newly created lock.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let fd;
     try {
-      const existing = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const pid = Number(existing?.pid);
-      if (Number.isInteger(pid) && pid > 1) {
+      fd = fs.openSync(file, 'wx');
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let raw = '';
+      let stat = null;
+      try {
+        raw = fs.readFileSync(file, 'utf8');
+        stat = fs.statSync(file);
+      } catch {
+        continue; // incumbent vanished mid-inspection; retry exclusive create
+      }
+      let pid = null;
+      let startedAt = null;
+      let corrupt = false;
+      try {
+        const existing = JSON.parse(raw);
+        pid = Number(existing?.pid);
+        startedAt = existing?.startedAt || null;
+        if (!Number.isInteger(pid) || pid <= 1) corrupt = true;
+      } catch {
+        corrupt = true;
+      }
+      if (!corrupt && pid) {
+        let killErr = null;
         try {
           process.kill(pid, 0);
-          throw new Error(
-            `Another verify-loop process (pid=${pid}, started=${existing.startedAt}) holds lock ${file}`
-          );
-        } catch (err) {
-          if (err.code !== 'ESRCH') throw err;
-          // Stale lock from dead process — reclaim it.
+        } catch (kerr) {
+          killErr = kerr;
         }
+        if (!killErr) throw holdsLock(pid, startedAt); // live process (incl. self)
+        if (killErr.code === 'EPERM') throw holdsLock(pid, startedAt); // live, other UID — NEVER swallow
+        if (killErr.code !== 'ESRCH') throw killErr;
+        // ESRCH: confirmed dead PID — atomically reclaim via rename, then retry.
+        try {
+          const stale = `${file}.stale.${process.pid}.${Date.now()}`;
+          fs.renameSync(file, stale);
+          try {
+            fs.unlinkSync(stale);
+          } catch {
+            // Renamed stale file may already be gone.
+          }
+        } catch {
+          // Another reclaimer won the rename race; loop retries openSync('wx').
+        }
+        continue;
       }
-    } catch (err) {
-      if (err.message.includes('holds lock')) throw err;
+      // Empty/unparseable lock: a fresh file is a startup write race — NEVER
+      // delete it. Only a corrupt lock older than 5s may be reclaimed.
+      const ageMs = stat ? Date.now() - stat.mtimeMs : Infinity;
+      if (ageMs < 5000) {
+        throw new Error(
+          `Another verify-loop process holds lock ${file} (fresh/empty lock from pid=${process.pid} startup race, age=${Math.round(ageMs)}ms)`
+        );
+      }
+      try {
+        const stale = `${file}.stale.${process.pid}.${Date.now()}`;
+        fs.renameSync(file, stale);
+        try {
+          fs.unlinkSync(stale);
+        } catch {
+          // Renamed stale file may already be gone.
+        }
+      } catch {
+        // Another reclaimer won the rename race; loop retries openSync('wx').
+      }
+      continue;
     }
     try {
-      fs.unlinkSync(file);
-    } catch {
-      // Ignore race.
+      fs.writeSync(
+        fd,
+        JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n'
+      );
+    } finally {
+      fs.closeSync(fd);
     }
-  }
-  const fd = fs.openSync(file, 'wx');
-  try {
-    fs.writeSync(
-      fd,
-      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n'
-    );
-  } finally {
-    fs.closeSync(fd);
-  }
-  return () => {
-    try {
-      if (fs.existsSync(file)) {
-        const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (cur?.pid === process.pid) fs.unlinkSync(file);
+    return () => {
+      try {
+        if (fs.existsSync(file)) {
+          const cur = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (cur?.pid === process.pid) fs.unlinkSync(file);
+        }
+      } catch {
+        // Best-effort unlock.
       }
-    } catch {
-      // Best-effort unlock.
-    }
-  };
+    };
+  }
+  throw new Error(
+    `Another verify-loop process holds lock ${file} (could not acquire after 3 attempts)`
+  );
 }
 
 export function createInitialState(adapterName) {
@@ -146,6 +203,55 @@ export function loadHeartbeat(stateDir) {
   }
 }
 
+/**
+ * Compact persisted form of a listed item: metadata only, NEVER the (up to
+ * 12KB) body. Live full items stay in an in-memory map in runVerifyLoop and
+ * are passed to collectEvidence from there; state.json stays small.
+ */
+export function compactListedItem(item) {
+  return {
+    id: item?.id,
+    key: item?.key || '',
+    project: item?.project || '',
+    kind: item?.kind || '',
+    title: item?.title || '',
+    url: item?.url || '',
+    createdAt: item?.createdAt || '',
+    updatedAt: item?.updatedAt || '',
+  };
+}
+
+/**
+ * Single shared "start a new round" reset: archives the prior round into
+ * attempts, then clears all per-round working state. Used by upsertItems
+ * (source changed / reappeared after external close) and by the
+ * orchestrator's outerPass requeue so the two paths can never drift.
+ */
+export function resetItemForNewRound(rec, { reason = '', resetStage0 = false } = {}) {
+  if (!rec) return rec;
+  if (!Array.isArray(rec.attempts)) rec.attempts = [];
+  if (!Number.isInteger(rec.round)) rec.round = 1;
+  rec.attempts.push({
+    round: rec.round,
+    reason: reason || 'reset_for_new_round',
+    prevBucket: rec.bucket || null,
+    stages: rec.stages || {},
+    meta: rec.meta || {},
+    at: new Date().toISOString(),
+  });
+  rec.round += 1;
+  rec.stages = {};
+  rec.meta = {};
+  rec.stageRetries = {};
+  rec.retryCount = 0;
+  rec.finalReason = '';
+  rec.applyError = '';
+  if (resetStage0) rec.stage0 = null;
+  rec.bucket = CORE_BUCKETS.PENDING;
+  rec.updatedAt = new Date().toISOString();
+  return rec;
+}
+
 export function upsertItems(
   state,
   listedItems,
@@ -170,10 +276,11 @@ export function upsertItems(
         url: item.url || '',
         createdAt: item.createdAt || '',
         sourceVersion,
-        raw: item,
+        raw: compactListedItem(item),
         bucket: CORE_BUCKETS.PENDING,
         round: 1,
         retryCount: 0,
+        stageRetries: {},
         stage0: null,
         stages: {},
         attempts: [],
@@ -185,32 +292,35 @@ export function upsertItems(
       };
       state.order.push(item.key);
     } else {
+      existing.id = item.id ?? existing.id;
+      existing.project = item.project || existing.project || '';
+      existing.kind = item.kind || existing.kind || '';
+      existing.createdAt = item.createdAt || existing.createdAt || '';
       existing.title = item.title || existing.title;
       existing.url = item.url || existing.url;
-      existing.raw = item;
+      existing.raw = compactListedItem(item);
       if (!existing.stages) existing.stages = {};
       if (!existing.meta) existing.meta = {};
       if (!Array.isArray(existing.attempts)) existing.attempts = [];
+      if (!existing.stageRetries || typeof existing.stageRetries !== 'object') existing.stageRetries = {};
       if (!Number.isInteger(existing.round)) existing.round = 1;
 
-      // If the upstream item changed (e.g. edited or re-opened), invalidate stale Stage 0 & stages so it re-triages!
       const prevVersion = existing.sourceVersion || '';
-      if (sourceVersion && prevVersion && sourceVersion !== prevVersion && existing.bucket !== terminalAppliedBucket) {
-        existing.attempts.push({
-          round: existing.round,
-          reason: `source_changed:${prevVersion}->${sourceVersion}`,
-          prevBucket: existing.bucket,
-          stages: existing.stages,
-          at: new Date().toISOString(),
+      if (existing.bucket === externalCloseBucket) {
+        // Reappeared in the live list after an external close (even with an
+        // unchanged or empty sourceVersion): it must triage again from PENDING.
+        resetItemForNewRound(existing, {
+          reason: 'reappeared_after_external_close',
+          resetStage0: true,
         });
-        existing.round += 1;
+        existing.sourceVersion = sourceVersion || prevVersion || '';
+      } else if (sourceVersion && prevVersion && sourceVersion !== prevVersion && existing.bucket !== terminalAppliedBucket) {
+        // Upstream item changed (edited / re-opened): invalidate stale Stage 0 & stages so it re-triages!
+        resetItemForNewRound(existing, {
+          reason: `source_changed:${prevVersion}->${sourceVersion}`,
+          resetStage0: true,
+        });
         existing.sourceVersion = sourceVersion;
-        existing.bucket = CORE_BUCKETS.PENDING;
-        existing.stage0 = null;
-        existing.stages = {};
-        existing.finalReason = '';
-        existing.applyError = '';
-        existing.updatedAt = new Date().toISOString();
       } else if (sourceVersion && !prevVersion) {
         existing.sourceVersion = sourceVersion;
       }
@@ -250,6 +360,11 @@ export function summarizeState(
     if (inProgSet.has(bucket)) remaining += count;
   }
   const total = state.order.length;
+  const stage0RuleHits = {};
+  for (const key of state.order) {
+    const rid = state.items[key]?.stage0?.ruleId || state.items[key]?.stage0?.rule_id || null;
+    if (rid) stage0RuleHits[rid] = (stage0RuleHits[rid] || 0) + 1;
+  }
   return {
     adapter: state.adapter,
     status: state.status,
@@ -257,6 +372,7 @@ export function summarizeState(
     total,
     done: total - remaining,
     counts,
+    stage0RuleHits,
     updatedAt: state.updatedAt,
     heartbeat: state.heartbeat,
   };

@@ -3,11 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_HARD_TIMEOUT_MS = 45 * 60_000; // 45m egregious-stall backstop
-export const DEFAULT_STEP_TIMEOUT_MS = 25 * 60_000; // 25m per-attempt default
+export const DEFAULT_STEP_TIMEOUT_MS = 35 * 60_000; // 35m per-attempt default
 export const DEFAULT_STALL_PROBE_IDLE_MS = 10 * 60_000;
 export const DEFAULT_LONG_RUN_PROBE_MS = 15 * 60_000;
 export const DEFAULT_STALL_PROBE_INTERVAL_MS = 5 * 60_000;
-export const DEFAULT_FORCE_LLM_STALL_AFTER_MS = 30 * 60_000;
+export const DEFAULT_FORCE_LLM_STALL_AFTER_MS = 25 * 60_000;
 export const DEFAULT_DASHBOARD_PORT = 21580;
 
 export const DEFAULT_MODELS = Object.freeze({

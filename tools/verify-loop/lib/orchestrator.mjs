@@ -2,11 +2,20 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runValidatedStage } from './runner.mjs';
-import { WORKSPACE_ACCESS } from './sandbox.mjs';
+import {
+  SANDBOX_MODES,
+  WORKSPACE_ACCESS,
+  buildSandboxInvocation,
+  cleanupSandboxHome,
+  sanitizeContainerName,
+  selectDockerImage,
+  validateSandboxMode,
+} from './sandbox.mjs';
 import {
   CORE_BUCKETS,
   acquireStateLock,
   loadState,
+  resetItemForNewRound,
   saveHeartbeatAtomic,
   saveStateAtomic,
   summarizeState,
@@ -30,7 +39,7 @@ export function writeReports(config, adapter, state) {
     'utf8'
   );
   if (typeof adapter.formatReport === 'function') {
-    const md = adapter.formatReport(state, summary);
+    const md = adapter.formatReport(state, summary, config);
     fs.writeFileSync(path.join(config.stateDir, 'REPORT.md'), md, 'utf8');
   }
   if (typeof adapter.formatApplyScript === 'function') {
@@ -46,9 +55,105 @@ export function writeReports(config, adapter, state) {
  * (e.g., `go vet`, `npm test`, `wp test`, `git diff --stat` / beforeSha !== afterSha checks)
  * so Ralph/UAT/audit adapters run deterministic gates BEFORE LLM verifiers at 0 tokens.
  */
-export function runDeterministicCommandStage(stage, rec, ctx) {
+/**
+ * Builds the zero-egress Docker invocation for a deterministic command gate.
+ * Split out from runDeterministicCommandStage so the exact docker args
+ * (networkMode:'none', repo mounts, includeOpencodeAuth:false) are testable
+ * without a running daemon.
+ */
+export function buildDeterministicCommandInvocation(stage, rec, ctx = {}) {
   const spec = stage.buildCommand(rec, ctx);
+  const config = ctx.config || {};
+  const stepDir = ctx.stepDir || spec.cwd || config.stateDir;
+  if (!stepDir) throw new Error('buildDeterministicCommandInvocation requires ctx.stepDir');
+  const workspaceAccess =
+    ctx.workspaceAccess || stage.workspaceAccess || config.workspaceAccess || WORKSPACE_ACCESS.RO;
+  const writableRepos = ctx.writableRepos || rec?.stage0?.writableRepos || [];
+  const readOnlyRepos = ctx.readOnlyRepos || rec?.stage0?.readOnlyRepos || [];
+  const dockerBin = config.dockerBin || 'docker';
+  // An explicitly configured image is trusted as-is; only auto-select (which
+  // probes the daemon for a cached image) when none was configured.
+  const image =
+    ctx.dockerImage ||
+    config.dockerImage ||
+    selectDockerImage({ preferredImage: config.dockerImage || '', dockerBin });
+  if (!image) {
+    throw new Error(
+      'Fail-closed sandbox error: deterministic command stage in docker mode requires a Docker image'
+    );
+  }
+  return {
+    ...buildSandboxInvocation({
+      image,
+      containerName: sanitizeContainerName('wp-verify-cmd', stage.id || 'command'),
+      innerCmd: spec.cmd,
+      innerArgs: spec.args || [],
+      stepDir,
+      stateDir: config.stateDir,
+      workspaceAccess,
+      writableRepos,
+      readOnlyRepos,
+      repos: ctx.repos || spec.repos || [],
+      networkMode: 'none',
+      includeOpencodeAuth: false,
+      memoryLimit: config.dockerMemory || '4g',
+      cpuLimit: config.dockerCpus || '2',
+      hostHome: config.hostHome,
+      dockerBin,
+    }),
+    spec,
+  };
+}
+
+export function runDeterministicCommandStage(stage, rec, ctx = {}) {
+  const config = ctx.config || {};
   const startedAt = Date.now();
+  const mode = ctx.sandboxMode || config.sandboxMode || SANDBOX_MODES.HOST;
+  const failResult = (err) => ({
+    ok: false,
+    exitCode: typeof err?.status === 'number' ? err.status : 1,
+    durationMs: Date.now() - startedAt,
+    error: String(err?.stderr || err?.message || err || '').slice(-4000),
+    value: {
+      final: true,
+      verdict: 'FAIL',
+      stdoutTail: String(err?.stdout || '').slice(-2000),
+      stderrTail: String(err?.stderr || err?.message || '').slice(-2000),
+    },
+  });
+
+  if (validateSandboxMode(mode) === SANDBOX_MODES.DOCKER) {
+    // Zero-egress Docker sandbox for deterministic gates — never fall back to
+    // a direct host exec in docker mode (fail closed instead).
+    let built;
+    let specTimeoutMs = 10 * 60_000;
+    try {
+      built = buildDeterministicCommandInvocation(stage, rec, ctx);
+      specTimeoutMs = built.spec.timeoutMs || specTimeoutMs;
+      const out = execFileSync(built.cmd, built.args, {
+        cwd: ctx.stepDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: specTimeoutMs,
+      });
+      return {
+        ok: true,
+        exitCode: 0,
+        durationMs: Date.now() - startedAt,
+        value: {
+          final: true,
+          verdict: 'PASS',
+          stdoutTail: String(out || '').slice(-4000),
+        },
+      };
+    } catch (err) {
+      return failResult(err);
+    } finally {
+      if (built) cleanupSandboxHome(built.sandboxHome);
+    }
+  }
+
+  const spec = stage.buildCommand(rec, ctx);
   try {
     const out = execFileSync(spec.cmd, spec.args || [], {
       cwd: spec.cwd || ctx.stepDir,
@@ -67,18 +172,7 @@ export function runDeterministicCommandStage(stage, rec, ctx) {
       },
     };
   } catch (err) {
-    return {
-      ok: false,
-      exitCode: typeof err.status === 'number' ? err.status : 1,
-      durationMs: Date.now() - startedAt,
-      error: (err.stderr || err.message || '').toString().slice(-4000),
-      value: {
-        final: true,
-        verdict: 'FAIL',
-        stdoutTail: String(err.stdout || '').slice(-2000),
-        stderrTail: String(err.stderr || err.message || '').slice(-2000),
-      },
-    };
+    return failResult(err);
   }
 }
 
@@ -112,6 +206,9 @@ export async function runVerifyLoop({
 
     log(`[verify-loop] Listing items via adapter=${adapter.name}...`);
     const listed = await adapter.listItems(config);
+    // Full listed items (incl. bodies) live ONLY in this in-memory map;
+    // state.json persists compact metadata via upsertItems' compact raw.
+    const listedByKey = new Map((listed || []).map((it) => [it.key, it]));
     upsertItems(state, listed, {
       externalCloseBucket: adapter.externalCloseBucket || CORE_BUCKETS.CLOSED_EXTERNAL,
       terminalAppliedBucket: adapter.appliedBucket || '',
@@ -142,6 +239,7 @@ export async function runVerifyLoop({
         if (!rec) continue;
         if (!rec.stages) rec.stages = {};
         if (!rec.meta) rec.meta = {};
+        if (!rec.stageRetries || typeof rec.stageRetries !== 'object') rec.stageRetries = {};
         if (!Array.isArray(rec.attempts)) rec.attempts = [];
 
         const needsStage0 = !rec.stage0 && !stageFilter;
@@ -162,11 +260,25 @@ export async function runVerifyLoop({
         // --- STAGE 0: Deterministic evidence collection (0 LLM tokens) ---
         if (!rec.stage0) {
           log(`[stage0] Collecting deterministic evidence for ${rec.key}...`);
-          const stage0 = await adapter.collectEvidence(rec.raw, config);
+          const stage0 = await adapter.collectEvidence(listedByKey.get(rec.key) || rec, config);
           rec.stage0 = stage0;
           fs.writeFileSync(evidenceFile, JSON.stringify(stage0, null, 2) + '\n', 'utf8');
 
           if (stage0.shortCircuit) {
+            rec.attempts.push({
+              round: rec.round || 1,
+              stageId: 'stage0',
+              ok: true,
+              verdict: stage0.bucket || null,
+              confidence: null,
+              originalVerdict: null,
+              downgraded: false,
+              ruleId: stage0.ruleId || null,
+              model: 'deterministic',
+              durationMs: 0,
+              error: '',
+              at: new Date().toISOString(),
+            });
             rec.bucket = stage0.bucket;
             rec.finalReason = stage0.finalReason || 'Deterministic Stage 0 resolution';
             if (stage0.meta && typeof stage0.meta === 'object') {
@@ -221,6 +333,9 @@ export async function runVerifyLoop({
             rubricExtensionsFile: config.rubricExtensionsFile,
             rubricText,
             config,
+            writableRepos,
+            readOnlyRepos,
+            workspaceAccess: st.workspaceAccess || config.workspaceAccess || WORKSPACE_ACCESS.RO,
           };
 
           let result;
@@ -259,6 +374,13 @@ export async function runVerifyLoop({
             stageId: st.id,
             ok: Boolean(result.ok),
             verdict: result.value?.verdict || null,
+            confidence: result.value?.confidence || null,
+            originalVerdict:
+              result.value?.original_verdict ?? result.value?.originalVerdict ?? result.value?.verdict ?? null,
+            downgraded: Boolean(
+              result.value?.downgraded_from_low_confidence ?? result.value?.downgraded ?? false
+            ),
+            usage: result.value?.usage ?? result.usage ?? null,
             model: result.model || st.kind || null,
             durationMs: result.durationMs || 0,
             error: result.ok ? '' : String(result.error || '').slice(0, 240),
@@ -273,8 +395,16 @@ export async function runVerifyLoop({
           if (decision.meta && typeof decision.meta === 'object') {
             rec.meta = { ...rec.meta, ...decision.meta };
           }
-          if (decision.incrementRetry) {
+          if (decision.incrementStageRetry) {
+            if (!rec.stageRetries || typeof rec.stageRetries !== 'object') rec.stageRetries = {};
+            const sid = String(decision.incrementStageRetry);
+            rec.stageRetries[sid] = (rec.stageRetries[sid] || 0) + 1;
+          } else if (decision.incrementRetry) {
             rec.retryCount = (rec.retryCount || 0) + 1;
+          }
+          if (decision.stageRetries && typeof decision.stageRetries === 'object') {
+            if (!rec.stageRetries || typeof rec.stageRetries !== 'object') rec.stageRetries = {};
+            rec.stageRetries = { ...rec.stageRetries, ...decision.stageRetries };
           }
           if (decision.resetStageIds && Array.isArray(decision.resetStageIds)) {
             for (const rid of decision.resetStageIds) delete rec.stages[rid];
@@ -316,10 +446,7 @@ export async function runVerifyLoop({
           for (const rk of outerRes.requeuedKeys) {
             const rec = state.items[rk];
             if (!rec) continue;
-            rec.round = (rec.round || 1) + 1;
-            rec.bucket = CORE_BUCKETS.PENDING;
-            rec.stages = {};
-            rec.updatedAt = new Date().toISOString();
+            resetItemForNewRound(rec, { reason: 'outer_pass_requeue', resetStage0: false });
           }
         }
         saveStateAtomic(config.stateDir, state);
@@ -401,7 +528,13 @@ export async function applyAdapterActions({
       attempted++;
       const res = await adapter.applyAction(rec, config);
       if (res.ok) {
-        rec.bucket = res.nextBucket || adapter.appliedBucket || 'applied';
+        const nextBucket = res.nextBucket || adapter.appliedBucket || 'applied';
+        if (Array.isArray(adapter.knownBuckets) && adapter.knownBuckets.length > 0 && !adapter.knownBuckets.includes(nextBucket)) {
+          throw new Error(
+            `applyAction for ${rec.key} returned unknown bucket "${nextBucket}" not in adapter.knownBuckets (${adapter.knownBuckets.join(', ')})`
+          );
+        }
+        rec.bucket = nextBucket;
         rec.appliedAt = new Date().toISOString();
         rec.applyError = '';
         applied++;

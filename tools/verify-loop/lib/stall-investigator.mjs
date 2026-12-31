@@ -53,7 +53,7 @@ export function evaluateDeterministicStallProbe({
   logGrew,
   cpuPercent,
   probeIdleMs = 10 * 60_000,
-  forceLlmAfterMs = 30 * 60_000,
+  forceLlmAfterMs = 25 * 60_000,
 }) {
   if (elapsedMs >= forceLlmAfterMs) {
     return { decision: 'investigate_llm', reason: `elapsed>=${Math.round(forceLlmAfterMs / 60_000)}m` };

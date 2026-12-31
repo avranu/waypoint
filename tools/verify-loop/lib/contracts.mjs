@@ -48,11 +48,17 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
     }
   }
 
-  for (let end = text.lastIndexOf('}'); end >= 0; end = text.lastIndexOf('}', end - 1)) {
+  // Forward scanner: walk left-to-right, tracking inStr/esc/brace depth for
+  // each top-level '{' candidate. Returns the LAST valid plain JSON object.
+  // (A backward scan hangs when text starts with '}' and breaks on escaped \".)
+  let lastValid = null;
+  for (let start = 0; start < text.length; start++) {
+    if (text[start] !== '{') continue;
     let depth = 0;
     let inStr = false;
     let esc = false;
-    for (let i = end; i >= 0; i--) {
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
       const ch = text[i];
       if (inStr) {
         if (esc) {
@@ -66,25 +72,29 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
       }
       if (ch === '"') {
         inStr = true;
-      } else if (ch === '}') {
-        depth++;
       } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
         depth--;
         if (depth === 0) {
-          const candidate = text.slice(i, end + 1);
-          try {
-            const parsed = JSON.parse(candidate);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-              return { ok: true, source: 'stdout_scan', value: parsed };
-            }
-          } catch {
-            // continue scanning
-          }
+          end = i;
           break;
         }
+        if (depth < 0) break;
       }
     }
+    if (end === -1) continue;
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        lastValid = parsed;
+        start = end; // skip past this top-level object (nested '{' are not separate candidates)
+      }
+    } catch {
+      // Invalid candidate: keep scanning from the next character.
+    }
   }
+  if (lastValid) return { ok: true, source: 'stdout_scan', value: lastValid };
 
   return { ok: false, error: 'Could not extract a plain JSON object from output' };
 }

@@ -2,13 +2,15 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DEFAULT_MODELS } from '../lib/config.mjs';
 import { validateFinalEnvelope } from '../lib/contracts.mjs';
 import { WORKSPACE_ACCESS } from '../lib/sandbox.mjs';
 import { CORE_BUCKETS } from '../lib/state.mjs';
 
-export const REQUEST_BUCKETS = Object.freeze({
-  PENDING: CORE_BUCKETS.PENDING,
-  DEFERRED: CORE_BUCKETS.DEFERRED,
+export { CORE_BUCKETS };
+
+/** Adapter-specific buckets (core pending/deferred/closed_external live in CORE_BUCKETS). */
+export const ADAPTER_BUCKETS = Object.freeze({
   DETERMINISTIC_DISMISS: 'deterministic_dismiss',
   VERIFIED_DISMISS: 'verified_dismiss',
   PENDING_CROSS_VERIFY: 'pending_cross_verify',
@@ -17,7 +19,29 @@ export const REQUEST_BUCKETS = Object.freeze({
   KEEP_NEEDS_HUMAN: 'keep_needs_human',
   ESCALATED: 'escalated',
   APPLIED_DISMISS: 'applied_dismiss',
+});
+
+/** Back-compat combined bucket set: core + adapter-specific. */
+export const REQUEST_BUCKETS = Object.freeze({
+  PENDING: CORE_BUCKETS.PENDING,
+  DEFERRED: CORE_BUCKETS.DEFERRED,
   CLOSED_EXTERNAL: CORE_BUCKETS.CLOSED_EXTERNAL,
+  ...ADAPTER_BUCKETS,
+});
+
+/** Every truncation/slice limit used when normalizing request payloads, as named constants. */
+export const REQUEST_ADAPTER_LIMITS = Object.freeze({
+  maxBodyChars: 16_000,
+  maxDiffChars: 4000,
+  maxToolInputChars: 4000,
+  maxNoteChars: 4000,
+  maxCommandChars: 4000,
+  maxContentChars: 4000,
+  maxCellChars: 4000,
+  maxCellRunOutputChars: 4000,
+  maxCellRuns: 5,
+  maxCells: 10,
+  maxFiles: 10,
 });
 
 export const STAGE1_VERDICTS = Object.freeze([
@@ -99,25 +123,57 @@ export function resolveWaypointConfigPath(hostHome = os.homedir(), env = process
 
 export function readWaypointConfig(hostHome = os.homedir(), env = process.env) {
   const cfgPath = resolveWaypointConfigPath(hostHome, env);
-  const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  const server = String(raw.server || raw.url || '').replace(/\/+$/, '');
-  const token = String(raw.token || '');
+  // WAYPOINT_SERVER / WAYPOINT_TOKEN env overrides take precedence over
+  // config.json (matching cmd/wp/config.go), and a missing config.json is
+  // fine when both env vars are set.
+  const envServer = String(env?.WAYPOINT_SERVER || '').replace(/\/+$/, '');
+  const envToken = String(env?.WAYPOINT_TOKEN || '');
+  let raw = {};
+  try {
+    raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch (err) {
+    if (!(envServer && envToken)) {
+      throw new Error(`Missing Waypoint config at ${cfgPath} and WAYPOINT_SERVER/WAYPOINT_TOKEN not both set: ${err.message}`);
+    }
+  }
+  const server = envServer || String(raw.server || raw.url || '').replace(/\/+$/, '');
+  const token = envToken || String(raw.token || '');
   if (!server || !token) {
     throw new Error(`Missing server/token in ${cfgPath}`);
   }
   return { server, token, cfgPath };
 }
 
-async function wpApiGet(wpCfg, apiPath) {
-  const res = await fetch(`${wpCfg.server}${apiPath}`, {
-    headers: { Authorization: `Bearer ${wpCfg.token}` },
+async function wpApiRequest(wpCfg, method, apiPath, body, fetchImpl) {
+  const impl = fetchImpl || wpCfg.fetchImpl || fetch;
+  const opts = {
+    method,
+    headers: {
+      Authorization: `Bearer ${wpCfg.token}`,
+      ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
     signal: AbortSignal.timeout(20_000),
-  });
+  };
+  if (body !== undefined) opts.body = JSON.stringify(body);
+  const res = await impl(`${wpCfg.server}${apiPath}`, opts);
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new Error(`GET ${apiPath} -> HTTP ${res.status}: ${body.slice(0, 200)}`);
+    const text = await res.text().catch(() => '');
+    throw new Error(`${method} ${apiPath} -> HTTP ${res.status}: ${String(text).slice(0, 200)}`);
   }
   return res.json();
+}
+
+async function wpApiGet(wpCfg, apiPath, fetchImpl) {
+  return wpApiRequest(wpCfg, 'GET', apiPath, undefined, fetchImpl);
+}
+
+async function wpApiPost(wpCfg, apiPath, body, fetchImpl) {
+  return wpApiRequest(wpCfg, 'POST', apiPath, body, fetchImpl);
+}
+
+function waypointCfgFor(config, fetchImpl) {
+  const base = readWaypointConfig(config?.hostHome, config?.env || process.env);
+  return { ...base, fetchImpl: fetchImpl || config?.fetchImpl || base.fetchImpl };
 }
 
 export function discoverLocalRepos(projectsRoot = '/projects') {
@@ -291,6 +347,27 @@ export function isRequestSafetyBlocking(request) {
 }
 
 /**
+ * Deterministic server-side `request.safety` gating helpers for the LLM
+ * combiners: an incomplete screen (pending/error/stale) must never yield a
+ * dismissal, and a server-flagged request must not be waved through by an
+ * LLM self-assessing "safe" on a non-stale rationale.
+ */
+export function isServerSafetyIncomplete(recOrRequest) {
+  const safety = recOrRequest?.stage0?.request?.safety || recOrRequest?.safety || null;
+  if (!safety) return false;
+  const v = String(safety.verdict || '').toLowerCase();
+  return v === 'pending' || v === 'error' || safety.current === false;
+}
+
+export function isServerSafetyFlagged(recOrRequest) {
+  const safety = recOrRequest?.stage0?.request?.safety || recOrRequest?.safety || null;
+  if (!safety) return false;
+  return String(safety.verdict || '').toLowerCase() === 'flagged';
+}
+
+const STALE_DISMISS_REASONS = new Set(['stale_merged_or_closed', 'stale_origin_task_closed']);
+
+/**
  * Maps a Waypoint issue API payload (`internal/core/issues.go`) accurately — including
  * nested `Relation.issue.{key,title}`, `ExternalLink`, and `forge_mentions`.
  */
@@ -345,12 +422,17 @@ export function normalizeIssuePayload(v, fallbackKey = '') {
  * Fires ONLY on 100%-objective factual closure proofs; NEVER auto-dismisses deploy/ops tasks
  * or any request with a non-clear/stale safety screen or adverse review verdict.
  */
+function normalizeBodyText(s) {
+  return String(s || '').replace(/\s+/g, ' ').trim();
+}
+
 export function evaluateDeterministicRequestRules({
   request,
   originTask = null,
   linkedPRs = [],
   totalExtractedPRs = null,
   linkedIssues = [],
+  totalExtractedIssues = null,
   openRequests = [],
 }) {
   const title = String(request.title || '');
@@ -364,6 +446,7 @@ export function evaluateDeterministicRequestRules({
     return {
       shortCircuit: false,
       deterministicDismiss: false,
+      ruleId: null,
       reasonCode: '',
       finalReason: '',
       deterministicReason: '',
@@ -381,6 +464,7 @@ export function evaluateDeterministicRequestRules({
       return {
         shortCircuit: true,
         deterministicDismiss: true,
+        ruleId: 'rule1_stall_nag',
         bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
         reasonCode: 'stale_merged_or_closed',
         finalReason: `Stall nag whose cited PR(s) are no longer open: ${desc}`,
@@ -402,6 +486,7 @@ export function evaluateDeterministicRequestRules({
       return {
         shortCircuit: true,
         deterministicDismiss: true,
+        ruleId: 'rule2_merged_pr_blocker',
         bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
         reasonCode: 'stale_merged_or_closed',
         finalReason: `PR-scoped request for ${pr.repo}#${pr.number}, which is already ${pr.state} (${pr.mergedAt || pr.closedAt || 'verified live'})`,
@@ -411,19 +496,40 @@ export function evaluateDeterministicRequestRules({
     }
   }
 
-  // Rule 3: Exact duplicate open request with identical title, kind, and project where a newer one exists.
-  const dupes = openRequests.filter(
-    (other) =>
-      other.key !== request.key &&
-      other.project === request.project &&
-      (!request.kind || !other.kind || other.kind === request.kind) &&
-      String(other.title || '').trim() === title.trim() &&
-      String(other.createdAt || '') > String(request.createdAt || '')
-  );
+  // Rule 3: Exact duplicate open request. Requires a non-empty title and an
+  // identical normalized body. command/change/permission requests are NEVER
+  // auto-deduped on title alone — they additionally require exact kind,
+  // title, normalized body and issue.key, with EMPTY cells/files/tool/questions.
+  const titleTrimmed = title.trim();
+  const strictKind = ['command', 'change', 'permission'].includes(String(request.kind || '').toLowerCase());
+  const issueKeyOf = (r) => String(r?.issue?.key || r?.issueKey || '').toUpperCase();
+  const dupes =
+    titleTrimmed.length > 0
+      ? openRequests.filter((other) => {
+          if (!other || other.key === request.key) return false;
+          if (other.project !== request.project) return false;
+          if (String(other.title || '').trim() !== titleTrimmed) return false;
+          if (!(String(other.createdAt || '') > String(request.createdAt || ''))) return false;
+          if (normalizeBodyText(other.body) !== normalizeBodyText(request.body)) return false;
+          if (strictKind) {
+            if (String(other.kind || '').toLowerCase() !== String(request.kind || '').toLowerCase()) return false;
+            if (issueKeyOf(other) !== issueKeyOf(request)) return false;
+            if ((request.cells || []).length > 0 || (other.cells || []).length > 0) return false;
+            if ((request.files || []).length > 0 || (other.files || []).length > 0) return false;
+            if (request.tool || other.tool) return false;
+            if ((request.questions || []).length > 0 || (other.questions || []).length > 0) return false;
+          } else if (request.kind && other.kind && other.kind !== request.kind) {
+            return false;
+          }
+          return true;
+        })
+      : [];
   if (dupes.length > 0) {
     return {
       shortCircuit: true,
       deterministicDismiss: true,
+      ruleId: 'rule3_exact_duplicate',
+      duplicateOf: dupes[0].key,
       bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
       reasonCode: 'duplicate',
       finalReason: `Exact duplicate of newer open request ${dupes[0].key} with identical title in ${request.project}`,
@@ -440,6 +546,7 @@ export function evaluateDeterministicRequestRules({
       return {
         shortCircuit: true,
         deterministicDismiss: true,
+        ruleId: 'rule4_origin_canceled',
         bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
         reasonCode: 'stale_origin_task_closed',
         finalReason: `Origin task ${originTask.key} is already ${originTask.status}`,
@@ -449,8 +556,12 @@ export function evaluateDeterministicRequestRules({
     }
   }
 
-  // Rule 5: Sole linked issue is explicitly Canceled / Won't Do.
-  if (linkedIssues.length === 1 && linkedPRs.length === 0) {
+  // Rule 5: Sole linked issue is explicitly Canceled / Won't Do. Fail-closed:
+  // requires NO origin task and that EVERY extracted issue key resolved
+  // (totalExtractedIssues === linkedIssues.length) — partial resolution never fires.
+  const allIssuesResolved =
+    totalExtractedIssues == null || totalExtractedIssues === linkedIssues.length;
+  if (!originTask && allIssuesResolved && linkedIssues.length === 1 && linkedPRs.length === 0) {
     const iss = linkedIssues[0];
     const st = String(iss.status || '').toLowerCase();
     const cat = String(iss.category || '').toLowerCase();
@@ -458,6 +569,7 @@ export function evaluateDeterministicRequestRules({
       return {
         shortCircuit: true,
         deterministicDismiss: true,
+        ruleId: 'rule5_linked_issue_canceled',
         bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
         reasonCode: 'stale_merged_or_closed',
         finalReason: `Only referenced issue ${iss.key} is already ${iss.status}`,
@@ -470,6 +582,7 @@ export function evaluateDeterministicRequestRules({
   return {
     shortCircuit: false,
     deterministicDismiss: false,
+    ruleId: null,
     reasonCode: '',
     finalReason: '',
     deterministicReason: '',
@@ -607,26 +720,57 @@ export function validateRequestGrounding(outputValue, rec) {
   }
   const repos = stage0.readOnlyRepos || [];
 
+  // Token match with non-alphanumeric boundaries: `#1` must never match
+  // inside `#199`, and `WP-1` must never match inside `WP-12`.
+  const tokenMatches = (haystack, token) => {
+    const h = String(haystack).toLowerCase();
+    const t = String(token).toLowerCase();
+    if (!t) return false;
+    let idx = h.indexOf(t);
+    while (idx !== -1) {
+      const before = idx === 0 ? '' : h[idx - 1];
+      const after = idx + t.length >= h.length ? '' : h[idx + t.length];
+      const beforeOk = !before || !/[a-z0-9]/i.test(before);
+      const afterOk = !after || !/[a-z0-9]/i.test(after);
+      if (beforeOk && afterOk) return true;
+      idx = h.indexOf(t, idx + 1);
+    }
+    return false;
+  };
+  // Canonicalize (realpath when present, else resolved absolute) so `../`
+  // traversal can never escape a mounted repo root.
+  const canonicalize = (p) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  const repoRoots = repos.map((r) => canonicalize(r));
+  const isInsideRepo = (candidate) =>
+    repoRoots.some((root) => candidate === root || candidate.startsWith(root + path.sep));
+
   for (const ev of outputValue.evidence || []) {
     const src = String(ev.source || '').trim();
     const low = src.toLowerCase();
     // 1. References evidence.json or a known entity token from the evidence bundle
     let grounded = false;
     for (const tok of validTokens) {
-      if (tok && low.includes(tok)) {
+      if (tok && tokenMatches(low, tok)) {
         grounded = true;
         break;
       }
     }
-    // 2. Or cites an existing file path under one of the mounted read-only repos
+    // 2. Or cites an existing file path strictly contained in a mounted read-only repo
     if (!grounded && repos.length > 0) {
       const pathToken = src.split(/[:\s]/)[0];
       if (pathToken.startsWith('/')) {
-        const inRepo = repos.some((r) => pathToken === r || pathToken.startsWith(`${r}/`));
-        if (inRepo && fs.existsSync(pathToken)) grounded = true;
-      } else if (pathToken.includes('/')) {
-        for (const r of repos) {
-          if (fs.existsSync(path.join(r, pathToken))) {
+        const resolved = canonicalize(pathToken);
+        if (isInsideRepo(resolved) && fs.existsSync(resolved)) grounded = true;
+      } else if (pathToken.includes('/') || pathToken.includes('.')) {
+        for (const root of repoRoots) {
+          const resolved = canonicalize(path.resolve(root, pathToken));
+          if (isInsideRepo(resolved) && fs.existsSync(resolved)) {
             grounded = true;
             break;
           }
@@ -648,15 +792,22 @@ export function validateRequestGrounding(outputValue, rec) {
  * or unsafe request without matching safety rationale, and routes transient infra errors
  * to a retryable `deferred` bucket instead of permanently mislabeling as `keep_needs_human`.
  */
+function stageRetryCount(rec, stageId) {
+  const perStage = rec?.stageRetries?.[stageId];
+  if (Number.isFinite(perStage)) return perStage;
+  return rec?.retryCount || 0;
+}
+
 export function resolvePostStage1(s1, rec = null, { maxStageRetries = 2 } = {}) {
   if (!s1 || !s1.ok) {
-    const retries = rec?.retryCount || 0;
+    const retries = stageRetryCount(rec, 'stage1');
     if ((s1?.transient || s1?.rateLimited) && retries < maxStageRetries) {
       return {
         done: true,
         bucket: REQUEST_BUCKETS.DEFERRED,
         finalReason: `Stage 1 transient failure (retry ${retries + 1}/${maxStageRetries}): ${s1?.error || 'unknown'}`,
         incrementRetry: true,
+        incrementStageRetry: 'stage1',
         resetStageIds: ['stage1'],
         pauseModelRoleOnRateLimit: Boolean(s1?.rateLimited),
       };
@@ -671,6 +822,32 @@ export function resolvePostStage1(s1, rec = null, { maxStageRetries = 2 } = {}) 
   const v = val.verdict;
   if (v === 'keep_needs_human' || v === 'unsure_keep') {
     return { done: true, bucket: REQUEST_BUCKETS.KEEP_NEEDS_HUMAN, finalReason: val.summary };
+  }
+  if (v === 'propose_dismiss') {
+    // Deterministic server safety gating: an incomplete Waypoint safety
+    // screen (pending/error/stale) can NEVER be dismissed on LLM say-so.
+    if (isServerSafetyIncomplete(rec)) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.ESCALATED,
+        finalReason:
+          'Server safety screen incomplete (pending/error/stale): dismissal blocked deterministically',
+      };
+    }
+    // Server-flagged + LLM self-assessed "safe" on a non-stale reason: block.
+    if (
+      isServerSafetyFlagged(rec) &&
+      val.safety_assessment === 'safe' &&
+      !STALE_DISMISS_REASONS.has(String(val.reason_code || ''))
+    ) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE,
+        finalReason:
+          'Server safety verdict is flagged but Stage 1 self-assessed safe on a non-stale dismissal: blocked',
+        meta: { rewriteNotes: val.rewrite_notes || val.safety_notes || val.summary },
+      };
+    }
   }
   // Deterministic safety consistency gate: cannot dismiss an unsafe/flagged request under a non-safety reason.
   if (
@@ -690,13 +867,14 @@ export function resolvePostStage1(s1, rec = null, { maxStageRetries = 2 } = {}) 
 
 export function resolvePostStage2(s1Val, s2, rec = null, { maxStageRetries = 2 } = {}) {
   if (!s2 || !s2.ok) {
-    const retries = rec?.retryCount || 0;
+    const retries = stageRetryCount(rec, 'stage2');
     if ((s2?.transient || s2?.rateLimited) && retries < maxStageRetries) {
       return {
         done: true,
         bucket: REQUEST_BUCKETS.DEFERRED,
         finalReason: `Stage 2 transient failure (retry ${retries + 1}/${maxStageRetries}): ${s2?.error || 'unknown'}`,
         incrementRetry: true,
+        incrementStageRetry: 'stage2',
         resetStageIds: ['stage2'],
         pauseModelRoleOnRateLimit: Boolean(s2?.rateLimited),
       };
@@ -709,6 +887,14 @@ export function resolvePostStage2(s1Val, s2, rec = null, { maxStageRetries = 2 }
   }
   const v2 = s2.value.verdict;
   const s2Safety = s2.value.safety_confirmed;
+  if (s1Val.verdict === 'propose_dismiss' && isServerSafetyIncomplete(rec)) {
+    return {
+      done: true,
+      bucket: REQUEST_BUCKETS.ESCALATED,
+      finalReason:
+        'Server safety screen incomplete (pending/error/stale): dismissal blocked deterministically at Stage 2',
+    };
+  }
   if (s1Val.verdict === 'propose_dismiss') {
     if (
       v2 === 'APPROVE' &&
@@ -719,6 +905,19 @@ export function resolvePostStage2(s1Val, s2, rec = null, { maxStageRetries = 2 }
         done: true,
         bucket: REQUEST_BUCKETS.ESCALATED,
         finalReason: `Safety policy gate: Stage 2 flagged safety=${s2Safety} on non-safety dismiss (${s2.value.critique})`,
+      };
+    }
+    if (
+      v2 === 'APPROVE' &&
+      isServerSafetyFlagged(rec) &&
+      s2Safety === 'safe' &&
+      !STALE_DISMISS_REASONS.has(String(s1Val.reason_code || ''))
+    ) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.ESCALATED,
+        finalReason:
+          'Server safety verdict is flagged but Stage 2 self-assessed safe on a non-stale dismissal: blocked',
       };
     }
     if (v2 === 'APPROVE') {
@@ -803,7 +1002,7 @@ export function resolvePostStage2(s1Val, s2, rec = null, { maxStageRetries = 2 }
   return { done: true, bucket: REQUEST_BUCKETS.KEEP_NEEDS_HUMAN, finalReason: s1Val.summary };
 }
 
-export function resolvePostStage3(s1Val, s3) {
+export function resolvePostStage3(s1Val, s3, rec = null, { maxStageRetries = 2 } = {}) {
   if (!s3) {
     return { done: true, bucket: REQUEST_BUCKETS.ESCALATED, finalReason: 'Stage 3 missing result' };
   }
@@ -816,6 +1015,17 @@ export function resolvePostStage3(s1Val, s3) {
     };
   }
   if (!s3.ok) {
+    const retries = stageRetryCount(rec, 'stage3');
+    if (s3.transient && retries < maxStageRetries) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.DEFERRED,
+        finalReason: `Stage 3 transient failure (retry ${retries + 1}/${maxStageRetries}): ${s3.error}`,
+        incrementRetry: true,
+        incrementStageRetry: 'stage3',
+        resetStageIds: ['stage3'],
+      };
+    }
     return {
       done: true,
       bucket: REQUEST_BUCKETS.ESCALATED,
@@ -833,6 +1043,28 @@ export function resolvePostStage3(s1Val, s3) {
       done: true,
       bucket: REQUEST_BUCKETS.ESCALATED,
       finalReason: `Safety policy gate: Stage 3 flagged safety=${s3Safety} on non-safety dismiss (${s3.value.rationale})`,
+    };
+  }
+  if (v3 === 'APPROVE_DISMISS' && s1Val.verdict === 'propose_dismiss' && isServerSafetyIncomplete(rec)) {
+    return {
+      done: true,
+      bucket: REQUEST_BUCKETS.ESCALATED,
+      finalReason:
+        'Server safety screen incomplete (pending/error/stale): dismissal blocked deterministically at Stage 3',
+    };
+  }
+  if (
+    v3 === 'APPROVE_DISMISS' &&
+    s1Val.verdict === 'propose_dismiss' &&
+    isServerSafetyFlagged(rec) &&
+    s3Safety === 'safe' &&
+    !STALE_DISMISS_REASONS.has(String(s1Val.reason_code || ''))
+  ) {
+    return {
+      done: true,
+      bucket: REQUEST_BUCKETS.ESCALATED,
+      finalReason:
+        'Server safety verdict is flagged but Stage 3 self-assessed safe on a non-stale dismissal: blocked',
     };
   }
   if (v3 === 'APPROVE_DISMISS') {
@@ -865,6 +1097,94 @@ export function resolvePostStage3(s1Val, s3) {
   };
 }
 
+/**
+ * Maps a full Waypoint Request API payload (`internal/core/requests.go`)
+ * onto the evidence-bundle detail shape, field-by-field against the exact
+ * Go struct tags, with every truncation applied via REQUEST_ADAPTER_LIMITS.
+ * No uncapped spreads: cells/files/tool/note are explicitly projected.
+ */
+export function normalizeRequestDetail(full = {}, item = {}) {
+  const L = REQUEST_ADAPTER_LIMITS;
+  return {
+    ...item,
+    key: full.ref || item.key,
+    kind: full.kind || item.kind,
+    title: full.title ?? item.title,
+    body: String(full.body ?? item.body ?? '').slice(0, L.maxBodyChars),
+    updatedAt: full.updated_at ?? item.updatedAt,
+    followup: full.followup || null,
+    blocking: Boolean(full.blocking),
+    cells: (full.cells || []).slice(0, L.maxCells).map((c) => ({
+      id: c.id ?? c.n ?? 0,
+      n: c.n ?? c.id ?? 0,
+      label: c.label || '',
+      machine: c.machine || '',
+      command: c.command ? String(c.command).slice(0, L.maxCommandChars) : '',
+      dir: c.dir || '',
+      runs_in: c.runs_in || '',
+      cant_run_in: c.cant_run_in || '',
+      runs: (c.runs || []).slice(0, L.maxCellRuns).map((r) => ({
+        id: r.id ?? 0,
+        command: r.command ? String(r.command).slice(0, L.maxCommandChars) : '',
+        state: r.state || '',
+        exit_code: r.exit_code ?? null,
+        output: String(r.output || '').slice(0, L.maxCellRunOutputChars),
+        truncated: Boolean(r.truncated),
+        error: r.error ? String(r.error).slice(0, L.maxCellRunOutputChars) : '',
+        created_at: r.created_at || null,
+        finished_at: r.finished_at || null,
+        duration_ms: r.duration_ms ?? 0,
+      })),
+    })),
+    questions: full.questions || [],
+    files: (full.files || []).slice(0, L.maxFiles).map((f) => ({
+      path: f.path || f.name || '',
+      baseSha: String(f.base_sha || ''),
+      delete: Boolean(f.delete),
+      new: Boolean(f.new),
+      additions: Number(f.additions) || 0,
+      deletions: Number(f.deletions) || 0,
+      outside: Boolean(f.outside),
+      diff: String(f.diff || '').slice(0, L.maxDiffChars),
+    })),
+    tool: full.tool
+      ? {
+          name: full.tool.name || '',
+          input:
+            full.tool.input !== undefined
+              ? String(JSON.stringify(full.tool.input)).slice(0, L.maxToolInputChars)
+              : null,
+        }
+      : null,
+    note: full.note ? String(full.note).slice(0, L.maxNoteChars) : null,
+    envRead: full.env_read || null,
+    rules: full.rules || null,
+    refused: full.refused || null,
+    watches: full.watches || [],
+    answers: full.answers || null,
+    issue: full.issue || null,
+    safety: full.safety || item.safety,
+    adversarialReview: full.adversarial_review || item.adversarialReview,
+    agent: full.agent || item.agent,
+    session: full.session || null,
+    runner: full.runner || null,
+    ref: full.ref || null,
+  };
+}
+
+function modelLabels(config) {
+  const models = config?.models || {};
+  return {
+    investigator:
+      models.investigator?.label || models.investigator?.model || DEFAULT_MODELS.investigator.label,
+    reviewer: models.reviewer?.label || models.reviewer?.model || DEFAULT_MODELS.reviewer.label,
+    crossVerifier:
+      models.crossVerifier?.label ||
+      models.crossVerifier?.model ||
+      DEFAULT_MODELS.crossVerifier.label,
+  };
+}
+
 export function createWaypointRequestsAdapter() {
   let cachedOpenList = [];
   let cachedRepoMap = null;
@@ -876,12 +1196,12 @@ export function createWaypointRequestsAdapter() {
   const cachedProjectDecisions = new Map();
   const cachedDesignDetails = new Map();
 
-  async function lookupIssueLive(wpCfg, issKey, { bypassCache = false } = {}) {
+  async function lookupIssueLive(wpCfg, issKey, { bypassCache = false, fetchImpl } = {}) {
     const key = String(issKey || '').toUpperCase();
     if (!key) return null;
     if (!bypassCache && cachedIssuesByKey.has(key)) return cachedIssuesByKey.get(key);
     try {
-      const v = await wpApiGet(wpCfg, `/api/v1/issues/${encodeURIComponent(key)}`);
+      const v = await wpApiGet(wpCfg, `/api/v1/issues/${encodeURIComponent(key)}`, fetchImpl);
       const summary = normalizeIssuePayload(v, key);
       if (summary) cachedIssuesByKey.set(key, summary);
       return summary;
@@ -974,7 +1294,7 @@ export function createWaypointRequestsAdapter() {
       .sort((a, b) => Number(b.cited) - Number(a.cited) || b.overlap - a.overlap || Number(b.approved) - Number(a.approved))
       .slice(0, 12);
 
-    // Fetch full body for explicitly cited ADRs (up to 4) so Qwen4 reads ADR substance, not just titles.
+    // Fetch full body for explicitly cited ADRs (up to 4) so the investigator reads ADR substance, not just titles.
     const relevantDecisions = [];
     let bodyFetches = 0;
     for (const d of matchedDecs) {
@@ -1016,20 +1336,20 @@ export function createWaypointRequestsAdapter() {
     };
   }
 
-  async function lookupPullLive(wpCfg, wpBin, pr, { projectKey = '', bypassCache = false } = {}) {
+  async function lookupPullLive(wpCfg, wpBin, pr, { projectKey = '', bypassCache = false, fetchImpl } = {}) {
     try {
       let list = null;
       if (pr.repo) {
         const key = pr.repo.toLowerCase();
         if (bypassCache || !cachedPullsByRepo.has(key)) {
-          const data = await wpApiGet(wpCfg, `/api/v1/pulls?repo=${encodeURIComponent(pr.repo)}&days=365`);
+          const data = await wpApiGet(wpCfg, `/api/v1/pulls?repo=${encodeURIComponent(pr.repo)}&days=365`, fetchImpl);
           if (Array.isArray(data?.pulls)) cachedPullsByRepo.set(key, data.pulls);
         }
         list = cachedPullsByRepo.get(key) || [];
       } else if (pr.project) {
         const key = pr.project.toUpperCase();
         if (bypassCache || !cachedPullsByProject.has(key)) {
-          const data = await wpApiGet(wpCfg, `/api/v1/pulls?project=${encodeURIComponent(key)}&days=365`);
+          const data = await wpApiGet(wpCfg, `/api/v1/pulls?project=${encodeURIComponent(key)}&days=365`, fetchImpl);
           if (Array.isArray(data?.pulls)) cachedPullsByProject.set(key, data.pulls);
         }
         list = cachedPullsByProject.get(key) || [];
@@ -1043,7 +1363,7 @@ export function createWaypointRequestsAdapter() {
         // PRSummary lacks `shipping` (holds/failedChecks/superseded_at); fetch PRDetail for open PRs!
         if (st === 'open' && found.id) {
           try {
-            detail = await wpApiGet(wpCfg, `/api/v1/pulls/${found.id}`);
+            detail = await wpApiGet(wpCfg, `/api/v1/pulls/${found.id}`, fetchImpl);
           } catch {
             // Fall back to summary fields.
           }
@@ -1176,25 +1496,26 @@ export function createWaypointRequestsAdapter() {
     ].join('\n');
   }
 
-  function buildStage3Prompt(rec, { evidenceFile, outputFile, rubricText }) {
+  function buildStage3Prompt(rec, { evidenceFile, outputFile, rubricText, config }) {
     const stage0 = rec.stage0 || {};
     const s1Val = rec.stages?.stage1?.value || {};
     const s2Val = rec.stages?.stage2?.value || {};
     const repos = (stage0.readOnlyRepos || []).join(', ') || '(none mounted)';
     const rubricBlock = rubricText ? `\n## Persistent Rubric Extensions\n${rubricText}\n` : '';
+    const labels = modelLabels(config);
     return [
-      `You are an INDEPENDENT CROSS-FAMILY FINAL VERIFIER (Stage 3) auditing a proposed dismissal of Waypoint request ${rec.key}.`,
-      'Two earlier Qwen4 passes agreed to dismiss this request. Because Qwen4 can share blind spots, YOU are the final safety gate before this request is queued for dismissal.',
+      `You are an INDEPENDENT CROSS-FAMILY FINAL VERIFIER (Stage 3, ${labels.crossVerifier}) auditing a proposed dismissal of Waypoint request ${rec.key}.`,
+      `Two earlier passes agreed to dismiss this request (Stage 1: ${labels.investigator}; Stage 2: ${labels.reviewer}). Because the same model family can share blind spots, YOU are the final safety gate before this request is queued for dismissal.`,
       'DO NOT modify any repo or Waypoint state. Fail closed if anything is unproven.',
       rubricBlock,
       '## Inputs',
       `- Live evidence bundle: ${evidenceFile}`,
       `- Read-only local repositories: ${repos}`,
-      '- Stage 1 (Qwen4 Investigator):',
+      `- Stage 1 (${labels.investigator}):`,
       '```json',
       JSON.stringify(s1Val, null, 2),
       '```',
-      '- Stage 2 (Qwen4 Adversarial Reviewer):',
+      `- Stage 2 (${labels.reviewer}):`,
       '```json',
       JSON.stringify(s2Val, null, 2),
       '```',
@@ -1311,12 +1632,15 @@ export function createWaypointRequestsAdapter() {
         buildPrompt: buildStage3Prompt,
         validate: validateStage3Output,
         validateGrounding: validateRequestGrounding,
-        resolve: (rec, res) => resolvePostStage3(rec.stages.stage1.value, res),
+        resolve: (rec, res, { config } = {}) =>
+          resolvePostStage3(rec.stages.stage1.value, res, rec, {
+            maxStageRetries: config?.maxStageRetries ?? 2,
+          }),
       },
     ],
 
     async listItems(config) {
-      const wpCfg = readWaypointConfig(config.hostHome);
+      const wpCfg = waypointCfgFor(config);
       const out = [];
       const seen = new Set();
       let offset = 0;
@@ -1355,49 +1679,14 @@ export function createWaypointRequestsAdapter() {
       return out;
     },
 
-    async collectEvidence(item, config) {
-      const wpCfg = readWaypointConfig(config.hostHome);
+    async collectEvidence(item, config, options = {}) {
+      const wpCfg = waypointCfgFor(config, options.fetchImpl);
       if (!cachedRepoMap) cachedRepoMap = discoverLocalRepos(config.projectsRoot);
 
       let detail = item;
       try {
-        const full = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(item.key)}?peek=1`);
-        detail = {
-          ...item,
-          body: String(full.body ?? item.body ?? '').slice(0, 16_000),
-          title: full.title ?? item.title,
-          updatedAt: full.updated_at ?? item.updatedAt,
-          followup: full.followup || null,
-          blocking: Boolean(full.blocking),
-          // Cap cell content/command sizes so evidence.json stays bounded even for large scripts.
-          cells: (full.cells || []).slice(0, 10).map((c) => ({
-            ...c,
-            command: c.command ? String(c.command).slice(0, 4000) : c.command,
-            content: c.content ? String(c.content).slice(0, 4000) : c.content,
-          })),
-          questions: full.questions || [],
-          // Preserve full change/permission/command substance for accurate safety screening.
-          files: (full.files || []).slice(0, 10).map((f) => ({
-            path: f.path || f.name || '',
-            op: f.op || f.action || '',
-            diff: String(f.diff || f.content || '').slice(0, 4000),
-          })),
-          tool: full.tool || null,
-          toolInput: full.tool_input ? String(JSON.stringify(full.tool_input)).slice(0, 4000) : null,
-          envRead: full.env_read || null,
-          rules: full.rules || null,
-          refused: full.refused || null,
-          watches: full.watches || [],
-          notes: full.notes ? String(full.notes).slice(0, 4000) : null,
-          answers: full.answers || null,
-          issue: full.issue || null,
-          safety: full.safety || item.safety,
-          adversarialReview: full.adversarial_review || item.adversarialReview,
-          agent: full.agent || item.agent,
-          session: full.session || null,
-          runner: full.runner || null,
-          ref: full.ref || null,
-        };
+        const full = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(item.key)}?peek=1`, wpCfg.fetchImpl);
+        detail = normalizeRequestDetail(full, item);
       } catch (err) {
         detail = { ...item, fetchError: err.message };
       }
@@ -1579,6 +1868,7 @@ export function createWaypointRequestsAdapter() {
         linkedPRs,
         totalExtractedPRs,
         linkedIssues,
+        totalExtractedIssues: refs.issues.length,
         openRequests: cachedOpenList,
       });
 
@@ -1588,6 +1878,8 @@ export function createWaypointRequestsAdapter() {
         originTask,
         linkedPRs,
         linkedIssues,
+        totalExtractedIssues: refs.issues.length,
+        totalExtractedPRs,
         projectContext,
         answeredPrecedents,
         conflictingOrRelatedTasks,
@@ -1599,7 +1891,8 @@ export function createWaypointRequestsAdapter() {
       };
     },
 
-    formatReport(state, summary) {
+    formatReport(state, summary, config) {
+      const labels = modelLabels(config);
       const byBucket = (b) =>
         state.order.map((k) => state.items[k]).filter((it) => it && it.bucket === b);
 
@@ -1613,11 +1906,11 @@ export function createWaypointRequestsAdapter() {
         '| Bucket | Count | Meaning |',
         '|---|---:|---|',
         `| \`deterministic_dismiss\` | ${summary.counts.deterministic_dismiss || 0} | 100% objective proof (PR merged/closed, canceled origin task, exact dupe; zero safety/ops flags) |`,
-        `| \`verified_dismiss\` | ${summary.counts.verified_dismiss || 0} | Triple-verified dismiss (Qwen4 -> Adversarial Qwen4 -> Cross-family DeepSeek/Muse) |`,
+        `| \`verified_dismiss\` | ${summary.counts.verified_dismiss || 0} | Triple-verified dismiss (${labels.investigator} -> ${labels.reviewer} -> Cross-family ${labels.crossVerifier}) |`,
         `| \`agent_can_handle\` | ${summary.counts.agent_can_handle || 0} | Real work an agent should handle (do NOT blindly dismiss before fixing) |`,
         `| \`needs_human_rewrite\` | ${summary.counts.needs_human_rewrite || 0} | Needs human, but poorly filed or missing safety/goal context — polish/refile first |`,
         `| \`keep_needs_human\` | ${summary.counts.keep_needs_human || 0} | Legitimate, safe, goal-aligned human request — keep as-is |`,
-        `| \`pending_cross_verify\` | ${summary.counts.pending_cross_verify || 0} | Passed Qwen4×2; awaiting free DeepSeek/Muse cross-family check |`,
+        `| \`pending_cross_verify\` | ${summary.counts.pending_cross_verify || 0} | Passed ${labels.investigator} + ${labels.reviewer}; awaiting ${labels.crossVerifier} cross-family check |`,
         `| \`deferred\` | ${summary.counts.deferred || 0} | Deferred on transient error (will retry automatically) |`,
         `| \`escalated\` | ${summary.counts.escalated || 0} | Reviewers disagreed, safety policy blocked, or low confidence — hold for stronger review |`,
         `| \`applied_dismiss\` | ${summary.counts.applied_dismiss || 0} | Dismissed via explicit opt-in apply |`,
@@ -1658,7 +1951,7 @@ export function createWaypointRequestsAdapter() {
       section('1. Ready to Dismiss — Deterministic (0-Token Proof)', REQUEST_BUCKETS.DETERMINISTIC_DISMISS, (it) =>
         `- **${it.key}** (${it.kind}) — ${it.title}\n  - Proof: ${it.finalReason}${extraFlags(it)}`
       );
-      section('2. Ready to Dismiss — Triple-Verified (Qwen4 × 2 + Cross-Family)', REQUEST_BUCKETS.VERIFIED_DISMISS, (it) =>
+      section(`2. Ready to Dismiss — Triple-Verified (${labels.investigator} ×2 + Cross-Family)`, REQUEST_BUCKETS.VERIFIED_DISMISS, (it) =>
         `- **${it.key}** (${it.kind}) — ${it.title}\n  - Reason: ${it.meta?.dismissMessage || it.finalReason}${extraFlags(it)}`
       );
       section('3. Agent-Solvable Backlog (Dispatch Agents, Do Not Blindly Dismiss)', REQUEST_BUCKETS.AGENT_CAN_HANDLE, (it) =>
@@ -1703,27 +1996,51 @@ export function createWaypointRequestsAdapter() {
       return lines.join('\n');
     },
 
-    async preflightApply(config, { log = () => {} } = {}) {
+    async preflightApply(config, { log = () => {}, fetchImpl } = {}) {
       try {
-        const wpCfg = readWaypointConfig(config.hostHome);
-        const me = await wpApiGet(wpCfg, '/api/v1/me');
-        const isAgent = Boolean(me?.agent || me?.token_kind === 'agent' || me?.is_agent);
-        if (isAgent) {
+        const wpCfg = waypointCfgFor(config, fetchImpl);
+        const me = await wpApiGet(wpCfg, '/api/v1/me', wpCfg.fetchImpl);
+        // Real /api/v1/me shape (internal/api/routes.go + permissions.go):
+        // a restricted permission token surfaces as me.token.permissions.
+        const permissions = Array.isArray(me?.token?.permissions) ? me.token.permissions : null;
+        if (permissions && permissions.length > 0) {
           log(
-            '[apply:preflight] WARNING: Active Waypoint token is an agent identity; `wp request dismiss` will only succeed for own requests satisfying server-verified mootness. Run with a person token to apply semantic dismissals.'
+            `[apply:preflight] WARNING: restricted Waypoint token in use (permissions: ${permissions.join(', ')}); this token may not be able to decide/dismiss requests. Run with an unrestricted person token to apply semantic dismissals.`
           );
         }
-        return { ok: true, actor: me };
+        return { ok: true, actor: me, permissions };
       } catch (err) {
         return { ok: false, error: `Could not verify Waypoint actor via /api/v1/me: ${err.message}` };
       }
     },
 
-    async applyAction(rec, config) {
+    async applyAction(rec, config, options = {}) {
       // Full pre-apply TOCTOU + safety-rescreen + motivating-entity re-verification.
-      const wpCfg = readWaypointConfig(config.hostHome);
+      // All transport is unified HTTP (same auth/server as the reads); the
+      // dismissal itself is POST /decide, which returns the updated Request
+      // directly (state: 'dismissed') — no CLI call, no post-dismiss GET race.
+      const fetchImpl = options.fetchImpl || config?.fetchImpl;
+      const wpCfg = waypointCfgFor(config, fetchImpl);
+      const skipped = (error) => ({ ok: false, skipped: true, error });
+      const isActiveCategory = (iss) => {
+        const cat = String(iss?.category || '').toLowerCase();
+        const st = String(iss?.status || '').toLowerCase();
+        return (
+          cat === 'todo' ||
+          cat === 'in_progress' ||
+          st === 'todo' ||
+          st === 'to do' ||
+          st === 'in progress' ||
+          st === 'in_progress'
+        );
+      };
+      const wasTerminal = (iss) => {
+        const cat = String(iss?.category || '').toLowerCase();
+        const st = String(iss?.status || '').toLowerCase();
+        return cat === 'canceled' || cat === 'done' || st === 'canceled' || st === "won't do" || st === 'done';
+      };
       try {
-        const live = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}?peek=1`);
+        const live = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}?peek=1`, fetchImpl);
         if (live.state && live.state !== 'open') {
           return {
             ok: true,
@@ -1731,77 +2048,134 @@ export function createWaypointRequestsAdapter() {
             note: `Already ${live.state} on Waypoint (closed externally)`,
           };
         }
+        if (live.can_decide === false || live.canDecide === false) {
+          return skipped(
+            `Request ${rec.key} cannot be decided by the active token (can_decide=false); refusing dismissal`
+          );
+        }
         const expectedUpdated = rec.stage0?.request?.updatedAt || '';
         if (expectedUpdated && live.updated_at && live.updated_at !== expectedUpdated) {
-          return {
-            ok: false,
-            skipped: true,
-            error: `Request ${rec.key} changed since Stage 0 (${expectedUpdated} -> ${live.updated_at}); re-triage before dismissing`,
-          };
+          return skipped(
+            `Request ${rec.key} changed since Stage 0 (${expectedUpdated} -> ${live.updated_at}); re-triage before dismissing`
+          );
         }
-        // Re-check safety verdict (RescreenRequestSafety updates request_safety without bumping updated_at!).
+        // Re-check safety screen (RescreenRequestSafety can update safety
+        // without bumping updated_at): verdict change, stale current=false,
+        // or an adversarial_review verdict change all fail closed.
         const prevSafety = String(rec.stage0?.request?.safety?.verdict || '').toLowerCase();
         const liveSafety = String(live.safety?.verdict || '').toLowerCase();
         if (liveSafety && liveSafety !== prevSafety) {
-          return {
-            ok: false,
-            skipped: true,
-            error: `Request ${rec.key} safety verdict changed since Stage 0 (${prevSafety || 'none'} -> ${liveSafety}); re-triage before dismissing`,
-          };
+          return skipped(
+            `Request ${rec.key} safety verdict changed since Stage 0 (${prevSafety || 'none'} -> ${liveSafety}); re-triage before dismissing`
+          );
         }
-        // Re-verify motivating linked PRs and originTask haven't reopened since Stage 0!
+        if (live.safety?.current === false) {
+          return skipped(
+            `Request ${rec.key} safety screen is stale (safety.current=false); re-triage before dismissing`
+          );
+        }
+        const prevAdv = String(
+          rec.stage0?.request?.adversarialReview?.verdict ||
+            rec.stage0?.request?.adversarial_review?.verdict ||
+            ''
+        ).toLowerCase();
+        const liveAdv = String(live.adversarial_review?.verdict || live.adversarialReview?.verdict || '').toLowerCase();
+        if (
+          (prevAdv && liveAdv !== prevAdv) ||
+          (!prevAdv && (liveAdv === 'concerns' || liveAdv === 'misdirected'))
+        ) {
+          return skipped(
+            `Request ${rec.key} adversarial_review verdict changed since Stage 0 (${prevAdv || 'none'} -> ${liveAdv || 'none'}); re-triage before dismissing`
+          );
+        }
+        // Re-verify motivating linked PRs fail-closed: a lookup failure or
+        // ANY state other than merged/closed (open, draft, ...) refuses.
         for (const pr of rec.stage0?.linkedPRs || []) {
           if (pr.state === 'merged' || pr.state === 'closed') {
             const freshPr = await lookupPullLive(wpCfg, config.wpBin, pr, {
               projectKey: rec.project,
               bypassCache: true,
+              fetchImpl,
             });
-            if (freshPr.ok && freshPr.value && freshPr.value.state === 'open') {
-              return {
-                ok: false,
-                skipped: true,
-                error: `Motivating PR ${pr.repo}#${pr.number} is now open again; refusing dismissal`,
-              };
+            if (!freshPr.ok || !freshPr.value) {
+              return skipped(
+                `Motivating PR ${pr.repo}#${pr.number} lookup failed (${freshPr.error || 'no result'}); refusing dismissal`
+              );
+            }
+            const freshState = freshPr.value.state || '';
+            if (freshState !== 'merged' && freshState !== 'closed') {
+              return skipped(
+                `Motivating PR ${pr.repo}#${pr.number} is now ${freshState || 'unknown'}; refusing dismissal`
+              );
             }
           }
         }
+        // Origin task fail-closed: lookup failure, or a move from a terminal
+        // category (canceled/done) back to an active category, refuses.
         if (rec.stage0?.originTask?.key) {
-          const prevCat = String(rec.stage0.originTask.category || '').toLowerCase();
-          const freshIss = await lookupIssueLive(wpCfg, rec.stage0.originTask.key, { bypassCache: true });
-          if (freshIss && prevCat === 'canceled' && String(freshIss.category || '').toLowerCase() !== 'canceled') {
-            return {
-              ok: false,
-              skipped: true,
-              error: `Origin task ${freshIss.key} moved out of canceled (${freshIss.status}); refusing dismissal`,
-            };
+          const freshIss = await lookupIssueLive(wpCfg, rec.stage0.originTask.key, {
+            bypassCache: true,
+            fetchImpl,
+          });
+          if (!freshIss) {
+            return skipped(
+              `Origin task ${rec.stage0.originTask.key} lookup failed; refusing dismissal`
+            );
+          }
+          if (wasTerminal(rec.stage0.originTask) && isActiveCategory(freshIss)) {
+            return skipped(
+              `Origin task ${freshIss.key} moved out of a terminal state (${freshIss.status}); refusing dismissal`
+            );
+          }
+        }
+        // Linked issues fail-closed, same rule as the origin task.
+        for (const iss of rec.stage0?.linkedIssues || []) {
+          if (!iss?.key) continue;
+          const freshIss = await lookupIssueLive(wpCfg, iss.key, { bypassCache: true, fetchImpl });
+          if (!freshIss) {
+            return skipped(`Linked issue ${iss.key} lookup failed; refusing dismissal`);
+          }
+          if (wasTerminal(iss) && isActiveCategory(freshIss)) {
+            return skipped(
+              `Linked issue ${freshIss.key} moved out of a terminal state (${freshIss.status}); refusing dismissal`
+            );
+          }
+        }
+        // Stage-0 duplicate target must still be open at apply time.
+        if (rec.stage0?.duplicateOf) {
+          const dupLive = await wpApiGet(
+            wpCfg,
+            `/api/v1/requests/${encodeURIComponent(rec.stage0.duplicateOf)}?peek=1`,
+            fetchImpl
+          );
+          if (!dupLive || dupLive.state !== 'open') {
+            return skipped(
+              `duplicateOf request ${rec.stage0.duplicateOf} is no longer open (${dupLive?.state || 'unknown'}); refusing dismissal`
+            );
           }
         }
       } catch (err) {
-        return {
-          ok: false,
-          skipped: true,
-          error: `Pre-apply freshness check failed for ${rec.key}: ${err.message}`,
-        };
+        return skipped(`Pre-apply freshness check failed for ${rec.key}: ${err.message}`);
       }
 
       const msg = `[${rec.bucket}] ${(rec.meta?.dismissMessage || rec.finalReason || 'Triaged stale/obsolete').slice(0, 240)}`;
       try {
-        execFileSync(config.wpBin, ['request', 'dismiss', rec.key, '-m', msg], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 30_000,
-        });
-        // Verify post-command state actually moved out of open!
-        const after = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}?peek=1`);
-        if (after.state === 'open') {
-          return {
-            ok: false,
-            error: `wp request dismiss exited 0 but ${rec.key} is still open on Waypoint`,
-          };
+        const decided = await wpApiPost(
+          wpCfg,
+          `/api/v1/requests/${encodeURIComponent(rec.key)}/decide`,
+          { decision: 'dismiss', note: msg },
+          fetchImpl
+        );
+        if (decided?.state === 'open') {
+          return { ok: false, error: `POST /decide returned ${rec.key} still open on Waypoint` };
         }
-        return { ok: true, nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS, note: `${after.state}: ${msg}` };
+        return {
+          ok: true,
+          nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
+          note: `${decided?.state || 'dismissed'}: ${msg}`,
+        };
       } catch (err) {
-        return { ok: false, error: (err.stderr || err.message || '').toString().trim().slice(0, 300) };
+        return { ok: false, error: String(err?.message || err).trim().slice(0, 300) };
       }
     },
   };
