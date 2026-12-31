@@ -423,9 +423,12 @@ func (s *Service) rehomeOneWakeup(ctx context.Context, id, from, to, userID int6
 		if !moved || stageIssueID <= 0 {
 			return nil
 		}
+		// Only working and revising rows are rebound; reviewing and failed rows
+		// keep their binding/unbound state so message delivery never records a
+		// replacement session as the stage's author (WP-2679).
 		_, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
 			WHERE (session_id = ? OR (session_id IS NULL AND ? > 0 AND id = ?))
-			  AND issue_id = ? AND state IN ('pending', 'working', 'reviewing', 'revising')`,
+			  AND issue_id = ? AND state IN ('working', 'revising')`,
 			to, from, stageRunID, stageRunID, stageIssueID)
 		return err
 	}); err != nil {
