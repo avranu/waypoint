@@ -764,22 +764,44 @@ func TestIsolatedFreeBarParkScopingAndNegativeSpace(t *testing.T) {
 		t.Fatal("negative-space callers flipped normalWaits")
 	}
 
-	// 1b. Isolated callers receiving Retry-After no_model_at_bar park their isolated key for Retry-After without poisoning shared routes (Audit #7002.8).
+	// 1b. Isolated callers receiving Retry-After no_model_at_bar (and transient
+	// candidate-cooldown 503 with Retry-After) park their isolated key for
+	// Retry-After without poisoning shared routes (Audit #7002.8, c12929).
 	retryErr := &llmError{status: http.StatusServiceUnavailable, retryAfter: 10 * time.Minute, errType: "api_error", errCode: gatewayNoModelAtBar, hasEnvelope: true, body: `{"error":{"type":"api_error","code":"no_model_at_bar","message":"busy"}}`}
 	wReqRetry := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, requestReviewAITask), requestReviewRouting(1)), pid, names, retryErr)
 	wFixRetry := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, fixCheckAITask), fixCheckRouting(1)), pid, names, retryErr)
+	wFixPaidRetry := e.s.noteWaitForEntry(withGatewayRouting(aiContext(e.ctx, fixCheckAITask), fixCheckRouting(1)), pid, "paid/x", true, retryErr)
 	wantRetryUntil := now.Add(10 * time.Minute)
-	if wReqRetry == nil || !wReqRetry.until.Equal(wantRetryUntil) || wFixRetry == nil || !wFixRetry.until.Equal(wantRetryUntil) {
-		t.Fatalf("Retry-After isolated parks = (req=%+v, fix=%+v), want both until %v", wReqRetry, wFixRetry, wantRetryUntil)
+	if wReqRetry == nil || !wReqRetry.until.Equal(wantRetryUntil) || wFixRetry == nil || !wFixRetry.until.Equal(wantRetryUntil) || wFixPaidRetry == nil || !wFixPaidRetry.until.Equal(wantRetryUntil) {
+		t.Fatalf("Retry-After isolated parks = (req=%+v, fix=%+v, fixPaid=%+v), want all until %v", wReqRetry, wFixRetry, wFixPaidRetry, wantRetryUntil)
+	}
+	if w := e.s.askParkedTask(pid, paidBarParkNames(fixCheckAITask, "paid/x"), "", fixCheckAITask); w == nil || !w.until.Equal(wantRetryUntil) {
+		t.Fatalf("Paid entry Retry-After did not park paid-bar key: %+v", w)
+	}
+	if w := e.s.askParkedTask(pid, freeBarParkNames(fixCheckAITask, "paid/x"), "", fixCheckAITask); w != nil {
+		t.Fatalf("Paid entry Retry-After unexpectedly parked free-bar key: %+v", w)
+	}
+	unavailCooldownRetry := &llmError{status: http.StatusServiceUnavailable, retryAfter: 7 * time.Minute, errCode: "unavailable", hasEnvelope: true, body: `{"error":{"code":"unavailable","message":"all 12 candidate models cooling down"}}`}
+	if w := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, requestReviewAITask), requestReviewRouting(1)), pid, "review", unavailCooldownRetry); w == nil || !w.until.Equal(now.Add(7*time.Minute)) {
+		t.Fatalf("transient candidate-cooldown Retry-After isolated park = %+v, want until %v", w, now.Add(7*time.Minute))
 	}
 	if w := e.s.askParkedTask(pid, names, "", "review"); w != nil {
 		t.Fatalf("Retry-After isolated park poisoned shared review,free: %+v", w)
+	}
+	if w := e.s.askParkedTask(pid, "review", "", "review"); w != nil {
+		t.Fatalf("transient candidate-cooldown Retry-After poisoned shared review: %+v", w)
+	}
+	if w := e.s.askParkedTask(pid, "paid/x", "", "review"); w != nil {
+		t.Fatalf("Paid isolated park poisoned shared paid/x: %+v", w)
 	}
 	if e.s.normalWaits(pid) {
 		t.Fatal("Retry-After isolated park flipped normalWaits")
 	}
 	e.s.clearTaskFreeBarPark(requestReviewAITask)
 	e.s.clearTaskFreeBarPark(fixCheckAITask)
+	if w := e.s.askParkedTask(pid, paidBarParkNames(fixCheckAITask, "paid/x"), "", fixCheckAITask); w != nil {
+		t.Fatalf("clearTaskFreeBarPark(fix_check) did not clear paid-bar key: %+v", w)
+	}
 
 	// 2. Both request_review and fix_check park via the same helper under distinct isolated keys and identical TTL.
 	wReq := e.s.noteWait(withGatewayRouting(aiContext(e.ctx, requestReviewAITask), requestReviewRouting(1)), pid, names, sseErr)
@@ -1267,5 +1289,447 @@ func TestRequestReviewPermanentNoModelAtBarReachesMaxAttempts(t *testing.T) {
 	logMu.Unlock()
 	if !strings.Contains(logs, `msg="request review failed permanently after max attempts"`) {
 		t.Fatalf("expected permanent max-attempts warn log, got:\n%s", logs)
+	}
+}
+
+// c12929: when a Paid entry under an isolatedBarPark caller (fix_check) also
+// hits no_model_at_bar cooldown (with or without Retry-After), noteWaitForEntry
+// parks it under paid-bar:<task>:<names> so taskChainWait (concrete and
+// wildcard) and runChainAt honor the park and verifyFindings defers cleanly
+// without logging warnings, re-hitting the cooled-down gateway, or flipping
+// normalWaits / shared routes.
+func TestVerifyFindingsPaidEntryNoModelAtBarCooldownDeferredCleanly(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable)"
+	for _, tc := range []struct {
+		name       string
+		paidModel  string
+		retryAfter string
+		wantWait   time.Duration
+	}{
+		{name: "concrete_no_retry_after", paidModel: "paid/x", wantWait: noBarCooldownWait},
+		{name: "wildcard_retry_after", paidModel: "paid/*", retryAfter: "600", wantWait: 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newShipEnv(t, "github")
+			now := se.s.now()
+			se.s.SetClock(func() time.Time { return now })
+			var logBuf bytes.Buffer
+			var logMu sync.Mutex
+			se.s.log = slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, buf: &logBuf}, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+			se.pullHook("opened", testPR)
+			se.drain()
+			pr := se.pr(5)
+			var runID int64
+			if err := se.s.db.R.QueryRow(`SELECT id FROM bot_runs WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&runID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := se.s.db.W.Exec(`DELETE FROM bot_findings WHERE pr_id = ?`, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			var cooling atomic.Bool
+			cooling.Store(true)
+			var freeHits, paidHits atomic.Int32
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"review","free":true},{"id":"free","free":true},{"id":"paid/x","free":false}]}`))
+					return
+				case "/v1/chat/completions":
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				var body struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.Model == "paid/x" {
+					paidHits.Add(1)
+					if cooling.Load() {
+						w.Header().Set("Content-Type", "application/json")
+						if tc.retryAfter != "" {
+							w.Header().Set("Retry-After", tc.retryAfter)
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`))
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set(servedModelHeader, "paid/x")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"model": "paid/x",
+						"choices": []map[string]any{{
+							"message": map[string]any{
+								"role":    "assistant",
+								"content": `{"verdict":"fixed","reason":"Fixed after paid cooldown lifted."}`,
+							},
+						}},
+					})
+					return
+				}
+				freeHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`))
+			}))
+			defer gw.Close()
+
+			se.s.LLM = gatewayClient()
+			if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{
+				BaseURL:    gw.URL,
+				APIKey:     "olm_test",
+				Extensions: slices.Clone(GatewayExtensions),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pid := se.s.gatewayID(se.ctx)
+			chain := []ChainModel{
+				{ProviderID: pid, Model: gatewayReviewRoute},
+				{ProviderID: pid, Model: gatewayFreeRoute},
+				{ProviderID: pid, Model: tc.paidModel, Paid: true},
+			}
+
+			var rows []*findingRow
+			for i := 1; i <= 5; i++ {
+				res, err := se.s.db.W.Exec(`INSERT INTO bot_findings(pr_id, run_id, path, line, severity, claim, state, head_sha, created_at)
+					VALUES (?, ?, 'a.go', ?, 'high', ?, ?, '1111111aaaa', ?)`,
+					pr.ID, runID, i*10, fmt.Sprintf("issue %d", i), FindingOpen, se.s.nowMS())
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, _ := res.LastInsertId()
+				rows = append(rows, &findingRow{
+					BotFinding: BotFinding{ID: id, Path: "a.go", State: FindingOpen, Severity: "high", Claim: fmt.Sprintf("issue %d", i)},
+					headSHA:    "1111111aaaa",
+				})
+			}
+			se.sg.fileAt["1111111aaaa:a.go"] = "before\n"
+			se.sg.fileAt["2222222bbbb:a.go"] = "after\n"
+			run := &BotRun{ID: runID, PR: pr}
+
+			// Push 1: free batch and paid entry both hit cooldown; all 5 findings defer cleanly with zero warn logs.
+			out1 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+			if out1.checked != 0 || out1.deferred != 5 {
+				t.Fatalf("push 1 verifyFindings = %+v, want checked=0 deferred=5", out1)
+			}
+			if freeHits.Load() != 1 || paidHits.Load() != 1 {
+				t.Fatalf("push 1 hits = (free=%d, paid=%d), want (1, 1)", freeHits.Load(), paidHits.Load())
+			}
+			w := se.s.taskChainWait(se.ctx, fixCheckAITask, chain)
+			if w == nil || !w.until.Equal(now.Add(tc.wantWait)) {
+				t.Fatalf("taskChainWait after paid cooldown = %+v, want until %v", w, now.Add(tc.wantWait))
+			}
+			if se.s.normalWaits(pid) {
+				t.Fatal("isolated paid-bar cooldown flipped normalWaits")
+			}
+			if sw := se.s.askParkedTask(pid, "paid/x", "", "review"); sw != nil {
+				t.Fatalf("isolated paid-bar cooldown poisoned shared paid/x route: %+v", sw)
+			}
+			logMu.Lock()
+			logs1 := logBuf.String()
+			logMu.Unlock()
+			if strings.Contains(logs1, `msg="verify a finding"`) {
+				t.Fatalf("unexpected warn log during paid cooldown deferral:\n%s", logs1)
+			}
+			if !strings.Contains(logs1, `msg="verify findings deferred while gateway cools down"`) {
+				t.Fatalf("expected cooldown deferral info log, got:\n%s", logs1)
+			}
+
+			// Push 2 during cooldown: zero gateway calls, all 5 findings deferred.
+			now = now.Add(time.Minute)
+			out2 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+			if out2.checked != 0 || out2.deferred != 5 {
+				t.Fatalf("push 2 verifyFindings = %+v, want checked=0 deferred=5", out2)
+			}
+			if freeHits.Load() != 1 || paidHits.Load() != 1 {
+				t.Fatalf("push 2 hit gateway during paid cooldown: (free=%d, paid=%d), want (1, 1)", freeHits.Load(), paidHits.Load())
+			}
+
+			// Push 3 after cooldown lifts: paid entry answers all 5 findings.
+			cooling.Store(false)
+			now = now.Add(tc.wantWait)
+			out3 := se.s.verifyFindings(se.ctx, run, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+			if out3.checked != 5 || out3.fixed != 5 {
+				t.Fatalf("push 3 after cooldown verifyFindings = %+v, want checked=5 fixed=5", out3)
+			}
+		})
+	}
+}
+
+// c12929: when an unpaid entry and a Paid entry share the same model name, an
+// isolated free-bar park on the unpaid entry must NOT cause runChainAt or
+// taskChainWait to skip the Paid entry.
+func TestVerifyFindingsSameModelUnpaidParkDoesNotBlockPaidEntry(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 46 candidate models failed (0 tried, 46 skipped while cooling down or at a limit: 26 cooling down, 14 at limit, 6 unavailable)"
+	se := newShipEnv(t, "github")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	var runID int64
+	if err := se.s.db.R.QueryRow(`SELECT id FROM bot_runs WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, pr.ID).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.Exec(`DELETE FROM bot_findings WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		n := calls.Add(1)
+		if n == 1 {
+			// First call is the unpaid entry; return cooldown no_model_at_bar.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"type":"api_error","code":"no_model_at_bar","message":"` + cooldownMsg + `"}}`))
+			return
+		}
+		// Subsequent calls are the Paid entry on the same model name.
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, gatewayReviewRoute)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": gatewayReviewRoute,
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"verdict":"fixed","reason":"Paid entry succeeded despite unpaid free-bar park."}`,
+				},
+			}},
+		})
+	}))
+	defer gw.Close()
+
+	se.s.LLM = gatewayClient()
+	if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "olm_test",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := se.s.gatewayID(se.ctx)
+	chain := []ChainModel{
+		{ProviderID: pid, Model: gatewayReviewRoute, Paid: false},
+		{ProviderID: pid, Model: gatewayReviewRoute, Paid: true},
+	}
+
+	var rows []*findingRow
+	for i := 1; i <= 3; i++ {
+		res, err := se.s.db.W.Exec(`INSERT INTO bot_findings(pr_id, run_id, path, line, severity, claim, state, head_sha, created_at)
+			VALUES (?, ?, 'a.go', ?, 'high', ?, ?, '1111111aaaa', ?)`,
+			pr.ID, runID, i*10, fmt.Sprintf("issue %d", i), FindingOpen, se.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		rows = append(rows, &findingRow{
+			BotFinding: BotFinding{ID: id, Path: "a.go", State: FindingOpen, Severity: "high", Claim: fmt.Sprintf("issue %d", i)},
+			headSHA:    "1111111aaaa",
+		})
+	}
+	se.sg.fileAt["1111111aaaa:a.go"] = "before\n"
+	se.sg.fileAt["2222222bbbb:a.go"] = "after\n"
+
+	out := se.s.verifyFindings(se.ctx, &BotRun{ID: runID, PR: pr}, se.f, se.sg, &ForgePR{HeadSHA: "2222222bbbb"}, &syncResult{findings: rows}, chain)
+	if out.checked != 3 || out.fixed != 3 {
+		t.Fatalf("same-model unpaid park blocked Paid entry: verifyFindings = %+v, want checked=3 fixed=3 (calls=%d)", out, calls.Load())
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("calls = %d, want 4 (1 unpaid cooldown + 3 paid answers)", calls.Load())
+	}
+}
+
+// c12930: sweepRequestReviews gates per-request family-filtered callChains
+// before queueing workers, avoiding dead passes into runRequestReview while
+// still sweeping requests from other filing families whose callChain is
+// unparked, and resuming parked requests once cooldown lifts.
+func TestSweepRequestReviewsGatesFilteredCallChainWithoutDeadPasses(t *testing.T) {
+	const cooldownMsg = "nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 35 candidate models failed (0 tried, 35 skipped while cooling down or at a limit: 24 cooling down, 7 at limit, 4 unavailable)"
+	r := newReqEnv(t)
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-sonnet-4-6' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	now := r.s.now()
+	r.s.SetClock(func() time.Time { return now })
+
+	var deepseekCooling atomic.Bool
+	deepseekCooling.Store(true)
+	var deepseekOnlyHits, fullChainHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, req)
+			return
+		}
+		var body capturedGatewayCall
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		reqID := req.Header.Get("X-Request-ID")
+		if strings.HasPrefix(reqID, "wp-alignment") {
+			writeChatJSON(w, "test/safety-decide", map[string]any{"answers": []any{}})
+			return
+		}
+		if len(body.Messages) >= 2 && strings.HasPrefix(body.Messages[1].Content, "Review this human request") {
+			writeChatJSON(w, "test/safety", map[string]any{"flags": []string{}, "reason": ""})
+			return
+		}
+		if len(body.Fallbacks) == 0 {
+			deepseekOnlyHits.Add(1)
+			if deepseekCooling.Load() {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", `{"error":{"type":"api_error","code":"no_model_at_bar","message":"`+cooldownMsg+`"}}`)
+				return
+			}
+			writeChatJSON(w, "deepseek/deepseek-v4.1-flash", map[string]any{
+				"verdict":               "appropriate",
+				"summary":               "Looks good after cooldown.",
+				"findings":              []any{},
+				"suggested_alternative": "",
+			})
+			return
+		}
+		fullChainHits.Add(1)
+		writeChatJSON(w, "anthropic/claude-sonnet-4-6", map[string]any{
+			"verdict":               "appropriate",
+			"summary":               "Reviewed unparked family request.",
+			"findings":              []any{},
+			"suggested_alternative": "",
+		})
+	}))
+	defer ts.Close()
+	if err := r.s.EnsureLLMGateway(r.ctx, GatewaySetup{
+		BaseURL:    ts.URL,
+		APIKey:     "test-key",
+		Extensions: slices.Clone(GatewayExtensions),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pid := r.s.gatewayID(r.ctx)
+	if err := r.s.SetAITask(r.ctx, r.admin, requestReviewAITask, pid, "deepseek/deepseek-v4.1-flash", []ChainModel{{ProviderID: pid, Model: "anthropic/claude-sonnet-4-6"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	baseContent := "run: golangci-lint run\n"
+	// 1. Claude-filed request parks the filtered sub-chain [deepseek] while unfiltered [deepseek, claude] stays unparked.
+	claudeReq := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestChange,
+		Title:   "WP-2951: claude-filed request parks deepseek sub-chain",
+		Body:    "Should wait until deepseek cooldown lifts.",
+		Files: []RequestFileInput{{
+			Path:    ".forgejo/workflows/ci.yml",
+			BaseSHA: udiff.GitBlobSHA(baseContent),
+			Base:    baseContent,
+			Content: "run: GOMEMLIMIT=2GiB golangci-lint run\n",
+		}},
+	})
+	r.s.Wait()
+	if deepseekOnlyHits.Load() != 1 {
+		t.Fatalf("initial deepseek hits = %d, want 1", deepseekOnlyHits.Load())
+	}
+
+	// 2. Plant a second Claude-filed request that is ineligible (brief
+	// RequestQuestion) with a pending request_reviews row. Because
+	// runRequestReview checks Eligible() BEFORE its callChain wait check, any
+	// dead pass from sweepRequestReviews into runRequestReview would flip its
+	// status to 'skipped' immediately.
+	ineligibleReq := r.ask(RequestInput{
+		Project:   r.p.Key,
+		Kind:      RequestQuestion,
+		Title:     "Which option?",
+		Body:      "Short.",
+		Questions: choiceQ(),
+	})
+	r.s.Wait()
+	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = ?, error = '' WHERE request_id = ?`, RequestReviewPending, ineligibleReq.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Also create a Gemini-filed request whose callChain [deepseek, claude]
+	// is NOT parked, and force its review row back to pending so the sweep must
+	// pick it up.
+	geminiAg := agentActor(r.ana, "google/gemini-cli")
+	gRes, err := r.s.SessionHook(r.ctx, geminiAg, []HookEvent{hook("box", "cli-gem-1", "SessionStart", func(h *HookEvent) { h.Branch = "main" })})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ?, repo = 'acme/app', model = 'gemini-2.5-pro' WHERE id = ?`, r.p.ID, gRes.Session); err != nil {
+		t.Fatal(err)
+	}
+	geminiActor := *geminiAg
+	geminiActor.Session = gRes.Session
+	geminiReq, _, err := r.s.CreateRequest(r.ctx, &geminiActor, RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestChange,
+		Title:   "WP-2951: gemini-filed request stays runnable during deepseek-only park",
+		Body:    "Full chain [deepseek, claude] is unparked.",
+		Files: []RequestFileInput{{
+			Path:    ".forgejo/workflows/ci.yml",
+			BaseSHA: udiff.GitBlobSHA(baseContent),
+			Base:    baseContent,
+			Content: "run: GOMEMLIMIT=4GiB golangci-lint run\n",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	if _, err := r.s.db.W.Exec(`UPDATE request_reviews SET status = ?, error = '', verdict = '', summary = '' WHERE request_id = ?`, RequestReviewPending, geminiReq.ID); err != nil {
+		t.Fatal(err)
+	}
+	fullChainHits.Store(0)
+
+	// Sweep during cooldown: must skip both Claude-filed requests BEFORE
+	// entering runRequestReview, while still reviewing the Gemini-filed request.
+	now = now.Add(time.Minute)
+	r.s.sweepRequestReviews(r.ctx)
+	r.s.Wait()
+
+	var probeStatus, geminiStatus, claudeStatus string
+	if err := r.s.db.R.QueryRow(`SELECT status FROM request_reviews WHERE request_id = ?`, ineligibleReq.ID).Scan(&probeStatus); err != nil {
+		t.Fatal(err)
+	}
+	if probeStatus != RequestReviewPending {
+		t.Fatalf("sweep entered runRequestReview for filtered-parked Claude request (probe status = %q, want %q)", probeStatus, RequestReviewPending)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT status FROM request_reviews WHERE request_id = ?`, geminiReq.ID).Scan(&geminiStatus); err != nil {
+		t.Fatal(err)
+	}
+	if geminiStatus != RequestReviewDone || fullChainHits.Load() != 1 {
+		t.Fatalf("unparked Gemini request during sweep = (status=%q, hits=%d), want (done, 1)", geminiStatus, fullChainHits.Load())
+	}
+	if err := r.s.db.R.QueryRow(`SELECT status FROM request_reviews WHERE request_id = ?`, claudeReq.ID).Scan(&claudeStatus); err != nil {
+		t.Fatal(err)
+	}
+	if claudeStatus != RequestReviewPending || deepseekOnlyHits.Load() != 1 {
+		t.Fatalf("parked Claude request during sweep = (status=%q, hits=%d), want (pending, 1)", claudeStatus, deepseekOnlyHits.Load())
+	}
+
+	// Once cooldown lifts, sweep queues both Claude requests: claudeReq completes
+	// and ineligibleReq enters runRequestReview and marks skipped.
+	deepseekCooling.Store(false)
+	now = now.Add(noBarCooldownWait)
+	r.s.sweepRequestReviews(r.ctx)
+	r.s.Wait()
+
+	if err := r.s.db.R.QueryRow(`SELECT status FROM request_reviews WHERE request_id = ?`, claudeReq.ID).Scan(&claudeStatus); err != nil {
+		t.Fatal(err)
+	}
+	if claudeStatus != RequestReviewDone {
+		t.Fatalf("claudeReq after cooldown = %q, want %q", claudeStatus, RequestReviewDone)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT status FROM request_reviews WHERE request_id = ?`, ineligibleReq.ID).Scan(&probeStatus); err != nil {
+		t.Fatal(err)
+	}
+	if probeStatus != RequestReviewSkipped {
+		t.Fatalf("ineligibleReq after cooldown = %q, want %q", probeStatus, RequestReviewSkipped)
 	}
 }
