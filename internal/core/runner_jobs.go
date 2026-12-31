@@ -969,6 +969,7 @@ func (s *Service) ownerRunners(ctx context.Context, owner int64) ([]*Runner, err
 }
 
 func (s *Service) ownerRunnersQ(ctx context.Context, q queryer, owner int64) ([]*Runner, error) {
+	hasProxy := s.hasOpenLLMsProxyQ(ctx, q)
 	rows, err := q.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
 	if err != nil {
 		return nil, err
@@ -980,6 +981,7 @@ func (s *Service) ownerRunnersQ(ctx context.Context, q queryer, owner int64) ([]
 		if err != nil {
 			return nil, err
 		}
+		applyOpenLLMsProxyFeature(r, hasProxy)
 		out = append(out, r)
 	}
 	return out, rows.Err()

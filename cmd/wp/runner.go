@@ -295,23 +295,25 @@ type runnerProc struct {
 	freed chan struct{}
 	gov   *governor
 	// memUnwatched: the first look couldn't measure memory (agentCeiling).
-	memUnwatched    bool
-	clis            []runnerCLI
-	clisDirty       bool
-	t3Models        []core.RunnerT3Model
-	modelRates      []core.ModelPrice
-	modelsDirty     bool
-	repoLocks       map[string]*sync.Mutex
-	ocFormat        bool
-	ocFormatKnown   bool
-	ocLogs          bool
-	ocStandalone    bool
-	ocNoDir         bool
-	ocTitle         bool
-	ocLowerLogLevel bool
-	logMu           sync.Mutex
-	sb              sandboxState
-	warmAudits      *warmAuditCache
+	memUnwatched        bool
+	clis                []runnerCLI
+	clisDirty           bool
+	serverOpenLLMsProxy bool
+	openLLMsWarned      bool
+	t3Models            []core.RunnerT3Model
+	modelRates          []core.ModelPrice
+	modelsDirty         bool
+	repoLocks           map[string]*sync.Mutex
+	ocFormat            bool
+	ocFormatKnown       bool
+	ocLogs              bool
+	ocStandalone        bool
+	ocNoDir             bool
+	ocTitle             bool
+	ocLowerLogLevel     bool
+	logMu               sync.Mutex
+	sb                  sandboxState
+	warmAudits          *warmAuditCache
 }
 
 type activeJob struct {
@@ -367,6 +369,9 @@ type pollAnswer struct {
 	// HoldDrain tells this runner to stay active because another online runner
 	// of the same owner is already draining (WP-2154).
 	HoldDrain bool `json:"hold_drain"`
+	// OpenLLMsProxy reports whether Waypoint server currently has an OpenLLMs
+	// gateway configured to proxy opencode/openllms/* runner jobs (WP-3057).
+	OpenLLMsProxy bool `json:"openllms_proxy"`
 }
 
 const runnerRemovedMsg = "this runner was removed in Waypoint"
@@ -533,8 +538,10 @@ func (p *runnerProc) register(ctx context.Context) error {
 	var generic404s notFoundRun
 	for {
 		var r struct {
-			ID            int64  `json:"id"`
-			ServerVersion string `json:"server_version"`
+			ID            int64    `json:"id"`
+			Features      []string `json:"features"`
+			ServerVersion string   `json:"server_version"`
+			OpenLLMsProxy bool     `json:"openllms_proxy"`
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
 		if _, carried := body["t3_models"]; err != nil && carried && isBadRequest(err) {
@@ -552,6 +559,8 @@ func (p *runnerProc) register(ctx context.Context) error {
 		}
 		if err == nil {
 			p.id, p.serverVersion = r.ID, r.ServerVersion
+			_, localErr := resolveOpenLLMsConfig()
+			p.setServerOpenLLMsProxy(r.OpenLLMsProxy || (localErr != nil && slices.Contains(r.Features, core.FeatureOpenLLMs)))
 			if p.c != nil && p.c.dir != "" {
 				_ = p.c.loadBurnPrices(true)
 			}
@@ -602,6 +611,73 @@ func (p *runnerProc) snapshotCLIs() []runnerCLI {
 	defer p.mu.Unlock()
 	p.clisDirty = false
 	return slices.Clone(p.clis)
+}
+
+func (p *runnerProc) hasCLI(name string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.ContainsFunc(p.clis, func(c runnerCLI) bool { return c.Name == name })
+}
+
+func (p *runnerProc) hasServerOpenLLMsProxy() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.serverOpenLLMsProxy
+}
+
+func (p *runnerProc) setServerOpenLLMsProxy(v bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.serverOpenLLMsProxy = v
+	p.mu.Unlock()
+}
+
+// missingOpenLLMsWarning returns an explicit warning when this runner has
+// opencode installed but neither local OpenLLMs config nor Waypoint server's
+// OpenLLMs proxy is available (WP-3057).
+func (p *runnerProc) missingOpenLLMsWarning() string {
+	if !p.hasCLI("opencode") {
+		return ""
+	}
+	if _, err := resolveOpenLLMsConfig(); err == nil {
+		return ""
+	}
+	if p.hasServerOpenLLMsProxy() {
+		return ""
+	}
+	return "Warning: opencode is installed, but OpenLLMs is not available (no local openllms-url/openllms-key and Waypoint server has no OpenLLMs gateway proxy configured) — FeatureOpenLLMs is disabled and opencode/openllms/* fallback jobs will not run on this runner."
+}
+
+func (p *runnerProc) logOpenLLMsStatus(startup bool) {
+	if !p.hasCLI("opencode") {
+		return
+	}
+	if warn := p.missingOpenLLMsWarning(); warn != "" {
+		p.mu.Lock()
+		already := p.openLLMsWarned
+		p.openLLMsWarned = true
+		p.mu.Unlock()
+		if startup || !already {
+			p.logf("%s", warn)
+		}
+		return
+	}
+	p.mu.Lock()
+	p.openLLMsWarned = false
+	p.mu.Unlock()
+	if startup {
+		if _, err := resolveOpenLLMsConfig(); err != nil && p.hasServerOpenLLMsProxy() {
+			p.logf("  openllms: proxied via Waypoint server (FeatureOpenLLMs enabled; no local key required)")
+		}
+	}
 }
 
 // callInto is call that decodes the answer.
@@ -766,6 +842,8 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		return nil, err
 	}
 	p.applyDrainAnswer(&a, sentWantDrain)
+	p.setServerOpenLLMsProxy(a.OpenLLMsProxy)
+	p.logOpenLLMsStatus(false)
 	return &a, nil
 }
 
@@ -806,6 +884,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		p.logf("  %s %s: %s", cl.Name, cl.Version, state)
 	}
+	p.logOpenLLMsStatus(true)
 	go p.refreshCLIs(ctx)
 	p.checkSandbox(ctx)
 	go p.watchSandbox(ctx)

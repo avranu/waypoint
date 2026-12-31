@@ -636,3 +636,222 @@ func TestRunnerGatewayHelperChatEndpoint(t *testing.T) {
 		t.Fatalf("oversized body: %d %.200s", code, b)
 	}
 }
+
+// TestRunnerOpenLLMsProxyEndpoint verifies HTTP auth, streaming SSE forwarding,
+// openllms_proxy flags on register/poll, and fail-closed enforcement on
+// /api/v1/runner/jobs/{id}/openllms/* without ever exposing server gateway
+// credentials (WP-3057).
+func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
+	const serverKey = "olm_api_streaming_secret_3057"
+	ts, svc, _ := setupServerDB(t, nil)
+	ctx := context.Background()
+
+	chunk2Gate := make(chan struct{})
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+serverKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"code"}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-code")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		<-chunk2Gate
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk2\"}}]}\n\ndata: [DONE]\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer gw.Close()
+
+	mk := func(name string, admin bool) (*core.Actor, *client) {
+		u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: name, Email: name + "@example.com", Password: "correct horse battery", IsAdmin: admin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &core.Actor{User: u}
+		tok, _, err := svc.CreateToken(ctx, a, core.TokenSpec{Name: "runner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
+	}
+	robin, rc := mk("robin", true)
+	_, sam := mk("sam", false)
+	roTok, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "ro", ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro := &client{t: t, base: ts.URL, http: http.DefaultClient, token: roTok}
+
+	// Register BEFORE configuring server gateway -> openllms_proxy is false and FeatureOpenLLMs is absent.
+	regBody := map[string]any{
+		"name": "chiron", "hostname": "chiron", "os": "linux", "arch": "amd64", "version": "test",
+		"clis":     []map[string]any{{"name": "opencode", "signed_in": false}},
+		"features": []string{core.FeatureConfine, core.FeatureOpenLLMsProxy},
+	}
+	code, raw := rc.do("POST", "/api/v1/runner/register", regBody)
+	if code != http.StatusOK {
+		t.Fatalf("register before gw: %d %s", code, raw)
+	}
+	var regBefore struct {
+		ID            int64    `json:"id"`
+		Features      []string `json:"features"`
+		OpenLLMsProxy bool     `json:"openllms_proxy"`
+	}
+	_ = json.Unmarshal(raw, &regBefore)
+	if regBefore.OpenLLMsProxy || strings.Contains(strings.Join(regBefore.Features, ","), ","+core.FeatureOpenLLMs+",") {
+		t.Fatalf("before gw: got openllms_proxy=%v features=%v", regBefore.OpenLLMsProxy, regBefore.Features)
+	}
+
+	// Configure server LLM gateway -> register returns openllms_proxy=true and FeatureOpenLLMs.
+	if err := svc.EnsureLLMGateway(ctx, core.GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     serverKey,
+		Extensions: core.GatewayExtensions,
+	}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+	code, raw = rc.do("POST", "/api/v1/runner/register", regBody)
+	if code != http.StatusOK {
+		t.Fatalf("register after gw: %d %s", code, raw)
+	}
+	var regAfter struct {
+		ID            int64    `json:"id"`
+		Features      []string `json:"features"`
+		OpenLLMsProxy bool     `json:"openllms_proxy"`
+	}
+	_ = json.Unmarshal(raw, &regAfter)
+	if !regAfter.OpenLLMsProxy {
+		t.Fatalf("after gw: openllms_proxy = false, want true (%s)", raw)
+	}
+	hasOL := false
+	for _, f := range regAfter.Features {
+		if f == core.FeatureOpenLLMs {
+			hasOL = true
+		}
+	}
+	if !hasOL {
+		t.Fatalf("after gw: register features = %v, want %q", regAfter.Features, core.FeatureOpenLLMs)
+	}
+
+	// Enqueue an opencode/openllms/code job and claim it via /api/v1/runner/poll.
+	rawIn, _ := json.Marshal(core.AgentJob{
+		CLI:            "opencode",
+		Model:          "openllms/code",
+		Prompt:         "Fix CI",
+		Repo:           "https://x.test/a/b.git",
+		Permission:     core.AgentEditRun,
+		GatewayWeakest: "qwen3-coder-30b",
+		GatewayPaid:    "never",
+	})
+	job, err := svc.EnqueueRunnerJob(ctx, core.SystemActor(), core.RunnerJobInput{
+		Kind:    core.JobAgent,
+		OwnerID: robin.User.ID,
+		Input:   rawIn,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, raw = rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": regAfter.ID, "wait": 0})
+	if code != http.StatusOK {
+		t.Fatalf("poll: %d %s", code, raw)
+	}
+	var pollAns struct {
+		Job           *core.RunnerClaim `json:"job"`
+		OpenLLMsProxy bool              `json:"openllms_proxy"`
+	}
+	_ = json.Unmarshal(raw, &pollAns)
+	if !pollAns.OpenLLMsProxy || pollAns.Job == nil || pollAns.Job.ID != job.ID {
+		t.Fatalf("poll = %+v, want openllms_proxy=true and job #%d", pollAns, job.ID)
+	}
+
+	chatPath := "/api/v1/runner/jobs/" + rid(job.ID) + "/openllms/chat/completions"
+	modelsPath := "/api/v1/runner/jobs/" + rid(job.ID) + "/openllms/models"
+	validBody := map[string]any{
+		"model":    "code",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	}
+
+	// Auth and ownership checks fail closed.
+	if code, b := (&client{t: t, base: ts.URL, http: http.DefaultClient}).do("POST", chatPath, validBody); code != http.StatusUnauthorized {
+		t.Fatalf("no token: %d %s", code, b)
+	}
+	if code, b := ro.do("POST", chatPath, validBody); code != http.StatusForbidden {
+		t.Fatalf("ro POST: %d %s", code, b)
+	}
+	if code, b := ro.do("GET", modelsPath, nil); code != http.StatusForbidden {
+		t.Fatalf("ro GET models: %d %s", code, b)
+	}
+	if pollAns.Job.Token != "" {
+		jobCl := &client{t: t, base: ts.URL, http: http.DefaultClient, token: pollAns.Job.Token}
+		if code, b := jobCl.do("POST", chatPath, validBody); code != http.StatusForbidden && code != http.StatusBadRequest {
+			t.Fatalf("job token POST: %d %s", code, b)
+		}
+	}
+	if code, b := sam.do("POST", chatPath, validBody); code != http.StatusNotFound {
+		t.Fatalf("other user: %d %s", code, b)
+	}
+
+	// True incremental streaming check: chunk1 must arrive before chunk2Gate closes.
+	bodyBytes, _ := json.Marshal(validBody)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+chatPath, strings.NewReader(string(bodyBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+rc.token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("streaming POST: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("streaming status = %d %s", resp.StatusCode, b)
+	}
+	if resp.Header.Get("X-OpenLLMs-Model") != "deepseek/deepseek-v4.1-code" {
+		t.Fatalf("X-OpenLLMs-Model = %q", resp.Header.Get("X-OpenLLMs-Model"))
+	}
+	if resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", resp.Header.Get("X-Accel-Buffering"))
+	}
+	buf := make([]byte, 512)
+	n, err := resp.Body.Read(buf)
+	if err != nil || !strings.Contains(string(buf[:n]), "chunk1") {
+		close(chunk2Gate)
+		t.Fatalf("first streaming read = %q (err=%v), want chunk1 before gate closes", string(buf[:n]), err)
+	}
+	close(chunk2Gate)
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read remainder: %v", err)
+	}
+	full := string(buf[:n]) + string(rest)
+	if !strings.Contains(full, "chunk2") || !strings.Contains(full, "[DONE]") {
+		t.Fatalf("full SSE stream = %q", full)
+	}
+	if strings.Contains(full, serverKey) || strings.Contains(full, gw.URL) {
+		t.Fatalf("stream leaked server secret/URL: %s", full)
+	}
+
+	// Finish job -> subsequent proxy calls fail closed with 400.
+	if _, err := svc.FinishRunnerJob(ctx, robin, job.ID, core.RunnerFinish{State: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, b := rc.do("POST", chatPath, validBody); code != http.StatusBadRequest {
+		t.Fatalf("finished job: %d %s, want 400", code, b)
+	}
+}

@@ -414,6 +414,8 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 		}
 		if _, err := resolveOpenLLMsConfig(); err == nil {
 			e.openLLMsConfigured = true
+		} else if p != nil && run != nil && run.id > 0 && p.hasServerOpenLLMsProxy() {
+			e.openLLMsConfigured = true
 		}
 	}
 
@@ -2377,6 +2379,10 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 	if proc == nil {
 		proc = &runnerProc{}
 	}
+	var jobID int64
+	if e.run != nil && e.run.id > 0 {
+		jobID = e.run.id
+	}
 	drv, err := proc.opencodeDriver(runCtx, agentJob{
 		CLI:            "opencode",
 		Model:          route,
@@ -2386,6 +2392,7 @@ func (e *helperEnv) openLLMsRunModelMetrics(parent context.Context, model, promp
 		JSONSchema:     schema,
 		GatewayWeakest: bar,
 		GatewayPaid:    "never",
+		JobID:          jobID,
 	}, prompt, e.openLLMsBin, e.work)
 	if err != nil {
 		return helperCallResult{model: route}, err

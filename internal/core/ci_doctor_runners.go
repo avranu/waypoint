@@ -55,10 +55,11 @@ func (s *Service) ciHostRuns(ctx context.Context, since time.Time) ([]ciHostRun,
 	return out, rows.Err()
 }
 
-// doctorRunnerFindings are the hosts that make no progress or run slow. The
-// jobs that ran out of time are their own step (timeLimitFindings), so a
-// failed read is put down to what it read.
-func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
+// doctorRunnerFindings are the hosts that make no progress or run slow, plus
+// online Waypoint runners with opencode installed that lack OpenLLMs
+// (FeatureOpenLLMs; WP-3057). The jobs that ran out of time are their own step
+// (timeLimitFindings), so a failed read is put down to what it read.
+func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
 	runs, err := s.ciHostRuns(ctx, now.Add(-doctorHostHistory))
 	if err != nil {
 		return nil, fmt.Errorf("read the hosts' runs: %w", err)
@@ -68,7 +69,67 @@ func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, n
 		return nil, fmt.Errorf("read the hosts: %w", err)
 	}
 	out := noProgressFindings(runs, hosts, pool, now, show)
-	return append(out, slowHostFindings(runs, show)...), nil
+	out = append(out, slowHostFindings(runs, show)...)
+	if ol, err := s.doctorOpenLLMsRunnerFindings(ctx, actor); err == nil {
+		out = append(out, ol...)
+	}
+	return out, nil
+}
+
+// doctorOpenLLMsRunnerFindings flags online runners that have opencode
+// installed without OpenLLMs (FeatureOpenLLMs) available — either because
+// Waypoint server has no OpenLLMs gateway configured and the runner has no
+// local openllms-url/openllms-key, or because the runner runs an older wp
+// without FeatureOpenLLMsProxy (WP-3057).
+func (s *Service) doctorOpenLLMsRunnerFindings(ctx context.Context, actor *Actor) ([]CIFinding, error) {
+	runners, err := s.ListRunners(ctx, actor, actor != nil && actor.IsAdmin())
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	var oldWP []string
+	for _, r := range runners {
+		if !r.Online || !runnerHasOpencode(r) {
+			continue
+		}
+		if slices.Contains(r.Features, FeatureOpenLLMs) {
+			continue
+		}
+		missing = append(missing, r.Name)
+		if !slices.Contains(r.Features, FeatureOpenLLMsProxy) {
+			oldWP = append(oldWP, r.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	slices.Sort(missing)
+	slices.Sort(oldWP)
+	hasProxy := s.HasOpenLLMsProxy(ctx)
+	title := fmt.Sprintf("Runner %s has opencode installed without OpenLLMs (FeatureOpenLLMs missing)", missing[0])
+	if len(missing) > 1 {
+		title = fmt.Sprintf("%d online runners have opencode installed without OpenLLMs (FeatureOpenLLMs missing): %s", len(missing), strings.Join(missing, ", "))
+	}
+	var detail, next string
+	if !hasProxy {
+		detail = "opencode/openllms/* fallback jobs (babysit rounds, reviews, audits when Claude quota is exhausted) cannot run on these runners because Waypoint server has no OpenLLMs gateway configured and the runner(s) have no local openllms-url/openllms-key."
+		next = "wp runner ls; configure Waypoint's LLM gateway (LLM_GATEWAY_URL + LLM_GATEWAY_API_KEY) or local openllms-url/openllms-key"
+	} else if len(oldWP) > 0 {
+		detail = fmt.Sprintf("Waypoint server's OpenLLMs proxy is available, but %s %s running an older wp without %s and no local openllms-url/openllms-key, so opencode/openllms/* fallback jobs cannot run there.",
+			strings.Join(oldWP, ", "), map[bool]string{true: "is", false: "are"}[len(oldWP) == 1], FeatureOpenLLMsProxy)
+		next = "wp runner ls; upgrade wp on the affected runner(s) so they use Waypoint server's OpenLLMs proxy automatically"
+	} else {
+		detail = "opencode/openllms/* fallback jobs cannot run on these runners because FeatureOpenLLMs is not advertised."
+		next = "wp runner ls"
+	}
+	return []CIFinding{{
+		Level:  "warn",
+		Kind:   "runner_missing_openllms",
+		Title:  title,
+		Detail: detail,
+		Next:   next,
+		Key:    "runner_missing_openllms",
+	}}, nil
 }
 
 // noProgressFindings: a host with jobs running where every one of them has

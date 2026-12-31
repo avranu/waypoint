@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"strconv"
@@ -28,6 +29,9 @@ func (s *Server) runnersRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/runner/jobs/{id}/gateway", a(s.runnerGatewayTask))
 	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway/cancel", a(s.runnerGatewayCancel))
 	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/gateway/chat", a(s.runnerGatewayChat))
+	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/openllms/chat/completions", a(s.runnerOpenLLMsProxy))
+	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/openllms/responses", a(s.runnerOpenLLMsProxy))
+	mux.HandleFunc("GET /api/v1/runner/jobs/{id}/openllms/models", a(s.runnerOpenLLMsProxy))
 	mux.HandleFunc("GET /api/v1/runners", a(s.listRunners))
 	mux.HandleFunc("GET /api/v1/runners/{id}", a(s.getRunner))
 	mux.HandleFunc("DELETE /api/v1/runners/{id}", a(s.deleteRunner))
@@ -63,7 +67,8 @@ func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) (any, er
 	return struct {
 		*core.Runner
 		ServerVersion string `json:"server_version"`
-	}{run, s.cfg.Version}, nil
+		OpenLLMsProxy bool   `json:"openllms_proxy,omitempty"`
+	}{run, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
 }
 
 // runnerPoll holds the request up to 30 seconds for work; a shutdown ends it.
@@ -89,7 +94,8 @@ func (s *Server) runnerPoll(w http.ResponseWriter, r *http.Request) (any, error)
 	return struct {
 		*core.RunnerWork
 		ServerVersion string `json:"server_version"`
-	}{work, s.cfg.Version}, nil
+		OpenLLMsProxy bool   `json:"openllms_proxy,omitempty"`
+	}{work, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
 }
 
 func (s *Server) runnerStalledJobs(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -286,4 +292,75 @@ func (s *Server) runnerGatewayChat(w http.ResponseWriter, r *http.Request) (any,
 		return nil, err
 	}
 	return s.svc.GatewayHelperChat(r.Context(), actorFrom(r), id, req)
+}
+
+// runnerOpenLLMsProxy proxies streaming OpenAI-compatible requests for an
+// active opencode/openllms/* runner job through Waypoint server's configured
+// LLM gateway without exposing gateway credentials to the runner (WP-3057).
+func (s *Server) runnerOpenLLMsProxy(w http.ResponseWriter, r *http.Request) (any, error) {
+	waits(r)
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	subPath, ok := strings.CutPrefix(r.URL.Path, fmt.Sprintf("/api/v1/runner/jobs/%d/openllms", id))
+	if !ok {
+		return nil, core.ErrNotFound
+	}
+	var body []byte
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, core.OpenLLMsProxyBodyMax+1)
+		b, rerr := io.ReadAll(r.Body)
+		if rerr != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(rerr, &mbe) {
+				return nil, fmt.Errorf("%w: OpenLLMs proxy request body exceeds limit", errBodyTooLarge)
+			}
+			return nil, fmt.Errorf("%w: %v", errBadRequest, rerr)
+		}
+		if len(b) > core.OpenLLMsProxyBodyMax {
+			return nil, fmt.Errorf("%w: OpenLLMs proxy request body exceeds limit", errBodyTooLarge)
+		}
+		body = b
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-s.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	resp, err := s.svc.OpenLLMsProxy(ctx, actorFrom(r), id, r.Method, subPath, r.Header.Get("Accept"), body)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return handled{}, nil
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		if rerr != nil {
+			return handled{}, nil
+		}
+	}
 }

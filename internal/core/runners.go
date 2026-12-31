@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -174,10 +175,17 @@ const FeatureStaggerDrain = "stagger_drain"
 // keeps its own.
 const FeatureEscalatedModel = "escalated_model"
 
-// FeatureOpenLLMs: the runner's wp has OpenLLMs configured (URL + API key) and
-// supports capability-bar routing (routing.weakest / routing.paid) for
-// opencode-backed openllms/* jobs and audit helpers (WP-2538).
+// FeatureOpenLLMs: the runner's wp has OpenLLMs configured (local URL + API key
+// or Waypoint server OpenLLMs proxy via FeatureOpenLLMsProxy) and supports
+// capability-bar routing (routing.weakest / routing.paid) for opencode-backed
+// openllms/* jobs and audit helpers (WP-2538, WP-3057).
 const FeatureOpenLLMs = "openllms"
+
+// FeatureOpenLLMsProxy: the runner's wp can proxy opencode/openllms/* jobs
+// through Waypoint server's authenticated OpenLLMs proxy
+// (/api/v1/runner/jobs/{id}/openllms/*) without local OpenLLMs credentials
+// (WP-3057).
+const FeatureOpenLLMsProxy = "openllms_proxy"
 
 // FeatureGatewayHelpers: the runner's wp can run provider-agnostic OpenLLMs
 // audit helpers through Waypoint server's authenticated OpenLLMs gateway proxy
@@ -195,7 +203,7 @@ const FeatureUnreported = "unreported"
 // session can inspect PR diffs larger than the inline prompt cap (WP-2862).
 const FeatureReviewDiff = "review_diff"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureOpenLLMsProxy, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -204,6 +212,7 @@ type runnerState struct {
 	wake               chan struct{}
 	lastEmit           map[int64]time.Time
 	gatewayHelperCalls map[int64]int
+	openLLMsProxyCalls map[int64]int
 	pruned             time.Time
 	capacity           map[int64]RunnerCapacity
 	drainLeases        map[int64]drainLease
@@ -458,7 +467,64 @@ func (s *Service) runnerByID(ctx context.Context, q queryer, id int64) (*Runner,
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("runner")
 	}
-	return r, err
+	if err != nil {
+		return nil, err
+	}
+	applyOpenLLMsProxyFeature(r, s.hasOpenLLMsProxyQ(ctx, q))
+	return r, nil
+}
+
+// openLLMsProxyLLM is implemented by httpLLM to forward streaming
+// OpenAI-compatible requests to the server's configured LLM gateway.
+type openLLMsProxyLLM interface {
+	OpenLLMsProxy(ctx context.Context, p *AIProvider, method, subPath, accept string, body []byte) (*http.Response, error)
+}
+
+func runnerHasOpencode(r *Runner) bool {
+	return r != nil && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "opencode" })
+}
+
+// HasOpenLLMsProxy reports whether Waypoint server has an OpenAI-compatible
+// LLM gateway configured and can proxy opencode/openllms/* runner jobs
+// without requiring local OpenLLMs credentials on the runner (WP-3057).
+func (s *Service) HasOpenLLMsProxy(ctx context.Context) bool {
+	return s.hasOpenLLMsProxyQ(ctx, s.db.R)
+}
+
+func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {
+	if _, ok := s.LLM.(openLLMsProxyLLM); !ok {
+		return false
+	}
+	var id int64
+	var kind, baseURL string
+	err := q.QueryRowContext(ctx, `SELECT a.id, a.kind, a.base_url FROM server_settings p
+		JOIN ai_providers a ON a.id = CAST(p.value AS INTEGER)
+		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL)
+	if err != nil || id == 0 || kind != "openai" || strings.TrimSpace(baseURL) == "" {
+		return false
+	}
+	var exts, model string
+	_ = q.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = 'llm_gateway_extensions'`).Scan(&exts)
+	if slices.Contains(strings.Split(exts, ","), "routes") {
+		return true
+	}
+	_ = q.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = 'llm_gateway_model'`).Scan(&model)
+	return strings.TrimSpace(model) != ""
+}
+
+// applyOpenLLMsProxyFeature grants effective FeatureOpenLLMs to a runner that
+// has opencode installed and advertises FeatureOpenLLMsProxy when Waypoint
+// server has an OpenLLMs gateway configured (WP-3057).
+func applyOpenLLMsProxyFeature(r *Runner, serverProxy bool) {
+	if r == nil || !serverProxy {
+		return
+	}
+	if slices.Contains(r.Features, FeatureOpenLLMs) {
+		return
+	}
+	if runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) {
+		r.Features = append(r.Features, FeatureOpenLLMs)
+	}
 }
 
 // RegisterRunner records the machine the caller's `wp runner` runs on (the
@@ -552,6 +618,7 @@ func (s *Service) ListRunners(ctx context.Context, actor *Actor, all bool) ([]*R
 		}
 		q, args = ``, nil
 	}
+	hasProxy := s.hasOpenLLMsProxyQ(ctx, s.db.R)
 	// #nosec G202 -- q is one of two fixed clauses; the owner is bound
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id`+q+` ORDER BY r.name COLLATE NOCASE, r.id`, args...)
 	if err != nil {
@@ -564,6 +631,7 @@ func (s *Service) ListRunners(ctx context.Context, actor *Actor, all bool) ([]*R
 		if err != nil {
 			return nil, err
 		}
+		applyOpenLLMsProxyFeature(r, hasProxy)
 		out = append(out, r)
 	}
 	return out, rows.Err()
