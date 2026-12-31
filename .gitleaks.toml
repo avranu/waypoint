@@ -21,10 +21,13 @@ targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
 
 # wp guard's log redaction tests feed it fake curl commands ("curl -u
-# admin:hunter2secret"), which halted forge-sync on PR #876 (WP-2920). Only the two
-# curl rules, and only the files holding those fixtures: a key or token of any other
-# kind still fires there.
+# admin:hunter2secret") and synthetic generic-api-key fixtures (e.g.
+# "QUOTED_FLAG_SECRET_2", "RAW_SCHEME_LESS_TOKEN_99", "JSON_LEGACY_SECRET_1"),
+# which halted forge-sync on PR #876 and its stacked PRs (WP-2920, WP-3055). Only
+# these three rules, and only the three files holding those fixtures: private-key,
+# slack-app-token, and all provider-specific rules (GitHub, AWS, Stripe, etc.)
+# still fire there.
 [[allowlists]]
-description = "fake curl credentials in wp guard's redaction tests"
-targetRules = ["curl-auth-header", "curl-auth-user"]
+description = "fake credentials in wp guard's redaction tests"
+targetRules = ["generic-api-key", "curl-auth-header", "curl-auth-user"]
 paths = ['''^cmd/wp/guard(_redact|_stats)?_test\.go$''']
