@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -730,7 +731,7 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 		OpenLLMsProxy bool     `json:"openllms_proxy"`
 	}
 	_ = json.Unmarshal(raw, &regBefore)
-	if regBefore.OpenLLMsProxy || strings.Contains(strings.Join(regBefore.Features, ","), ","+core.FeatureOpenLLMs+",") {
+	if regBefore.OpenLLMsProxy || slices.Contains(regBefore.Features, core.FeatureOpenLLMs) {
 		t.Fatalf("before gw: got openllms_proxy=%v features=%v", regBefore.OpenLLMsProxy, regBefore.Features)
 	}
 
@@ -755,13 +756,7 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	if !regAfter.OpenLLMsProxy {
 		t.Fatalf("after gw: openllms_proxy = false, want true (%s)", raw)
 	}
-	hasOL := false
-	for _, f := range regAfter.Features {
-		if f == core.FeatureOpenLLMs {
-			hasOL = true
-		}
-	}
-	if !hasOL {
+	if !slices.Contains(regAfter.Features, core.FeatureOpenLLMs) {
 		t.Fatalf("after gw: register features = %v, want %q", regAfter.Features, core.FeatureOpenLLMs)
 	}
 

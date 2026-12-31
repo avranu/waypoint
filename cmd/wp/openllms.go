@@ -200,27 +200,11 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 // openLLMsRouting specifies OpenLLMs capability-bar routing options injected
 // into outgoing OpenAI-compatible chat/responses JSON bodies by the runner's
 // loopback proxy when opencode runs an openllms/* route (WP-2538).
-// PrimaryModel names the run's primary openllms/<id> so background small_model
-// calls ("free") never inherit the primary capability bar, paid policy, or
-// exclude list (WP-2870).
-type openLLMsRouting struct {
-	PrimaryModel    string
-	Weakest         string
-	Paid            string
-	Priority        string
-	Exclude         []string
-	Families        []string
-	ExcludeFamilies []string
-}
+// Delegates to opencode.RoutingPolicy so runner and server share one policy
+// implementation (audit #7511.3).
+type openLLMsRouting opencode.RoutingPolicy
 
-func (r openLLMsRouting) active() bool {
-	return strings.TrimSpace(r.Weakest) != "" ||
-		strings.TrimSpace(r.Paid) != "" ||
-		strings.TrimSpace(r.Priority) != "" ||
-		len(r.Exclude) > 0 ||
-		len(r.Families) > 0 ||
-		len(r.ExcludeFamilies) > 0
-}
+func (r openLLMsRouting) active() bool { return opencode.RoutingPolicy(r).Active() }
 
 // openLLMsRoutingProxy is an ephemeral loopback HTTP proxy that injects
 // OpenLLMs routing fields (routing.weakest, routing.paid, routing.priority,
@@ -570,12 +554,6 @@ func isOpenLLMsAllowedRequest(method, subPath string) bool {
 	}
 }
 
-func isOpenLLMsFreeModel(model string) bool {
-	m := strings.TrimSpace(model)
-	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-	return strings.EqualFold(m, freeID) || strings.EqualFold(m, opencode.OpenLLMsFree)
-}
-
 func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
@@ -585,68 +563,12 @@ func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error)
 	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
 		_ = json.Unmarshal(rawModel, &reqModel)
 	}
-	routingMap := map[string]any{}
-	if existing, ok := doc["routing"]; ok && len(existing) > 0 {
-		_ = json.Unmarshal(existing, &routingMap)
-		if routingMap == nil {
-			routingMap = map[string]any{}
-		}
-	}
-	freeReq := isOpenLLMsFreeModel(reqModel)
-	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-	smallModel := freeReq && !strings.EqualFold(strings.TrimSpace(r.PrimaryModel), freeID)
-
-	if freeReq {
-		delete(routingMap, "weakest")
-		routingMap["paid"] = "never"
-		if pr := strings.TrimSpace(r.Priority); pr != "" {
-			routingMap["priority"] = pr
-		}
-		if smallModel {
-			delete(routingMap, "families")
-			delete(routingMap, "exclude_families")
-		} else {
-			if len(r.Families) > 0 {
-				routingMap["families"] = r.Families
-			}
-			if len(r.ExcludeFamilies) > 0 {
-				routingMap["exclude_families"] = r.ExcludeFamilies
-			}
-		}
-	} else {
-		w, err := opencode.WeakestJSONValue(r.Weakest)
-		if err != nil {
-			return nil, false, err
-		}
-		if w != nil {
-			routingMap["weakest"] = w
-		}
-		if p := strings.TrimSpace(r.Paid); p != "" {
-			routingMap["paid"] = p
-		}
-		if pr := strings.TrimSpace(r.Priority); pr != "" {
-			routingMap["priority"] = pr
-		}
-		if len(r.Families) > 0 {
-			routingMap["families"] = r.Families
-		}
-		if len(r.ExcludeFamilies) > 0 {
-			routingMap["exclude_families"] = r.ExcludeFamilies
-		}
-	}
-	if len(routingMap) > 0 {
-		raw, err := json.Marshal(routingMap)
-		if err != nil {
-			return nil, false, err
-		}
-		doc["routing"] = raw
-	}
-	if !smallModel && len(r.Exclude) > 0 {
-		raw, err := json.Marshal(r.Exclude)
-		if err != nil {
-			return nil, false, err
-		}
-		doc["exclude"] = raw
+	smallModel, err := opencode.ApplyRouting(doc, reqModel, opencode.RoutingPolicy(r), opencode.RoutingApplyOptions{
+		AllowRouting: true,
+		AllowExclude: true,
+	})
+	if err != nil {
+		return nil, false, err
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {

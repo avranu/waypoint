@@ -371,7 +371,10 @@ type pollAnswer struct {
 	HoldDrain bool `json:"hold_drain"`
 	// OpenLLMsProxy reports whether Waypoint server currently has an OpenLLMs
 	// gateway configured to proxy opencode/openllms/* runner jobs (WP-3057).
-	OpenLLMsProxy bool `json:"openllms_proxy"`
+	// Pointer distinguishes an omitted field from explicit false so polls from
+	// servers without this field don't clobber the register Features fallback
+	// (audit #7511.1).
+	OpenLLMsProxy *bool `json:"openllms_proxy"`
 }
 
 const runnerRemovedMsg = "this runner was removed in Waypoint"
@@ -842,7 +845,9 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		return nil, err
 	}
 	p.applyDrainAnswer(&a, sentWantDrain)
-	p.setServerOpenLLMsProxy(a.OpenLLMsProxy)
+	if a.OpenLLMsProxy != nil {
+		p.setServerOpenLLMsProxy(*a.OpenLLMsProxy)
+	}
 	p.logOpenLLMsStatus(false)
 	return &a, nil
 }

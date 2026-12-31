@@ -484,8 +484,9 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 
 	var (
 		mu        sync.Mutex
-		pollProxy bool
+		pollProxy *bool
 	)
+	boolPtr := func(v bool) *bool { return &v }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -500,10 +501,11 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 			mu.Lock()
 			v := pollProxy
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"server_version": "test",
-				"openllms_proxy": v,
-			})
+			resp := map[string]any{"server_version": "test"}
+			if v != nil {
+				resp["openllms_proxy"] = *v
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -517,7 +519,7 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
 	}
 
-	// Register fallback via Features when openllms_proxy is false.
+	// Register fallback via Features when openllms_proxy is omitted.
 	if err := p.register(context.Background()); err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -525,9 +527,18 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 		t.Fatal("register fallback failed: hasServerOpenLLMsProxy() = false when server returned FeatureOpenLLMs")
 	}
 
-	// Poll returns openllms_proxy=false twice: warning must log exactly once.
+	// Audit #7511.1: poll omitting openllms_proxy must NOT clobber the
+	// register-time Features fallback to false.
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll 0 (omit openllms_proxy): %v", err)
+	}
+	if !p.hasServerOpenLLMsProxy() {
+		t.Fatal("poll omitting openllms_proxy overwrote register Features fallback to false")
+	}
+
+	// Poll returns explicit openllms_proxy=false twice: warning must log exactly once.
 	mu.Lock()
-	pollProxy = false
+	pollProxy = boolPtr(false)
 	mu.Unlock()
 	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
 		t.Fatalf("poll 1: %v", err)
@@ -545,7 +556,7 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 
 	// Poll recovers (true) then drops again (false): warning re-arms and logs a second time.
 	mu.Lock()
-	pollProxy = true
+	pollProxy = boolPtr(true)
 	mu.Unlock()
 	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
 		t.Fatalf("poll 3 (recover): %v", err)
@@ -554,7 +565,7 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 		t.Fatal("hasServerOpenLLMsProxy() = false after poll recovered")
 	}
 	mu.Lock()
-	pollProxy = false
+	pollProxy = boolPtr(false)
 	mu.Unlock()
 	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
 		t.Fatalf("poll 4 (drop again): %v", err)
@@ -684,26 +695,24 @@ func TestLoopbackProxyAbortsMidStreamUpstreamDrop(t *testing.T) {
 	}
 }
 
-// TestLoopbackProxyClientCancelDoesNotRecordStreamAborted proves audit #7503.8:
-// when the downstream client cancels mid-stream (req.Context().Err() != nil),
-// openLLMsRoutingProxy returns cleanly without recording stream_aborted.
+// TestLoopbackProxyClientCancelDoesNotRecordStreamAborted proves audits #7503.8
+// and #7511.2: when the downstream client cancels mid-stream
+// (req.Context().Err() != nil), openLLMsRoutingProxy returns cleanly without
+// recording stream_aborted. Synchronization uses upstreamDone + px.srv.Shutdown
+// (no unsynchronized time.Sleep).
 func TestLoopbackProxyClientCancelDoesNotRecordStreamAborted(t *testing.T) {
 	clearLocalOpenLLMsEnv(t)
 
-	chunkSent := make(chan struct{})
+	upstreamDone := make(chan struct{})
 	releaseUpstream := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamDone)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
 		if fl != nil {
 			fl.Flush()
-		}
-		select {
-		case <-chunkSent:
-		default:
-			close(chunkSent)
 		}
 		select {
 		case <-r.Context().Done():
@@ -715,41 +724,18 @@ func TestLoopbackProxyClientCancelDoesNotRecordStreamAborted(t *testing.T) {
 		srv.Close()
 	}()
 
-	var logs bytes.Buffer
-	p := &runnerProc{
-		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
-	}
-	p.setServerOpenLLMsProxy(true)
-
-	drv, err := p.opencodeDriver(context.Background(), agentJob{
-		CLI:        "opencode",
-		Model:      "openllms/code",
-		Permission: "edit_run",
-		JobID:      77,
-	}, "Fix", "/bin/opencode", t.TempDir())
+	px, err := startOpenLLMsRoutingProxy(context.Background(), openLLMsConfig{
+		BaseURL: srv.URL,
+		APIKey:  "runner-tok",
+	}, openLLMsRouting{PrimaryModel: "code"})
 	if err != nil {
-		t.Fatalf("opencodeDriver: %v", err)
+		t.Fatalf("startOpenLLMsRoutingProxy: %v", err)
 	}
-	defer drv.close()
-
-	var cfg struct {
-		Provider struct {
-			OpenLLMs struct {
-				Options struct {
-					BaseURL string `json:"baseURL"`
-					APIKey  string `json:"apiKey"`
-				} `json:"options"`
-			} `json:"openllms"`
-		} `json:"provider"`
-	}
-	if err := json.Unmarshal([]byte(drv.env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
-		t.Fatalf("unmarshal config: %v", err)
-	}
+	defer px.Close()
 
 	reqCtx, cancel := context.WithCancel(context.Background())
-	req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(`{"model":"code","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-	req.Header.Set("Authorization", "Bearer "+cfg.Provider.OpenLLMs.Options.APIKey)
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, px.baseURL+"/chat/completions", strings.NewReader(`{"model":"code","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+px.token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -761,10 +747,20 @@ func TestLoopbackProxyClientCancelDoesNotRecordStreamAborted(t *testing.T) {
 	}
 	cancel()
 	_ = resp.Body.Close()
-	// Give the server goroutine a brief moment to observe req.Context().Done().
-	time.Sleep(50 * time.Millisecond)
-	if _, _, _, ferr := drv.finish(nil); ferr != nil && strings.Contains(ferr.Error(), "stream_aborted") {
-		t.Fatalf("client cancel unexpectedly recorded stream_aborted error: %v", ferr)
+
+	select {
+	case <-upstreamDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upstream handler to observe client cancel")
+	}
+	// Shutdown blocks until the active loopback serveHTTP call has completely returned.
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutCancel()
+	if err := px.srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("loopback Shutdown: %v", err)
+	}
+	if summary := px.lastErrorSummary(); summary != "" {
+		t.Fatalf("client cancel unexpectedly recorded stream error: %q", summary)
 	}
 }
 

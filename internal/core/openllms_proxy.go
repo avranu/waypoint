@@ -208,13 +208,11 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		return nil, kernel.Invalid("model %q is not allowed for job %d", reqModel, j.id)
 	}
 
-	// Strip all case-insensitive routing/exclude/fallbacks/model keys so
-	// callers cannot smuggle disallowed fallback models or case-variant
-	// overrides (e.g. "Routing", "Exclude", "Fallbacks", "Model") past policy
-	// (audit #7503.1).
+	// Strip case-variant "model" keys before setting validated doc["model"];
+	// opencode.ApplyRouting strips case-variant routing/exclude/fallbacks keys
+	// and enforces the shared routing/exclude policy (audits #7503.1, #7503.4, #7511.3).
 	for k := range doc {
-		switch strings.ToLower(k) {
-		case "model", "routing", "exclude", "fallbacks":
+		if strings.EqualFold(k, "model") {
 			delete(doc, k)
 		}
 	}
@@ -229,56 +227,20 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		doc["model"] = raw
 	}
 
-	isFree := strings.EqualFold(reqID, gatewayFreeRoute)
-	isSmallModel := isFree && !strings.EqualFold(j.primaryModelID, gatewayFreeRoute)
-
-	if slices.Contains(exts, GatewayRouting) {
-		routingMap := map[string]any{}
-		if isFree {
-			routingMap["paid"] = "never"
-			if pr := strings.TrimSpace(j.in.GatewayPriority); pr != "" {
-				routingMap["priority"] = pr
-			}
-			if !isSmallModel {
-				if len(j.in.GatewayFamilies) > 0 {
-					routingMap["families"] = j.in.GatewayFamilies
-				}
-				if len(j.in.GatewayExcludeFamilies) > 0 {
-					routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
-				}
-			}
-		} else {
-			if w, err := opencode.WeakestJSONValue(j.in.GatewayWeakest); err != nil {
-				return nil, kernel.Invalid("%s", err)
-			} else if w != nil {
-				routingMap["weakest"] = w
-			}
-			if p := strings.TrimSpace(j.in.GatewayPaid); p != "" {
-				routingMap["paid"] = p
-			}
-			if pr := strings.TrimSpace(j.in.GatewayPriority); pr != "" {
-				routingMap["priority"] = pr
-			}
-			if len(j.in.GatewayFamilies) > 0 {
-				routingMap["families"] = j.in.GatewayFamilies
-			}
-			if len(j.in.GatewayExcludeFamilies) > 0 {
-				routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
-			}
-		}
-		if len(routingMap) > 0 {
-			raw, err := json.Marshal(routingMap)
-			if err != nil {
-				return nil, err
-			}
-			doc["routing"] = raw
-		}
-	}
-
-	// GatewayExclude is independent of GatewayRouting (gateway.go:28-34, audit #7503.4).
-	if !isSmallModel && len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
-		raw, _ := json.Marshal(j.in.GatewayExclude)
-		doc["exclude"] = raw
+	if _, err := opencode.ApplyRouting(doc, reqID, opencode.RoutingPolicy{
+		PrimaryModel:    j.primaryModelID,
+		Weakest:         j.in.GatewayWeakest,
+		Paid:            j.in.GatewayPaid,
+		Priority:        j.in.GatewayPriority,
+		Exclude:         j.in.GatewayExclude,
+		Families:        j.in.GatewayFamilies,
+		ExcludeFamilies: j.in.GatewayExcludeFamilies,
+	}, opencode.RoutingApplyOptions{
+		StripClientPolicy: true,
+		AllowRouting:      slices.Contains(exts, GatewayRouting),
+		AllowExclude:      slices.Contains(exts, GatewayExclude),
+	}); err != nil {
+		return nil, kernel.Invalid("%s", err)
 	}
 
 	out, err := json.Marshal(doc)
