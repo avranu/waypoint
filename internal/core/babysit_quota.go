@@ -280,6 +280,37 @@ func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
 	}
 }
 
+// wakeLimitWaitingBabysits nudges active babysits owned by ownerID that hold
+// a CLI usage-limit backoff in cli_limits (any provider pool), so an unexpected
+// mid-period quota reset resumes them immediately (WP-2998).
+func (s *Service) wakeLimitWaitingBabysits(ctx context.Context, ownerID int64) {
+	if ownerID == 0 {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits
+		WHERE owner_id = ? AND ended_at IS NULL AND coalesce(job_id, 0) = 0
+		  AND cli_limits != '' AND cli_limits != '{}'`, ownerID)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read limit-waiting babysits to wake", "owner", ownerID, "err", err)
+		}
+		return
+	}
+	var prs []int64
+	for rows.Next() {
+		var prID int64
+		if rows.Scan(&prID) == nil {
+			prs = append(prs, prID)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "read limit-waiting babysits to wake", "owner", ownerID, "err", err)
+	}
+	for _, prID := range prs {
+		s.nudgeBabysit(prID, false)
+	}
+}
+
 // claudeQuotaCache memoizes claudeQuotaHoldFor by projectID for one owner
 // across a single runner claim poll, jobsAhead scan or CheckRunners sweep, so
 // every job in it agrees without repeated DB queries. A failed read is kept
