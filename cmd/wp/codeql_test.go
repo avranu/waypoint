@@ -757,6 +757,36 @@ func TestCodeqlDoctorAndRunnerFeature(t *testing.T) {
 	}
 }
 
+// WP-2058 (review): runnerFeatureList and wp doctor's checkCodeql share one
+// remembered docker image probe per process (probeCodeqlImage), so a hung
+// docker is not shelled out for on every call.
+func TestCodeqlImageProbeRememberedPerProcess(t *testing.T) {
+	oldDocker := codeqlDockerClient
+	t.Cleanup(func() { codeqlDockerClient = oldDocker })
+
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-probe-cache-test:1")
+	fd := &fakeDocker{}
+	codeqlDockerClient = fd
+
+	for i := 0; i < 3; i++ {
+		runnerFeatureList()
+	}
+	if len(fd.inspected) != 1 {
+		t.Errorf("runnerFeatureList probed docker %d times, want 1 (remembered)", len(fd.inspected))
+	}
+
+	checks := 0
+	for i := 0; i < 2; i++ {
+		checkCodeql(true, func(_, _, _ string, _ ...any) { checks++ })
+	}
+	if len(fd.inspected) != 1 {
+		t.Errorf("checkCodeql probed docker again (%d total), want the remembered probe", len(fd.inspected))
+	}
+	if checks != 2 {
+		t.Errorf("checkCodeql emitted %d checks, want 2", checks)
+	}
+}
+
 // WP-2058: When Waypoint's /pulls/{id}/logs returns the CodeQL report,
 // wp codeql scan uses it without needing direct LAN HTTP access.
 func TestCodeqlScanReadsReportThroughWaypointLogs(t *testing.T) {

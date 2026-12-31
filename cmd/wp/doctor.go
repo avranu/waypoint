@@ -533,7 +533,7 @@ func checkCodeql(runnerInstalled bool, add addCheck) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), doctorCallTimeout)
 	defer cancel()
-	if err := codeqlDockerClient.HasImage(ctx, img); err != nil {
+	if err := probeCodeqlImage(ctx, img); err != nil {
 		add(checkWarn, "codeql", "WP_CODEQL_IMAGE=%s: %v", img, err)
 		return
 	}

@@ -17,10 +17,12 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -92,7 +94,7 @@ func cmdCodeqlDoctor(c *cli, args []string) error {
 	add(checkOK, "WP_CODEQL_IMAGE", "%s", img)
 	ctx, cancel := context.WithTimeout(context.Background(), doctorCallTimeout)
 	defer cancel()
-	if err := codeqlDockerClient.HasImage(ctx, img); err != nil {
+	if err := probeCodeqlImage(ctx, img); err != nil {
 		add(checkFail, "docker image", "%v", err)
 	} else {
 		add(checkOK, "docker image", "%s is available locally", img)
@@ -446,6 +448,35 @@ type dockerCLI struct{}
 
 // codeqlDockerClient is the docker the scan uses (tests replace it).
 var codeqlDockerClient codeqlDocker = dockerCLI{}
+
+// codeqlImageCacheTTL bounds how long one wp process remembers a docker
+// image-probe result. Feature registration and wp doctor probe on paths
+// that used to be pure lookups; the answer rarely changes within a
+// process, so docker is asked at most once per image per TTL.
+const codeqlImageCacheTTL = time.Minute
+
+var codeqlImageCache = struct {
+	mu     sync.Mutex
+	client codeqlDocker
+	image  string
+	err    error
+	at     time.Time
+}{}
+
+// probeCodeqlImage is HasImage, remembered per process for
+// codeqlImageCacheTTL: a hung or absent docker is not shelled out for
+// more than once in a minute (feature registration, wp doctor).
+func probeCodeqlImage(ctx context.Context, img string) error {
+	codeqlImageCache.mu.Lock()
+	defer codeqlImageCache.mu.Unlock()
+	c := &codeqlImageCache
+	if c.client != nil && c.image == img && reflect.DeepEqual(c.client, codeqlDockerClient) && time.Since(c.at) < codeqlImageCacheTTL {
+		return c.err
+	}
+	err := codeqlDockerClient.HasImage(ctx, img)
+	c.client, c.image, c.err, c.at = codeqlDockerClient, img, err, time.Now()
+	return err
+}
 
 // checkCodeqlImage refuses an image name docker would read as an option (a
 // leading dash: --privileged) or that holds a space or control character.

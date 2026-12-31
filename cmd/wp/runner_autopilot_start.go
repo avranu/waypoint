@@ -135,7 +135,7 @@ func runnerFeatureList() []string {
 	}
 	if img := strings.TrimSpace(os.Getenv("WP_CODEQL_IMAGE")); img != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := codeqlDockerClient.HasImage(ctx, img)
+		err := probeCodeqlImage(ctx, img)
 		cancel()
 		if err == nil {
 			out = append(out, core.FeatureCodeql)
