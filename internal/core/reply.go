@@ -83,7 +83,8 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	case fnd.State != FindingOpen:
 		return res, &errSkip{"the finding is " + fnd.State}
 	}
-	last, ok, err := s.lastUnansweredPersonReply(ctx, s.db.R, f, pr.ID, *th, 1)
+	ours := threadPosters(*th, fnd, s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID)))
+	last, ok, err := s.lastUnansweredPersonReply(ctx, s.db.R, f, pr.ID, *th, 1, ours)
 	if err != nil {
 		return res, err
 	}
@@ -107,7 +108,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 			continue
 		}
 		who := c.Author
-		if isWaypointText(c.Body) {
+		if ours.waypointComment(c.ID, c.Author, c.Body) {
 			who = "you"
 		}
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
@@ -154,8 +155,15 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	reply = excerpt(reply, 1500)
 	bf := botForge(f)
-	if _, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->"); err != nil {
+	replyID, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, *th, reply+"\n\n<sub>"+renderReviewNote(s.reviewNote(ctx), modelName(used.Model))+"</sub>\n<!-- waypoint-reply -->")
+	if err != nil {
 		return res, fmt.Errorf("post the reply: %w", err)
+	}
+	// Record the posted reply ID immediately so a retry after a failed state
+	// update recognizes this reply as Waypoint's own even when TokenLogin is
+	// unverified and the poster differs from the finding root (c12195).
+	if replyID != "" {
+		s.noteOwnComment(ctx, pr.ID, &ForgeComment{ID: replyID}, 0, fp.HeadSHA, "waypoint-reply")
 	}
 	by := byReply(used.Model)
 	err = s.write(ctx, SystemActor(), func(t *tx) error {

@@ -40,12 +40,12 @@ const (
 
 var tierOf = map[string]string{
 	NotifyAssigned: TierYou, NotifyMentioned: TierYou, NotifyShared: TierYou, NotifyDue: TierYou, NotifyRequest: TierYou, NotifyObjective: TierYou,
-	NotifyQuota: TierAlert, NotifyRisky: TierAlert, NotifySafety: TierAlert, NotifySandbox: TierAlert, NotifyToken: TierAlert, NotifyUnpushed: TierAlert, NotifyCollector: TierAlert, NotifyJobs: TierAlert,
+	NotifyQuota: TierAlert, NotifyQuotaReset: TierAlert, NotifyRisky: TierAlert, NotifySafety: TierAlert, NotifySandbox: TierAlert, NotifyToken: TierAlert, NotifyUnpushed: TierAlert, NotifyCollector: TierAlert, NotifyJobs: TierAlert,
 }
 
 // ephemeralKinds are notifications about a moment, not about a thing to do.
 var ephemeralKinds = map[string]bool{
-	NotifyQuota: true, NotifyDeploy: true, NotifyAutomated: true, NotifyAutopilot: true, NotifyAssistant: true,
+	NotifyQuota: true, NotifyQuotaReset: true, NotifyDeploy: true, NotifyAutomated: true, NotifyAutopilot: true, NotifyAssistant: true,
 	NotifyUnpushed: true, NotifySafety: true, NotifySandbox: true, NotifyAudit: true, NotifyGoals: true, NotifyRisky: true, NotifyCollector: true,
 }
 

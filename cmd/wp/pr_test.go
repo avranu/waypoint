@@ -148,6 +148,17 @@ func TestCLIPullRequests(t *testing.T) {
 	if out = e.wp("pr", "merge", "4", "--disarm"); !strings.Contains(out, "no longer merges when ready") {
 		t.Errorf("disarm again:\n%s", out)
 	}
+	// Body-parsed pr.Agent alone does not grant PR ownership (WP-2706); establish
+	// verified ownership via an active claim on a linked issue before immediate merge.
+	if out, code := e.run("pr", "merge", "4"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
+		t.Errorf("unclaimed PR #4 immediately merged via body trailer alone: %d %s", code, out)
+	}
+	owned, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: p.Key, Title: "Own PR #4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.wp("claim", owned.Key)
+	_ = e.wp("pr", "link", "4", owned.Key)
 	if out, code := e.run("pr", "merge", "4"); code == 0 || !strings.Contains(out, "no API token") {
 		t.Errorf("merge now: %d %s", code, out)
 	}

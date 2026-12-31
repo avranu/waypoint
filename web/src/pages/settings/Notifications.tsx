@@ -24,6 +24,11 @@ const KINDS: [string, string, string][] = [
   ['audit', 'Audits', 'An audit you asked for ends, with its findings'],
   ['autopilot', 'Autopilot', 'Autopilot paused by a limit, or unable to move a session on'],
   [
+    'quota_reset',
+    'Quota resets',
+    'A provider quota unexpectedly resets mid-period while its window end stays the same',
+  ],
+  [
     'risky',
     'Risky commands',
     'An agent runs a high-risk command: a force push to main, production, another machine, a disk',

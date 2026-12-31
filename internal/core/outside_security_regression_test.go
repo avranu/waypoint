@@ -238,6 +238,10 @@ func TestReheldOutsidePRDisarmsBlocksAutoArmBabysitAndDraftTitleEdits(t *testing
 // than that login, nor delete its held outside_pr_text row.
 func TestReleaseOutsidePRsDoesNotReleaseCopiedGitHubPR(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE forges SET mirror_account = 'sam' WHERE id = ?`, se.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.f.MirrorAccount = "sam"
 	agent := &Actor{User: se.admin.User, Agent: "anthropic/claude-opus-5-5"}
 
 	copied := ForgePR{
@@ -462,6 +466,10 @@ func TestForgeAgentAccountThreadCommentRunnerGateAndFindingReply(t *testing.T) {
 // must not authorize copied Forgejo pull requests naming that GitHub login.
 func TestForgeAgentAccountOnGitHubDoesNotAuthorizeCopiedPR(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE forges SET mirror_account = 'sam' WHERE id = ?`, se.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.f.MirrorAccount = "sam"
 	gh := se.forge("github", "https://github.example.com", false)
 	if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh.ID, []ForgePersonInput{
 		{Login: "mallory", Agent: true},
@@ -850,14 +858,16 @@ func TestReholdGateRevokeRetriesAfterFailureAndAfterMarkGatePending(t *testing.T
 	}
 }
 
-// Audit #2806.1: When an unlisted copier opens a Forgejo copy of a GitHub PR
-// ("_Opened on GitHub by **mallory** as #81._"), recordPR initially stores
-// author = forge_author = copier. Later adding copier to Forgejo's People list
-// must inspect outside_pr_text.body, update author to the real GitHub author,
-// and keep the PR held unless that GitHub author is a Waypoint person on a
-// GitHub forge.
+// Audit #2806.1 + WP-2705 + WP-2706: Only the forge's configured MirrorAccount
+// unwraps "_Opened on GitHub by **X** as ..._" headers. Adding MirrorAccount to
+// Forgejo's People list must never release a stranger's copied GitHub PR, while
+// a non-mirror login pasting that header keeps its own forge login as author.
 func TestReleaseOutsidePRsChecksUnlistedCopierBodyForGitHubAuthor(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE forges SET mirror_account = 'copier' WHERE id = ?`, se.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.f.MirrorAccount = "copier"
 	gh := se.forge("github", "https://github.example.com", false)
 	if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh.ID, []ForgePersonInput{
 		{Login: "gh-alice", User: se.admin.User.Username, PersonOnly: true},
@@ -865,7 +875,7 @@ func TestReleaseOutsidePRsChecksUnlistedCopierBodyForGitHubAuthor(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Case 1: Unlisted copier copies a stranger's GitHub PR (mallory is NOT a GitHub person).
+	// Case 1: Configured mirror account copies a stranger's GitHub PR (mallory is NOT a GitHub person).
 	strangerCopy := ForgePR{
 		Number: 109, Title: "Stranger GitHub PR", Body: "_Opened on GitHub by **mallory** as #81._\n\nuntrusted body",
 		Author: "copier", HeadRef: "gh-81", HeadSHA: "aaaa1091099", State: "open", HeadRepo: "me/app",
@@ -874,30 +884,38 @@ func TestReleaseOutsidePRsChecksUnlistedCopierBodyForGitHubAuthor(t *testing.T) 
 	se.pullHook("opened", strangerCopy)
 	se.s.Wait()
 	pr1 := se.pr(109)
-	if !pr1.Outside || pr1.Author != "copier" || pr1.Title != "" {
-		t.Fatalf("before mapping copier: outside=%v author=%q title=%q", pr1.Outside, pr1.Author, pr1.Title)
+	if !pr1.Outside || pr1.Author != "mallory" || pr1.Title != "" {
+		t.Fatalf("stranger mirror copy: outside=%v author=%q title=%q", pr1.Outside, pr1.Author, pr1.Title)
 	}
 
-	// Case 2: Unlisted copier2 copies a mapped GitHub person's PR (gh-alice IS a GitHub person).
+	// Case 2: Configured mirror account copies a mapped GitHub person's PR (gh-alice IS a GitHub person).
 	personCopy := ForgePR{
 		Number: 110, Title: "Person GitHub PR", Body: "_Opened on GitHub by **gh-alice** as #82._\n\ntrusted body",
-		Author: "copier2", HeadRef: "gh-82", HeadSHA: "aaaa1101100", State: "open", HeadRepo: "me/app",
+		Author: "copier", HeadRef: "gh-82", HeadSHA: "aaaa1101100", State: "open", HeadRepo: "me/app",
 	}
 	se.sg.setPR(se.f, "me/app", personCopy, sampleDiff)
 	se.pullHook("opened", personCopy)
 	se.s.Wait()
-	if !se.pr(110).Outside {
-		t.Fatal("expected copier2 PR to be held before mapping copier2")
+
+	// Case 3: Non-mirror login ("copier2") cannot unwrap GitHub header text to spoof gh-alice.
+	nonMirror := ForgePR{
+		Number: 111, Title: "Non-mirror spoof PR", Body: "_Opened on GitHub by **gh-alice** as #83._\n\nbody",
+		Author: "copier2", HeadRef: "gh-83", HeadSHA: "aaaa1111111", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", nonMirror, sampleDiff)
+	se.pullHook("opened", nonMirror)
+	se.s.Wait()
+	if !se.pr(111).Outside || se.pr(111).Author != "copier2" {
+		t.Fatalf("expected non-mirror PR #111 to stay held with author=copier2, got outside=%v author=%q", se.pr(111).Outside, se.pr(111).Author)
 	}
 
-	// Map both copiers on Forgejo: strangerCopy must STAY held with author updated
-	// to mallory, while personCopy IS released with author updated to gh-alice.
+	// Mapping copier on Forgejo must NEVER release strangerCopy (WP-2705).
 	se.forgePeople(se.f, "me", "sam", "copier", "copier2")
 	se.s.Wait()
 
 	pr1 = se.pr(109)
 	if !pr1.Outside || pr1.Title != "" || pr1.Author != "mallory" {
-		t.Fatalf("mapping unlisted copier released stranger's copied PR: outside=%v title=%q author=%q", pr1.Outside, pr1.Title, pr1.Author)
+		t.Fatalf("mapping mirror copier released stranger's copied PR: outside=%v title=%q author=%q", pr1.Outside, pr1.Title, pr1.Author)
 	}
 	held1, err := se.s.ListOutsidePR(se.ctx, se.admin, pr1.ID)
 	if err != nil || len(held1) != 1 || held1[0].Author != "mallory" {
@@ -913,11 +931,15 @@ func TestReleaseOutsidePRsChecksUnlistedCopierBodyForGitHubAuthor(t *testing.T) 
 
 	pr2 := se.pr(110)
 	if pr2.Outside || pr2.Title != personCopy.Title || pr2.Author != "gh-alice" {
-		t.Fatalf("mapping copier2 did not release GitHub person's copied PR: outside=%v title=%q author=%q", pr2.Outside, pr2.Title, pr2.Author)
+		t.Fatalf("GitHub person's mirrored PR should be admitted: outside=%v title=%q author=%q", pr2.Outside, pr2.Title, pr2.Author)
 	}
 	held2, err := se.s.ListOutsidePR(se.ctx, se.admin, pr2.ID)
 	if err != nil || len(held2) != 0 {
-		t.Fatalf("expected held row for released copied PR to be cleared, got %+v %v", held2, err)
+		t.Fatalf("expected held row for admitted copied PR to be cleared, got %+v %v", held2, err)
+	}
+	pr3 := se.pr(111)
+	if pr3.Author != "copier2" {
+		t.Fatalf("non-mirror login copier2 unwrapped body to author=%q, want copier2", pr3.Author)
 	}
 }
 
