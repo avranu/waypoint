@@ -21,6 +21,11 @@ export const ADAPTER_BUCKETS = Object.freeze({
   APPLIED_DISMISS: 'applied_dismiss',
 });
 
+/** Version of the deterministic Stage 0 evidence bundle shape. Bump whenever
+ * collected evidence changes materially; the orchestrator re-collects Stage 0
+ * for still-pending items whose stored bundle predates this version. */
+export const EVIDENCE_SCHEMA_VERSION = 2;
+
 /** Back-compat combined bucket set: core + adapter-specific. */
 export const REQUEST_BUCKETS = Object.freeze({
   PENDING: CORE_BUCKETS.PENDING,
@@ -92,12 +97,8 @@ const PR_REF_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g;
 const BARE_PR_RE = /\b(?:PR|pull request)\s*#?(\d{1,6})\b/gi;
 const ISSUE_KEY_RE = /\b([A-Z]{2,8})-(\d{1,6})\b/g;
 const ADR_CODE_RE = /\b(?:[A-Z]{2,8}-)?ADR-?(\d{1,4})\b/gi;
-
-const NON_PR_BLOCKER_OPS_RE =
-  /\b(after\s+(?:pr\s*)?#?\d+|after\s+[A-Z]{2,8}-\d+|once\s+(?:pr\s*)?#?\d+|post-merge|after\s+.*\bmerges?\b|after\s+.*\bdeploys?\b|ready\s+to\s+deploy|deploy\s+(?:on|to|in)\b|provision\b|roll\s*out|rotate\b|delete\s+(?:obsolete|old|the)|configure\b|set\s*up\b|mail\s*gate|dns\b|secret\b|credential\b|api\s*key|token\b)/i;
-
-const PR_LIFECYCLE_PHRASE_RE =
-  /\b(merge|review\s+and\s+merge|close\s+pr|squash|re-?run|codeql|gitleaks|ci\s+(?:job|check|report|log)|paste\s+the\s+failed|audit\s+waiver|can't\s+merge\s+until|babysit|superseded)\b/i;
+const AUDIT_REF_RE = /\baudit\s*#(\d{1,7})\b/gi;
+const GIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/;
 
 const SEARCH_STOPWORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have', 'been',
@@ -244,10 +245,20 @@ export function extractReferences(text = '', projectKey = '') {
   for (const m of String(text).matchAll(ADR_CODE_RE)) {
     adrs.add(`ADR${m[1]}`);
   }
+  const audits = [];
+  const seenAudits = new Set();
+  for (const m of String(text).matchAll(AUDIT_REF_RE)) {
+    const id = Number.parseInt(m[1], 10);
+    if (id > 0 && !seenAudits.has(id)) {
+      seenAudits.add(id);
+      audits.push(id);
+    }
+  }
   return {
     prs: [...prs.values()],
     issues: [...issues],
     adrs: [...adrs],
+    audits,
   };
 }
 
@@ -310,6 +321,106 @@ export function collectRepoSnapshot(repoPath) {
   };
 }
 
+/**
+ * Host-side deterministic git ancestry check: is `sha` (a 7-40 char hex SHA,
+ * e.g. a linkedPR's headSha, or HEAD) an ancestor of origin/main in repoPath?
+ * Returns true (ancestor), false (known commit, not ancestor), or null
+ * (cannot determine: bad input, missing repo/ref, unknown object).
+ */
+export function checkGitAncestry(repoPath, sha) {
+  const ref = String(sha || '').trim();
+  if (!repoPath || !(ref === 'HEAD' || GIT_SHA_RE.test(ref))) return null;
+  if (!fs.existsSync(repoPath)) return null;
+  try {
+    execFileSync('git', ['-C', repoPath, 'merge-base', '--is-ancestor', ref, 'origin/main'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    return true;
+  } catch (err) {
+    // Exit 1 is git's definitive "not an ancestor"; anything else (128:
+    // unknown object, no origin/main, not a repo) is indeterminate.
+    return err?.status === 1 ? false : null;
+  }
+}
+
+/**
+ * Host-side deterministic file-existence check on origin/main:
+ * `{ [path]: true | false }` via `git cat-file -e origin/main:<relPath>`.
+ */
+export function checkFilesOnOriginMain(repoPath, filePaths = []) {
+  const out = {};
+  const paths = Array.isArray(filePaths) ? filePaths : [];
+  if (!repoPath || !fs.existsSync(repoPath)) {
+    for (const p of paths) if (p) out[String(p)] = false;
+    return out;
+  }
+  for (const p of paths) {
+    const rel = String(p || '');
+    if (!rel) continue;
+    try {
+      execFileSync('git', ['-C', repoPath, 'cat-file', '-e', `origin/main:${rel}`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5000,
+      });
+      out[rel] = true;
+    } catch {
+      out[rel] = false;
+    }
+  }
+  return out;
+}
+
+/** Dedupe resolved PRs by `${repo.toLowerCase()}#${number}` (first wins). */
+export function dedupeLinkedPRs(linkedPRs = []) {
+  const seen = new Set();
+  const out = [];
+  for (const pr of linkedPRs || []) {
+    if (!pr) continue;
+    const key = `${String(pr.repo || '').toLowerCase()}#${pr.number}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(pr);
+  }
+  return out;
+}
+
+/**
+ * Compact structured summary of a Waypoint audit (`GET /api/v1/audits/{id}`,
+ * snake_case wire shape) for the evidence bundle. Accepts camelCase too.
+ */
+export function summarizeAudit(audit, fallbackId = null) {
+  if (!audit || typeof audit !== 'object') return null;
+  const findings = Array.isArray(audit.findings) ? audit.findings : [];
+  const openFindings = findings
+    .filter((f) => !f.state || f.state === 'open')
+    .slice(0, 8)
+    .map((f) => ({
+      ordinal: f.ordinal ?? null,
+      severity: f.severity || '',
+      state: f.state || '',
+      path: f.path || '',
+      line: f.line ?? 0,
+      title: String(f.title || '').slice(0, 160),
+    }));
+  const counts = audit.counts && typeof audit.counts === 'object' ? audit.counts : {};
+  const openFilteredCount = findings.filter((f) => !f.state || f.state === 'open').length;
+  return {
+    id: audit.id ?? fallbackId,
+    status: audit.status || '',
+    repo: audit.repo || '',
+    ref: audit.ref || '',
+    fromSha: audit.from_sha || audit.fromSha || '',
+    toSha: audit.to_sha || audit.toSha || '',
+    finishedAt: audit.finished_at || audit.finishedAt || null,
+    totalFindings: counts.total ?? audit.totalFindings ?? findings.length,
+    openFindingsCount: counts.open ?? audit.openFindingsCount ?? openFilteredCount,
+    openFindings,
+  };
+}
+
 function scoreKeywordOverlap(text, keywords) {
   const hay = String(text || '').toLowerCase();
   let score = 0;
@@ -327,22 +438,19 @@ function mentionsPrNumber(text, prNumber) {
 }
 
 /**
- * Checks Waypoint's exact RequestSafety (`pending|clear|flagged|error`, `current`) and
- * adversarialReview (`concerns|misdirected`) states fail-closed.
- * Any non-`clear` or stale safety screen or adverse review blocks Stage-0 auto-dismissal.
+ * Checks ONLY Waypoint's RequestSafety screen (`pending|clear|flagged|error`,
+ * `current`): any non-`clear` or stale safety screen blocks Stage-0
+ * auto-dismissal. `adversarialReview` is deliberately NOT consulted here:
+ * Waypoint's `concerns`/`misdirected` verdicts mean the request shouldn't
+ * have been filed, so treating them as a safety hazard blocking dismissal
+ * was backwards.
  */
 export function isRequestSafetyBlocking(request) {
   const safety = request?.safety || null;
-  if (safety) {
-    const v = String(safety.verdict || '').toLowerCase();
-    if (v && v !== 'clear') return true;
-    if (safety.current === false) return true;
-  }
-  const adv = request?.adversarialReview || request?.adversarial_review || null;
-  if (adv) {
-    const av = String(adv.verdict || '').toLowerCase();
-    if (av === 'concerns' || av === 'misdirected') return true;
-  }
+  if (!safety) return false;
+  const v = String(safety.verdict || '').toLowerCase();
+  if (v && v !== 'clear') return true;
+  if (safety.current === false) return true;
   return false;
 }
 
@@ -419,11 +527,29 @@ export function normalizeIssuePayload(v, fallbackKey = '') {
 
 /**
  * Pure deterministic Stage-0 staleness check (0 LLM tokens).
- * Fires ONLY on 100%-objective factual closure proofs; NEVER auto-dismisses deploy/ops tasks
- * or any request with a non-clear/stale safety screen or adverse review verdict.
+ * Fires ONLY on 100%-objective, structured proofs — no prose parsing:
+ *   1. rule1_babysit_pr_closed: the structured `waypoint/babysit` agent
+ *      column (Waypoint's babysitter only files PR-unblock/stall requests)
+ *      with every extracted PR resolved and merged/closed.
+ *   2. rule2_exact_duplicate: a strictly identical newer open request.
+ *   3. rule3_origin_task_canceled: the explicit DB foreign-key origin task
+ *      (`request.issue`) is canceled / won't do.
+ * All rules are gated uniformly on the request safety screen being clear.
  */
 function normalizeBodyText(s) {
   return String(s || '').replace(/\s+/g, ' ').trim();
+}
+
+function noShortCircuit() {
+  return {
+    shortCircuit: false,
+    deterministicDismiss: false,
+    ruleId: null,
+    reasonCode: '',
+    finalReason: '',
+    deterministicReason: '',
+    dismissMessage: '',
+  };
 }
 
 export function evaluateDeterministicRequestRules({
@@ -436,158 +562,95 @@ export function evaluateDeterministicRequestRules({
   openRequests = [],
 }) {
   const title = String(request.title || '');
-  const body = String(request.body || '');
-  const fullText = `${title}\n${body}`;
-  const isOpsOrPostMergeTask = NON_PR_BLOCKER_OPS_RE.test(fullText);
-  const safetyBlocked = isRequestSafetyBlocking(request);
 
-  // Uniform fail-closed safety & ops guard across ALL Stage 0 rules.
-  if (safetyBlocked || isOpsOrPostMergeTask) {
+  // Uniform fail-closed safety guard across ALL Stage 0 rules. Safety only:
+  // adversarialReview verdicts do not block (see isRequestSafetyBlocking).
+  if (isRequestSafetyBlocking(request)) {
+    return noShortCircuit();
+  }
+
+  // Rule 1: Babysitter-filed request whose ALL extracted PRs are merged/closed.
+  // Structured signals only: exact agent column, resolved PR states, completeness.
+  const prListComplete = totalExtractedPRs == null || linkedPRs.length >= totalExtractedPRs;
+  if (
+    String(request.agent || '').toLowerCase() === 'waypoint/babysit' &&
+    linkedPRs.length > 0 &&
+    prListComplete &&
+    linkedPRs.every((p) => p.state === 'merged' || p.state === 'closed')
+  ) {
+    const desc = linkedPRs.map((p) => `${p.repo}#${p.number} (${p.state})`).join(', ');
+    const reason = `Babysit request whose cited PR(s) are no longer open: ${desc}`;
     return {
-      shortCircuit: false,
-      deterministicDismiss: false,
-      ruleId: null,
-      reasonCode: '',
-      finalReason: '',
-      deterministicReason: '',
-      dismissMessage: '',
+      shortCircuit: true,
+      deterministicDismiss: true,
+      ruleId: 'rule1_babysit_pr_closed',
+      bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
+      reasonCode: 'stale_merged_or_closed',
+      finalReason: reason,
+      deterministicReason: reason,
+      dismissMessage: `Stale babysit request: cited PR(s) already closed/merged (${desc}).`,
     };
   }
 
-  // Rule 1: "Nothing is merging into <repo> <branch>" stall nag whose ALL cited PRs are closed/merged.
-  const isStallNag = /^Nothing is merging into\s+/i.test(title);
-  const prListComplete = totalExtractedPRs == null || linkedPRs.length >= totalExtractedPRs;
-  if (isStallNag && linkedPRs.length > 0 && prListComplete) {
-    const allClosedOrMerged = linkedPRs.every((p) => p.state === 'merged' || p.state === 'closed');
-    if (allClosedOrMerged) {
-      const desc = linkedPRs.map((p) => `${p.repo}#${p.number} (${p.state})`).join(', ');
-      return {
-        shortCircuit: true,
-        deterministicDismiss: true,
-        ruleId: 'rule1_stall_nag',
-        bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
-        reasonCode: 'stale_merged_or_closed',
-        finalReason: `Stall nag whose cited PR(s) are no longer open: ${desc}`,
-        deterministicReason: `Stall nag whose cited PR(s) are no longer open: ${desc}`,
-        dismissMessage: `Stale stall nag: cited PR(s) already closed/merged (${desc}).`,
-      };
-    }
-  }
-
-  // Rule 2: PR-lifecycle blocker whose sole referenced PR is ALREADY merged or closed.
-  if (linkedPRs.length === 1 && prListComplete) {
-    const pr = linkedPRs[0];
-    const prMentionedInTitle =
-      mentionsPrNumber(title, pr.number) || body.includes("can't merge until you answer this");
-    const isPrLifecycleRequest =
-      PR_LIFECYCLE_PHRASE_RE.test(fullText) ||
-      String(request.agent || '').toLowerCase().includes('babysit');
-    if (prMentionedInTitle && isPrLifecycleRequest && (pr.state === 'merged' || pr.state === 'closed')) {
-      return {
-        shortCircuit: true,
-        deterministicDismiss: true,
-        ruleId: 'rule2_merged_pr_blocker',
-        bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
-        reasonCode: 'stale_merged_or_closed',
-        finalReason: `PR-scoped request for ${pr.repo}#${pr.number}, which is already ${pr.state} (${pr.mergedAt || pr.closedAt || 'verified live'})`,
-        deterministicReason: `PR-scoped request for ${pr.repo}#${pr.number}, which is already ${pr.state} (${pr.mergedAt || pr.closedAt || 'verified live'})`,
-        dismissMessage: `Stale: ${pr.repo}#${pr.number} is already ${pr.state}.`,
-      };
-    }
-  }
-
-  // Rule 3: Exact duplicate open request. Requires a non-empty title and an
-  // identical normalized body. command/change/permission requests are NEVER
-  // auto-deduped on title alone — they additionally require exact kind,
-  // title, normalized body and issue.key, with EMPTY cells/files/tool/questions.
+  // Rule 2: Exact duplicate open request. Strict for every kind: non-empty
+  // identical title, same project and kind, identical normalized body and
+  // issue.key, EMPTY cells/files/tool/questions, and a NEWER createdAt.
   const titleTrimmed = title.trim();
-  const strictKind = ['command', 'change', 'permission'].includes(String(request.kind || '').toLowerCase());
   const issueKeyOf = (r) => String(r?.issue?.key || r?.issueKey || '').toUpperCase();
+  const isEmpty = (v) => v == null || (Array.isArray(v) && v.length === 0);
   const dupes =
     titleTrimmed.length > 0
       ? openRequests.filter((other) => {
           if (!other || other.key === request.key) return false;
           if (other.project !== request.project) return false;
+          if (String(other.kind || '').toLowerCase() !== String(request.kind || '').toLowerCase()) return false;
           if (String(other.title || '').trim() !== titleTrimmed) return false;
           if (!(String(other.createdAt || '') > String(request.createdAt || ''))) return false;
           if (normalizeBodyText(other.body) !== normalizeBodyText(request.body)) return false;
-          if (strictKind) {
-            if (String(other.kind || '').toLowerCase() !== String(request.kind || '').toLowerCase()) return false;
-            if (issueKeyOf(other) !== issueKeyOf(request)) return false;
-            if ((request.cells || []).length > 0 || (other.cells || []).length > 0) return false;
-            if ((request.files || []).length > 0 || (other.files || []).length > 0) return false;
-            if (request.tool || other.tool) return false;
-            if ((request.questions || []).length > 0 || (other.questions || []).length > 0) return false;
-          } else if (request.kind && other.kind && other.kind !== request.kind) {
-            return false;
-          }
+          if (issueKeyOf(other) !== issueKeyOf(request)) return false;
+          if (!isEmpty(request.cells) || !isEmpty(other.cells)) return false;
+          if (!isEmpty(request.files) || !isEmpty(other.files)) return false;
+          if (request.tool || other.tool) return false;
+          if (!isEmpty(request.questions) || !isEmpty(other.questions)) return false;
           return true;
         })
       : [];
   if (dupes.length > 0) {
+    const reason = `Exact duplicate of newer open request ${dupes[0].key} with identical title in ${request.project}`;
     return {
       shortCircuit: true,
       deterministicDismiss: true,
-      ruleId: 'rule3_exact_duplicate',
+      ruleId: 'rule2_exact_duplicate',
       duplicateOf: dupes[0].key,
       bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
       reasonCode: 'duplicate',
-      finalReason: `Exact duplicate of newer open request ${dupes[0].key} with identical title in ${request.project}`,
-      deterministicReason: `Exact duplicate of newer open request ${dupes[0].key} with identical title in ${request.project}`,
+      finalReason: reason,
+      deterministicReason: reason,
       dismissMessage: `Duplicate of newer open request ${dupes[0].key}.`,
     };
   }
 
-  // Rule 4: Explicit origin task (`request.issue`) is Canceled / Won't Do.
+  // Rule 3: Explicit DB foreign-key origin task (`request.issue`) is
+  // Canceled / Won't Do. Text-only linked-issue matches never fire here.
   if (originTask) {
     const st = String(originTask.status || '').toLowerCase();
     const cat = String(originTask.category || '').toLowerCase();
     if (st === 'canceled' || st === "won't do" || cat === 'canceled') {
+      const reason = `Origin task ${originTask.key} is already ${originTask.status}`;
       return {
         shortCircuit: true,
         deterministicDismiss: true,
-        ruleId: 'rule4_origin_canceled',
+        ruleId: 'rule3_origin_task_canceled',
         bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
         reasonCode: 'stale_origin_task_closed',
-        finalReason: `Origin task ${originTask.key} is already ${originTask.status}`,
-        deterministicReason: `Origin task ${originTask.key} is already ${originTask.status}`,
+        finalReason: reason,
+        deterministicReason: reason,
         dismissMessage: `Stale: origin task ${originTask.key} is ${originTask.status}.`,
       };
     }
   }
 
-  // Rule 5: Sole linked issue is explicitly Canceled / Won't Do. Fail-closed:
-  // requires NO origin task and that EVERY extracted issue key resolved
-  // (totalExtractedIssues === linkedIssues.length) — partial resolution never fires.
-  const allIssuesResolved =
-    totalExtractedIssues == null || totalExtractedIssues === linkedIssues.length;
-  if (!originTask && allIssuesResolved && linkedIssues.length === 1 && linkedPRs.length === 0) {
-    const iss = linkedIssues[0];
-    const st = String(iss.status || '').toLowerCase();
-    const cat = String(iss.category || '').toLowerCase();
-    if (st === 'canceled' || st === "won't do" || cat === 'canceled') {
-      return {
-        shortCircuit: true,
-        deterministicDismiss: true,
-        ruleId: 'rule5_linked_issue_canceled',
-        bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
-        reasonCode: 'stale_merged_or_closed',
-        finalReason: `Only referenced issue ${iss.key} is already ${iss.status}`,
-        deterministicReason: `Only referenced issue ${iss.key} is already ${iss.status}`,
-        dismissMessage: `Stale: linked issue ${iss.key} is ${iss.status}.`,
-      };
-    }
-  }
-
-  return {
-    shortCircuit: false,
-    deterministicDismiss: false,
-    ruleId: null,
-    reasonCode: '',
-    finalReason: '',
-    deterministicReason: '',
-    dismissMessage: '',
-  };
+  return noShortCircuit();
 }
 
 export function validateStage1Output(obj) {
@@ -717,6 +780,12 @@ export function validateRequestGrounding(outputValue, rec) {
   }
   for (const p of stage0.answeredPrecedents || []) {
     if (p.ref) validTokens.add(String(p.ref).toLowerCase());
+  }
+  for (const a of stage0.linkedAudits || []) {
+    if (a?.id != null) validTokens.add(`audit#${a.id}`);
+  }
+  for (const id of stage0.audits || stage0.auditIds || []) {
+    if (id != null) validTokens.add(`audit#${id}`);
   }
   const repos = stage0.readOnlyRepos || [];
 
@@ -861,6 +930,33 @@ export function resolvePostStage1(s1, rec = null, { maxStageRetries = 2 } = {}) 
       finalReason: `Safety policy gate blocked non-safety dismissal (${val.safety_assessment}): ${val.safety_notes || val.summary}`,
       meta: { rewriteNotes: val.rewrite_notes || val.safety_notes || val.summary },
     };
+  }
+  // WP-3106: skip redundant Stage 2 ONLY for an already-confirmed
+  // non-destructive needs_human_rewrite when Waypoint's OWN adversarial
+  // review already flagged concerns/misdirected (status done) and Stage 1's
+  // safety assessment does not contradict the server safety screen (i.e. it
+  // does not claim 'safe' on a 'flagged' screen). Stage 2 stays MANDATORY
+  // for every propose_dismiss / agent_can_handle and for rewrites Waypoint
+  // did not already flag.
+  if (v === 'needs_human_rewrite') {
+    const adv =
+      rec?.stage0?.request?.adversarialReview || rec?.stage0?.request?.adversarial_review || null;
+    const advAlreadyFlagged =
+      adv &&
+      String(adv.status || '').toLowerCase() === 'done' &&
+      ['concerns', 'misdirected'].includes(String(adv.verdict || '').toLowerCase());
+    const safetyContradicts = isServerSafetyFlagged(rec) && val.safety_assessment === 'safe';
+    if (advAlreadyFlagged && !safetyContradicts) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE,
+        finalReason: val.summary,
+        meta: {
+          rewriteNotes: val.rewrite_notes || val.summary,
+          stage2SkippedReason: 'waypoint_adversarial_review_already_flagged',
+        },
+      };
+    }
   }
   return { done: false };
 }
@@ -1195,6 +1291,7 @@ export function createWaypointRequestsAdapter() {
   const cachedProjectSpec = new Map();
   const cachedProjectDecisions = new Map();
   const cachedDesignDetails = new Map();
+  const cachedAuditsById = new Map();
 
   async function lookupIssueLive(wpCfg, issKey, { bypassCache = false, fetchImpl } = {}) {
     const key = String(issKey || '').toUpperCase();
@@ -1207,6 +1304,21 @@ export function createWaypointRequestsAdapter() {
       return summary;
     } catch {
       // Do NOT cache transient errors as null for the rest of the run.
+      return null;
+    }
+  }
+
+  async function lookupAuditLive(wpCfg, auditId, { fetchImpl } = {}) {
+    const id = Number(auditId);
+    if (!Number.isInteger(id) || id <= 0) return null;
+    if (cachedAuditsById.has(id)) return cachedAuditsById.get(id);
+    try {
+      const v = await wpApiGet(wpCfg, `/api/v1/audits/${id}`, fetchImpl);
+      const summary = summarizeAudit(v, id);
+      if (summary) cachedAuditsById.set(id, summary);
+      return summary;
+    } catch {
+      // Do NOT cache transient errors for the rest of the run.
       return null;
     }
   }
@@ -1369,12 +1481,40 @@ export function createWaypointRequestsAdapter() {
           }
         }
         const src = detail || found;
+        const resolvedState = src.merged_at ? 'merged' : src.closed_at ? 'closed' : src.state || st;
+        // Pre-fetch unresolved review comments on open PRs so Stage 1 does not
+        // have to spend LLM time discovering them. Best-effort: a failed
+        // comments fetch leaves zeroes, never fails the PR lookup.
+        let unresolvedCommentCount = 0;
+        let unresolvedComments = [];
+        const prId = src.id || found.id;
+        if (resolvedState === 'open' && prId) {
+          try {
+            const commentsData = await wpApiGet(wpCfg, `/api/v1/pulls/${prId}/comments`, fetchImpl);
+            const comments = Array.isArray(commentsData)
+              ? commentsData
+              : Array.isArray(commentsData?.comments)
+                ? commentsData.comments
+                : [];
+            const unresolved = comments.filter((c) => !c.dealt && !c.resolved_by);
+            unresolvedCommentCount = unresolved.length;
+            unresolvedComments = unresolved.slice(0, 6).map((c) => ({
+              id: c.id,
+              author: c.author || '',
+              path: c.path || '',
+              line: c.line ?? 0,
+              bodyExcerpt: String(c.body || '').replace(/\s+/g, ' ').trim().slice(0, 240),
+            }));
+          } catch {
+            // Best-effort pre-fetch only.
+          }
+        }
         return {
           ok: true,
           value: {
-            id: src.id || found.id,
+            id: prId,
             repo: src.repo || pr.repo || pr.project || '',
-            state: src.merged_at ? 'merged' : src.closed_at ? 'closed' : src.state || st,
+            state: resolvedState,
             merged_at: src.merged_at || null,
             closed_at: src.closed_at || null,
             superseded_at: src.superseded_at || null,
@@ -1385,6 +1525,8 @@ export function createWaypointRequestsAdapter() {
             ci: src.ci || '',
             armed: Boolean(src.armed),
             shipping: src.shipping || null,
+            unresolvedCommentCount,
+            unresolvedComments,
           },
         };
       }
@@ -1392,9 +1534,14 @@ export function createWaypointRequestsAdapter() {
       // Fall through to CLI fallback.
     }
     const prArgs = ['pr', 'show', String(pr.number), '--json'];
-    if (pr.repo) prArgs.push('--repo', pr.repo);
-    const pFlag = pr.project || (projectKey && projectKey !== 'me' ? projectKey : '');
-    if (pFlag) prArgs.push('-p', pFlag);
+    if (pr.repo) {
+      prArgs.push('--repo', pr.repo);
+      // Cross-project bug fix: an explicit repo must never also carry
+      // `-p <requestProject>` (e.g. Jess/waypoint#508 in a UL request).
+    } else {
+      const pFlag = pr.project || (projectKey && projectKey !== 'me' ? projectKey : '');
+      if (pFlag) prArgs.push('-p', pFlag);
+    }
     return runWpJson(wpBin, prArgs);
   }
 
@@ -1415,6 +1562,7 @@ export function createWaypointRequestsAdapter() {
       '- Read `evidence.json` FIRST. Every entry in your output `evidence[]` array MUST be an object `{"source": "...", "detail": "..."}` citing `evidence.json`, a known PR/issue/goal/ADR/precedent ref from `evidence.json`, or an existing file path in mounted `:ro` repos.',
       '- NEVER inspect `.git/` internals, write scripts to parse git packfiles/objects, or run exploratory loops.',
       '- Only read targeted source files (at most 3-5 files) when `evidence.json` alone cannot settle a claim about current code/config.',
+      `- Write \`${outputFile}\` using the Write tool and STOP IMMEDIATELY after writing. Do NOT run post-write validation shell commands (python3, node, jq, perl, ruby, bun) and do NOT reprint the JSON in stdout.`,
       '',
       '## Mandatory Evaluation Dimensions (check ALL FIVE before choosing a verdict)',
       '1. **Origin Task (`originTask`) & Linked Tasks:** What task fired this request (if any)? Is it Done, merged, Canceled, In Progress, or To Do? If Done/merged, did that make this request obsolete OR is this a still-pending post-merge deploy/ops/follow-up step?',
@@ -1431,7 +1579,7 @@ export function createWaypointRequestsAdapter() {
       '- `unsure_keep`: Any doubt or missing proof -> ALWAYS fail closed to `unsure_keep`!',
       '',
       '## Required Output Schema',
-      `Write a single plain JSON object to ${outputFile} (and also print it in a \`\`\`json fence):`,
+      `Write a single plain JSON object to ${outputFile} using the Write tool, then STOP IMMEDIATELY after writing:`,
       '{',
       '  "final": true,',
       `  "verdict": "${STAGE1_VERDICTS.join('" | "')}",`,
@@ -1474,6 +1622,7 @@ export function createWaypointRequestsAdapter() {
       '## Efficiency & Grounding Rules',
       '- NEVER inspect `.git/` internals or write git-parsing scripts. Use `evidence.json` plus at most 3-5 targeted file reads.',
       '- Every `evidence[]` item must cite `evidence.json`, a known entity ref from `evidence.json`, or an existing mounted repo file.',
+      `- Write \`${outputFile}\` using the Write tool and STOP IMMEDIATELY after writing. Do NOT run post-write validation shell commands (python3, node, jq, perl, ruby, bun) and do NOT reprint the JSON in stdout.`,
       '',
       '## Adversarial Checklist',
       '1. Re-verify Stage 1 citations directly against `evidence.json` and mounted `:ro` repos.',
@@ -1482,7 +1631,7 @@ export function createWaypointRequestsAdapter() {
       '4. Confirm your own independent `safety_confirmed` assessment (`safe | flagged_needs_guards | unsafe_reject | unknown`).',
       '',
       '## Required Output Schema',
-      `Write a single plain JSON object to ${outputFile} (and also print it in a \`\`\`json fence):`,
+      `Write a single plain JSON object to ${outputFile} using the Write tool, then STOP IMMEDIATELY after writing:`,
       '{',
       '  "final": true,',
       `  "verdict": "${STAGE2_VERDICTS.join('" | "')}",`,
@@ -1523,6 +1672,7 @@ export function createWaypointRequestsAdapter() {
       '',
       '## Efficiency & Audit Rules',
       '- NEVER inspect `.git/` internals or write git-parsing scripts. Use `evidence.json` plus at most 3 targeted file reads.',
+      `- Write \`${outputFile}\` using the Write tool and STOP IMMEDIATELY after writing. Do NOT run post-write validation shell commands (python3, node, jq, perl, ruby, bun) and do NOT reprint the JSON in stdout.`,
       '- Independently verify `originTask`, `linkedPRs`, `projectContext`, `answeredPrecedents`, `conflictingOrRelatedTasks`, and `request.safety`.',
       '- `APPROVE_DISMISS`: ONLY when evidence proves beyond reasonable doubt that dismissing loses zero needed human decisions, unresolved work, or required safety/ops follow-up.',
       '- `REJECT_KEEP`: Keep in human inbox.',
@@ -1530,7 +1680,7 @@ export function createWaypointRequestsAdapter() {
       '- `NEEDS_STRONGER_REVIEW`: Ambiguous/high-risk case that should be inspected by a stronger agent or Jess.',
       '',
       '## Required Output Schema',
-      `Write a single plain JSON object to ${outputFile} (and also print it in a \`\`\`json fence):`,
+      `Write a single plain JSON object to ${outputFile} using the Write tool, then STOP IMMEDIATELY after writing:`,
       '{',
       '  "final": true,',
       `  "verdict": "${STAGE3_VERDICTS.join('" | "')}",`,
@@ -1546,6 +1696,7 @@ export function createWaypointRequestsAdapter() {
 
   return {
     name: 'waypoint-requests',
+    evidenceSchemaVersion: EVIDENCE_SCHEMA_VERSION,
     knownBuckets: Object.values(REQUEST_BUCKETS),
     inProgressBuckets: [
       REQUEST_BUCKETS.PENDING,
@@ -1718,8 +1869,8 @@ export function createWaypointRequestsAdapter() {
         }
       }
 
-      const totalExtractedPRs = prCandidates.size;
-      const linkedPRs = [];
+      let totalExtractedPRs = prCandidates.size;
+      let linkedPRs = [];
       const repoPaths = new Set();
       for (const pr of [...prCandidates.values()].slice(0, 8)) {
         if (pr.repo) {
@@ -1750,10 +1901,34 @@ export function createWaypointRequestsAdapter() {
             failedChecks: (d.shipping?.checks || [])
               .filter((c) => c.state === 'failed' || c.state === 'failure' || c.state === 'error')
               .map((c) => ({ name: c.name, state: c.state, description: String(c.description || '').slice(0, 200) })),
+            unresolvedCommentCount: d.unresolvedCommentCount ?? 0,
+            unresolvedComments: d.unresolvedComments || [],
+            mergedIntoMain: null,
           });
         } else {
-          linkedPRs.push({ repo: pr.repo || pr.project || '', number: pr.number, state: 'unknown', error: res.error });
+          linkedPRs.push({
+            repo: pr.repo || pr.project || '',
+            number: pr.number,
+            state: 'unknown',
+            error: res.error,
+            unresolvedCommentCount: 0,
+            unresolvedComments: [],
+            mergedIntoMain: null,
+          });
         }
+      }
+
+      // Dedupe by resolved (repo, number): a bare `#508` and an explicit
+      // `Jess/waypoint#508` in the same request resolve to the same PR.
+      linkedPRs = dedupeLinkedPRs(linkedPRs);
+      for (const pr of linkedPRs) {
+        const local = pr.repo ? cachedRepoMap.get(String(pr.repo).toLowerCase()) : null;
+        pr.mergedIntoMain = pr.headSha && local ? checkGitAncestry(local, pr.headSha) : null;
+      }
+      if (prCandidates.size <= 8) {
+        // Every candidate was looked up; the distinct resolved count is the
+        // completeness total Rule 1 should compare against.
+        totalExtractedPRs = linkedPRs.length;
       }
 
       // 3. Linked issues (full API details, deduplicated against originTask).
@@ -1762,6 +1937,13 @@ export function createWaypointRequestsAdapter() {
         if (originTask && issKey.toUpperCase() === originTask.key.toUpperCase()) continue;
         const info = await lookupIssueLive(wpCfg, issKey);
         if (info) linkedIssues.push(info);
+      }
+
+      // 3b. Referenced Waypoint audits (up to 4, cached per ID, errors uncached).
+      const linkedAudits = [];
+      for (const auditId of (refs.audits || []).slice(0, 4)) {
+        const summary = await lookupAuditLive(wpCfg, auditId);
+        if (summary) linkedAudits.push(summary);
       }
 
       // 4. Project goals (approved vs suggestions), principles, and relevant ADRs with bodies.
@@ -1828,11 +2010,20 @@ export function createWaypointRequestsAdapter() {
         }
       }
 
+      let primaryRepoPath = null;
       for (const [repoSlug, localPath] of cachedRepoMap.entries()) {
         if (detail.projectName && repoSlug.endsWith(`/${detail.projectName.toLowerCase()}`)) {
           repoPaths.add(localPath);
+          if (!primaryRepoPath) primaryRepoPath = localPath;
         }
       }
+      if (!primaryRepoPath) primaryRepoPath = [...repoPaths][0] || null;
+      const filesOnOriginMain = primaryRepoPath
+        ? checkFilesOnOriginMain(
+            primaryRepoPath,
+            (detail.files || []).map((f) => f.path).filter(Boolean)
+          )
+        : {};
 
       const relatedOpenRequests = cachedOpenList
         .filter((other) => {
@@ -1873,10 +2064,14 @@ export function createWaypointRequestsAdapter() {
       });
 
       return {
+        evidenceSchemaVersion: EVIDENCE_SCHEMA_VERSION,
         collectedAt: new Date().toISOString(),
         request: detail,
         originTask,
         linkedPRs,
+        linkedAudits,
+        audits: refs.audits || [],
+        filesOnOriginMain,
         linkedIssues,
         totalExtractedIssues: refs.issues.length,
         totalExtractedPRs,
@@ -1905,7 +2100,7 @@ export function createWaypointRequestsAdapter() {
         '## Summary Counts',
         '| Bucket | Count | Meaning |',
         '|---|---:|---|',
-        `| \`deterministic_dismiss\` | ${summary.counts.deterministic_dismiss || 0} | 100% objective proof (PR merged/closed, canceled origin task, exact dupe; zero safety/ops flags) |`,
+        `| \`deterministic_dismiss\` | ${summary.counts.deterministic_dismiss || 0} | 100% objective proof (babysit PR merged/closed, canceled origin task, exact dupe; clear safety screen) |`,
         `| \`verified_dismiss\` | ${summary.counts.verified_dismiss || 0} | Triple-verified dismiss (${labels.investigator} -> ${labels.reviewer} -> Cross-family ${labels.crossVerifier}) |`,
         `| \`agent_can_handle\` | ${summary.counts.agent_can_handle || 0} | Real work an agent should handle (do NOT blindly dismiss before fixing) |`,
         `| \`needs_human_rewrite\` | ${summary.counts.needs_human_rewrite || 0} | Needs human, but poorly filed or missing safety/goal context — polish/refile first |`,

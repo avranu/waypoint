@@ -18,6 +18,7 @@ import {
   resetItemForNewRound,
   saveHeartbeatAtomic,
   saveStateAtomic,
+  stage0NeedsRefresh,
   summarizeState,
   upsertItems,
 } from './state.mjs';
@@ -242,7 +243,15 @@ export async function runVerifyLoop({
         if (!rec.stageRetries || typeof rec.stageRetries !== 'object') rec.stageRetries = {};
         if (!Array.isArray(rec.attempts)) rec.attempts = [];
 
-        const needsStage0 = !rec.stage0 && !stageFilter;
+        // Evidence-schema refresh: a still-pending item whose stored stage0
+        // predates adapter.evidenceSchemaVersion re-collects stage0 (fresh
+        // evidence.json) without touching completed items or their outcomes.
+        const staleStage0 = stage0NeedsRefresh(
+          rec,
+          adapter.evidenceSchemaVersion,
+          adapter.inProgressBuckets || null
+        );
+        const needsStage0 = (!rec.stage0 && !stageFilter) || staleStage0;
         const eligibleStage =
           !stage0Only &&
           stages.some((st) => {
@@ -258,7 +267,7 @@ export async function runVerifyLoop({
         const evidenceFile = path.join(stepDir, 'evidence.json');
 
         // --- STAGE 0: Deterministic evidence collection (0 LLM tokens) ---
-        if (!rec.stage0) {
+        if (!rec.stage0 || staleStage0) {
           log(`[stage0] Collecting deterministic evidence for ${rec.key}...`);
           const stage0 = await adapter.collectEvidence(listedByKey.get(rec.key) || rec, config);
           rec.stage0 = stage0;

@@ -235,7 +235,7 @@ export function buildJsonRecoveryPrompt(outputFile, validationError, { readOnly 
   const lines = [
     'Your previous response did not produce a valid final JSON object.',
     `Validation error: ${validationError}`,
-    `Write ONLY a valid plain JSON object to ${outputFile} (and also print it in a \`\`\`json code block) with "final": true matching the exact schema requested.`,
+    `Write ONLY a valid plain JSON object to ${outputFile} using the Write tool, then STOP IMMEDIATELY after writing (no post-write validation shell commands such as python3/node/jq/perl/ruby/bun, and do not reprint the JSON in stdout), with "final": true matching the exact schema requested.`,
   ];
   if (readOnly) {
     lines.push('Do not modify any repository files. If you are unsure, choose the fail-closed conservative verdict.');

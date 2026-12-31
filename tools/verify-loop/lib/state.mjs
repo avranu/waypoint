@@ -204,6 +204,26 @@ export function loadHeartbeat(stateDir) {
 }
 
 /**
+ * Whether a record's stored Stage 0 evidence predates the adapter's current
+ * evidence schema and must be re-collected. Only still-pending (in-progress,
+ * not yet completed) items refresh: completed items keep their stage0 — and
+ * their outcome — untouched. A missing/non-numeric stored version counts as
+ * the oldest version. stage0: null means "not collected yet", not "stale".
+ */
+export function stage0NeedsRefresh(rec, currentVersion, inProgressBuckets = null) {
+  if (!rec?.stage0 || !Number.isFinite(currentVersion)) return false;
+  const buckets = inProgressBuckets && inProgressBuckets.length > 0
+    ? inProgressBuckets
+    : [CORE_BUCKETS.PENDING, CORE_BUCKETS.DEFERRED];
+  if (!buckets.includes(rec.bucket)) return false;
+  const stored = Number(rec.stage0.evidenceSchemaVersion);
+  const storedVersion = Number.isFinite(stored) ? stored : 0;
+  return storedVersion < currentVersion;
+}
+
+export const isStage0Stale = stage0NeedsRefresh;
+
+/**
  * Compact persisted form of a listed item: metadata only, NEVER the (up to
  * 12KB) body. Live full items stay in an in-memory map in runVerifyLoop and
  * are passed to collectEvidence from there; state.json stays small.
