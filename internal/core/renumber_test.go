@@ -465,6 +465,12 @@ func TestRenumberReasons(t *testing.T) {
 	if got := renumberBaseLabel("feature-stack", "main"); got != "feature-stack or main" {
 		t.Errorf("renumberBaseLabel = %q, want %q", got, "feature-stack or main")
 	}
+	if got := renumberBaseLabel("refs/heads/main", "main"); got != "main" {
+		t.Errorf("renumberBaseLabel(refs/heads/main, main) = %q, want %q", got, "main")
+	}
+	if got := renumberBaseLabel("refs/heads/feature-stack", "refs/heads/main"); got != "feature-stack or main" {
+		t.Errorf("renumberBaseLabel(refs/heads/feature-stack, refs/heads/main) = %q, want %q", got, "feature-stack or main")
+	}
 }
 
 // renumberCarry marks the pull request in flight while its commit is pushed
@@ -1135,4 +1141,376 @@ func TestRenumberStackedPRFailClosedAndMemoRefresh(t *testing.T) {
 	if _, ok := se.sg.union.head[m420]; !ok {
 		t.Errorf("already-merged %s was deleted", m420)
 	}
+}
+
+// WP-3033 (c12753, c12757): when a repository's default branch is renamed
+// (e.g. main -> trunk), a stacked-base memo must re-resolve the default branch
+// fresh instead of sticking on the old default branch forever — both when the
+// old branch remains at an unchanged tip and when the old branch is deleted.
+func TestRenumberStackedPRDefaultBranchRename(t *testing.T) {
+	t.Run("old default branch still exists unchanged", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.noWaits()
+
+		const (
+			stackBase = "stack-rename-a"
+			baseTip   = "base-tip-1"
+			mainTip   = "main-tip-1"
+			trunkTip  = "trunk-tip-1"
+		)
+		m420 := rnDir + "0420_shared.sql"
+		m421PR := rnDir + "0421_pr_new.sql"
+		m421Trunk := rnDir + "0421_trunk_landed.sql"
+
+		se.sg.union = unionFake{
+			blobs: true,
+			head: map[string]string{
+				m420:   "CREATE TABLE shared (id INTEGER);\n",
+				m421PR: "CREATE TABLE pr_new (id INTEGER);\n",
+			},
+		}
+		se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+		se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+		se.sg.fileAt[rnHead+":"+m421PR] = se.sg.union.head[m421PR]
+		renumberBase.Store(se.sg, &renumberDir{
+			heads: map[string][]string{
+				baseTip:  {rnDir + "0001_a.sql"},
+				mainTip:  {rnDir + "0001_a.sql", m420},
+				trunkTip: {rnDir + "0001_a.sql", m420, m421Trunk},
+			},
+		})
+		se.sg.tips = map[string]string{
+			"fix-login": rnHead,
+			stackBase:   baseTip,
+			"main":      mainTip,
+			"trunk":     trunkTip,
+		}
+
+		pr := testPR
+		pr.HeadRepo, pr.BaseRef = "me/app", stackBase
+		se.sg.tipErr = errors.New("not yet")
+		se.pullHook("opened", pr)
+		se.s.Wait()
+		se.sg.tipErr = nil
+		se.sg.mu.Lock()
+		se.sg.diffs[rnHead] = addDiff(m420, m421PR)
+		se.sg.mu.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+			t.Fatal(err)
+		}
+
+		ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+		renumberSeen.Delete(se.s.lineRunKey(ref))
+
+		// Establish memo with defBranch="main", defTip=mainTip (no renumber yet).
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("unexpected initial commit: %q", se.sg.union.log)
+		}
+
+		// Rename repo default branch to trunk while main stays at unchanged mainTip.
+		se.sg.defaultBranch = "trunk"
+		later := se.s.now().Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return later })
+
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr_new.sql to 0422_pr_new.sql (its number is not above the highest on "+stackBase+" or trunk)") {
+			t.Fatalf("expected renumber against new default branch trunk, got %q", se.sg.union.log)
+		}
+		if _, ok := se.sg.union.head[m420]; !ok {
+			t.Errorf("already-merged %s was deleted", m420)
+		}
+	})
+
+	t.Run("old default branch deleted after rename", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.noWaits()
+
+		const (
+			stackBase = "stack-rename-b"
+			baseTip   = "base-tip-1"
+			mainTip   = "main-tip-1"
+			trunkTip  = "trunk-tip-1"
+		)
+		m420 := rnDir + "0420_shared.sql"
+		m421PR := rnDir + "0421_pr_new.sql"
+		m421Trunk := rnDir + "0421_trunk_landed.sql"
+
+		se.sg.union = unionFake{
+			blobs: true,
+			head: map[string]string{
+				m420:   "CREATE TABLE shared (id INTEGER);\n",
+				m421PR: "CREATE TABLE pr_new (id INTEGER);\n",
+			},
+		}
+		se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+		se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+		se.sg.fileAt[rnHead+":"+m421PR] = se.sg.union.head[m421PR]
+		se.sg.fileAt[rnNew+":"+m420] = se.sg.union.head[m420]
+		se.sg.fileAt[rnNew+":"+m421PR] = se.sg.union.head[m421PR]
+		renumberBase.Store(se.sg, &renumberDir{
+			heads: map[string][]string{
+				baseTip:  {rnDir + "0001_a.sql"},
+				mainTip:  {rnDir + "0001_a.sql", m420},
+				trunkTip: {rnDir + "0001_a.sql", m420, m421Trunk},
+			},
+		})
+		se.sg.tips = map[string]string{
+			"fix-login": rnHead,
+			stackBase:   baseTip,
+			"main":      mainTip,
+			"trunk":     trunkTip,
+		}
+
+		pr := testPR
+		pr.HeadRepo, pr.BaseRef = "me/app", stackBase
+		se.sg.tipErr = errors.New("not yet")
+		se.pullHook("opened", pr)
+		se.s.Wait()
+		se.sg.tipErr = nil
+		se.sg.mu.Lock()
+		se.sg.diffs[rnHead] = addDiff(m420, m421PR)
+		se.sg.mu.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+			t.Fatal(err)
+		}
+
+		ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+		renumberSeen.Delete(se.s.lineRunKey(ref))
+
+		// Establish memo with defBranch="main".
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("unexpected initial commit: %q", se.sg.union.log)
+		}
+
+		// Rename default branch to trunk, delete main, and push a new PR commit
+		// (before defaultBranchTTL expires): renumberPass must not wedge on deleted main.
+		se.sg.defaultBranch = "trunk"
+		delete(se.sg.tips, "main")
+		pr.HeadSHA = rnNew
+		se.sg.tips["fix-login"] = rnNew
+		se.sg.tipErr = errors.New("not yet")
+		se.pullHook("synchronize", pr)
+		se.s.Wait()
+		se.sg.tipErr = nil
+		se.sg.mu.Lock()
+		se.sg.diffs[rnNew] = addDiff(m420, m421PR)
+		se.sg.mu.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+			t.Fatal(err)
+		}
+
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr_new.sql to 0422_pr_new.sql") {
+			t.Fatalf("expected renumber to recover after main deleted and renamed to trunk, got %q", se.sg.union.log)
+		}
+	})
+}
+
+// WP-3033 + PR #963 root-line stacking: when an open stacked child PR (targeting
+// an open parent PR into main) merges main while its parent lags main, the
+// child's diff against its parent lists main's already-merged migrations as added.
+// Running renumberPass on the root line (main) must leave those already-merged
+// migrations untouched without reporting false duplicate-suffix clashes, while
+// renumbering the child's own new migration and still catching real suffix clashes.
+func TestRenumberRootLineStackedChildMergingMainNoFalseClash(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.noWaits()
+
+	const mainTip = "main-tip-1"
+	m402Main := rnDir + "0402_model_registry.sql"
+	m421Main := rnDir + "0421_main_landed.sql"
+	m421Child := rnDir + "0421_child_new.sql"
+	m430Dup := rnDir + "0430_model_registry.sql"
+
+	se.sg.union = unionFake{
+		blobs: true,
+		head: map[string]string{
+			m402Main:  "CREATE TABLE model_registry (id INTEGER);\n",
+			m421Child: "CREATE TABLE child_new (id INTEGER);\n",
+			m430Dup:   "CREATE TABLE model_registry_dup (id INTEGER);\n",
+		},
+	}
+	se.sg.fileAt[mainTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[rnHd6+":"+m402Main] = se.sg.union.head[m402Main]
+	se.sg.fileAt[rnHd6+":"+m421Child] = se.sg.union.head[m421Child]
+	se.sg.fileAt["7777777dddd:"+m402Main] = se.sg.union.head[m402Main]
+	se.sg.fileAt["7777777dddd:"+m430Dup] = se.sg.union.head[m430Dup]
+
+	renumberBase.Store(se.sg, &renumberDir{
+		heads: map[string][]string{
+			mainTip: {rnDir + "0001_a.sql", m402Main, m421Main},
+		},
+	})
+	se.sg.tips = map[string]string{
+		"feat-parent":  rnHead,
+		"feat-child":   rnHd6,
+		"feat-child-2": "7777777dddd",
+		"main":         mainTip,
+	}
+
+	parent := testPR
+	parent.HeadRef, parent.HeadRepo, parent.BaseRef = "feat-parent", "me/app", "main"
+	child := testPR
+	child.Number, child.HeadRef, child.HeadSHA, child.HeadRepo, child.Title, child.BaseRef = 6, "feat-child", rnHd6, "me/app", "Child", "feat-parent"
+	childDup := testPR
+	childDup.Number, childDup.HeadRef, childDup.HeadSHA, childDup.HeadRepo, childDup.Title, childDup.BaseRef = 7, "feat-child-2", "7777777dddd", "me/app", "Child Dup", "feat-parent"
+
+	se.sg.tipErr = errors.New("not yet")
+	se.pullHook("opened", parent)
+	se.pullHook("opened", child)
+	se.pullHook("opened", childDup)
+	se.s.Wait()
+	se.sg.tipErr = nil
+
+	se.sg.mu.Lock()
+	se.sg.diffs[rnHead] = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n x\n+y\n"
+	// Child merged main while parent lags main, so child's diff lists m402Main as added.
+	se.sg.diffs[rnHd6] = addDiff(m402Main, m421Child)
+	// Child 2 also merged main AND genuinely added a duplicate-suffix migration 0430_model_registry.sql.
+	se.sg.diffs["7777777dddd"] = addDiff(m402Main, m430Dup)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+
+	ref := rnRef(se)
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	se.s.renumberPass(se.ctx, ref, mainTip, nil)
+	se.s.Wait()
+
+	if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_child_new.sql to 0431_child_new.sql (its number is not above the highest on feat-parent or main)") {
+		t.Fatalf("expected child's 0421_child_new.sql to renumber to 0431_child_new.sql, got %q", se.sg.union.log)
+	}
+	if _, ok := se.sg.union.head[m402Main]; !ok {
+		t.Errorf("already-merged %s was deleted", m402Main)
+	}
+	vis := func(int64, string) (string, bool) { return se.p.Key, true }
+	findings, err := se.s.doctorRenumberClashes(se.ctx, vis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].PR != 7 || !strings.Contains(findings[0].Detail, "0430_model_registry.sql duplicates 0402_model_registry.sql already on main") {
+		t.Fatalf("expected only PR #7's real duplicate-suffix clash (not PR #6's merged 0402), got %+v", findings)
+	}
+}
+
+// Audit #7336.1, #7336.2, c12751: transient BranchHead read failures for base
+// or default branch must NOT wedge renumberSeen into skipping future passes,
+// and an initial default-branch head read failure must not cache an empty defTip
+// alongside a non-empty defBranch.
+func TestRenumberTransientHeadReadFailureRetries(t *testing.T) {
+	t.Run("base head read failure retries without clearing memo", func(t *testing.T) {
+		se := renumberEnv(t, "me/app")
+		delete(se.sg.tips, "main")
+
+		// First call with tip="" fails to read base head (line 250).
+		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("committed despite missing base head: %q", se.sg.union.log)
+		}
+
+		// Restore base head and retry WITHOUT clearing renumberSeen.
+		se.sg.tips["main"] = "tip-1"
+		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0002_new_thing.sql to 0003_new_thing.sql") {
+			t.Fatalf("second pass did not retry after transient base head read failure: %q", se.sg.union.log)
+		}
+	})
+
+	t.Run("default branch head read failure retries without clearing memo", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.noWaits()
+
+		const (
+			stackBase = "stack-retry"
+			baseTip   = "base-tip-1"
+			mainTip1  = "main-tip-1"
+			mainTip2  = "main-tip-2"
+		)
+		m420 := rnDir + "0420_main_existing.sql"
+		m421 := rnDir + "0421_pr_new.sql"
+		se.sg.union = unionFake{
+			blobs: true,
+			head: map[string]string{
+				m420: "CREATE TABLE existing (id INTEGER);\n",
+				m421: "CREATE TABLE pr_new (id INTEGER);\n",
+			},
+		}
+		se.sg.fileAt[baseTip+":.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+		se.sg.fileAt[rnHead+":"+m420] = se.sg.union.head[m420]
+		se.sg.fileAt[rnHead+":"+m421] = se.sg.union.head[m421]
+		renumberBase.Store(se.sg, &renumberDir{
+			heads: map[string][]string{
+				baseTip:  {rnDir + "0001_a.sql"},
+				mainTip1: {rnDir + "0001_a.sql", m420},
+				mainTip2: {rnDir + "0001_a.sql", m420, rnDir + "0421_landed_on_main.sql"},
+			},
+		})
+		se.sg.tips = map[string]string{
+			"fix-login": rnHead,
+			stackBase:   baseTip,
+			"main":      mainTip1,
+		}
+		pr := testPR
+		pr.HeadRepo, pr.BaseRef = "me/app", stackBase
+		se.sg.tipErr = errors.New("not yet")
+		se.pullHook("opened", pr)
+		se.s.Wait()
+		se.sg.tipErr = nil
+		se.sg.mu.Lock()
+		se.sg.diffs[rnHead] = addDiff(m420, m421)
+		se.sg.mu.Unlock()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+			t.Fatal(err)
+		}
+		ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
+
+		// Initial failure inside renumberRun must not store defBranch with empty defTip (c12751).
+		delete(se.sg.tips, "main")
+		renumberSeen.Delete(se.s.lineRunKey(ref))
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if v, ok := renumberSeen.Load(se.s.lineRunKey(ref)); !ok {
+			t.Fatalf("expected retry memo after renumberRun failure")
+		} else if m := v.(renumberMemo); m.defBranch != "" && m.defTip == "" {
+			t.Fatalf("memo stored defBranch=%q with empty defTip: %+v", m.defBranch, m)
+		}
+
+		// After retry window, restore mainTip1 and establish clean memo.
+		t1 := se.s.now().Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return t1 })
+		se.sg.tips["main"] = mainTip1
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("unexpected commit: %q", se.sg.union.log)
+		}
+
+		// Expire checked window, fail BranchHead(main) once, then recover with mainTip2
+		// and call renumberPass again WITHOUT clearing renumberSeen (7336.2).
+		t2 := t1.Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return t2 })
+		delete(se.sg.tips, "main")
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("committed despite missing default branch head: %q", se.sg.union.log)
+		}
+
+		se.sg.tips["main"] = mainTip2
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr_new.sql to 0422_pr_new.sql") {
+			t.Fatalf("second pass did not retry after transient default head failure: %q", se.sg.union.log)
+		}
+	})
 }

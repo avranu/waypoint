@@ -99,7 +99,7 @@ func TestLowClaudeQuotaHighStakesGatewayPassesExcludeClaudeAndPaidAllowed(t *tes
 	if rt == nil {
 		t.Fatalf("POST /v1/tasks body missing routing: %+v", gotBody)
 	}
-	if rt["paid"] != "allowed" || rt["weakest"] != trustedAuditBar {
+	if rt["paid"] != "allowed" || !weakestMatches(rt["weakest"], trustedAuditBar) {
 		t.Fatalf("POST /v1/tasks routing = %+v, want paid=allowed weakest=%q", rt, trustedAuditBar)
 	}
 	rawExFams, _ := rt["exclude_families"].([]any)

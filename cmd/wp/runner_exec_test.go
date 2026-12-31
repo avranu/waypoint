@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -642,6 +643,86 @@ func TestReviewJobIsReadOnly(t *testing.T) {
 	}
 	if got := gitOut(t, remote, "branch", "--list", "x"); got != "" {
 		t.Errorf("branch pushed: %q", got)
+	}
+}
+
+// WP-2862: a review job carrying ReviewDiff writes `.waypoint-review/`
+// (files.txt, change.diff, and diff/<path>.diff) inside the confined checkout
+// so a single agentic review session can read arbitrarily large PR diffs, and
+// runnerFeatureList advertises core.FeatureReviewDiff.
+func TestReviewJobWritesReviewDiffIntoCheckout(t *testing.T) {
+	if !slices.Contains(runnerFeatureList(), core.FeatureReviewDiff) {
+		t.Fatalf("runnerFeatureList missing %q: %v", core.FeatureReviewDiff, runnerFeatureList())
+	}
+	remote := newGitRepo(t)
+	p := newTestProc(t)
+	fakeCLI(t, "claude", `#!/bin/sh
+cat >/dev/null
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ ! -f .waypoint-review/diff/pkg/foo.go.diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing .waypoint-review files"}'
+  exit 1
+fi
+grep -q '+ 2| func Foo()' .waypoint-review/diff/pkg/foo.go.diff || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"diff content mismatch"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	o := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: "pkg/foo.go", Diff: "diff --git a/pkg/foo.go b/pkg/foo.go\n@@ -1,1 +1,2 @@\n+ 2| func Foo() {}\n"},
+			{Path: "pkg/bar.go", Diff: "diff --git a/pkg/bar.go b/pkg/bar.go\n@@ -1,1 +1,2 @@\n+ 2| func Bar() {}\n"},
+		},
+	})
+	if o.State != "done" {
+		t.Fatalf("outcome = %+v, want done", o)
+	}
+
+	// Hostile traversal and newline paths are rejected without escaping the checkout.
+	for _, badPath := range []string{"../escape.go", "pkg/a.go\nb.go"} {
+		bad := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+			CLI:    "claude",
+			Prompt: "Review full PR.",
+			Repo:   remote,
+			ReviewDiff: []reviewDiffFile{
+				{Path: badPath, Diff: "+ 1| bad\n"},
+			},
+		})
+		if bad.State != "failed" || !strings.Contains(bad.Error, "safe repository path") {
+			t.Fatalf("bad path %q ReviewDiff outcome = %+v, want failed", badPath, bad)
+		}
+	}
+
+	// Per-file write failure (NAME_MAX > 255 bytes after ".diff") falls back
+	// cleanly to change.diff + files.txt and tells the model in the prompt.
+	fakeCLI(t, "claude", `#!/bin/sh
+prompt=$(cat)
+if [ ! -f .waypoint-review/files.txt ] || [ ! -f .waypoint-review/change.diff ] || [ -d .waypoint-review/diff ]; then
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"unexpected .waypoint-review layout on perFile fallback"}'
+  exit 1
+fi
+echo "$prompt" | grep -q "per-file diff files under .waypoint-review/diff/ could not be written" || {
+  echo '{"type":"result","subtype":"error","is_error":true,"result":"missing perFile fallback prompt note"}'
+  exit 1
+}
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","structured_output":{"findings":[]}}'
+`)
+	longName := "pkg/" + strings.Repeat("a", 252) + ".go"
+	fb := p.execAgent(context.Background(), newRun(time.Minute), "review", agentJob{
+		CLI:        "claude",
+		Prompt:     "Review full PR.",
+		Repo:       remote,
+		JSONSchema: `{"type":"object"}`,
+		ReviewDiff: []reviewDiffFile{
+			{Path: longName, Diff: "+ 1| long\n"},
+		},
+	})
+	if fb.State != "done" {
+		t.Fatalf("perFile fallback outcome = %+v, want done", fb)
 	}
 }
 

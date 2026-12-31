@@ -386,7 +386,7 @@ func TestMergeAgentsAndLabels(t *testing.T) {
 		for _, l := range labels {
 			ls = append(ls, map[string]string{"name": l})
 		}
-		err := se.hook(se.f, "pull_request", map[string]any{"action": "labeled", "pull_request": map[string]any{
+		err := se.hook(se.f, "pull_request", map[string]any{"action": "labeled", "sender": map[string]string{"login": "sam"}, "pull_request": map[string]any{
 			"number": 8, "title": "Labelled", "state": "open", "html_url": "https://git.example.com/me/app/pulls/8", "labels": ls,
 			"user": map[string]string{"login": "sam"}, "head": map[string]string{"ref": "l", "sha": "5555555eeee"}, "base": map[string]string{"ref": "main"}},
 			"repository": map[string]any{"full_name": "me/app"}})

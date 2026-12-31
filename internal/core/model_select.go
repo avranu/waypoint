@@ -320,12 +320,16 @@ func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.T
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	held := map[string]bool{}
+	type poolLimit struct {
+		pool  string
+		limit cliLimit
+	}
+	var active []poolLimit
 	nowMS := now.UnixMilli()
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		var limits map[string]cliLimit
@@ -336,21 +340,40 @@ func (s *Service) babysitLimitedPools(ctx context.Context, uid int64, now time.T
 			if l.Until <= nowMS {
 				continue
 			}
+			var pool string
 			switch strings.ToLower(strings.TrimSpace(key)) {
 			case claudeCLI:
-				held[QuotaPoolClaude] = true
+				pool = QuotaPoolClaude
 			case assessorCLI, QuotaPoolAntigravityGemini:
-				held[QuotaPoolAntigravityGemini] = true
+				pool = QuotaPoolAntigravityGemini
 			case QuotaPoolAntigravity3P:
-				held[QuotaPoolAntigravity3P] = true
+				pool = QuotaPoolAntigravity3P
 			case "cursor":
-				held[QuotaPoolCursor] = true
+				pool = QuotaPoolCursor
 			case modelselect.PoolOpenCodeGo:
-				held[modelselect.PoolOpenCodeGo] = true
+				pool = modelselect.PoolOpenCodeGo
+			default:
+				continue
 			}
+			active = append(active, poolLimit{pool: pool, limit: l})
 		}
 	}
-	return held, rows.Err()
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	held := map[string]bool{}
+	for _, pl := range active {
+		if held[pl.pool] {
+			continue
+		}
+		if knownQuotaPool(pl.pool) && s.limitWasResetForPool(ctx, s.db.R, uid, pl.pool, pl.limit, now) {
+			continue
+		}
+		held[pl.pool] = true
+	}
+	return held, nil
 }
 
 // ResolveModelSelect lists the models that may take work of the request's role
@@ -443,7 +466,7 @@ func (s *Service) ResolveModelSelect(ctx context.Context, actor *Actor, req Mode
 			m.GuardHold = guardHold
 		}
 		why, _ := autopilotPaused(m, lim, now)
-		held := why != "" || s.auditSpent.poolUntil(now, uid, pool).After(now) || backoff[pool]
+		held := why != "" || s.auditSpentPoolUntil(ctx, uid, pool, now).After(now) || backoff[pool]
 		// A missing or old meter says nothing of the pool's room. A hold from
 		// it (over the cap when last read) still stands: autopilotPaused ran
 		// first, and an old reading of a week's window only grows.
