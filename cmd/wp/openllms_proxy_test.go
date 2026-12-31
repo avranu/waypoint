@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -587,7 +588,7 @@ func TestLoopbackProxyAbortsMidStreamUpstreamDrop(t *testing.T) {
 		}
 		_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
 		chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
-		_, _ = rw.WriteString("3b\r\n" + chunk + "\r\n")
+		_, _ = fmt.Fprintf(rw, "%x\r\n%s\r\n", len(chunk), chunk)
 		_ = rw.Flush()
 		_ = conn.Close()
 	}))
@@ -638,6 +639,132 @@ func TestLoopbackProxyAbortsMidStreamUpstreamDrop(t *testing.T) {
 	}
 	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "stream_aborted") {
 		t.Fatalf("drv.finish error = %v, want stream_aborted error summary", ferr)
+	}
+
+	// Audit #7503.6: non-primary small-model ("free", trackPrimary=false) stream
+	// abort still terminates the loopback transfer as a broken stream without
+	// recording a primary stream_aborted error.
+	drv2, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Permission: "edit_run",
+		JobID:      77,
+	}, "Fix", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver(non-primary): %v", err)
+	}
+	defer drv2.close()
+	var cfg2 struct {
+		Provider struct {
+			OpenLLMs struct {
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+			} `json:"openllms"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(drv2.env["OPENCODE_CONFIG_CONTENT"]), &cfg2); err != nil {
+		t.Fatalf("unmarshal config2: %v", err)
+	}
+	reqSmall, _ := http.NewRequest(http.MethodPost, cfg2.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(`{"model":"free","stream":true,"messages":[{"role":"user","content":"title"}]}`))
+	reqSmall.Header.Set("Authorization", "Bearer "+cfg2.Provider.OpenLLMs.Options.APIKey)
+	reqSmall.Header.Set("Content-Type", "application/json")
+	respSmall, err := http.DefaultClient.Do(reqSmall)
+	if err != nil {
+		t.Fatalf("loopback small-model POST: %v", err)
+	}
+	_, readSmallErr := io.ReadAll(respSmall.Body)
+	_ = respSmall.Body.Close()
+	if readSmallErr == nil {
+		t.Fatal("small-model mid-stream drop returned clean HTTP 200 EOF")
+	}
+	if _, _, _, ferr := drv2.finish(nil); ferr != nil && strings.Contains(ferr.Error(), "stream_aborted") {
+		t.Fatalf("non-primary stream abort recorded primary stream_aborted error: %v", ferr)
+	}
+}
+
+// TestLoopbackProxyClientCancelDoesNotRecordStreamAborted proves audit #7503.8:
+// when the downstream client cancels mid-stream (req.Context().Err() != nil),
+// openLLMsRoutingProxy returns cleanly without recording stream_aborted.
+func TestLoopbackProxyClientCancelDoesNotRecordStreamAborted(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	chunkSent := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-chunkSent:
+		default:
+			close(chunkSent)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-releaseUpstream:
+		}
+	}))
+	defer func() {
+		close(releaseUpstream)
+		srv.Close()
+	}()
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+	}
+	p.setServerOpenLLMsProxy(true)
+
+	drv, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Permission: "edit_run",
+		JobID:      77,
+	}, "Fix", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver: %v", err)
+	}
+	defer drv.close()
+
+	var cfg struct {
+		Provider struct {
+			OpenLLMs struct {
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+			} `json:"openllms"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(drv.env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, cfg.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(`{"model":"code","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.Provider.OpenLLMs.Options.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("loopback POST: %v", err)
+	}
+	buf := make([]byte, 128)
+	if _, err := resp.Body.Read(buf); err != nil {
+		t.Fatalf("initial SSE read: %v", err)
+	}
+	cancel()
+	_ = resp.Body.Close()
+	// Give the server goroutine a brief moment to observe req.Context().Done().
+	time.Sleep(50 * time.Millisecond)
+	if _, _, _, ferr := drv.finish(nil); ferr != nil && strings.Contains(ferr.Error(), "stream_aborted") {
+		t.Fatalf("client cancel unexpectedly recorded stream_aborted error: %v", ferr)
 	}
 }
 
@@ -721,4 +848,98 @@ echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
 	if res["served_model"] != "openllms/deepseek/deepseek-v4.1-code" {
 		t.Fatalf("served_model = %v, want openllms/deepseek/deepseek-v4.1-code", res["served_model"])
 	}
+}
+
+// TestExecAgentEmptyModelOpencodeSignInGateWithServerProxy proves audit #7503.5:
+// for an empty-model opencode job with SignedIn=false and no local OpenLLMs
+// config, execAgent fails closed with "isn't signed in" when the server proxy
+// is unavailable, and skips the sign-in check to route through openllms/free
+// via the server proxy when serverOpenLLMsProxy is active and run.id > 0.
+func TestExecAgentEmptyModelOpencodeSignInGateWithServerProxy(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	var (
+		mu       sync.Mutex
+		gotPath  string
+		gotModel string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/jobs/92/openllms/chat/completions" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			gotPath = r.URL.Path
+			gotModel, _ = body["model"].(string)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"done"}}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	remote := newGitRepo(t)
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "free", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+PY
+echo '{"type":"text","part":{"text":"ok"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
+`)
+
+	no := false
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-exec-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
+		clis: []runnerCLI{{Name: "opencode", SignedIn: &no}},
+	}
+
+	// Negative case: no local OpenLLMs config and no server proxy -> fails with sign-in error.
+	runNoProxy := newRun(time.Minute)
+	runNoProxy.id = 92
+	oFail := p.execAgent(context.Background(), runNoProxy, "agent", agentJob{
+		CLI:        "opencode",
+		Model:      "",
+		Repo:       remote,
+		Prompt:     "Help",
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if oFail.State != "failed" || !strings.Contains(oFail.Error, "isn't signed in") {
+		t.Fatalf("without server proxy: state=%q err=%q, want failed with \"isn't signed in\"", oFail.State, oFail.Error)
+	}
+
+	// Positive case: server proxy enabled + run.id > 0 -> skips sign-in gate and proxies via server.
+	p.setServerOpenLLMsProxy(true)
+	runWithProxy := newRun(time.Minute)
+	runWithProxy.id = 92
+	oOK := p.execAgent(context.Background(), runWithProxy, "agent", agentJob{
+		CLI:        "opencode",
+		Model:      "",
+		Repo:       remote,
+		Prompt:     "Help",
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if oOK.State != "done" {
+		t.Fatalf("with server proxy: state=%q err=%q", oOK.State, oOK.Error)
+	}
+	mu.Lock()
+	if gotPath != "/api/v1/runner/jobs/92/openllms/chat/completions" || gotModel != "free" {
+		t.Fatalf("proxy saw path=%q model=%q, want /api/v1/runner/jobs/92/openllms/chat/completions model=free", gotPath, gotModel)
+	}
+	mu.Unlock()
 }

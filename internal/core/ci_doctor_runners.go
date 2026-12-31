@@ -55,11 +55,12 @@ func (s *Service) ciHostRuns(ctx context.Context, since time.Time) ([]ciHostRun,
 	return out, rows.Err()
 }
 
-// doctorRunnerFindings are the hosts that make no progress or run slow, plus
-// online Waypoint runners with opencode installed that lack OpenLLMs
-// (FeatureOpenLLMs; WP-3057). The jobs that ran out of time are their own step
-// (timeLimitFindings), so a failed read is put down to what it read.
-func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
+// doctorRunnerFindings are the hosts that make no progress or run slow. The
+// jobs that ran out of time (timeLimitFindings) and Waypoint runners missing
+// OpenLLMs (doctorOpenLLMsRunnerFindings; WP-3057, audit #7503.2) are their
+// own steps, so a failed read is put down to what it read without discarding
+// unrelated findings.
+func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
 	runs, err := s.ciHostRuns(ctx, now.Add(-doctorHostHistory))
 	if err != nil {
 		return nil, fmt.Errorf("read the hosts' runs: %w", err)
@@ -70,11 +71,7 @@ func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool C
 	}
 	out := noProgressFindings(runs, hosts, pool, now, show)
 	out = append(out, slowHostFindings(runs, show)...)
-	ol, err := s.doctorOpenLLMsRunnerFindings(ctx, actor)
-	if err != nil {
-		return nil, fmt.Errorf("read the runners' OpenLLMs status: %w", err)
-	}
-	return append(out, ol...), nil
+	return out, nil
 }
 
 // doctorOpenLLMsRunnerFindings flags online runners that have opencode

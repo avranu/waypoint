@@ -496,24 +496,134 @@ func TestOpenLLMsProxyAuditHelperIsolationAndUpstreamTimeout(t *testing.T) {
 	}
 }
 
-// TestCIDoctorSurfacesOpenLLMsRunnerReadError proves audits #7487.5 and #7497.8:
-// a real SQLite query failure in ListRunners propagates out of
-// doctorOpenLLMsRunnerFindings and doctorRunnerFindings and surfaces in
-// CIDoctor.Missing rather than silently hiding runner_missing_openllms.
-func TestCIDoctorSurfacesOpenLLMsRunnerReadError(t *testing.T) {
-	e := newEnv(t)
-	e.exec(`PRAGMA foreign_keys = OFF`)
-	e.exec(`DROP TABLE runners`)
-	_, err := e.s.doctorRunnerFindings(e.ctx, e.admin, CIDoctorPool{}, e.clockNow(), func(int64, string) bool { return true })
-	if err == nil || !strings.Contains(err.Error(), "read the runners' OpenLLMs status") {
-		t.Fatalf("doctorRunnerFindings err = %v, want wrapped OpenLLMs status read error", err)
+// TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting
+// proves audits #7503.1 and #7503.4:
+//  1. prepareOpenLLMsProxyBody strips client-supplied "fallbacks" and all
+//     case-variant "Model"/"Routing"/"Exclude"/"Fallbacks" keys on both
+//     primary and small_model ("free") requests so callers cannot smuggle
+//     disallowed models or routing/exclude overrides past policy.
+//  2. GatewayExclude is applied whenever the gateway declares GatewayExclude,
+//     even when GatewayRouting is absent.
+func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t *testing.T) {
+	j := &openLLMsProxyJob{
+		id:             42,
+		primaryModelID: "code",
+		in: AgentJob{
+			CLI:            "opencode",
+			Model:          "openllms/code",
+			GatewayWeakest: "qwen3-coder-30b",
+			GatewayPaid:    "never",
+			GatewayExclude: []string{"bad/*"},
+		},
 	}
-	doc, err := e.s.CIDoctor(e.ctx, e.admin)
+
+	// Primary "code" request smuggling fallbacks and case-variant keys.
+	primaryBody := []byte(`{
+		"model": "code",
+		"Model": "anthropic/claude-opus-4",
+		"fallbacks": ["anthropic/claude-opus-4"],
+		"Fallbacks": ["openai/gpt-5"],
+		"Routing": {"weakest": "tiny", "paid": "allowed"},
+		"Exclude": ["keep/*"],
+		"messages": [{"role": "user", "content": "hi"}]
+	}`)
+	gotPrimary, err := prepareOpenLLMsProxyBody(j, primaryBody, GatewayExtensions, "")
+	if err != nil {
+		t.Fatalf("prepareOpenLLMsProxyBody(primary): %v", err)
+	}
+	var primaryDoc map[string]any
+	if err := json.Unmarshal(gotPrimary, &primaryDoc); err != nil {
+		t.Fatalf("unmarshal primary: %v", err)
+	}
+	for _, forbidden := range []string{"fallbacks", "Fallbacks", "Routing", "Exclude", "Model"} {
+		if _, exists := primaryDoc[forbidden]; exists {
+			t.Errorf("primary body leaked forbidden key %q: %s", forbidden, gotPrimary)
+		}
+	}
+	if primaryDoc["model"] != "code" {
+		t.Errorf("primary model = %v, want code", primaryDoc["model"])
+	}
+
+	// Small-model "free" request smuggling fallbacks and case-variant keys.
+	freeBody := []byte(`{
+		"model": "free",
+		"fallbacks": ["anthropic/claude-opus-4"],
+		"Routing": {"weakest": "tiny", "families": ["anthropic"]},
+		"Exclude": ["x"],
+		"messages": [{"role": "user", "content": "title"}]
+	}`)
+	gotFree, err := prepareOpenLLMsProxyBody(j, freeBody, GatewayExtensions, "")
+	if err != nil {
+		t.Fatalf("prepareOpenLLMsProxyBody(free): %v", err)
+	}
+	var freeDoc map[string]any
+	if err := json.Unmarshal(gotFree, &freeDoc); err != nil {
+		t.Fatalf("unmarshal free: %v", err)
+	}
+	for _, forbidden := range []string{"fallbacks", "Fallbacks", "Routing", "Exclude", "Model", "exclude"} {
+		if _, exists := freeDoc[forbidden]; exists {
+			t.Errorf("free body leaked forbidden key %q: %s", forbidden, gotFree)
+		}
+	}
+
+	// Audit #7503.4: gateway declaring routes+exclude (without routing) still
+	// applies j.in.GatewayExclude on primary requests.
+	gotExclOnly, err := prepareOpenLLMsProxyBody(j, []byte(`{"model":"code","Exclude":["smuggled/*"],"messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayExclude}, "")
+	if err != nil {
+		t.Fatalf("prepareOpenLLMsProxyBody(exclude-only): %v", err)
+	}
+	var exclDoc map[string]any
+	if err := json.Unmarshal(gotExclOnly, &exclDoc); err != nil {
+		t.Fatalf("unmarshal exclude-only: %v", err)
+	}
+	excl, _ := exclDoc["exclude"].([]any)
+	if len(excl) != 1 || excl[0] != "bad/*" {
+		t.Errorf("exclude without routing extension = %v, want [bad/*] (full: %s)", exclDoc["exclude"], gotExclOnly)
+	}
+	if _, exists := exclDoc["Exclude"]; exists {
+		t.Errorf("exclude-only body leaked case-variant Exclude: %s", gotExclOnly)
+	}
+}
+
+// TestCIDoctorSurfacesOpenLLMsRunnerReadError proves audits #7487.5, #7497.8,
+// and #7503.2: a real SQLite query failure in ListRunners propagates out of
+// doctorOpenLLMsRunnerFindings as its own CIDoctor step ("the runners' OpenLLMs
+// status") without discarding host no-progress/slow-host findings or blaming
+// "the hosts' runs".
+func TestCIDoctorSurfacesOpenLLMsRunnerReadError(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := be.clockNow()
+	// Seed a stuck CI host run (running for 60m > doctorNoProgress) so
+	// doctorRunnerFindings emits a no_progress finding; dropping the Waypoint
+	// runners table must NOT discard it or mark "the hosts' runs" as missing.
+	started := now.Add(-60 * time.Minute).UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_hosts(forge_id, name, labels, capacity, cpus, memory, pool_cpus, pool_memory, job_cpus, job_memory,
+		disk_total, disk_free, load1, running, version, reported_at) VALUES (?, 'builder-1', '[]', 2, 4, 0, 0, 0, 0, 0, 100, 80, 0.5, 1, 'v1', ?)`, be.f.ID, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_job_usage(forge_id, host, container, task_id, job, role, repo, workflow, name, started_at, ended_at, reported_at)
+		VALUES (?, 'builder-1', 'c1', 101, 'ci/test', 'job', 'o/r', 'ci', 'test', ?, NULL, ?)`, be.f.ID, started, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	be.env.exec(`PRAGMA foreign_keys = OFF`)
+	be.env.exec(`DROP TABLE runners`)
+
+	if _, err := be.s.doctorOpenLLMsRunnerFindings(be.ctx, be.admin); err == nil {
+		t.Fatal("doctorOpenLLMsRunnerFindings swallowed ListRunners SQLite error")
+	}
+	doc, err := be.s.CIDoctor(be.ctx, be.admin)
 	if err != nil {
 		t.Fatalf("CIDoctor: %v", err)
 	}
-	if !slices.ContainsFunc(doc.Missing, func(m string) bool { return strings.Contains(m, "the hosts' runs") }) {
-		t.Fatalf("CIDoctor.Missing = %v, want runners step failure surfaced", doc.Missing)
+	if !slices.ContainsFunc(doc.Findings, func(f CIFinding) bool { return f.Kind == "host_no_progress" && strings.Contains(f.Title, "builder-1") }) {
+		t.Fatalf("CIDoctor.Findings = %+v, want builder-1 host_no_progress finding preserved when runners table fails", doc.Findings)
+	}
+	if !slices.ContainsFunc(doc.Missing, func(m string) bool { return strings.Contains(m, "the runners' OpenLLMs status") }) {
+		t.Fatalf("CIDoctor.Missing = %v, want 'the runners' OpenLLMs status' failure surfaced", doc.Missing)
+	}
+	if slices.ContainsFunc(doc.Missing, func(m string) bool { return strings.Contains(m, "the hosts' runs") }) {
+		t.Fatalf("CIDoctor.Missing = %v, must not blame 'the hosts' runs' for a runners table read error", doc.Missing)
 	}
 }
 

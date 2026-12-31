@@ -644,10 +644,18 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return ok
 		}
 	}
+	var openllmsRunnerFindings []CIFinding
 	side(func() {
 		t.step(s, ctx, "runners", "the hosts' runs", bud.Runners, func(c context.Context) error {
 			var err error
-			runnerFindings, err = s.doctorRunnerFindings(c, actor, d.Pool, now, shown(c))
+			runnerFindings, err = s.doctorRunnerFindings(c, d.Pool, now, shown(c))
+			return err
+		})
+	})
+	side(func() {
+		t.step(s, ctx, "openllms_runners", "the runners' OpenLLMs status", bud.Runners, func(c context.Context) error {
+			var err error
+			openllmsRunnerFindings, err = s.doctorOpenLLMsRunnerFindings(c, actor)
 			return err
 		})
 	})
@@ -725,6 +733,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	slices.Sort(t.missing)
 	d.Missing = t.missing
 	extra := append(timeoutFindings, runnerFindings...)
+	extra = append(extra, openllmsRunnerFindings...)
 	extra = append(extra, draftFindings...)
 	extra = append(extra, auditFindings...)
 	extra = append(extra, churnFindings...)

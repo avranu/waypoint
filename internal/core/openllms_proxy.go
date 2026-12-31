@@ -208,8 +208,16 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		return nil, kernel.Invalid("model %q is not allowed for job %d", reqModel, j.id)
 	}
 
-	delete(doc, "routing")
-	delete(doc, "exclude")
+	// Strip all case-insensitive routing/exclude/fallbacks/model keys so
+	// callers cannot smuggle disallowed fallback models or case-variant
+	// overrides (e.g. "Routing", "Exclude", "Fallbacks", "Model") past policy
+	// (audit #7503.1).
+	for k := range doc {
+		switch strings.ToLower(k) {
+		case "model", "routing", "exclude", "fallbacks":
+			delete(doc, k)
+		}
+	}
 
 	if !slices.Contains(exts, GatewayRoutes) {
 		if defaultModel != "" {
@@ -221,10 +229,10 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		doc["model"] = raw
 	}
 
-	if slices.Contains(exts, GatewayRouting) {
-		isFree := strings.EqualFold(reqID, gatewayFreeRoute)
-		isSmallModel := isFree && !strings.EqualFold(j.primaryModelID, gatewayFreeRoute)
+	isFree := strings.EqualFold(reqID, gatewayFreeRoute)
+	isSmallModel := isFree && !strings.EqualFold(j.primaryModelID, gatewayFreeRoute)
 
+	if slices.Contains(exts, GatewayRouting) {
 		routingMap := map[string]any{}
 		if isFree {
 			routingMap["paid"] = "never"
@@ -237,10 +245,6 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 				}
 				if len(j.in.GatewayExcludeFamilies) > 0 {
 					routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
-				}
-				if len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
-					raw, _ := json.Marshal(j.in.GatewayExclude)
-					doc["exclude"] = raw
 				}
 			}
 		} else {
@@ -261,10 +265,6 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 			if len(j.in.GatewayExcludeFamilies) > 0 {
 				routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
 			}
-			if len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
-				raw, _ := json.Marshal(j.in.GatewayExclude)
-				doc["exclude"] = raw
-			}
 		}
 		if len(routingMap) > 0 {
 			raw, err := json.Marshal(routingMap)
@@ -273,6 +273,12 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 			}
 			doc["routing"] = raw
 		}
+	}
+
+	// GatewayExclude is independent of GatewayRouting (gateway.go:28-34, audit #7503.4).
+	if !isSmallModel && len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
+		raw, _ := json.Marshal(j.in.GatewayExclude)
+		doc["exclude"] = raw
 	}
 
 	out, err := json.Marshal(doc)
