@@ -80,7 +80,7 @@ func init() {
 		projectCmd, envCmd, timerCmd, automationCmd, pipelineCmd,
 		pageCmd,
 		requestCmd, askCmd,
-		setupCmd, authCmd, settingsCmd, configCmd, doctorCmd, guardLogCmd, hookCmd, kitCmd, sandboxCmd, statuslineCmd, updateCmd, versionCmd, helpCmd,
+		setupCmd, authCmd, settingsCmd, configCmd, doctorCmd, guardLogCmd, hookCmd, kitCmd, hostManifestCmd, sandboxCmd, statuslineCmd, updateCmd, versionCmd, helpCmd,
 	}
 }
 

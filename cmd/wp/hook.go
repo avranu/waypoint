@@ -208,8 +208,8 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 				c.refreshHooks()
 				return nil
 			}},
-		{name: "antigravity", aliases: []string{"agy", "t3", "t3code"}, args: "[--uninstall] [--no-prompts]",
-			summary: "install Antigravity (Gemini / T3 Code) hooks in ~/.gemini/config/hooks.json",
+		{name: "antigravity", aliases: []string{"agy", "t3", "t3code", "wp-chat", "wpchat"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install Antigravity (Gemini / T3 Code / wp-chat) hooks in ~/.gemini/config/hooks.json",
 			about: `Adds a "waypoint" hook group to ~/.gemini/config/hooks.json (preserving
 your other hooks, with a backup) and upgrades an older install; wp setup
 does this too. Hooks report sessions, deliver instructions and review
