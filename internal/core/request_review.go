@@ -196,6 +196,10 @@ func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) 
 		s.log.WarnContext(ctx, "request review: enqueue", "request", requestID, "err", err)
 		return
 	}
+	callChain := requestReviewCallChain(chain, requestFilingFamily(in.FilingModel, in.Agent))
+	if s.requestReviewAIWait(ctx, callChain) != nil {
+		return
+	}
 	s.queueRequestReview(requestID)
 }
 
@@ -279,17 +283,72 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 		}
 		return
 	}
+	if len(ids) == 0 {
+		return
+	}
+	// When chain names explicit model families, cross-family filtering can
+	// narrow a request's callChain to a sub-chain that is parked even while
+	// the unfiltered chain is not; gate each request against its filtered
+	// callChain before spawning a worker so sweeps do not repeat dead passes
+	// into runRequestReview (Audit #7002.4, c12930).
+	if chainHasNamedFamily(chain) {
+		families := s.requestFilingFamilies(ctx, ids)
+		waitByFam := map[string]bool{}
+		for _, id := range ids {
+			fam := families[id]
+			parked, seen := waitByFam[fam]
+			if !seen {
+				parked = s.requestReviewAIWait(ctx, requestReviewCallChain(chain, fam)) != nil
+				waitByFam[fam] = parked
+			}
+			if parked {
+				continue
+			}
+			s.queueRequestReview(id)
+		}
+		return
+	}
 	for _, id := range ids {
 		s.queueRequestReview(id)
 	}
 }
 
-// requestReviewAIWait reports whether every provider in chain is currently
-// parked on daily quota or busy (mirroring screenAIWait in ai_budget.go so
+// requestReviewAIWait reports whether every runnable entry/batch in chain is
+// currently parked on daily quota, a shared route busy park, or
+// request_review's isolated bar cooldown (delegating to taskChainWait so
 // quota/cooldown parks wait cleanly without burning attempts; audit #4907.2,
 // WP-2951).
 func (s *Service) requestReviewAIWait(ctx context.Context, chain []ChainModel) *aiWaitError {
 	return s.taskChainWait(ctx, requestReviewAITask, chain)
+}
+
+func (s *Service) requestFilingFamilies(ctx context.Context, ids []int64) map[int64]string {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	// #nosec G202 -- placeholders(len(ids)) emits only ?,?,... with bound args
+	rows, err := s.db.R.QueryContext(ctx,
+		`SELECT r.id, coalesce(r.agent, ''), coalesce(s.model, '')
+		 FROM requests r
+		 LEFT JOIN agent_sessions s ON s.id = r.session_id
+		 WHERE r.id IN (`+placeholders(len(ids))+`)`,
+		int64Args(ids)...)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "request review: load filing families during sweep", "err", err)
+		}
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var agent, model string
+		if rows.Scan(&id, &agent, &model) == nil {
+			out[id] = requestFilingFamily(strings.TrimSpace(model), agent)
+		}
+	}
+	return out
 }
 
 // requestReviewChain resolves the competent free/low-cost OpenLLMs model chain
@@ -402,12 +461,7 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
 	exclude := requestReviewExclude(filingFam)
-	callChain := chain
-	if len(exclude) > 0 {
-		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
-			callChain = filtered
-		}
-	}
+	callChain := requestReviewCallChain(chain, filingFam)
 	if s.requestReviewAIWait(ctx, callChain) != nil {
 		return
 	}
@@ -779,6 +833,27 @@ func requestReviewExclude(filingFam string) []string {
 		return nil
 	}
 	return gatewayExcludeForFamilies([]string{filingFam})
+}
+
+func chainHasNamedFamily(chain []ChainModel) bool {
+	for _, m := range chain {
+		if modelFamilyOf(m.Model) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// requestReviewCallChain returns the cross-family filtered chain used for
+// request_review calls when filingFam is known and leaves at least one entry,
+// otherwise the full chain.
+func requestReviewCallChain(chain []ChainModel, filingFam string) []ChainModel {
+	if len(requestReviewExclude(filingFam)) > 0 {
+		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
+			return filtered
+		}
+	}
+	return chain
 }
 
 func filterCrossFamilyChain(chain []ChainModel, filingFam string) []ChainModel {
