@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { createWaypointRequestsAdapter } from './adapters/waypoint-requests.mjs';
+import { REQUEST_BUCKETS, createWaypointRequestsAdapter } from './adapters/waypoint-requests.mjs';
 import { buildConfig } from './lib/config.mjs';
 import { startDashboardServer } from './lib/dashboard.mjs';
-import { applyVerifiedDismissals, runTriageLoop, writeReports } from './lib/orchestrator.mjs';
+import { applyAdapterActions, runVerifyLoop, writeReports } from './lib/orchestrator.mjs';
 import { loadState, summarizeState } from './lib/state.mjs';
 
 const ADAPTERS = {
@@ -31,7 +31,7 @@ function parseArgs(argv) {
     else if (a === '--status') opts.mode = 'status';
     else if (a === '--report') opts.mode = 'report';
     else if (a === '--dashboard-only') opts.mode = 'dashboard';
-    else if (a === '--apply-dismiss') opts.mode = 'apply-dismiss';
+    else if (a === '--apply-dismiss' || a === '--apply-actions') opts.mode = 'apply';
     else if (a === '--dashboard') opts.dashboard = true;
     else if (a === '--allow-go-fallback') opts.allowGoFallback = true;
     else if (a === '--deterministic-only') {
@@ -47,23 +47,23 @@ function parseArgs(argv) {
       console.log(`Usage: node tools/verify-loop/cli.mjs [mode] [options]
 
 Modes:
-  --run                  Run Stage 0 -> Stage 1 (Qwen4) -> Stage 2 (Qwen4 Adv) -> Stage 3 (DeepSeek/Muse free)
-  --stage0-only          Run ONLY deterministic Stage 0 evidence collection + objective staleness checks (0 LLM tokens)
-  --cross-verify-only    Resume ONLY Stage 3 cross-family verification for items in pending_cross_verify
+  --run                  Run Stage 0 + adapter inner stages (and optional outer pass)
+  --stage0-only          Run ONLY deterministic Stage 0 evidence collection (0 LLM tokens)
+  --cross-verify-only    Resume ONLY stage3 cross-family verification for deferred items
   --status               Print live JSON summary from state.json
-  --report               Regenerate REPORT.md & apply-dismissals.sh from state.json
+  --report               Regenerate REPORT.md & apply-actions.sh from state.json
   --dashboard-only       Serve the live HTML dashboard without running workers
-  --apply-dismiss        Explicitly execute wp request dismiss on verified/deterministic dismissals (opt-in!)
+  --apply-actions        Explicitly execute opt-in adapter actions (alias: --apply-dismiss)
 
 Options:
   --adapter NAME         Adapter name (default: waypoint-requests)
   --state-dir DIR        Persistent resumable state directory
   --limit N              Process at most N items in this invocation
-  --sandbox MODE         auto (default, uses hardened Docker :ro) | docker | host
-  --allow-go-fallback    Allow paid opencode-go/* fallback if free DeepSeek/Muse hit daily limits (default: off)
+  --sandbox MODE         auto (default, hardened Docker) | docker | host
+  --allow-go-fallback    Allow paid opencode-go/* fallback if free models hit daily caps (default: off)
   --dashboard            Also run the live HTML dashboard while --run executes
   --port PORT            Dashboard port (default: 21580)
-  --deterministic-only   With --apply-dismiss, only apply Stage 0 deterministic dismissals`);
+  --deterministic-only   With --apply-actions, only apply deterministic Stage 0 items`);
       process.exit(0);
     }
   }
@@ -90,14 +90,23 @@ async function main() {
 
   if (opts.mode === 'status') {
     const state = loadState(config.stateDir, adapter.name);
-    console.log(JSON.stringify(summarizeState(state), null, 2));
+    console.log(
+      JSON.stringify(
+        summarizeState(state, {
+          knownBuckets: adapter.knownBuckets,
+          inProgressBuckets: adapter.inProgressBuckets,
+        }),
+        null,
+        2
+      )
+    );
     return;
   }
 
   if (opts.mode === 'report') {
     const state = loadState(config.stateDir, adapter.name);
     writeReports(config, adapter, state);
-    console.log(`Wrote ${config.stateDir}/REPORT.md and apply-dismissals.sh`);
+    console.log(`Wrote ${config.stateDir}/REPORT.md and apply-actions.sh`);
     return;
   }
 
@@ -105,6 +114,9 @@ async function main() {
     startDashboardServer({
       stateDir: config.stateDir,
       adapterName: adapter.name,
+      knownBuckets: adapter.knownBuckets,
+      inProgressBuckets: adapter.inProgressBuckets,
+      stageIds: (adapter.stages || []).map((s) => s.id),
       host: config.dashboardHost,
       port: config.dashboardPort,
     });
@@ -112,12 +124,14 @@ async function main() {
     return;
   }
 
-  if (opts.mode === 'apply-dismiss') {
-    const res = await applyVerifiedDismissals({
+  if (opts.mode === 'apply') {
+    const eligibleBuckets = [];
+    if (opts.includeDeterministic) eligibleBuckets.push(REQUEST_BUCKETS.DETERMINISTIC_DISMISS);
+    if (opts.includeVerified) eligibleBuckets.push(REQUEST_BUCKETS.VERIFIED_DISMISS);
+    const res = await applyAdapterActions({
       config,
       adapter,
-      includeDeterministic: opts.includeDeterministic,
-      includeVerified: opts.includeVerified,
+      eligibleBuckets,
       limit: config.limit,
     });
     console.log(JSON.stringify(res, null, 2));
@@ -129,6 +143,9 @@ async function main() {
     dashServer = startDashboardServer({
       stateDir: config.stateDir,
       adapterName: adapter.name,
+      knownBuckets: adapter.knownBuckets,
+      inProgressBuckets: adapter.inProgressBuckets,
+      stageIds: (adapter.stages || []).map((s) => s.id),
       host: config.dashboardHost,
       port: config.dashboardPort,
     });
@@ -136,11 +153,11 @@ async function main() {
   }
 
   try {
-    const { summary } = await runTriageLoop({
+    const { summary } = await runVerifyLoop({
       config,
       adapter,
       stage0Only: opts.mode === 'stage0-only',
-      crossVerifyOnly: opts.mode === 'cross-verify-only',
+      onlyStageIds: opts.mode === 'cross-verify-only' ? ['stage3'] : null,
     });
     console.log(JSON.stringify(summary, null, 2));
   } finally {

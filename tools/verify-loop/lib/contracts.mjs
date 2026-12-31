@@ -1,37 +1,5 @@
 import fs from 'node:fs';
 
-export const STAGE1_VERDICTS = Object.freeze([
-  'propose_dismiss',
-  'needs_human_rewrite',
-  'agent_can_handle',
-  'keep_needs_human',
-  'unsure_keep',
-]);
-
-export const DISMISS_REASONS = Object.freeze([
-  'stale_merged_or_closed',
-  'already_handled',
-  'duplicate',
-  'superseded',
-  'bad_idea_or_wrong_approach',
-  'not_for_human_agent_solvable',
-  'low_value_noise',
-]);
-
-export const STAGE2_VERDICTS = Object.freeze([
-  'APPROVE',
-  'REJECT',
-  'DOWNGRADE_TO_REWRITE',
-  'ESCALATE',
-]);
-
-export const STAGE3_VERDICTS = Object.freeze([
-  'APPROVE_DISMISS',
-  'REJECT_KEEP',
-  'REWRITE_FOR_HUMAN',
-  'NEEDS_STRONGER_REVIEW',
-]);
-
 export const CONFIDENCE_LEVELS = Object.freeze(['high', 'medium', 'low']);
 
 /**
@@ -123,7 +91,7 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
   return { ok: false, error: 'Could not extract a plain JSON object from output' };
 }
 
-function validateEvidenceList(evidence) {
+export function validateEvidenceList(evidence) {
   if (!Array.isArray(evidence) || evidence.length === 0) {
     return { ok: false, error: 'evidence must be a non-empty array of concrete citations' };
   }
@@ -147,166 +115,97 @@ function validateEvidenceList(evidence) {
 }
 
 /**
- * Fail-closed validator for Stage 1 (Qwen4 Investigator).
+ * Generic fail-closed JSON envelope validator usable by ANY adapter (audit, mining, UAT, triage).
+ * Enforces:
+ *  - plain JSON object (rejects arrays/primitives)
+ *  - explicit `"final": true` marker (rejects provisional drafts)
+ *  - verdict in adapter-declared enum
+ *  - confidence in high|medium|low
+ *  - non-empty substantive explanation text (>=12 chars)
+ *  - non-empty evidence[] array of concrete source/detail citations
+ *  - fail-closed automatic downgrade when confidence === 'low' for listed verdicts
  */
-export function validateStage1Output(obj) {
+export function validateFinalEnvelope(
+  obj,
+  {
+    stageLabel = 'Stage',
+    verdicts = [],
+    uppercaseVerdict = false,
+    summaryFields = ['summary'],
+    lowConfidenceDowngrade = {},
+    extraValidate = null,
+  } = {}
+) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    return { ok: false, error: 'Stage 1 output must be a plain JSON object' };
+    return { ok: false, error: `${stageLabel} output must be a plain JSON object` };
   }
   if (obj.final !== true) {
-    return { ok: false, error: 'Stage 1 output missing required "final": true marker (provisional draft rejected)' };
+    return {
+      ok: false,
+      error: `${stageLabel} output missing required "final": true marker (provisional draft rejected)`,
+    };
   }
-  const verdict = String(obj.verdict || '').trim();
-  if (!STAGE1_VERDICTS.includes(verdict)) {
-    return { ok: false, error: `Invalid Stage 1 verdict "${verdict}"; expected one of ${STAGE1_VERDICTS.join(', ')}` };
+  const rawVerdict = String(obj.verdict || '').trim();
+  const verdict = uppercaseVerdict ? rawVerdict.toUpperCase() : rawVerdict;
+  if (!verdicts.includes(verdict)) {
+    return {
+      ok: false,
+      error: `Invalid ${stageLabel} verdict "${verdict}"; expected one of ${verdicts.join(', ')}`,
+    };
   }
   const confidence = String(obj.confidence || '').trim().toLowerCase();
   if (!CONFIDENCE_LEVELS.includes(confidence)) {
     return { ok: false, error: `Invalid confidence "${confidence}"; expected high|medium|low` };
   }
-  const summary = String(obj.summary || '').trim();
-  if (summary.length < 12) {
-    return { ok: false, error: 'summary must be a substantive explanation (>=12 chars)' };
-  }
-  const ev = validateEvidenceList(obj.evidence);
-  if (!ev.ok) return ev;
 
-  let reasonCode = String(obj.reason_code || '').trim();
-  if (verdict === 'propose_dismiss') {
-    if (!DISMISS_REASONS.includes(reasonCode)) {
-      return {
-        ok: false,
-        error: `propose_dismiss requires valid reason_code (${DISMISS_REASONS.join(', ')}), got "${reasonCode}"`,
-      };
+  let explanation = '';
+  for (const field of summaryFields) {
+    const val = String(obj[field] || '').trim();
+    if (val) {
+      explanation = val;
+      break;
     }
-    // Fail-closed rule: low-confidence dismissal proposals are never allowed to proceed as dismiss.
-    if (confidence === 'low') {
-      return {
-        ok: true,
-        value: {
-          final: true,
-          verdict: 'unsure_keep',
-          original_verdict: 'propose_dismiss',
-          reason_code: reasonCode,
-          confidence,
-          summary: `[Auto-downgraded from low-confidence dismiss] ${summary}`,
-          evidence: ev.value,
-          rewrite_notes: String(obj.rewrite_notes || '').trim(),
-          suggested_agent_action: String(obj.suggested_agent_action || '').trim(),
-          dismiss_message: String(obj.dismiss_message || '').trim(),
-        },
-      };
-    }
-  } else {
-    reasonCode = reasonCode || '';
+  }
+  if (explanation.length < 12) {
+    return {
+      ok: false,
+      error: `${summaryFields[0]} must be a substantive explanation (>=12 chars)`,
+    };
   }
 
-  return {
-    ok: true,
-    value: {
-      final: true,
-      verdict,
-      reason_code: reasonCode,
-      confidence,
-      summary,
-      evidence: ev.value,
-      rewrite_notes: String(obj.rewrite_notes || '').trim(),
-      suggested_agent_action: String(obj.suggested_agent_action || '').trim(),
-      dismiss_message: String(obj.dismiss_message || '').trim(),
-    },
-  };
-}
-
-/**
- * Fail-closed validator for Stage 2 (Independent Qwen4 Adversarial Reviewer).
- */
-export function validateStage2Output(obj) {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    return { ok: false, error: 'Stage 2 output must be a plain JSON object' };
-  }
-  if (obj.final !== true) {
-    return { ok: false, error: 'Stage 2 output missing required "final": true marker' };
-  }
-  const verdict = String(obj.verdict || '').trim().toUpperCase();
-  if (!STAGE2_VERDICTS.includes(verdict)) {
-    return { ok: false, error: `Invalid Stage 2 verdict "${verdict}"; expected one of ${STAGE2_VERDICTS.join(', ')}` };
-  }
-  const confidence = String(obj.confidence || '').trim().toLowerCase();
-  if (!CONFIDENCE_LEVELS.includes(confidence)) {
-    return { ok: false, error: `Invalid confidence "${confidence}"; expected high|medium|low` };
-  }
-  const critique = String(obj.critique || obj.summary || '').trim();
-  if (critique.length < 12) {
-    return { ok: false, error: 'critique must be a substantive explanation (>=12 chars)' };
-  }
   const ev = validateEvidenceList(obj.evidence);
   if (!ev.ok) return ev;
 
-  // Fail closed: low-confidence APPROVE becomes ESCALATE.
-  const effectiveVerdict = verdict === 'APPROVE' && confidence === 'low' ? 'ESCALATE' : verdict;
+  let extra = {};
+  if (typeof extraValidate === 'function') {
+    const extraRes = extraValidate(obj, { verdict, confidence, explanation, evidence: ev.value });
+    if (!extraRes.ok) return extraRes;
+    extra = extraRes.value || {};
+  }
+
+  const downgraded =
+    confidence === 'low' && Object.prototype.hasOwnProperty.call(lowConfidenceDowngrade, verdict)
+      ? lowConfidenceDowngrade[verdict]
+      : null;
 
   return {
     ok: true,
     value: {
       final: true,
-      verdict: effectiveVerdict,
+      verdict: downgraded || verdict,
       original_verdict: verdict,
+      downgraded_from_low_confidence: Boolean(downgraded),
       confidence,
-      critique,
+      [summaryFields[0]]: downgraded ? `[Auto-downgraded from low-confidence ${verdict}] ${explanation}` : explanation,
       evidence: ev.value,
-      counter_evidence: Array.isArray(obj.counter_evidence) ? obj.counter_evidence.map(String) : [],
-      rewrite_notes: String(obj.rewrite_notes || '').trim(),
-    },
-  };
-}
-
-/**
- * Fail-closed validator for Stage 3 (Cross-Family Verifier: DeepSeek / Muse Ember).
- */
-export function validateStage3Output(obj) {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    return { ok: false, error: 'Stage 3 output must be a plain JSON object' };
-  }
-  if (obj.final !== true) {
-    return { ok: false, error: 'Stage 3 output missing required "final": true marker' };
-  }
-  const verdict = String(obj.verdict || '').trim().toUpperCase();
-  if (!STAGE3_VERDICTS.includes(verdict)) {
-    return { ok: false, error: `Invalid Stage 3 verdict "${verdict}"; expected one of ${STAGE3_VERDICTS.join(', ')}` };
-  }
-  const confidence = String(obj.confidence || '').trim().toLowerCase();
-  if (!CONFIDENCE_LEVELS.includes(confidence)) {
-    return { ok: false, error: `Invalid confidence "${confidence}"; expected high|medium|low` };
-  }
-  const rationale = String(obj.rationale || obj.summary || '').trim();
-  if (rationale.length < 12) {
-    return { ok: false, error: 'rationale must be a substantive explanation (>=12 chars)' };
-  }
-  const ev = validateEvidenceList(obj.evidence);
-  if (!ev.ok) return ev;
-
-  // Fail closed: low-confidence APPROVE_DISMISS becomes NEEDS_STRONGER_REVIEW.
-  const effectiveVerdict =
-    verdict === 'APPROVE_DISMISS' && confidence === 'low' ? 'NEEDS_STRONGER_REVIEW' : verdict;
-
-  return {
-    ok: true,
-    value: {
-      final: true,
-      verdict: effectiveVerdict,
-      original_verdict: verdict,
-      confidence,
-      rationale,
-      evidence: ev.value,
-      dismiss_message: String(obj.dismiss_message || '').trim(),
-      rewrite_notes: String(obj.rewrite_notes || '').trim(),
+      ...extra,
     },
   };
 }
 
 /**
  * Detects provider free-tier or rate-limit exhaustion in worker logs so we can
- * cleanly defer Stage 3 without silently burning paid quota or failing items.
+ * cleanly defer cross-family verification without silently burning paid quota.
  */
 export function detectRateOrQuotaLimit(outputText = '') {
   const s = String(outputText || '');
@@ -331,6 +230,6 @@ export function buildJsonRecoveryPrompt(outputFile, validationError) {
     'Your previous response did not produce a valid final JSON object.',
     `Validation error: ${validationError}`,
     `Write ONLY a valid plain JSON object to ${outputFile} (and also print it in a \`\`\`json code block) with "final": true matching the exact schema requested.`,
-    'Do not modify any repository files. If you are unsure, choose the fail-closed conservative verdict (keep/reject/escalate).',
+    'Do not modify any repository files. If you are unsure, choose the fail-closed conservative verdict.',
   ].join('\n');
 }

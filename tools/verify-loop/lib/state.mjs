@@ -1,16 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const ITEM_BUCKETS = Object.freeze({
+export const CORE_BUCKETS = Object.freeze({
   PENDING: 'pending',
-  DETERMINISTIC_DISMISS: 'deterministic_dismiss',
-  VERIFIED_DISMISS: 'verified_dismiss',
-  PENDING_CROSS_VERIFY: 'pending_cross_verify',
-  NEEDS_HUMAN_REWRITE: 'needs_human_rewrite',
-  AGENT_CAN_HANDLE: 'agent_can_handle',
-  KEEP_NEEDS_HUMAN: 'keep_needs_human',
-  ESCALATED: 'escalated',
-  APPLIED_DISMISS: 'applied_dismiss',
+  DEFERRED: 'deferred',
+  CLOSED_EXTERNAL: 'closed_external',
 });
 
 export function stateFilePath(stateDir) {
@@ -19,9 +13,10 @@ export function stateFilePath(stateDir) {
 
 export function createInitialState(adapterName) {
   return {
-    version: 1,
+    version: 2,
     adapter: adapterName,
     status: 'idle', // idle | running | completed | paused_rate_limit
+    outerPass: 0,
     startedAt: null,
     updatedAt: new Date().toISOString(),
     completedAt: null,
@@ -51,7 +46,11 @@ export function saveStateAtomic(stateDir, state) {
   fs.renameSync(tmp, file);
 }
 
-export function upsertItems(state, listedItems) {
+export function upsertItems(
+  state,
+  listedItems,
+  { externalCloseBucket = CORE_BUCKETS.CLOSED_EXTERNAL } = {}
+) {
   const liveKeys = new Set();
   for (const item of listedItems) {
     liveKeys.add(item.key);
@@ -66,54 +65,60 @@ export function upsertItems(state, listedItems) {
         url: item.url || '',
         createdAt: item.createdAt || '',
         raw: item,
-        bucket: ITEM_BUCKETS.PENDING,
+        bucket: CORE_BUCKETS.PENDING,
         stage0: null,
-        stage1: null,
-        stage2: null,
-        stage3: null,
+        stages: {}, // keyed by stage id (e.g., stage1, stage2, stage3)
+        meta: {}, // adapter-owned structured metadata
         finalReason: '',
-        dismissMessage: '',
-        rewriteNotes: '',
-        suggestedAgentAction: '',
         appliedAt: null,
         applyError: '',
         updatedAt: new Date().toISOString(),
       };
       state.order.push(item.key);
     } else {
-      // Refresh metadata without erasing completed verification work.
       existing.title = item.title || existing.title;
       existing.url = item.url || existing.url;
       existing.raw = item;
+      if (!existing.stages) existing.stages = {};
+      if (!existing.meta) existing.meta = {};
     }
   }
-  // Mark items no longer returned as open (e.g. already closed externally).
   for (const key of state.order) {
     const rec = state.items[key];
-    if (rec && !liveKeys.has(key) && rec.bucket === ITEM_BUCKETS.PENDING) {
-      rec.bucket = ITEM_BUCKETS.APPLIED_DISMISS;
-      rec.finalReason = 'No longer open on Waypoint (closed externally)';
+    if (rec && !liveKeys.has(key) && rec.bucket === CORE_BUCKETS.PENDING) {
+      rec.bucket = externalCloseBucket;
+      rec.finalReason = 'No longer present in live source (closed externally)';
       rec.updatedAt = new Date().toISOString();
     }
   }
   return state;
 }
 
-export function summarizeState(state) {
+export function summarizeState(
+  state,
+  { knownBuckets = [], inProgressBuckets = [CORE_BUCKETS.PENDING, CORE_BUCKETS.DEFERRED] } = {}
+) {
   const counts = {};
-  for (const b of Object.values(ITEM_BUCKETS)) counts[b] = 0;
+  for (const b of [CORE_BUCKETS.PENDING, ...knownBuckets]) {
+    if (b) counts[b] = 0;
+  }
   for (const key of state.order) {
     const item = state.items[key];
     if (!item) continue;
     counts[item.bucket] = (counts[item.bucket] || 0) + 1;
   }
+  const inProgSet = new Set(inProgressBuckets);
+  let remaining = 0;
+  for (const [bucket, count] of Object.entries(counts)) {
+    if (inProgSet.has(bucket)) remaining += count;
+  }
   const total = state.order.length;
-  const done = total - (counts[ITEM_BUCKETS.PENDING] || 0) - (counts[ITEM_BUCKETS.PENDING_CROSS_VERIFY] || 0);
   return {
     adapter: state.adapter,
     status: state.status,
+    outerPass: state.outerPass || 0,
     total,
-    done,
+    done: total - remaining,
     counts,
     updatedAt: state.updatedAt,
     heartbeat: state.heartbeat,

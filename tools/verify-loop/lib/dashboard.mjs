@@ -9,38 +9,52 @@ function esc(s) {
     .replaceAll('"', '&quot;');
 }
 
-function renderHtml(state, summary) {
+function summarizeStage(stageRes) {
+  if (!stageRes) return '—';
+  if (stageRes.ok && stageRes.value) {
+    const conf = stageRes.value.confidence ? ` (${stageRes.value.confidence})` : '';
+    return `${stageRes.value.verdict || 'ok'}${conf}`;
+  }
+  if (stageRes.rateLimited) return 'rate-limited';
+  return 'err';
+}
+
+function renderHtml(state, summary, stageIds = []) {
+  const detectedStageIds =
+    stageIds.length > 0
+      ? stageIds
+      : [
+          ...new Set(
+            state.order.flatMap((k) => Object.keys(state.items[k]?.stages || {}))
+          ),
+        ];
+  const cols = detectedStageIds.length > 0 ? detectedStageIds : ['stage1', 'stage2', 'stage3'];
+
   const rows = state.order
     .map((k) => state.items[k])
     .filter(Boolean)
     .map((it) => {
-      const s1v = it.stage1?.ok ? `${it.stage1.value.verdict} (${it.stage1.value.confidence})` : it.stage1 ? 'err' : '—';
-      const s2v = it.stage2?.ok ? `${it.stage2.value.verdict} (${it.stage2.value.confidence})` : it.stage2 ? 'err' : '—';
-      const s3v = it.stage3?.ok
-        ? `${it.stage3.value.verdict} (${it.stage3.value.confidence})`
-        : it.stage3?.rateLimited
-          ? 'rate-limited'
-          : it.stage3
-            ? 'err'
-            : '—';
+      const stages = it.stages || {};
+      const stageCells = cols.map((sid) => `<td>${esc(summarizeStage(stages[sid]))}</td>`).join('');
       const detail = esc(
         JSON.stringify(
           {
             finalReason: it.finalReason,
-            dismissMessage: it.dismissMessage,
-            rewriteNotes: it.rewriteNotes,
-            suggestedAgentAction: it.suggestedAgentAction,
+            meta: it.meta || {},
             stage0: it.stage0
               ? {
-                  deterministicDismiss: it.stage0.deterministicDismiss,
-                  deterministicReason: it.stage0.deterministicReason,
-                  linkedPRs: it.stage0.linkedPRs,
-                  linkedIssues: it.stage0.linkedIssues,
+                  shortCircuit: it.stage0.shortCircuit || false,
+                  originTask: it.stage0.originTask || null,
+                  linkedPRs: it.stage0.linkedPRs || [],
+                  linkedIssues: it.stage0.linkedIssues || [],
+                  answeredPrecedents: it.stage0.answeredPrecedents || [],
+                  conflictingOrRelatedTasks: it.stage0.conflictingOrRelatedTasks || [],
+                  safety: it.stage0.request?.safety || null,
                 }
               : null,
-            stage1: it.stage1?.value || it.stage1?.error || null,
-            stage2: it.stage2?.value || it.stage2?.error || null,
-            stage3: it.stage3?.value || it.stage3?.error || null,
+            stages: Object.fromEntries(
+              cols.map((sid) => [sid, stages[sid]?.value || stages[sid]?.error || null])
+            ),
           },
           null,
           2
@@ -52,9 +66,7 @@ function renderHtml(state, summary) {
         <td>${esc(it.title)}<br><small>${esc(it.finalReason || '')}</small>
           <details><summary>evidence &amp; stages</summary><pre>${detail}</pre></details>
         </td>
-        <td>${esc(s1v)}</td>
-        <td>${esc(s2v)}</td>
-        <td>${esc(s3v)}</td>
+        ${stageCells}
       </tr>`;
     })
     .join('\n');
@@ -65,6 +77,8 @@ function renderHtml(state, summary) {
         `<button class="pill b-${esc(b)}" onclick="filterBucket('${esc(b)}')">${esc(b)}: <b>${n}</b></button>`
     )
     .join(' ');
+
+  const stageHeaders = cols.map((sid) => `<th>${esc(sid)}</th>`).join('');
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -83,15 +97,15 @@ function renderHtml(state, summary) {
   .b-needs_human_rewrite { background:#3f3216; color:#ffd678; }
   .b-agent_can_handle { background:#1c324a; color:#8ec8ff; }
   .b-keep_needs_human { background:#2a2e3a; color:#d7dce6; }
-  .b-pending_cross_verify, .b-escalated { background:#45202a; color:#ffa4b4; }
+  .b-pending_cross_verify, .b-escalated, .b-deferred { background:#45202a; color:#ffa4b4; }
   .b-pending { background:#1d212b; color:#8c95a6; }
-  pre { background:#141821; padding:8px; border-radius:6px; overflow:auto; max-height:260px; font-size:11px; }
+  pre { background:#141821; padding:8px; border-radius:6px; overflow:auto; max-height:280px; font-size:11px; }
   details summary { cursor:pointer; color:#7fb3ff; font-size:12px; margin-top:4px; }
 </style></head><body>
   <h1>Verify Loop: ${esc(summary.adapter)} (${summary.done}/${summary.total} done — ${esc(summary.status)})</h1>
   <div class="meta">Updated: ${esc(summary.updatedAt)}${summary.heartbeat ? ` | Active: ${esc(summary.heartbeat.itemKey)} (${esc(summary.heartbeat.model)})` : ''}</div>
   <div class="pills"><button class="pill" onclick="filterBucket('')">ALL: <b>${summary.total}</b></button> ${pills}</div>
-  <table><thead><tr><th>Key</th><th>Bucket</th><th>Title / Reason</th><th>Stage 1 (Qwen4)</th><th>Stage 2 (Qwen4 Adv)</th><th>Stage 3 (Cross-Family)</th></tr></thead>
+  <table><thead><tr><th>Key</th><th>Bucket</th><th>Title / Reason</th>${stageHeaders}</tr></thead>
   <tbody id="rows">${rows}</tbody></table>
   <script>
     function filterBucket(b) {
@@ -103,10 +117,18 @@ function renderHtml(state, summary) {
 </body></html>`;
 }
 
-export function startDashboardServer({ stateDir, adapterName, host = '0.0.0.0', port = 21580 }) {
+export function startDashboardServer({
+  stateDir,
+  adapterName,
+  knownBuckets = [],
+  inProgressBuckets = undefined,
+  stageIds = [],
+  host = '0.0.0.0',
+  port = 21580,
+}) {
   const server = http.createServer((req, res) => {
     const state = loadState(stateDir, adapterName);
-    const summary = summarizeState(state);
+    const summary = summarizeState(state, { knownBuckets, inProgressBuckets });
     if (req.url === '/api/state') {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ summary, state }));
@@ -118,7 +140,7 @@ export function startDashboardServer({ stateDir, adapterName, host = '0.0.0.0', 
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(renderHtml(state, summary));
+    res.end(renderHtml(state, summary, stageIds));
   });
   server.listen(port, host);
   return server;
