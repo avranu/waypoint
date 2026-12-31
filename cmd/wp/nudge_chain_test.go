@@ -368,6 +368,106 @@ func TestAddHookOptsPreservesSharedGroupMatcher(t *testing.T) {
 	}
 }
 
+// An entry of ours that runs on all tools (no matcher) must not stay stuck
+// in a matched group from an older install — otherwise the downgrade-stop
+// PreToolUse hook never sees the tools outside the old matcher.
+func TestAddHookOptsWithoutMatcherDetachesFromMatchedGroup(t *testing.T) {
+	legacyGroup := func(userHook bool) map[string]any {
+		inner := []any{
+			map[string]any{"type": "command", "command": "/usr/local/bin/wp hook claude-nudge", "timeout": 2},
+		}
+		if userHook {
+			inner = append(inner, map[string]any{"type": "command", "command": "/usr/local/bin/my-user-hook", "timeout": 5})
+		}
+		return map[string]any{
+			"matcher": "Bash|Read|Monitor",
+			"hooks":   inner,
+		}
+	}
+	newSettings := func(userHook bool) map[string]any {
+		return map[string]any{
+			"hooks": map[string]any{
+				"PreToolUse": []any{legacyGroup(userHook)},
+			},
+		}
+	}
+
+	t.Run("shared group keeps the user's hook matched and ours unmatched", func(t *testing.T) {
+		settings := newSettings(true)
+		changed, err := addHookOpts(settings, "PreToolUse", "/usr/local/bin/wp hook claude-nudge", hookNudge, hookOpts{timeout: hookNudgeTimeout})
+		if err != nil {
+			t.Fatalf("addHookOpts: %v", err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true when our hook leaves a matched group")
+		}
+		groups := settings["hooks"].(map[string]any)["PreToolUse"].([]any)
+		if len(groups) != 2 {
+			t.Fatalf("got %d PreToolUse groups, want 2: %#v", len(groups), groups)
+		}
+		orig := groups[0].(map[string]any)
+		if orig["matcher"] != "Bash|Read|Monitor" {
+			t.Errorf("user hook group matcher = %v, want Bash|Read|Monitor", orig["matcher"])
+		}
+		origHooks := orig["hooks"].([]any)
+		if len(origHooks) != 1 || origHooks[0].(map[string]any)["command"] != "/usr/local/bin/my-user-hook" {
+			t.Errorf("user hook group hooks = %#v, want only user hook", origHooks)
+		}
+		moved := groups[1].(map[string]any)
+		if _, ok := moved["matcher"]; ok {
+			t.Errorf("our group has matcher %v, want none (every tool)", moved["matcher"])
+		}
+		movedHooks := moved["hooks"].([]any)
+		if len(movedHooks) != 1 || movedHooks[0].(map[string]any)["command"] != "/usr/local/bin/wp hook claude-nudge" {
+			t.Errorf("our group hooks = %#v, want only claude-nudge", movedHooks)
+		}
+	})
+
+	t.Run("group with only our hook loses its matcher in place", func(t *testing.T) {
+		settings := newSettings(false)
+		changed, err := addHookOpts(settings, "PreToolUse", "/usr/local/bin/wp hook claude-nudge", hookNudge, hookOpts{timeout: hookNudgeTimeout})
+		if err != nil {
+			t.Fatalf("addHookOpts: %v", err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true when the group's matcher is dropped")
+		}
+		groups := settings["hooks"].(map[string]any)["PreToolUse"].([]any)
+		if len(groups) != 1 {
+			t.Fatalf("got %d PreToolUse groups, want 1: %#v", len(groups), groups)
+		}
+		group := groups[0].(map[string]any)
+		if _, ok := group["matcher"]; ok {
+			t.Errorf("group still has matcher %v, want none (every tool)", group["matcher"])
+		}
+		hooks := group["hooks"].([]any)
+		if len(hooks) != 1 || hooks[0].(map[string]any)["command"] != "/usr/local/bin/wp hook claude-nudge" {
+			t.Errorf("group hooks = %#v, want only claude-nudge", hooks)
+		}
+	})
+
+	t.Run("already unmatched is left alone", func(t *testing.T) {
+		settings := map[string]any{
+			"hooks": map[string]any{
+				"PreToolUse": []any{
+					map[string]any{
+						"hooks": []any{
+							map[string]any{"type": "command", "command": "/usr/local/bin/wp hook claude-nudge", "timeout": hookNudgeTimeout},
+						},
+					},
+				},
+			},
+		}
+		changed, err := addHookOpts(settings, "PreToolUse", "/usr/local/bin/wp hook claude-nudge", hookNudge, hookOpts{timeout: hookNudgeTimeout})
+		if err != nil {
+			t.Fatalf("addHookOpts: %v", err)
+		}
+		if changed {
+			t.Fatal("expected changed=false for an already up-to-date unmatched install")
+		}
+	})
+}
+
 func TestClassifierDenyDoesNotConsumeSearchChainNudge(t *testing.T) {
 	interactiveSession(t)
 	repo := t.TempDir()

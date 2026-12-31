@@ -738,7 +738,10 @@ func addHook(settings map[string]any, event, command, marker string) (bool, erro
 }
 
 // addHookOpts is addHook with settings: an entry of ours that is there
-// already is brought up to date (command, matcher, async, timeout).
+// already is brought up to date (command, matcher, async, timeout). A
+// matcher of "" is meaningful — it wants the hook in a group with no
+// matcher (every tool) — so an entry found in a group with a matcher is
+// moved to its own unmatched group, mirroring the matched case.
 func addHookOpts(settings map[string]any, event, command, marker string, o hookOpts) (bool, error) {
 	hooks, ok := settings["hooks"].(map[string]any)
 	if !ok && settings["hooks"] != nil {
@@ -780,7 +783,8 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 			if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
 				hm["timeout"], changed = o.timeout, true
 			}
-			if o.matcher != "" && gm["matcher"] != o.matcher {
+			gmMatcher, _ := gm["matcher"].(string)
+			if gmMatcher != o.matcher {
 				moved = append(moved, hm)
 			} else {
 				kept = append(kept, hm)
@@ -795,12 +799,20 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 				detached = append(detached, moved...)
 				changed = true
 			} else {
-				gm["matcher"], changed = o.matcher, true
+				if o.matcher == "" {
+					delete(gm, "matcher")
+				} else {
+					gm["matcher"] = o.matcher
+				}
+				changed = true
 			}
 		}
 	}
 	if len(detached) > 0 {
-		group := map[string]any{"hooks": detached, "matcher": o.matcher}
+		group := map[string]any{"hooks": detached}
+		if o.matcher != "" {
+			group["matcher"] = o.matcher
+		}
 		hooks[event] = append(groups, group)
 	}
 	if found {
