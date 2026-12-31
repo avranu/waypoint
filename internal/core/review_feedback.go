@@ -25,6 +25,11 @@ type gatewayRouting struct {
 	// says no model met it, not that capacity is short: it never holds back
 	// surplus work (5979.1).
 	safetyFloor bool
+	// isolatedBarPark: park no_model_at_bar cooldown waits under a task-scoped
+	// free-bar key rather than the shared route key (even when paid is ""
+	// rather than "never") so callers like fix_check never block paid-allowed
+	// routes or flip normalWaits (WP-2951).
+	isolatedBarPark bool
 }
 
 type gatewayRoutingKey struct{}
@@ -71,7 +76,7 @@ func verifyRouting(runID int64) *gatewayRouting {
 // own request ids. Those ids reach no feedback: the sweep reads
 // review_requests, which only the reviewers' answers fill. paid stays "".
 func fixCheckRouting(runID int64) *gatewayRouting {
-	return &gatewayRouting{prefix: fmt.Sprintf("wp-fixcheck-%d", runID), weakest: reviewFloorBar}
+	return &gatewayRouting{prefix: fmt.Sprintf("wp-fixcheck-%d", runID), weakest: reviewFloorBar, isolatedBarPark: true}
 }
 
 func replyRouting(runID int64) *gatewayRouting {

@@ -461,8 +461,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		if p.ID == gwID {
 			w := s.askParkedTask(p.ID, names, priorityOf(ctx), aiTaskOf(ctx))
-			if w == nil && routing != nil && !routing.safetyFloor && routing.paid == "never" {
-				w = s.askParkedTask(p.ID, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx))
+			if w == nil {
+				if key, isolated := barParkKey(routing, aiTaskOf(ctx), names, cm.Paid); isolated {
+					w = s.askParkedTask(p.ID, key, priorityOf(ctx), aiTaskOf(ctx))
+				}
 			}
 			if w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
 				if !retrying {
@@ -550,7 +552,7 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			}
 			var waitErr *aiWaitError
 			if !refused && !excludedNoBar && p.ID == gwID {
-				waitErr = s.noteWait(ctx, p.ID, names, err)
+				waitErr = s.noteWaitForEntry(ctx, p.ID, names, cm.Paid, err)
 				if a.Outcome == "quota" && (waitErr == nil || waitErr.why != "quota") {
 					// Key still has daily room, so this 429 came from an upstream
 					// provider rather than exhausting our key's daily limit (WP-2137).

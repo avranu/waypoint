@@ -159,6 +159,9 @@ func (s *Service) ReviewRequest(ctx context.Context, actor *Actor, ref string) (
 	if _, err := s.reqReviews.Enqueue(ctx, r.ID, true); err != nil {
 		return nil, err
 	}
+	// A human explicitly requesting a retry probes past any local free-bar
+	// cooldown (leaving daily-quota parks and other tasks intact; WP-2951).
+	s.clearTaskFreeBarPark(requestReviewAITask)
 	s.queueRequestReview(r.ID)
 	return s.PeekRequest(ctx, actor, ref)
 }
@@ -191,6 +194,10 @@ func (s *Service) maybeQueueRequestReview(ctx context.Context, requestID int64) 
 	}
 	if _, err := s.reqReviews.Enqueue(ctx, requestID, false); err != nil {
 		s.log.WarnContext(ctx, "request review: enqueue", "request", requestID, "err", err)
+		return
+	}
+	callChain := requestReviewCallChain(chain, requestFilingFamily(in.FilingModel, in.Agent))
+	if s.requestReviewAIWait(ctx, callChain) != nil {
 		return
 	}
 	s.queueRequestReview(requestID)
@@ -267,10 +274,37 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 	if s.requestReviewAIWait(ctx, chain) != nil {
 		return
 	}
+	// Aged-out historical open request bounds in PendingSweepIDs remain scoped
+	// to WP-2615 so WP-2951 only adds gateway cooldown backoff here.
 	ids, err := s.reqReviews.PendingSweepIDs(ctx, requestReviewStaleAfter, requestReviewRetryAfter, requestReviewMaxAttempts, requestReviewSweepLimit)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "request review: sweep pending", "err", err)
+		}
+		return
+	}
+	if len(ids) == 0 {
+		return
+	}
+	// When chain names explicit model families, cross-family filtering can
+	// narrow a request's callChain to a sub-chain that is parked even while
+	// the unfiltered chain is not; gate each request against its filtered
+	// callChain before spawning a worker so sweeps do not repeat dead passes
+	// into runRequestReview (Audit #7002.4, c12930).
+	if chainHasNamedFamily(chain) {
+		families := s.requestFilingFamilies(ctx, ids)
+		waitByFam := map[string]bool{}
+		for _, id := range ids {
+			fam := families[id]
+			parked, seen := waitByFam[fam]
+			if !seen {
+				parked = s.requestReviewAIWait(ctx, requestReviewCallChain(chain, fam)) != nil
+				waitByFam[fam] = parked
+			}
+			if parked {
+				continue
+			}
+			s.queueRequestReview(id)
 		}
 		return
 	}
@@ -279,45 +313,42 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 	}
 }
 
-// requestReviewAIWait reports whether every provider in chain is currently
-// parked on daily quota or busy (mirroring screenAIWait in ai_budget.go so
-// quota parks wait cleanly without burning attempts; audit #4907.2).
-func (s *Service) requestReviewAIWait(_ context.Context, chain []ChainModel) *aiWaitError {
-	if len(chain) == 0 {
-		return nil
+// requestReviewAIWait reports whether every runnable entry/batch in chain is
+// currently parked on daily quota, a shared route busy park, or
+// request_review's isolated bar cooldown (delegating to taskChainWait so
+// quota/cooldown parks wait cleanly without burning attempts; audit #4907.2,
+// WP-2951).
+func (s *Service) requestReviewAIWait(ctx context.Context, chain []ChainModel) *aiWaitError {
+	return s.taskChainWait(ctx, requestReviewAITask, chain)
+}
+
+func (s *Service) requestFilingFamilies(ctx context.Context, ids []int64) map[int64]string {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out
 	}
-	pids := map[int64]bool{}
-	for _, cm := range chain {
-		if cm.CLI != "" {
-			return nil
+	// #nosec G202 -- placeholders(len(ids)) emits only ?,?,... with bound args
+	rows, err := s.db.R.QueryContext(ctx,
+		`SELECT r.id, coalesce(r.agent, ''), coalesce(s.model, '')
+		 FROM requests r
+		 LEFT JOIN agent_sessions s ON s.id = r.session_id
+		 WHERE r.id IN (`+placeholders(len(ids))+`)`,
+		int64Args(ids)...)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "request review: load filing families during sweep", "err", err)
 		}
-		pids[cm.ProviderID] = true
+		return out
 	}
-	now := s.now()
-	b := &s.aib
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var first *aiWaitError
-	for pid := range pids {
-		w := &aiWaitError{why: "quota"}
-		if pk, ok := b.parked[pid]; ok && now.Before(pk.until) {
-			w.until = pk.until
-		} else {
-			w.why = "busy"
-			for k, bp := range b.busy {
-				if k.pid == pid && k.priority == "" && bp.task == requestReviewAITask && now.Before(bp.until) && bp.until.After(w.until) {
-					w.until = bp.until
-				}
-			}
-		}
-		if w.until.IsZero() {
-			return nil
-		}
-		if first == nil || w.until.Before(first.until) {
-			first = w
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var agent, model string
+		if rows.Scan(&id, &agent, &model) == nil {
+			out[id] = requestFilingFamily(strings.TrimSpace(model), agent)
 		}
 	}
-	return first
+	return out
 }
 
 // requestReviewChain resolves the competent free/low-cost OpenLLMs model chain
@@ -428,7 +459,10 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
-	if s.requestReviewAIWait(ctx, chain) != nil {
+	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
+	exclude := requestReviewExclude(filingFam)
+	callChain := requestReviewCallChain(chain, filingFam)
+	if s.requestReviewAIWait(ctx, callChain) != nil {
 		return
 	}
 	started, err := s.reqReviews.MarkRunning(ctx, requestID)
@@ -468,15 +502,9 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 	prompt, truncated := requestreview.BuildPrompt(in)
 
-	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
-	exclude := requestReviewExclude(filingFam)
-	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
 		callCtx = withGatewayExclude(baseCtx, exclude)
-		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
-			callChain = filtered
-		}
 	}
 
 	var ans requestreview.Answer
@@ -511,6 +539,8 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 			// once the park lifts.
 			if rerr := s.reqReviews.RequeueWait(ctx, requestID); rerr != nil {
 				s.log.WarnContext(ctx, "request review: requeue on wait", "request", requestID, "err", rerr)
+			} else {
+				s.log.InfoContext(ctx, "request review deferred while gateway cools down", "request", requestID, "why", waitErr.why, "until", waitErr.until.UTC().Format(time.RFC3339))
 			}
 			return
 		}
@@ -604,6 +634,9 @@ func shouldFallbackWithoutExclude(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
+	if isTransientBarCooldown(err) {
+		return false
+	}
 	var le *llmError
 	if errors.As(err, &le) {
 		if le.noModelAtBar() {
@@ -623,6 +656,9 @@ func shouldFallbackWithoutExclude(err error) bool {
 	}
 	var me *modelError
 	if errors.As(err, &me) {
+		if me.noModelAtBar() {
+			return true
+		}
 		return classifyModelError(err) == "unavailable"
 	}
 	return false
@@ -797,6 +833,27 @@ func requestReviewExclude(filingFam string) []string {
 		return nil
 	}
 	return gatewayExcludeForFamilies([]string{filingFam})
+}
+
+func chainHasNamedFamily(chain []ChainModel) bool {
+	for _, m := range chain {
+		if modelFamilyOf(m.Model) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// requestReviewCallChain returns the cross-family filtered chain used for
+// request_review calls when filingFam is known and leaves at least one entry,
+// otherwise the full chain.
+func requestReviewCallChain(chain []ChainModel, filingFam string) []ChainModel {
+	if len(requestReviewExclude(filingFam)) > 0 {
+		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
+			return filtered
+		}
+	}
+	return chain
 }
 
 func filterCrossFamilyChain(chain []ChainModel, filingFam string) []ChainModel {
