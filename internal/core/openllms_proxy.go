@@ -38,13 +38,11 @@ type OpenLLMsProxyResponse struct {
 }
 
 type openLLMsProxyJob struct {
-	id              int64
-	kind            string
-	in              AgentJob
-	left            time.Duration
-	primaryOpencode bool
-	primaryModelID  string
-	helperOpencode  bool
+	id             int64
+	kind           string
+	in             AgentJob
+	left           time.Duration
+	primaryModelID string
 }
 
 func openLLMsRouteID(model string) string {
@@ -94,8 +92,7 @@ func (s *Service) openLLMsProxyJobFor(ctx context.Context, actor *Actor, id int6
 	}
 	jobCLI := cmp(strings.TrimSpace(in.CLI), strings.TrimSpace(cli))
 	primaryOpencode := jobCLI == "opencode" && (opencode.IsOpenLLMs(in.Model) || strings.TrimSpace(in.Model) == "")
-	helperOpencode := kind == JobAudit && in.Helpers != nil && (in.Helpers.CLI == "opencode" || in.Helpers.FallbackCLI == "opencode")
-	if !primaryOpencode && !helperOpencode {
+	if !primaryOpencode {
 		return nil, kernel.Invalid("job %d isn't an opencode/openllms job", id)
 	}
 	var left time.Duration
@@ -105,22 +102,16 @@ func (s *Service) openLLMsProxyJobFor(ctx context.Context, actor *Actor, id int6
 			return nil, kernel.Invalid("job %d has run out of time", id)
 		}
 	}
-	primaryModelID := ""
-	if primaryOpencode {
-		if strings.TrimSpace(in.Model) == "" {
-			primaryModelID = gatewayFreeRoute
-		} else {
-			primaryModelID = openLLMsRouteID(in.Model)
-		}
+	primaryModelID := gatewayFreeRoute
+	if strings.TrimSpace(in.Model) != "" {
+		primaryModelID = openLLMsRouteID(in.Model)
 	}
 	return &openLLMsProxyJob{
-		id:              id,
-		kind:            kind,
-		in:              in,
-		left:            left,
-		primaryOpencode: primaryOpencode,
-		primaryModelID:  primaryModelID,
-		helperOpencode:  helperOpencode,
+		id:             id,
+		kind:           kind,
+		in:             in,
+		left:           left,
+		primaryModelID: primaryModelID,
 	}, nil
 }
 
@@ -190,32 +181,8 @@ func openLLMsProxyJSONError(status int, code, msg string) *OpenLLMsProxyResponse
 
 func openLLMsAllowedModelsForJob(j *openLLMsProxyJob) []string {
 	allowed := []string{gatewayFreeRoute}
-	add := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			return
-		}
-		for _, have := range allowed {
-			if strings.EqualFold(have, id) {
-				return
-			}
-		}
+	if id := strings.TrimSpace(j.primaryModelID); id != "" && !strings.EqualFold(id, gatewayFreeRoute) {
 		allowed = append(allowed, id)
-	}
-	if j.primaryOpencode {
-		add(j.primaryModelID)
-	}
-	if j.helperOpencode {
-		add("review")
-		add("review-verify")
-		if j.in.Helpers != nil {
-			if opencode.IsOpenLLMs(j.in.Helpers.Model) {
-				add(openLLMsRouteID(j.in.Helpers.Model))
-			}
-			if opencode.IsOpenLLMs(j.in.Helpers.FallbackModel) {
-				add(openLLMsRouteID(j.in.Helpers.FallbackModel))
-			}
-		}
 	}
 	return allowed
 }
@@ -241,15 +208,6 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		return nil, kernel.Invalid("model %q is not allowed for job %d", reqModel, j.id)
 	}
 
-	// Capture any client-provided weakest only for audit helper calls (where
-	// panel vs judge helpers use two distinct server-approved bars). Everything
-	// else is derived strictly from the DB job record.
-	var clientRouting struct {
-		Weakest any `json:"weakest"`
-	}
-	if rawRouting, ok := doc["routing"]; ok && len(rawRouting) > 0 {
-		_ = json.Unmarshal(rawRouting, &clientRouting)
-	}
 	delete(doc, "routing")
 	delete(doc, "exclude")
 
@@ -265,31 +223,27 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 
 	if slices.Contains(exts, GatewayRouting) {
 		isFree := strings.EqualFold(reqID, gatewayFreeRoute)
-		isPrimary := j.primaryOpencode && strings.EqualFold(reqID, j.primaryModelID)
-		isSmallModel := isFree && j.primaryOpencode && !strings.EqualFold(j.primaryModelID, gatewayFreeRoute)
+		isSmallModel := isFree && !strings.EqualFold(j.primaryModelID, gatewayFreeRoute)
 
 		routingMap := map[string]any{}
-		switch {
-		case isFree:
+		if isFree {
 			routingMap["paid"] = "never"
-			if j.primaryOpencode {
-				if pr := strings.TrimSpace(j.in.GatewayPriority); pr != "" {
-					routingMap["priority"] = pr
+			if pr := strings.TrimSpace(j.in.GatewayPriority); pr != "" {
+				routingMap["priority"] = pr
+			}
+			if !isSmallModel {
+				if len(j.in.GatewayFamilies) > 0 {
+					routingMap["families"] = j.in.GatewayFamilies
 				}
-				if !isSmallModel {
-					if len(j.in.GatewayFamilies) > 0 {
-						routingMap["families"] = j.in.GatewayFamilies
-					}
-					if len(j.in.GatewayExcludeFamilies) > 0 {
-						routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
-					}
-					if len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
-						raw, _ := json.Marshal(j.in.GatewayExclude)
-						doc["exclude"] = raw
-					}
+				if len(j.in.GatewayExcludeFamilies) > 0 {
+					routingMap["exclude_families"] = j.in.GatewayExcludeFamilies
+				}
+				if len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
+					raw, _ := json.Marshal(j.in.GatewayExclude)
+					doc["exclude"] = raw
 				}
 			}
-		case isPrimary:
+		} else {
 			if w, err := opencode.WeakestJSONValue(j.in.GatewayWeakest); err != nil {
 				return nil, kernel.Invalid("%s", err)
 			} else if w != nil {
@@ -310,27 +264,6 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 			if len(j.in.GatewayExclude) > 0 && slices.Contains(exts, GatewayExclude) {
 				raw, _ := json.Marshal(j.in.GatewayExclude)
 				doc["exclude"] = raw
-			}
-		case j.helperOpencode:
-			routingMap["paid"] = "never"
-			weakest := reviewFloorBar
-			judgeWeakest := elevatedAuditBar
-			if j.in.Helpers != nil {
-				if w := strings.TrimSpace(j.in.Helpers.Weakest); w != "" {
-					weakest = w
-				}
-				if jw := strings.TrimSpace(j.in.Helpers.JudgeWeakest); jw != "" {
-					judgeWeakest = jw
-				}
-			}
-			bar := weakest
-			if s, ok := clientRouting.Weakest.(string); ok && strings.EqualFold(strings.TrimSpace(s), judgeWeakest) {
-				bar = judgeWeakest
-			}
-			if w, err := opencode.WeakestJSONValue(bar); err != nil {
-				return nil, kernel.Invalid("%s", err)
-			} else if w != nil {
-				routingMap["weakest"] = w
 			}
 		}
 		if len(routingMap) > 0 {
@@ -400,9 +333,11 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 
 	cl, p, exts, defaultModel, why := s.openLLMsProxyProvider(ctx)
 	if why != "" {
+		s.log.WarnContext(ctx, "openllms proxy: unavailable", "job", jobID, "path", subPath, "reason", why)
 		return openLLMsProxyJSONError(http.StatusServiceUnavailable, "no_gateway", why), nil
 	}
 	if !s.reserveOpenLLMsProxyCall(jobID) {
+		s.log.WarnContext(ctx, "openllms proxy: call limit exceeded", "job", jobID, "limit", openLLMsProxyMaxCallsPerJob)
 		return openLLMsProxyJSONError(http.StatusTooManyRequests, "call_limit",
 			fmt.Sprintf("job %d exceeded the OpenLLMs proxy call limit (%d)", jobID, openLLMsProxyMaxCallsPerJob)), nil
 	}
@@ -434,6 +369,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 			status = http.StatusGatewayTimeout
 			code = "timeout"
 		}
+		s.log.WarnContext(ctx, "openllms proxy: upstream error", "job", jobID, "path", subPath, "code", code, "err", aiPublicError(err))
 		return openLLMsProxyJSONError(status, code, excerpt(aiPublicError(err), 300)), nil
 	}
 
@@ -453,6 +389,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 		if cancel != nil {
 			cancel()
 		}
+		s.log.WarnContext(ctx, "openllms proxy: upstream status", "job", jobID, "path", subPath, "status", resp.StatusCode, "served", hdr.Get(servedModelHeader))
 		return &OpenLLMsProxyResponse{
 			StatusCode: resp.StatusCode,
 			Header:     hdr,
@@ -460,6 +397,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 		}, nil
 	}
 
+	s.log.DebugContext(ctx, "openllms proxy: streaming", "job", jobID, "path", subPath, "status", resp.StatusCode, "served", hdr.Get(servedModelHeader))
 	return &OpenLLMsProxyResponse{
 		StatusCode: resp.StatusCode,
 		Header:     hdr,

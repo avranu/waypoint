@@ -307,12 +307,202 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	}
 	e.setClock(e.clockNow().Add(-601 * time.Second))
 
-	// Finished job fails closed.
+	// Oversized request body fails closed at service layer (7487.11).
+	oversized := make([]byte, OpenLLMsProxyBodyMax+1)
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", oversized); err == nil {
+		t.Fatal("oversized body allowed OpenLLMsProxy")
+	}
+
+	// Per-job call cap returns 429 call_limit (7487.11).
+	e.s.runners.mu.Lock()
+	savedCalls := e.s.runners.openLLMsProxyCalls[job.ID]
+	e.s.runners.openLLMsProxyCalls[job.ID] = openLLMsProxyMaxCallsPerJob
+	e.s.runners.mu.Unlock()
+	capResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", chatReq)
+	if err != nil {
+		t.Fatalf("OpenLLMsProxy(call_limit): %v", err)
+	}
+	capBody, _ := io.ReadAll(capResp.Body)
+	_ = capResp.Body.Close()
+	if capResp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(capBody), "call_limit") {
+		t.Fatalf("call_limit resp = %d %s, want 429 call_limit", capResp.StatusCode, capBody)
+	}
+	e.s.runners.mu.Lock()
+	e.s.runners.openLLMsProxyCalls[job.ID] = savedCalls
+	e.s.runners.mu.Unlock()
+
+	// Cancel-requested running job fails closed (7487.11).
+	if _, err := e.s.CancelRunnerJob(e.ctx, e.admin, job.ID); err != nil {
+		t.Fatalf("CancelRunnerJob: %v", err)
+	}
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", chatReq); err == nil {
+		t.Fatal("cancel_requested job allowed OpenLLMsProxy")
+	}
+
+	// Finished job fails closed AND cleans up openLLMsProxyCalls map entry (7487.10).
 	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, job.ID, RunnerFinish{State: "done"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", chatReq); err == nil {
 		t.Fatal("finished job allowed OpenLLMsProxy")
+	}
+	e.s.runners.mu.Lock()
+	_, leaked := e.s.runners.openLLMsProxyCalls[job.ID]
+	e.s.runners.mu.Unlock()
+	if leaked {
+		t.Fatalf("openLLMsProxyCalls leaked entry for finished job %d", job.ID)
+	}
+}
+
+type fakeOpenLLMsProxyTimeoutLLM struct {
+	LLM
+	err error
+}
+
+func (f fakeOpenLLMsProxyTimeoutLLM) OpenLLMsProxy(ctx context.Context, p *AIProvider, method, subPath, accept string, body []byte) (*http.Response, error) {
+	return nil, f.err
+}
+
+// TestOpenLLMsProxyAuditHelperIsolationAndUpstreamTimeout proves audits #7487.2,
+// #7487.3, and #7487.11:
+//   - Non-opencode audit jobs with opencode helpers are rejected by OpenLLMsProxy
+//     (helpers must go through GatewayHelperChat with paid="never" and the single
+//     gatewayHelperMaxCallsPerJob cap), while GatewayHelperChat accepts Helpers.CLI=="opencode".
+//   - Upstream context.DeadlineExceeded maps to 504 timeout.
+//   - Closing a streaming OpenLLMsProxyResponse cancels the upstream context.
+func TestOpenLLMsProxyAuditHelperIsolationAndUpstreamTimeout(t *testing.T) {
+	e := newEnv(t)
+
+	upstreamCancelled := make(chan struct{}, 1)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		if r.URL.Path == "/v1/chat/completions" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["model"] == "code" && body["stream"] == true {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				fl, _ := w.(http.Flusher)
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"))
+				if fl != nil {
+					fl.Flush()
+				}
+				<-r.Context().Done()
+				select {
+				case upstreamCancelled <- struct{}{}:
+				default:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"leads\":[]}"}}]}`))
+		}
+	}))
+	defer gw.Close()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     "gw-secret",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	yes := true
+	box, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "box", Hostname: "box", OS: "linux", Arch: "amd64", Version: "test",
+		CLIs:     []RunnerCLI{{Name: "claude", SignedIn: &yes}, {Name: "opencode", SignedIn: &yes}},
+		Features: []string{FeatureConfine, FeatureAudit, FeatureGatewayHelpers, FeatureOpenLLMsProxy},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-opencode audit with Helpers.CLI == "opencode": OpenLLMsProxy MUST fail
+	// closed, while GatewayHelperChat MUST accept it with paid="never".
+	auditIn, _ := json.Marshal(AgentJob{
+		CLI:        "claude",
+		Model:      "sonnet",
+		Prompt:     "Audit",
+		Repo:       "https://x.test/a/b.git",
+		ReadOnly:   true,
+		Permission: AgentRead,
+		Helpers:    &AuditHelpers{CLI: "opencode", Model: "openllms/review", Weakest: reviewFloorBar},
+	})
+	auditJob, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAudit, OwnerID: e.admin.User.ID, Source: auditSource, SourceID: 99, Input: auditIn, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: box.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != auditJob.ID {
+		t.Fatalf("poll audit: %v %+v", err, w)
+	}
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, auditJob.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"review","messages":[{"role":"user","content":"hi"}]}`)); err == nil {
+		t.Fatal("non-opencode audit with opencode helpers unexpectedly allowed OpenLLMsProxy")
+	}
+	hResp, err := e.s.GatewayHelperChat(e.ctx, e.admin, auditJob.ID, GatewayHelperChatRequest{
+		Role:     "panel",
+		Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"check"}`)},
+	})
+	if err != nil || hResp.Error != "" {
+		t.Fatalf("GatewayHelperChat for Helpers.CLI=opencode failed: err=%v resp=%+v", err, hResp)
+	}
+
+	// Primary opencode job: test cancelOnCloseReadCloser and 504 timeout mapping.
+	ocIn, _ := json.Marshal(AgentJob{
+		CLI: "opencode", Model: "openllms/code", Prompt: "Fix", Repo: "https://x.test/a/b.git", Permission: AgentEditRun,
+	})
+	ocJob, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind: JobAgent, OwnerID: e.admin.User.ID, Input: ocIn, Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: box.ID, Wait: &zero}); err != nil || w.Job == nil || w.Job.ID != ocJob.ID {
+		t.Fatalf("poll ocJob: %v %+v", err, w)
+	}
+	streamResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, ocJob.ID, http.MethodPost, "/chat/completions", "text/event-stream", []byte(`{"model":"code","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("OpenLLMsProxy stream: %v", err)
+	}
+	buf := make([]byte, 64)
+	if _, err := streamResp.Body.Read(buf); err != nil {
+		t.Fatalf("read first chunk: %v", err)
+	}
+	_ = streamResp.Body.Close()
+	select {
+	case <-upstreamCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing OpenLLMsProxyResponse did not cancel upstream context")
+	}
+
+	// Upstream context.DeadlineExceeded maps to 504 timeout.
+	origLLM := e.s.LLM
+	e.s.LLM = fakeOpenLLMsProxyTimeoutLLM{LLM: origLLM, err: context.DeadlineExceeded}
+	defer func() { e.s.LLM = origLLM }()
+	toResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, ocJob.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("OpenLLMsProxy timeout: %v", err)
+	}
+	toBody, _ := io.ReadAll(toResp.Body)
+	_ = toResp.Body.Close()
+	if toResp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(toBody), "timeout") {
+		t.Fatalf("timeout resp = %d %s, want 504 timeout", toResp.StatusCode, toBody)
+	}
+}
+
+// TestCIDoctorSurfacesOpenLLMsRunnerReadError proves audit #7487.5:
+// doctorRunnerFindings propagates ListRunners errors instead of silently
+// dropping the runner_missing_openllms check.
+func TestCIDoctorSurfacesOpenLLMsRunnerReadError(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.s.doctorRunnerFindings(e.ctx, nil, CIDoctorPool{}, e.clockNow(), func(int64, string) bool { return true }); err == nil {
+		t.Fatal("doctorRunnerFindings swallowed ListRunners error (nil actor)")
 	}
 }
 

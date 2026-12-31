@@ -360,7 +360,16 @@ func (s *Server) runnerOpenLLMsProxy(w http.ResponseWriter, r *http.Request) (an
 			}
 		}
 		if rerr != nil {
-			return handled{}, nil
+			if errors.Is(rerr, io.EOF) || r.Context().Err() != nil {
+				return handled{}, nil
+			}
+			// Headers and possibly partial SSE chunks were already sent; abort
+			// the HTTP connection rather than terminating cleanly with HTTP 200
+			// EOF so downstream opencode sees a transport error (audit #7487.4).
+			if n := noteFrom(r); n != nil {
+				n.err = rerr
+			}
+			panic(http.ErrAbortHandler)
 		}
 	}
 }

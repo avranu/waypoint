@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"sync"
@@ -325,5 +327,238 @@ func TestRunnerStartupWarningAndStatusWhenOpenLLMsUnavailable(t *testing.T) {
 	}
 	if strings.Contains(claudeBlock, "warning: opencode") {
 		t.Fatalf("claude-box block unexpectedly warned:\n%s", claudeBlock)
+	}
+}
+
+// TestPrePushFixUsesServerOpenLLMsProxyWithoutLocalKeys proves audit #7487.1:
+// prePushFix propagates run.id into in2.JobID so server-proxied opencode/openllms/*
+// jobs without local openllms-url/openllms-key can run automatic pre-push fixes.
+func TestPrePushFixUsesServerOpenLLMsProxyWithoutLocalKeys(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	var proxyCalls int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/jobs/77/openllms/chat/completions" {
+			mu.Lock()
+			proxyCalls++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-code")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"fixed"}}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	work := t.TempDir()
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "code", "messages": [{"role": "user", "content": "fix"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+PY
+echo '{"type":"text","part":{"text":"fixed"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":2},"cost":0}}'
+`)
+	bin, err := exec.LookPath("opencode")
+	if err != nil {
+		t.Fatalf("LookPath(opencode): %v", err)
+	}
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+	}
+	p.setServerOpenLLMsProxy(true)
+	run := newRun(time.Minute)
+	run.id = 77
+	_, cancel, clock := p.jobClock(context.Background(), run, 0)
+	defer cancel()
+
+	// Intentionally pass agentJob with JobID == 0 (just as execAgent does).
+	fixFn := p.prePushFix(run, agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Permission: "edit_run",
+	}, bin, work, os.Environ(), clock)
+	if _, err := fixFn(context.Background(), "gofmt failed"); err != nil {
+		t.Fatalf("prePushFix failed on server-proxied opencode job: %v", err)
+	}
+	mu.Lock()
+	got := proxyCalls
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("server OpenLLMs proxy calls = %d, want 1", got)
+	}
+}
+
+// TestHelpersGatewayFailureDoesNotLoopBackToServerOpenLLMsProxy proves audit #7487.3:
+// without local OpenLLMs config, newHelpers must NOT report hasLocalOpenLLMs() == true,
+// so /gateway/chat call_limit or no_gateway failures never fall back to spawning
+// opencode against the same server's /openllms/* endpoint.
+func TestHelpersGatewayFailureDoesNotLoopBackToServerOpenLLMsProxy(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+	_ = fakeCLI(t, "opencode", "#!/bin/sh\nexit 0\n")
+
+	var openllmsHits int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/gateway/chat"):
+			_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+				HTTPStatus: http.StatusTooManyRequests,
+				ErrorKind:  "call_limit",
+				Error:      "helper proxy call limit reached",
+			})
+		case strings.Contains(r.URL.Path, "/openllms/"):
+			mu.Lock()
+			openllmsHits++
+			mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+	}
+	p.setServerOpenLLMsProxy(true)
+	run := newRun(time.Minute)
+	run.id = 88
+
+	env := p.newHelpers(run, &auditHelpers{
+		CLI:           core.GatewayCLI,
+		Model:         "openllms/review",
+		FallbackCLI:   "opencode",
+		FallbackModel: "openllms/review",
+	}, t.TempDir())
+	if env.hasLocalOpenLLMs() {
+		t.Fatal("hasLocalOpenLLMs() = true without local OpenLLMs config")
+	}
+	_, err := env.runHelperModelUntil(context.Background(), "haiku", "check diff", "", time.Now().Add(15*time.Second), 15*time.Second, true)
+	if err == nil || !strings.Contains(err.Error(), "call limit") {
+		t.Fatalf("err = %v, want call limit error without local fallback", err)
+	}
+	mu.Lock()
+	hits := openllmsHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("helper looped back into /openllms/* %d time(s) after gateway/chat call_limit", hits)
+	}
+
+	// Explicit Helpers.CLI == "opencode" without local config uses gateway proxy
+	// instead of spawning opencode when server proxy is available.
+	envOC := p.newHelpers(run, &auditHelpers{
+		CLI:   "opencode",
+		Model: "openllms/review",
+	}, t.TempDir())
+	if envOC.skip != "" || !envOC.useGatewayProxy.Load() || envOC.useOpenLLMs.Load() {
+		t.Fatalf("opencode helpers without local config: skip=%q useGatewayProxy=%v useOpenLLMs=%v, want gateway proxy",
+			envOC.skip, envOC.useGatewayProxy.Load(), envOC.useOpenLLMs.Load())
+	}
+}
+
+// TestRunnerPollToggleAndRegisterFeaturesFallback proves audits #7487.12 and #7487.13:
+// register falls back to FeatureOpenLLMs when openllms_proxy is omitted, and
+// poll updates serverOpenLLMsProxy while deduping repeated warnings until recovery.
+func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	var (
+		mu        sync.Mutex
+		pollProxy bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/register":
+			// Omit openllms_proxy (false), include FeatureOpenLLMs in returned features.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             33,
+				"features":       []string{core.FeatureConfine, core.FeatureOpenLLMsProxy, core.FeatureOpenLLMs},
+				"server_version": "test",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/poll":
+			mu.Lock()
+			v := pollProxy
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"server_version": "test",
+				"openllms_proxy": v,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, PollWait: 0, CacheDir: t.TempDir()},
+		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
+	}
+
+	// Register fallback via Features when openllms_proxy is false.
+	if err := p.register(context.Background()); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if !p.hasServerOpenLLMsProxy() {
+		t.Fatal("register fallback failed: hasServerOpenLLMsProxy() = false when server returned FeatureOpenLLMs")
+	}
+
+	// Poll returns openllms_proxy=false twice: warning must log exactly once.
+	mu.Lock()
+	pollProxy = false
+	mu.Unlock()
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll 1: %v", err)
+	}
+	if p.hasServerOpenLLMsProxy() {
+		t.Fatal("hasServerOpenLLMsProxy() = true after poll returned false")
+	}
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll 2: %v", err)
+	}
+	const warnPhrase = "Warning: opencode is installed, but OpenLLMs is not available"
+	if n := strings.Count(logs.String(), warnPhrase); n != 1 {
+		t.Fatalf("warning count after two false polls = %d, want 1 (logs:\n%s)", n, logs.String())
+	}
+
+	// Poll recovers (true) then drops again (false): warning re-arms and logs a second time.
+	mu.Lock()
+	pollProxy = true
+	mu.Unlock()
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll 3 (recover): %v", err)
+	}
+	if !p.hasServerOpenLLMsProxy() {
+		t.Fatal("hasServerOpenLLMsProxy() = false after poll recovered")
+	}
+	mu.Lock()
+	pollProxy = false
+	mu.Unlock()
+	if _, err := p.poll(context.Background(), 1, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll 4 (drop again): %v", err)
+	}
+	if n := strings.Count(logs.String(), warnPhrase); n != 2 {
+		t.Fatalf("warning count after recover+drop = %d, want 2 (logs:\n%s)", n, logs.String())
 	}
 }

@@ -1489,6 +1489,7 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
 	delete(t.s.runners.gatewayHelperCalls, id)
+	delete(t.s.runners.openLLMsProxyCalls, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
 	return true, nil

@@ -470,7 +470,9 @@ func (s *Service) runnerByID(ctx context.Context, q queryer, id int64) (*Runner,
 	if err != nil {
 		return nil, err
 	}
-	applyOpenLLMsProxyFeature(r, s.hasOpenLLMsProxyQ(ctx, q))
+	if runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) && !slices.Contains(r.Features, FeatureOpenLLMs) {
+		applyOpenLLMsProxyFeature(r, s.hasOpenLLMsProxyQ(ctx, q))
+	}
 	return r, nil
 }
 
@@ -495,20 +497,24 @@ func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {
 	if _, ok := s.LLM.(openLLMsProxyLLM); !ok {
 		return false
 	}
+	// Literal setting keys keep runner below gateway in internal/coremap/groups.txt
+	// (WP-ADR151) while resolving gateway readiness in a single SQL query (audit #7487.17, #7487.20).
 	var id int64
-	var kind, baseURL string
-	err := q.QueryRowContext(ctx, `SELECT a.id, a.kind, a.base_url FROM server_settings p
+	var kind, baseURL, exts, model string
+	err := q.QueryRowContext(ctx, `SELECT a.id, a.kind, a.base_url,
+		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_extensions'), ''),
+		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_model'), '')
+		FROM server_settings p
 		JOIN ai_providers a ON a.id = CAST(p.value AS INTEGER)
-		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL)
+		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL, &exts, &model)
 	if err != nil || id == 0 || kind != "openai" || strings.TrimSpace(baseURL) == "" {
 		return false
 	}
-	var exts, model string
-	_ = q.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = 'llm_gateway_extensions'`).Scan(&exts)
-	if slices.Contains(strings.Split(exts, ","), "routes") {
-		return true
+	for x := range strings.SplitSeq(exts, ",") {
+		if strings.TrimSpace(x) == "routes" {
+			return true
+		}
 	}
-	_ = q.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = 'llm_gateway_model'`).Scan(&model)
 	return strings.TrimSpace(model) != ""
 }
 

@@ -70,10 +70,11 @@ func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool C
 	}
 	out := noProgressFindings(runs, hosts, pool, now, show)
 	out = append(out, slowHostFindings(runs, show)...)
-	if ol, err := s.doctorOpenLLMsRunnerFindings(ctx, actor); err == nil {
-		out = append(out, ol...)
+	ol, err := s.doctorOpenLLMsRunnerFindings(ctx, actor)
+	if err != nil {
+		return nil, fmt.Errorf("read the runners' OpenLLMs status: %w", err)
 	}
-	return out, nil
+	return append(out, ol...), nil
 }
 
 // doctorOpenLLMsRunnerFindings flags online runners that have opencode

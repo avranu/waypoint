@@ -647,6 +647,7 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	ctx := context.Background()
 
 	chunk2Gate := make(chan struct{})
+	var abortMidStream bool
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+serverKey {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -655,6 +656,25 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"data":[{"id":"code"}]}`))
+			return
+		}
+		if abortMidStream {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			// Send valid chunked 200 SSE headers + first chunk, then drop TCP
+			// without the terminating 0-length chunk so proxy reads io.ErrUnexpectedEOF.
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+			chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+			_, _ = rw.WriteString(strconv.FormatInt(int64(len(chunk)), 16) + "\r\n" + chunk + "\r\n")
+			_ = rw.Flush()
+			_ = conn.Close()
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -845,6 +865,24 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	}
 	if strings.Contains(full, serverKey) || strings.Contains(full, gw.URL) {
 		t.Fatalf("stream leaked server secret/URL: %s", full)
+	}
+
+	// Mid-stream upstream drop MUST abort the HTTP response rather than sending
+	// a clean chunked EOF (audit #7487.4).
+	abortMidStream = true
+	reqAbort, _ := http.NewRequest(http.MethodPost, ts.URL+chatPath, strings.NewReader(string(bodyBytes)))
+	reqAbort.Header.Set("Authorization", "Bearer "+rc.token)
+	reqAbort.Header.Set("Content-Type", "application/json")
+	reqAbort.Header.Set("Accept", "text/event-stream")
+	respAbort, err := http.DefaultClient.Do(reqAbort)
+	if err != nil {
+		t.Fatalf("abort streaming POST: %v", err)
+	}
+	_, readAbortErr := io.ReadAll(respAbort.Body)
+	_ = respAbort.Body.Close()
+	abortMidStream = false
+	if readAbortErr == nil {
+		t.Fatal("mid-stream upstream drop returned clean EOF instead of transport error")
 	}
 
 	// Finish job -> subsequent proxy calls fail closed with 400.

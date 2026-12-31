@@ -536,6 +536,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		in.Helpers = nil
 		in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
 	}
+	if run != nil && run.id > 0 {
+		in.JobID = run.id
+	}
 	if kind == "review" || kind == "audit" {
 		in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", "read"
 	}
