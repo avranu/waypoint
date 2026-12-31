@@ -427,7 +427,7 @@ func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]
 	loopCtx := baseCtx
 	var cancel context.CancelFunc
 	if opts.perCall > 0 {
-		loopCtx, cancel = context.WithTimeout(baseCtx, opts.perCall*3)
+		loopCtx, cancel = context.WithTimeout(baseCtx, opts.perCall*maxCrossFamilyQualifyAttempts)
 		defer cancel()
 	}
 
