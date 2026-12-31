@@ -353,6 +353,12 @@ type AgentJob struct {
 	// GatewayTargetFamily isolates multi-model council gateway routing and
 	// refusal cooldowns to one canonical model family (WP-2067).
 	GatewayTargetFamily string `json:"gateway_target_family,omitempty"`
+	// GatewayFamilies and GatewayExcludeFamilies pass first-class model family
+	// selection and hard family exclusion to OpenLLMs under routing.families
+	// and routing.exclude_families so OpenLLMs owns model/quota availability
+	// across families (WP-3004, OPEN-966).
+	GatewayFamilies        []string `json:"gateway_families,omitempty"`
+	GatewayExcludeFamilies []string `json:"gateway_exclude_families,omitempty"`
 	// GatewayNoFeedback suppresses OpenLLMs /feedback reporting for this task
 	// when multi_model.report_openllms is explicitly disabled (WP-2067).
 	GatewayNoFeedback bool `json:"gateway_no_feedback,omitempty"`
@@ -399,11 +405,6 @@ type AgentJob struct {
 	// WarmKey is non-empty (WP-2571).
 	WarmTTLSecs int `json:"warm_ttl_secs,omitempty"`
 }
-
-// ReviewFloorBar is the minimum rated model capability bar for code reviews,
-// verifiers, and runner fallbacks (WP-1440). Kept in contracts so lower groups
-// (ai, babysit) and cmd/wp share one canonical constant without upward edges.
-const ReviewFloorBar = "deepseek-v4.1-flash"
 
 // WarmAuditCLISupported reports whether cli supports warm audit worktree and
 // CLI session reuse (single source of truth shared by server routing and

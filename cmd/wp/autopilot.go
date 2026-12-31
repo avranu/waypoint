@@ -119,6 +119,21 @@ type apStep struct {
 	} `json:"next"`
 }
 
+type apQuotaPool struct {
+	Pool         string     `json:"pool"`
+	Label        string     `json:"label"`
+	Active       bool       `json:"active"`
+	WeekPercent  *float64   `json:"week_percent"`
+	WeekEven     *float64   `json:"week_even"`
+	WeekReset    *time.Time `json:"week_reset_at"`
+	WeekResetWas *float64   `json:"week_reset_was"`
+	WeekCap      *float64   `json:"week_cap"`
+	FiveHour     *float64   `json:"five_hour_percent"`
+	QuotaSampled *time.Time `json:"quota_sampled_at"`
+	FiveSampled  *time.Time `json:"five_hour_sampled_at"`
+	QuotaStale   bool       `json:"quota_stale"`
+}
+
 type apOverview struct {
 	Effective apLimits `json:"effective"`
 	Criteria  string   `json:"criteria"`
@@ -133,33 +148,22 @@ type apOverview struct {
 		Steps      []apStep `json:"steps"`
 	} `json:"projects"`
 	Meter struct {
-		MeasuredAt          time.Time  `json:"measured_at"`
-		HourlyUSD           float64    `json:"hourly_usd"`
-		ActivePool          string     `json:"active_pool"`
-		WeekPercent         *float64   `json:"week_percent"`
-		WeekEven            *float64   `json:"week_even"`
-		WeekCap             *float64   `json:"week_cap"`
-		FiveHour            *float64   `json:"five_hour_percent"`
-		QuotaSampled        *time.Time `json:"quota_sampled_at"`
-		FiveSampled         *time.Time `json:"five_hour_sampled_at"`
-		QuotaStale          bool       `json:"quota_stale"`
-		QuotaUnknown        bool       `json:"quota_unknown"`
-		PausedBecause       string     `json:"paused_because"`
-		CombinedWeekPercent *float64   `json:"combined_week_percent"`
-		CombinedWeekEven    *float64   `json:"combined_week_even"`
-		CombinedPoolCount   int        `json:"combined_pool_count"`
-		Pools               []struct {
-			Pool         string     `json:"pool"`
-			Label        string     `json:"label"`
-			Active       bool       `json:"active"`
-			WeekPercent  *float64   `json:"week_percent"`
-			WeekEven     *float64   `json:"week_even"`
-			WeekCap      *float64   `json:"week_cap"`
-			FiveHour     *float64   `json:"five_hour_percent"`
-			QuotaSampled *time.Time `json:"quota_sampled_at"`
-			FiveSampled  *time.Time `json:"five_hour_sampled_at"`
-			QuotaStale   bool       `json:"quota_stale"`
-		} `json:"pools"`
+		MeasuredAt          time.Time     `json:"measured_at"`
+		HourlyUSD           float64       `json:"hourly_usd"`
+		ActivePool          string        `json:"active_pool"`
+		WeekPercent         *float64      `json:"week_percent"`
+		WeekEven            *float64      `json:"week_even"`
+		WeekCap             *float64      `json:"week_cap"`
+		FiveHour            *float64      `json:"five_hour_percent"`
+		QuotaSampled        *time.Time    `json:"quota_sampled_at"`
+		FiveSampled         *time.Time    `json:"five_hour_sampled_at"`
+		QuotaStale          bool          `json:"quota_stale"`
+		QuotaUnknown        bool          `json:"quota_unknown"`
+		PausedBecause       string        `json:"paused_because"`
+		CombinedWeekPercent *float64      `json:"combined_week_percent"`
+		CombinedWeekEven    *float64      `json:"combined_week_even"`
+		CombinedPoolCount   int           `json:"combined_pool_count"`
+		Pools               []apQuotaPool `json:"pools"`
 	} `json:"meter"`
 	Unreviewed int      `json:"unreviewed"`
 	Spend      *apSpend `json:"spend"`
@@ -305,6 +309,13 @@ func autopilotText(o *apOverview) string {
 					fmt.Fprintf(&b, "%s; ", st)
 				}
 				fmt.Fprintf(&b, "even %.0f%%", *p.WeekEven)
+				if p.WeekReset != nil {
+					if p.WeekResetWas != nil {
+						fmt.Fprintf(&b, ", reset early from %.0f%%", *p.WeekResetWas)
+					} else {
+						b.WriteString(", reset early")
+					}
+				}
 				if p.WeekCap != nil {
 					fmt.Fprintf(&b, ", cap %.0f%%", *p.WeekCap)
 				}

@@ -176,7 +176,7 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 		Auth          string
 		Model         string
 		Fallbacks     []string
-		Weakest       string
+		Weakest       any
 		Paid          string
 		HasTools      bool
 		HasRespFormat bool
@@ -196,7 +196,7 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 			Model     string   `json:"model"`
 			Fallbacks []string `json:"fallbacks"`
 			Routing   struct {
-				Weakest string `json:"weakest"`
+				Weakest any    `json:"weakest"`
 				Paid    string `json:"paid"`
 			} `json:"routing"`
 			Tools          []json.RawMessage `json:"tools"`
@@ -382,13 +382,13 @@ func TestGatewayHelperChatSecurityAndRouting(t *testing.T) {
 			t.Errorf("req[%d] paid = %q, want never", i, r.Paid)
 		}
 	}
-	if reqs[0].Model != gatewayReviewRoute || !slices.Equal(reqs[0].Fallbacks, []string{gatewayFreeRoute}) || reqs[0].Weakest != reviewFloorBar || !reqs[0].HasTools {
+	if reqs[0].Model != gatewayReviewRoute || !slices.Equal(reqs[0].Fallbacks, []string{gatewayFreeRoute}) || !weakestMatches(reqs[0].Weakest, reviewFloorBar) || !reqs[0].HasTools {
 		t.Errorf("panel upstream req = %+v", reqs[0])
 	}
-	if reqs[1].Model != gatewayReviewRoute || !slices.Equal(reqs[1].Fallbacks, []string{gatewayFreeRoute}) || reqs[1].Weakest != elevatedAuditBar {
+	if reqs[1].Model != gatewayReviewRoute || !slices.Equal(reqs[1].Fallbacks, []string{gatewayFreeRoute}) || !weakestMatches(reqs[1].Weakest, elevatedAuditBar) {
 		t.Errorf("judge upstream req = %+v", reqs[1])
 	}
-	if reqs[2].Model != gatewayVerifyRoute || !slices.Equal(reqs[2].Fallbacks, []string{gatewayFreeRoute}) || reqs[2].Weakest != reviewFloorBar {
+	if reqs[2].Model != gatewayVerifyRoute || !slices.Equal(reqs[2].Fallbacks, []string{gatewayFreeRoute}) || !weakestMatches(reqs[2].Weakest, reviewFloorBar) {
 		t.Errorf("verify upstream req = %+v", reqs[2])
 	}
 

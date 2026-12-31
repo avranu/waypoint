@@ -348,6 +348,8 @@ type CodeAudit struct {
 	overRef                  string
 	authorModel              string
 	targetFamily             string
+	excludeFamilies          []string
+	gatewayPaid              string
 	noOpenLLMsFeedback       bool
 	explicitModels           bool
 	reviewText, roundContext string
@@ -499,6 +501,8 @@ type AuditInput struct {
 	authorModel              string
 	weakest                  string
 	targetFamily             string
+	excludeFamilies          []string
+	gatewayPaid              string
 	noOpenLLMsFeedback       bool
 	explicitModels           bool
 	minCreatedAt             int64 // internal: floor for created_at so verifying audits queued immediately after a fixed mark are strictly newer than decided_at (WP-2274)
@@ -607,6 +611,8 @@ type preparedAudit struct {
 	sinceAt            int64
 	authorModel        string
 	targetFamily       string
+	excludeFamilies    []string
+	gatewayPaid        string
 	noOpenLLMsFeedback bool
 	explicitModels     bool
 	minCreatedAt       int64
@@ -971,11 +977,15 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
-		if a.Weakest == "" {
+		if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 			a.Weakest = reviewFloorBar
+		} else if isTrustedAuditBar(a.Weakest) {
+			a.Weakest = trustedAuditBar
 		}
-	} else if a.Weakest == reviewFloorBar {
+	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
+	} else if isTrustedAuditBar(a.Weakest) {
+		a.Weakest = trustedAuditBar
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
 	if a.Purpose == AuditObjective {
@@ -1014,12 +1024,18 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if a.SinceAt != nil {
 		sinceAt = a.SinceAt.UnixMilli()
 	}
+	cleanExFams, _ := cleanGatewayFamilies(in.excludeFamilies)
+	gwPaid := strings.ToLower(strings.TrimSpace(in.gatewayPaid))
+	if !slices.Contains([]string{"", "fallback", "allowed", "never"}, gwPaid) {
+		gwPaid = ""
+	}
 	return &preparedAudit{
 		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
 		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
 		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
-		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback,
-		explicitModels: explicitModels, minCreatedAt: in.minCreatedAt,
+		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), excludeFamilies: cleanExFams, gatewayPaid: gwPaid,
+		noOpenLLMsFeedback: in.noOpenLLMsFeedback,
+		explicitModels:     explicitModels, minCreatedAt: in.minCreatedAt,
 	}, nil, nil
 }
 
@@ -1033,11 +1049,11 @@ func (s *Service) insertAuditTx(ctx context.Context, t *tx, prep *preparedAudit)
 	var id int64
 	if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
 		post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
-		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback, explicit_models)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, exclude_families, gateway_paid, no_openllms_feedback, explicit_models)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		prep.projectID, prep.forgeID, a.Repo, a.Target, a.Ref, a.Base, prep.prID, a.PRNumber, a.Title, a.Instructions, a.prompt, prep.modelsJSON,
 		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, createdAt,
-		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback, prep.explicitModels).Scan(&id); err != nil {
+		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, jsonList(prep.excludeFamilies), prep.gatewayPaid, prep.noOpenLLMsFeedback, prep.explicitModels).Scan(&id); err != nil {
 		return 0, err
 	}
 	t.emit(&Event{Kind: EvCodeAudit, ProjectID: prep.projectID, New: AuditQueued, Data: map[string]any{"audit": id, "title": a.Title}})
@@ -1392,12 +1408,21 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				continue
 			}
 			var exclude []string
+			var excludeFams []string
+			addExcludeFam := func(fam string) {
+				fam = strings.ToLower(strings.TrimSpace(fam))
+				if fam != "" && !slices.Contains(excludeFams, fam) {
+					excludeFams = append(excludeFams, fam)
+				}
+			}
 			if a.targetFamily != "" {
-				// Explicit council target family: exclude every family EXCEPT
-				// a.targetFamily. Do NOT add auditFamilyExclude(a.authorModel),
-				// which would block the author's own family when the council
-				// intentionally runs it (e.g. Claude on Claude-authored sessions,
-				// WP-2067).
+				// Explicit council target family: pass routing.families natively
+				// to OpenLLMs (WP-3004, OPEN-966) and keep exclude globs as
+				// backward-compatible defense-in-depth for older gateways.
+				// Do NOT add auditFamilyExclude(a.authorModel), which would block
+				// the author's own family when the council intentionally runs it
+				// (e.g. Claude on Claude-authored sessions, WP-2067).
+				in.GatewayFamilies = []string{a.targetFamily}
 				var droppedGlobs int
 				for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
 					if !slices.Contains(exclude, g) {
@@ -1414,7 +1439,18 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				in.GatewayTargetFamily = a.targetFamily
 			} else {
 				exclude = slices.Clone(authorFamilyExclude(a))
-				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
+				if len(exclude) > 0 {
+					addExcludeFam(modelFamilyOf(a.authorModel))
+				}
+				for _, fam := range a.excludeFamilies {
+					addExcludeFam(fam)
+				}
+				for _, g := range gatewayExcludeForFamilies(a.excludeFamilies) {
+					if !slices.Contains(exclude, g) && len(exclude) < 32 {
+						exclude = append(exclude, g)
+					}
+				}
+				if a.Purpose == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel {
 					peer := s.prAuditPeerState(ctx, a)
 					if peer.deferWait {
 						// Persist any slots skipped before reaching gateway/audit so the
@@ -1430,6 +1466,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					}
 					var peerGlobs []string
 					if peer.fam != "" {
+						addExcludeFam(peer.fam)
 						peerGlobs = gatewayExcludeForFamilies([]string{peer.fam})
 					}
 					peerGlobs = append(peerGlobs, peer.extraExclude...)
@@ -1449,7 +1486,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 						}
 					}
 				}
-				if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
+				if a.Purpose == AuditReview && !isTrustedAuditBar(a.Weakest) {
 					// If a primary round audit falls back from Cursor to untargeted
 					// gateway/audit below the trusted bar, exclude families already
 					// launched as council siblings so primary never duplicates a
@@ -1460,6 +1497,11 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
 						if roundID := roundOfKey(reqKey); roundID > 0 && reqKey == fmt.Sprintf(reviewAuditKey, roundID) {
 							if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
+								for _, sf := range sibFams {
+									if sf != crossFamilyCompanionTag {
+										addExcludeFam(sf)
+									}
+								}
 								var droppedGlobs int
 								for _, g := range gatewayExcludeForFamilies(sibFams) {
 									if !slices.Contains(exclude, g) {
@@ -1479,14 +1521,22 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 			s.applyAuditJobRouting(ctx, a, m, &in, &exclude)
+			if len(in.GatewayPriorFamilies) > 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+				if priorGlobs := gatewayExcludeForFamilies(in.GatewayPriorFamilies[:1]); len(priorGlobs) > 0 && slices.Contains(exclude, priorGlobs[0]) {
+					addExcludeFam(in.GatewayPriorFamilies[0])
+				}
+			}
 			in.GatewayExclude = exclude
+			in.GatewayExcludeFamilies = excludeFams
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + in.Helpers.extraTimeout()
-			if a.Weakest != reviewFloorBar || isGatewayRouteModel(m) {
-				in.GatewayWeakest = a.Weakest
+			if !isReviewFloorBar(a.Weakest) || isGatewayRouteModel(m) {
+				in.GatewayWeakest = currentAuditBar(a.Weakest)
 			}
 			if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
 				in.GatewayPaid = "never"
+			} else if a.gatewayPaid != "" {
+				in.GatewayPaid = a.gatewayPaid
 			}
 			// Always bound how long a gateway audit may wait queued at the
 			// gateway regardless of whether a local fallback model exists: an
@@ -2062,8 +2112,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		// attempt in round 0, retry once immediately without the soft exclude
 		// (and without parking the gateway bar or granting waiverNoModelAtBar;
 		// Audit #5295.3).
-		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && (kind == gatewayNoModelAtBar || kind == gatewayExcludedModel) &&
-			a.Retries == 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel &&
+		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && (kind == gatewayNoModelAtBar || kind == gatewayNoMatchingFamily || kind == gatewayExcludedModel) &&
+			a.Retries == 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel &&
 			!hasGatewayAttemptInRound(a) && s.jobHadSoftPriorFamilyExclude(ctx, jobID, a) {
 			att.Outcome = "skipped"
 			att.GatewayError = ""
@@ -2287,14 +2337,39 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 }
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
-// bar: all built-in bars (empty, reviewFloorBar, elevatedAuditBar,
-// trustedAuditBar) and any haiku/sonnet bar, but NOT custom bars explicitly
+// bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
+// elevatedAuditBar, trustedAuditBar, legacyTrustedAuditBar), any individual
+// model listed in reviewFloorBar or trustedAuditBar, and any weakest list
+// containing a model satisfied by Sonnet, but NOT custom bars explicitly
 // demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
-	w := strings.ToLower(strings.TrimSpace(weakest))
-	switch w {
-	case "", strings.ToLower(reviewFloorBar), strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+	if isReviewFloorBar(weakest) || isTrustedAuditBar(weakest) {
 		return true
+	}
+	w := strings.ToLower(strings.TrimSpace(weakest))
+	if w == "" || w == strings.ToLower(elevatedAuditBar) {
+		return true
+	}
+	models, ok := opencode.ParseWeakest(weakest)
+	if !ok {
+		return false
+	}
+	if len(models) > 1 {
+		for _, m := range models {
+			if sonnetMeetsBar(m) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, builtIn := range []string{reviewFloorBar, trustedAuditBar} {
+		if barModels, ok := opencode.ParseWeakest(builtIn); ok {
+			for _, bm := range barModels {
+				if strings.EqualFold(w, bm) {
+					return true
+				}
+			}
+		}
 	}
 	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")
 }
@@ -2372,16 +2447,27 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
+// auditSpentPoolUntil returns when owner's active auditSpent cooldown on pool
+// ends, clearing and returning zero if a mid-window quota reset happened after
+// the cooldown was recorded (WP-2998).
+func (s *Service) auditSpentPoolUntil(ctx context.Context, owner int64, pool string, now time.Time) time.Time {
+	for range 2 {
+		until, at, ok := s.auditSpent.activeEntryPool(now, owner, pool)
+		if !ok {
+			return time.Time{}
+		}
+		if owner == 0 || !knownQuotaPool(pool) || !s.limitWasResetForPool(ctx, s.db.R, owner, pool, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}, now) {
+			return until
+		}
+		if s.auditSpent.clearPoolIfMatch(owner, pool, until, at) {
+			return time.Time{}
+		}
+	}
+	return s.auditSpent.poolUntil(now, owner, pool)
+}
+
 func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
-	until, at, ok := s.auditSpent.activeEntryCLI(now, owner, claudeCLI)
-	if !ok {
-		return false
-	}
-	if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
-		s.auditSpent.clearCLI(owner, claudeCLI)
-		return false
-	}
-	return true
+	return !s.auditSpentPoolUntil(ctx, owner, QuotaPoolClaude, now).IsZero()
 }
 
 // auditModelSpent reports whether m is known to be usage-limited right now for
@@ -2398,7 +2484,7 @@ func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel
 		if owner != 0 && s.claudeQuotaLimitsOffQ(ctx, s.db.R, owner, now) {
 			return false
 		}
-	} else if s.auditSpent.active(now, owner, m.CLI, m.Model) {
+	} else if s.auditSpentPoolUntil(ctx, owner, auditSpentPoolKey(m.CLI, m.Model), now).After(now) {
 		return true
 	}
 	if pool := quotaPoolForCLI(m.CLI, m.Model); pool != "" && owner != 0 && s.quotaFullUntilPool(ctx, owner, pool, now).After(now) {
@@ -4090,7 +4176,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as, a.warm_session, a.warm_until, a.explicit_models`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.exclude_families, a.gateway_paid, a.no_openllms_feedback, a.request_key, a.requeued_as, a.warm_session, a.warm_until, a.explicit_models`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -4101,14 +4187,14 @@ const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 	var a CodeAudit
 	var prID, jobID, retryAt, started, finished, requeuedAs sql.NullInt64
-	var models, attempts, tokens, focus, paths, exclude, helpers string
+	var models, attempts, tokens, focus, paths, exclude, helpers, excludeFams string
 	var created, sinceAt int64
 	var commits int
 	err := sc.Scan(&a.ID, &a.projectID, &a.Project, &a.ProjectName, &a.forgeID, &a.Repo, &a.Target, &a.Ref, &a.Base, &prID, &a.PRNumber, &a.PRURL, &a.Title,
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &a.WarmSession, &a.WarmUntil, &a.explicitModels)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &excludeFams, &a.gatewayPaid, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &a.WarmSession, &a.WarmUntil, &a.explicitModels)
 	if err != nil {
 		return nil, err
 	}
@@ -4147,6 +4233,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		a.SinceAt = &t
 	}
 	a.Focus, a.Paths, a.Exclude = listJSON(focus), listJSON(paths), listJSON(exclude)
+	a.excludeFamilies = listJSON(excludeFams)
 	if commits >= 0 {
 		a.CommitCount = &commits
 	}
@@ -4810,7 +4897,7 @@ func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string)
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
-		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback, explicitModels: a.explicitModels}
+		targetFamily: a.targetFamily, excludeFamilies: slices.Clone(a.excludeFamilies), gatewayPaid: a.gatewayPaid, noOpenLLMsFeedback: a.noOpenLLMsFeedback, explicitModels: a.explicitModels}
 	if !a.explicitModels && (s.isDefaultAuditModels(ctx, in.Models) || isDefaultFootprintModels(a.Purpose, in.Models)) {
 		in.Models = nil
 	}
@@ -5566,24 +5653,42 @@ func auditSpentPoolKey(cli, model string) string {
 // slots (auditJobForSlot) and claim-time escalation to opencode/openllms/*
 // (applyEscalation) so escalated audits never lose their capability bar or
 // family excludes (WP-2538, WP-2723).
-func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string) {
+func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude, families, excludeFamilies []string) {
 	if a.Weakest != "" {
-		weakest = a.Weakest
+		weakest = currentAuditBar(a.Weakest)
 		paid = "fallback"
 	}
 	if a.Purpose == AuditCheck || a.Purpose == AuditFootprint {
 		paid = "never"
+	} else if a.gatewayPaid != "" {
+		paid = a.gatewayPaid
 	}
 	if a.targetFamily != "" {
+		families = []string{a.targetFamily}
 		for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
 			if !slices.Contains(exclude, g) && len(exclude) < 32 {
 				exclude = append(exclude, g)
 			}
 		}
-	} else if ex := authorFamilyExclude(a); len(ex) > 0 {
-		exclude = slices.Clone(ex)
+	} else {
+		if ex := authorFamilyExclude(a); len(ex) > 0 {
+			exclude = slices.Clone(ex)
+			if fam := modelFamilyOf(a.authorModel); fam != "" {
+				excludeFamilies = append(excludeFamilies, fam)
+			}
+		}
+		for _, fam := range a.excludeFamilies {
+			if fam != "" && !slices.Contains(excludeFamilies, fam) {
+				excludeFamilies = append(excludeFamilies, fam)
+			}
+		}
+		for _, g := range gatewayExcludeForFamilies(a.excludeFamilies) {
+			if !slices.Contains(exclude, g) && len(exclude) < 32 {
+				exclude = append(exclude, g)
+			}
+		}
 	}
-	return weakest, paid, exclude
+	return weakest, paid, exclude, families, excludeFamilies
 }
 
 // auditJobForSlot builds the AgentJob for audit slot m, including OpenLLMs
@@ -5593,7 +5698,7 @@ func openLLMsAuditRouting(a *CodeAudit) (weakest, paid string, exclude []string)
 func auditJobForSlot(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
 	in := auditJob(a, repo, m)
 	if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
-		in.GatewayWeakest, in.GatewayPaid, in.GatewayExclude = openLLMsAuditRouting(a)
+		in.GatewayWeakest, in.GatewayPaid, in.GatewayExclude, in.GatewayFamilies, in.GatewayExcludeFamilies = openLLMsAuditRouting(a)
 	}
 	return in
 }
@@ -5663,13 +5768,38 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 // poolUntil is when the owner's cooldown on a quota pool (by its key, as
 // auditSpentPoolKey names it) ends, or the zero time when none is running.
 func (t *auditSpentTracker) poolUntil(now time.Time, ownerID int64, pool string) time.Time {
+	u, _, _ := t.activeEntryPool(now, ownerID, pool)
+	return u
+}
+
+func (t *auditSpentTracker) activeEntryPool(now time.Time, ownerID int64, pool string) (until, at time.Time, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.until[auditSpentPoolMapKey{ownerID: ownerID, pool: pool}]
-	if !ok || !now.Before(e.until) {
-		return time.Time{}
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return time.Time{}, time.Time{}, false
 	}
-	return e.until
+	if !now.Before(e.until) {
+		delete(t.until, k)
+		return time.Time{}, time.Time{}, false
+	}
+	return e.until, e.at, true
+}
+
+func (t *auditSpentTracker) clearPoolIfMatch(ownerID int64, pool string, until, at time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return true
+	}
+	if e.until.Equal(until) && e.at.Equal(at) {
+		delete(t.until, k)
+		return true
+	}
+	return false
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {

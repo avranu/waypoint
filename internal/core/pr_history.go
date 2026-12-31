@@ -669,6 +669,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 	}
 	if *fp.Mergeable && (old.Mergeable == nil || !*old.Mergeable) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(bg, old.ID) })
 		if old.ArmedAt != nil {
 			s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })
 		}

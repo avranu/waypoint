@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,11 +170,30 @@ type nudgeStat struct {
 	Last  time.Time `json:"last"`
 }
 
-// evalHookNudge evaluates one PreToolUse(Bash|Read|Monitor) event and returns
-// a canonical harness.Reply (never a refusal) plus an optional postWrite
+// nudgeTools is the single source of truth for PreToolUse tools evaluated by
+// evalHookNudge and matched by Claude Code's hookNudge entry.
+var (
+	nudgeTools = []string{
+		harness.ToolBash,
+		harness.ToolRead,
+		harness.ToolMonitor,
+		harness.ToolGrep,
+		harness.ToolGlob,
+	}
+	nudgeToolMatcher = strings.Join(nudgeTools, "|")
+)
+
+// isNudgeTool reports whether PreToolUse events for tool name should be
+// evaluated by evalHookNudge.
+func isNudgeTool(name string) bool {
+	return slices.Contains(nudgeTools, name)
+}
+
+// evalHookNudge evaluates one PreToolUse(Bash|Read|Monitor|Grep|Glob) event and
+// returns a canonical harness.Reply (never a refusal) plus an optional postWrite
 // callback so nudge counters run after stdout is flushed.
 func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
-	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
+	if !isNudgeTool(in.ToolName) {
 		return harness.Reply{}, nil
 	}
 	var ti struct {
@@ -183,8 +203,18 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 		Bg       bool    `json:"run_in_background"`
 		Timeout  float64 `json:"timeout"`
 	}
-	if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "") {
-		return harness.Reply{}, nil
+	stepCmd, stepPath := "", ""
+	if in.ToolName == harness.ToolGrep || in.ToolName == harness.ToolGlob {
+		pat, path, ok := extractSearchArgs(in.ToolName, in.ToolInput)
+		if !ok || pat == "" {
+			return harness.Reply{}, nil
+		}
+		stepCmd, stepPath = pat, path
+	} else {
+		if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "") {
+			return harness.Reply{}, nil
+		}
+		stepCmd, stepPath = ti.Command, ti.FilePath
 	}
 	cwd := in.Cwd
 	if cwd == "" {
@@ -247,7 +277,7 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 		}
 	}
 	canTell := r == nil && !refused && !isNoBashRunnerJob() && c.sessionArm(cwd, in.SessionID, expSearchNudge) != "off"
-	if !ti.Bg && c.chainNudge(&in, cwd, chainStep(in.ToolName, ti.Command, ti.FilePath), canTell) {
+	if !ti.Bg && c.chainNudge(&in, cwd, chainStepIn(in.ToolName, stepCmd, stepPath, cwd), canTell) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}
 	const picReason = "a picture from this project's checkouts or scratchpads, a task's attachments, or wp shot (WP-1137)"
@@ -270,10 +300,10 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 	return rep, func() { c.countNudge(kind, hookCountWait(hookNudgeTimeout)) }
 }
 
-// hookClaudeNudge handles one PreToolUse(Bash|Read) event. Silent unless the
-// call matches a rule or reads a picture the session may look at unasked
-// (WP-1137); never fails and never refuses (WP-1411): a call the guard hook
-// refuses (hookRefusal) gets no note here.
+// hookClaudeNudge handles one PreToolUse(Bash|Read|Monitor|Grep|Glob) event.
+// Silent unless the call matches a rule or reads a picture the session may look
+// at unasked (WP-1137); never fails and never refuses (WP-1411): a call the
+// guard hook refuses (hookRefusal) gets no note here.
 func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
 	var in hookEventInput
 	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {

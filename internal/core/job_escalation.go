@@ -340,7 +340,7 @@ func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentMode
 	}) {
 		return ""
 	}
-	if a.Weakest == trustedAuditBar {
+	if isTrustedAuditBar(a.Weakest) {
 		return complexAudit
 	}
 	round := roundOfKey(a.requestKey)
@@ -682,18 +682,20 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 	}
 	if j.source == auditSource && target.cli == "opencode" && opencode.IsOpenLLMs(target.model) {
 		var a CodeAudit
-		err := t.QueryRowContext(ctx, `SELECT purpose, weakest, coalesce(target_family, ''), coalesce(author_model, '') FROM code_audits WHERE id = ?`, j.sourceID).
-			Scan(&a.Purpose, &a.Weakest, &a.targetFamily, &a.authorModel)
+		var excludeFams string
+		err := t.QueryRowContext(ctx, `SELECT purpose, weakest, coalesce(target_family, ''), coalesce(exclude_families, '[]'), coalesce(gateway_paid, ''), coalesce(author_model, '') FROM code_audits WHERE id = ?`, j.sourceID).
+			Scan(&a.Purpose, &a.Weakest, &a.targetFamily, &excludeFams, &a.gatewayPaid, &a.authorModel)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", j.cli, err
 		}
 		if err == nil {
+			a.excludeFamilies = listJSON(excludeFams)
 			if targetFam := modelFamilyOf(target.model); targetFam != "" && a.targetFamily != "" && !strings.EqualFold(targetFam, a.targetFamily) {
 				// Explicit non-virtual model target overrides an incompatible
 				// target_family exclude list while keeping the weakest bar.
 				a.targetFamily = ""
 			}
-			weakest, paid, exclude := openLLMsAuditRouting(&a)
+			weakest, paid, exclude, families, exFams := openLLMsAuditRouting(&a)
 			if weakest != "" {
 				obj["gateway_weakest"] = weakest
 			}
@@ -703,6 +705,16 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 			if len(exclude) > 0 {
 				if clean, cerr := cleanGatewayExclude(exclude); cerr == nil && len(clean) > 0 {
 					obj["gateway_exclude"] = clean
+				}
+			}
+			if len(families) > 0 {
+				if clean, cerr := cleanGatewayFamilies(families); cerr == nil && len(clean) > 0 {
+					obj["gateway_families"] = clean
+				}
+			}
+			if len(exFams) > 0 {
+				if clean, cerr := cleanGatewayFamilies(exFams); cerr == nil && len(clean) > 0 {
+					obj["gateway_exclude_families"] = clean
 				}
 			}
 		}
@@ -830,20 +842,26 @@ func escalationJobMatchesTarget(cli, jobModel, targetModel string) bool {
 	return true
 }
 
-func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owner int64, cli, model string) (time.Time, error) {
+func (s *Service) escalationRefusedUntil(ctx context.Context, q queryer, owner int64, cli, model string) (time.Time, error) {
 	const longest = 8 * 24 * time.Hour
-	var until time.Time
+	now := s.now()
 	rows, err := q.QueryContext(ctx, sqlEscalationRefusedQuery,
-		s.now().Add(-longest).UnixMilli(), owner, cli)
+		now.Add(-longest).UnixMilli(), owner, cli)
 	if err != nil {
-		return until, err
+		return time.Time{}, err
 	}
-	defer rows.Close()
+	type refusedCand struct {
+		at          int64
+		lifts       time.Time
+		isLimitOnly bool
+	}
+	var cands []refusedCand
 	for rows.Next() {
 		var at int64
 		var msg, rawInput string
 		if err := rows.Scan(&at, &msg, &rawInput); err != nil {
-			return until, err
+			_ = rows.Close()
+			return time.Time{}, err
 		}
 		var in jobEscalation
 		_ = json.Unmarshal([]byte(rawInput), &in)
@@ -858,9 +876,26 @@ func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owne
 		if t, ok := limitResetIn(msg, ended); ok && t.After(lifts) && t.Sub(ended) <= longest {
 			lifts = t
 		}
-		if lifts.After(until) {
-			until = lifts
+		said, isAgentErr := agentSaid(msg)
+		cands = append(cands, refusedCand{
+			at:          at,
+			lifts:       lifts,
+			isLimitOnly: isAgentErr && limitText(said) && !modelUnavailable(said, model),
+		})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return time.Time{}, err
+	}
+	pool := quotaPoolForCLI(cli, model)
+	var until time.Time
+	for _, c := range cands {
+		if c.isLimitOnly && c.lifts.After(now) && pool != "" &&
+			s.limitWasResetForPool(ctx, q, owner, pool, cliLimit{At: c.at, Until: c.lifts.UnixMilli()}, now) {
+			continue
+		}
+		if c.lifts.After(until) {
+			until = c.lifts
 		}
 	}
-	return until, rows.Err()
+	return until, nil
 }

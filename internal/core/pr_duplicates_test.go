@@ -330,7 +330,7 @@ func TestCIDoctorDuplicateIssuePRs(t *testing.T) {
 	}
 	byKey := map[string]CIFinding{}
 	for _, fn := range findings {
-		byKey[fn.key] = fn
+		byKey[fn.Key] = fn
 	}
 	fArmed, ok := byKey[fmt.Sprintf("duplicate_issue_prs:%d:acme/app:%s", f.ID, issArmed.Key)]
 	if !ok || fArmed.Level != "problem" || !strings.Contains(fArmed.Next, "wp pr supersede 101 --by 102") {

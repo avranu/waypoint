@@ -325,7 +325,7 @@ type Service struct {
 	codeRabbitInFlight   map[int64]int
 	codeRabbitPRInFlight map[int64]bool
 	tidyCache            sync.Map
-	botScreens           sync.Map
+	botScreens           botScreenCache
 	goneRepos            sync.Map
 	defaultBranches      sync.Map
 	botLogins            sync.Map
@@ -762,4 +762,77 @@ func (s *Service) escapeMachinePlaces(ctx context.Context, userID int64, machine
 		return nil, err
 	}
 	return out, nil
+}
+
+const botScreenCacheMax = 4096
+
+type botScreenCacheEntry struct {
+	why       string
+	transient bool
+	storedAt  time.Time
+	expiresAt time.Time
+}
+
+// botScreenCache is a bounded, mutex-guarded cache for botTextScreen verdicts.
+// Eviction is atomic and prunes expired entries before evicting the oldest
+// non-transient entry so active transient-error rate-limit backoffs survive
+// bursts of distinct texts, and every cached verdict (including clears) has a
+// bounded TTL (WP-2710, c12917, c12920).
+type botScreenCache struct {
+	mu      sync.Mutex
+	entries map[string]botScreenCacheEntry
+}
+
+func (c *botScreenCache) get(key string, now time.Time) (botScreenCacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return botScreenCacheEntry{}, false
+	}
+	if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+		delete(c.entries, key)
+		return botScreenCacheEntry{}, false
+	}
+	return e, true
+}
+
+func (c *botScreenCache) put(key string, e botScreenCacheEntry, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]botScreenCacheEntry)
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= botScreenCacheMax {
+		for k, v := range c.entries {
+			if !v.expiresAt.IsZero() && !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= botScreenCacheMax {
+			var evictKey string
+			var evictAt time.Time
+			evictTransient := true
+			for k, v := range c.entries {
+				if evictKey == "" ||
+					(evictTransient && !v.transient) ||
+					(evictTransient == v.transient && v.storedAt.Before(evictAt)) {
+					evictKey, evictAt, evictTransient = k, v.storedAt, v.transient
+				}
+			}
+			if evictKey != "" {
+				delete(c.entries, evictKey)
+			}
+		}
+	}
+	e.storedAt = now
+	c.entries[key] = e
+}
+
+// Clear drops all cached bot-text screening verdicts (for example when the
+// safety-screen model or provider configuration changes).
+func (c *botScreenCache) Clear() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
 }

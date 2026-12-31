@@ -1962,3 +1962,27 @@ func TestProductionDiffHashStabilityAndSensitivity(t *testing.T) {
 		t.Errorf("empty diff returned %q, want empty", got)
 	}
 }
+
+func TestRenderReconcilePromptDefaultsToParallelKeepSeparateAndWarnsOnStackDepth(t *testing.T) {
+	p := RenderReconcilePrompt(ReconcileContext{
+		PRA:          PRSummary{ID: 1, Repo: "me/app", Number: 10, BaseRef: "main", HeadRef: "a"},
+		PRB:          PRSummary{ID: 2, Repo: "me/app", Number: 11, BaseRef: "main", HeadRef: "b"},
+		CheckedOutPR: 10,
+		OtherPR:      11,
+		Signal:       OverlapSignal{Severity: SeverityMedium, Reasons: []string{ReasonFileOverlap}},
+	}, ModeAssessAndApply, nil)
+	for _, want := range []string{
+		"prefer parallel independent PRs",
+		"`keep_separate` (DEFAULT",
+		"parent_pr_number: 0",
+		"multiple review/audit rounds",
+		"depth >= 2",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("expected prompt to contain %q", want)
+		}
+	}
+	if strings.Index(p, "`keep_separate`") > strings.Index(p, "`stack`:") {
+		t.Errorf("expected keep_separate to appear before stack in prompt")
+	}
+}

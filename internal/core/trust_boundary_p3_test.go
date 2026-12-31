@@ -532,6 +532,14 @@ func TestTrustBoundaryP3_TaskPrepExcludesUnreviewedAgentComments(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.s.bg.Wait()
+	// No model yet: the agent comment is held, only the person's is read.
+	_, _, held, _, err := e.s.prepText(context.Background(), iss2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(held) != 1 || held[0] != "Human note." {
+		t.Fatalf("prepText included an unscreened agent comment: %v", held)
+	}
 	withCleanScreenModel(t, e.s)
 	if err := e.s.runScreen(e.ctx, iss2.ID); err != nil {
 		t.Fatalf("runScreen: %v", err)
@@ -569,10 +577,13 @@ func (c cleanScreenLLM) Complete(ctx context.Context, p *AIProvider, model, syst
 
 // withCleanScreenModel configures a safety screen model that flags nothing:
 // relayed bot text and agent-filed tasks fail closed without one (WP-2710).
-// Only the screen task is set up.
+// Only the screen task is set up. It waits for background screens on both
+// sides of the change: one still in flight reads s.LLM, and one rescheduled
+// by the new model would make a following runScreen return early (c12657).
 func withCleanScreenModel(t *testing.T, s *Service) {
 	t.Helper()
 	ctx := context.Background()
+	s.bg.Wait()
 	if _, ok := s.LLM.(cleanScreenLLM); !ok {
 		s.LLM = cleanScreenLLM{inner: s.LLM}
 	}
@@ -594,6 +605,7 @@ func withCleanScreenModel(t *testing.T, s *Service) {
 	if err := s.SetAITask(ctx, SystemActor(), "task_safety", id, "opencode/big-pickle", nil); err != nil {
 		t.Fatal(err)
 	}
+	s.bg.Wait()
 }
 
 // isScreenPrompt says a model request is the safety screen's.
