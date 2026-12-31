@@ -573,6 +573,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		}
 	}
 	inserted := false
+	var insertedSpans []insertedQuotaSpan
 	type exhaustedHit struct {
 		span     string
 		pct      float64
@@ -583,6 +584,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	err = s.write(ctx, actor, func(t *tx) error {
 		hit = nil
 		inserted = false
+		insertedSpans = nil
 		changed := false
 		for _, item := range []struct {
 			name string
@@ -631,6 +633,9 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				return err
 			}
 			inserted = true
+			if w.ResetsAt > now {
+				insertedSpans = append(insertedSpans, insertedQuotaSpan{span: name, resetsAt: w.ResetsAt})
+			}
 			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, account, at, w.ResetsAt); err != nil {
 					return err
@@ -657,9 +662,16 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		})
 	}
 	if inserted {
+		resetWake := s.reconcileQuotaResets(ctx, uid, pool, account, insertedSpans, at, now)
+		if s.reconcileAuditSpentPool(ctx, uid, pool, msTime(now)) {
+			resetWake = true
+		}
 		s.wakeQuotaPausedSteps(ctx, uid, pool)
-		if pool == QuotaPoolClaude {
+		if pool == QuotaPoolClaude || resetWake {
 			s.wakeQuotaHeldBabysits(ctx, uid)
+			if resetWake {
+				s.wakeLimitWaitingBabysits(ctx, uid)
+			}
 			s.kickRunners()
 		}
 	}
