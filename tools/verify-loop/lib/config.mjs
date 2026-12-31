@@ -1,0 +1,115 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const DEFAULT_HARD_TIMEOUT_MS = 2 * 60 * 60_000; // 2h egregious-stall backstop
+export const DEFAULT_STALL_PROBE_IDLE_MS = 10 * 60_000;
+export const DEFAULT_LONG_RUN_PROBE_MS = 25 * 60_000;
+export const DEFAULT_STALL_PROBE_INTERVAL_MS = 10 * 60_000;
+export const DEFAULT_FORCE_LLM_STALL_AFTER_MS = 45 * 60_000;
+export const DEFAULT_STEP_TIMEOUT_MS = 20 * 60_000;
+export const DEFAULT_DASHBOARD_PORT = 21580;
+
+export const DEFAULT_MODELS = Object.freeze({
+  investigator: Object.freeze({
+    runner: 'opencode',
+    model: 'basalt-eshu/qwen4-35b-a3b-abliterated',
+    label: 'Qwen4 35B-A3B (Basalt eshu)',
+  }),
+  reviewer: Object.freeze({
+    runner: 'opencode',
+    model: 'basalt-eshu/qwen4-35b-a3b-abliterated',
+    label: 'Qwen4 35B-A3B Adversarial Reviewer (Basalt eshu)',
+  }),
+  crossVerifier: Object.freeze({
+    runner: 'opencode',
+    model: 'opencode/deepseek-v4.1-flash-free',
+    freeFallbacks: Object.freeze(['opencode/muse-ember-1.1-free']),
+    paidFallbacks: Object.freeze([
+      'opencode-go/deepseek-v4.1-flash',
+      'opencode-go/muse-ember-1.1',
+    ]),
+    label: 'DeepSeek V4.1 Flash 1214 Free (Cross-Family Verifier)',
+  }),
+  stallInvestigator: Object.freeze({
+    runner: 'opencode',
+    model: 'opencode/deepseek-v4.1-flash-free',
+    freeFallbacks: Object.freeze(['basalt-eshu/qwen4-35b-a3b-abliterated']),
+    paidFallbacks: Object.freeze([]),
+    label: 'Stall Investigator (Free/Local)',
+  }),
+});
+
+export function resolveBin(name, fallbacks = []) {
+  for (const cand of fallbacks) {
+    if (cand && fs.existsSync(cand)) return cand;
+  }
+  return name;
+}
+
+export function buildConfig(overrides = {}) {
+  const hostHome = overrides.hostHome || os.homedir();
+  const adapterName = overrides.adapter || 'waypoint-requests';
+  const stateDir =
+    overrides.stateDir ||
+    path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
+
+  const allowGoFallback = Boolean(overrides.allowGoFallback);
+
+  const crossVerifier = {
+    ...DEFAULT_MODELS.crossVerifier,
+    ...(overrides.models?.crossVerifier || {}),
+  };
+
+  return {
+    adapter: adapterName,
+    stateDir,
+    rubricExtensionsFile:
+      overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md'),
+    workspaceAccess: overrides.workspaceAccess || 'ro',
+    hostHome,
+    projectsRoot: overrides.projectsRoot || '/projects',
+    opencodeBin:
+      overrides.opencodeBin ||
+      resolveBin('opencode', [
+        path.join(hostHome, '.bun', 'bin', 'opencode'),
+        path.join(hostHome, '.local', 'bin', 'opencode'),
+        '/usr/local/bin/opencode',
+      ]),
+    wpBin:
+      overrides.wpBin ||
+      resolveBin('wp', [
+        path.join(hostHome, '.local', 'bin', 'wp'),
+        '/usr/local/bin/wp',
+      ]),
+    dockerBin: overrides.dockerBin || 'docker',
+    dockerImage: overrides.dockerImage || '',
+    sandboxMode: overrides.sandboxMode || 'auto', // 'docker' | 'auto' | 'host'
+    allowGoFallback,
+    dryRun: overrides.dryRun !== false,
+    limit: Number.isFinite(overrides.limit) && overrides.limit > 0 ? overrides.limit : 0,
+    dashboardPort:
+      Number.isFinite(overrides.dashboardPort) && overrides.dashboardPort > 0
+        ? overrides.dashboardPort
+        : DEFAULT_DASHBOARD_PORT,
+    dashboardHost: overrides.dashboardHost || '0.0.0.0',
+    maxStageRetries: overrides.maxStageRetries ?? 2,
+    timeouts: {
+      hardTimeoutMs: overrides.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS,
+      stepTimeoutMs: overrides.stepTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS,
+      stallProbeIdleMs: overrides.stallProbeIdleMs ?? DEFAULT_STALL_PROBE_IDLE_MS,
+      longRunProbeMs: overrides.longRunProbeMs ?? DEFAULT_LONG_RUN_PROBE_MS,
+      stallProbeIntervalMs: overrides.stallProbeIntervalMs ?? DEFAULT_STALL_PROBE_INTERVAL_MS,
+      forceLlmStallAfterMs: overrides.forceLlmStallAfterMs ?? DEFAULT_FORCE_LLM_STALL_AFTER_MS,
+    },
+    models: {
+      investigator: { ...DEFAULT_MODELS.investigator, ...(overrides.models?.investigator || {}) },
+      reviewer: { ...DEFAULT_MODELS.reviewer, ...(overrides.models?.reviewer || {}) },
+      crossVerifier,
+      stallInvestigator: {
+        ...DEFAULT_MODELS.stallInvestigator,
+        ...(overrides.models?.stallInvestigator || {}),
+      },
+    },
+  };
+}
