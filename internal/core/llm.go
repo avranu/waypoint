@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // LLM is what Waypoint needs from a language model provider: the models it
@@ -203,8 +205,18 @@ func (c *httpLLM) send(ctx context.Context, p *AIProvider, method, path string, 
 		}
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
-		errType, errCode, hasEnv := gatewayErrorFields(string(eb))
-		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv, served: resp.Header.Get(servedModelHeader)}
+		rawBody := string(eb)
+		errType, errCode, hasEnv := gatewayErrorFields(rawBody)
+		le := &llmError{
+			status:        resp.StatusCode,
+			body:          excerpt(rawBody, 300),
+			errType:       errType,
+			errCode:       errCode,
+			hasEnvelope:   hasEnv,
+			cooldownHint:  hasCooldownOrLimitSignal(rawBody),
+			candidateHint: strings.Contains(strings.ToLower(rawBody), "candidate"),
+			served:        resp.Header.Get(servedModelHeader),
+		}
 		wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if ok {
 			le.retryAfter = wait
@@ -246,14 +258,43 @@ type modelError struct{ name, code, msg string }
 
 func (e *modelError) Error() string { return e.name + ": " + e.msg }
 
+// noModelAtBar reports whether a streamed/provider error is the gateway's
+// no_model_at_bar refusal (sent over SSE after HTTP 200 headers were flushed,
+// where no HTTP 503 status or Retry-After header can be carried; WP-2951).
+func (e *modelError) noModelAtBar() bool {
+	if e == nil {
+		return false
+	}
+	if strings.EqualFold(e.code, gatewayNoModelAtBar) {
+		return true
+	}
+	if strings.EqualFold(e.name, "api_error") || strings.EqualFold(e.name, "server_error") {
+		low := strings.ToLower(e.msg)
+		return strings.Contains(low, "nothing at the quality bar") || strings.Contains(low, gatewayNoModelAtBar)
+	}
+	return false
+}
+
 type llmError struct {
-	status      int
-	body        string
-	retryAfter  time.Duration
-	errType     string
-	errCode     string
-	hasEnvelope bool
-	served      string
+	status        int
+	body          string
+	retryAfter    time.Duration
+	errType       string
+	errCode       string
+	hasEnvelope   bool
+	cooldownHint  bool
+	candidateHint bool
+	served        string
+}
+
+// hasCooldownOrLimitSignal reports whether a gateway error message indicates
+// candidate models exist at the bar but are temporarily cooling down or at a
+// limit (as opposed to permanent structural unavailability; WP-2951).
+func hasCooldownOrLimitSignal(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "cooling down") ||
+		strings.Contains(low, "at a limit") ||
+		strings.Contains(low, "at limit")
 }
 
 // envelope returns the gateway error type and code parsed before body
@@ -564,8 +605,12 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 		if a.priority != "" {
 			routing["priority"] = a.priority
 		}
-		if a.weakest != "" {
-			routing["weakest"] = a.weakest
+		w, err := opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
+		if w != nil {
+			routing["weakest"] = w
 		}
 		if len(routing) > 0 {
 			body["routing"] = routing

@@ -159,6 +159,9 @@ func (s *Service) ReviewRequest(ctx context.Context, actor *Actor, ref string) (
 	if _, err := s.reqReviews.Enqueue(ctx, r.ID, true); err != nil {
 		return nil, err
 	}
+	// A human explicitly requesting a retry probes past any local free-bar
+	// cooldown (leaving daily-quota parks and other tasks intact; WP-2951).
+	s.clearTaskFreeBarPark(requestReviewAITask)
 	s.queueRequestReview(r.ID)
 	return s.PeekRequest(ctx, actor, ref)
 }
@@ -267,6 +270,8 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 	if s.requestReviewAIWait(ctx, chain) != nil {
 		return
 	}
+	// Aged-out historical open request bounds in PendingSweepIDs remain scoped
+	// to WP-2615 so WP-2951 only adds gateway cooldown backoff here.
 	ids, err := s.reqReviews.PendingSweepIDs(ctx, requestReviewStaleAfter, requestReviewRetryAfter, requestReviewMaxAttempts, requestReviewSweepLimit)
 	if err != nil {
 		if readFault(err) {
@@ -281,43 +286,10 @@ func (s *Service) sweepRequestReviews(ctx context.Context) {
 
 // requestReviewAIWait reports whether every provider in chain is currently
 // parked on daily quota or busy (mirroring screenAIWait in ai_budget.go so
-// quota parks wait cleanly without burning attempts; audit #4907.2).
-func (s *Service) requestReviewAIWait(_ context.Context, chain []ChainModel) *aiWaitError {
-	if len(chain) == 0 {
-		return nil
-	}
-	pids := map[int64]bool{}
-	for _, cm := range chain {
-		if cm.CLI != "" {
-			return nil
-		}
-		pids[cm.ProviderID] = true
-	}
-	now := s.now()
-	b := &s.aib
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var first *aiWaitError
-	for pid := range pids {
-		w := &aiWaitError{why: "quota"}
-		if pk, ok := b.parked[pid]; ok && now.Before(pk.until) {
-			w.until = pk.until
-		} else {
-			w.why = "busy"
-			for k, bp := range b.busy {
-				if k.pid == pid && k.priority == "" && bp.task == requestReviewAITask && now.Before(bp.until) && bp.until.After(w.until) {
-					w.until = bp.until
-				}
-			}
-		}
-		if w.until.IsZero() {
-			return nil
-		}
-		if first == nil || w.until.Before(first.until) {
-			first = w
-		}
-	}
-	return first
+// quota/cooldown parks wait cleanly without burning attempts; audit #4907.2,
+// WP-2951).
+func (s *Service) requestReviewAIWait(ctx context.Context, chain []ChainModel) *aiWaitError {
+	return s.taskChainWait(ctx, requestReviewAITask, chain)
 }
 
 // requestReviewChain resolves the competent free/low-cost OpenLLMs model chain
@@ -428,7 +400,15 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 		}
 		return
 	}
-	if s.requestReviewAIWait(ctx, chain) != nil {
+	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
+	exclude := requestReviewExclude(filingFam)
+	callChain := chain
+	if len(exclude) > 0 {
+		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
+			callChain = filtered
+		}
+	}
+	if s.requestReviewAIWait(ctx, callChain) != nil {
 		return
 	}
 	started, err := s.reqReviews.MarkRunning(ctx, requestID)
@@ -468,15 +448,9 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 	}
 	prompt, truncated := requestreview.BuildPrompt(in)
 
-	filingFam := requestFilingFamily(in.FilingModel, in.Agent)
-	exclude := requestReviewExclude(filingFam)
-	callChain := chain
 	callCtx := baseCtx
 	if len(exclude) > 0 {
 		callCtx = withGatewayExclude(baseCtx, exclude)
-		if filtered := filterCrossFamilyChain(chain, filingFam); len(filtered) > 0 {
-			callChain = filtered
-		}
 	}
 
 	var ans requestreview.Answer
@@ -511,6 +485,8 @@ func (s *Service) runRequestReview(ctx context.Context, requestID int64) {
 			// once the park lifts.
 			if rerr := s.reqReviews.RequeueWait(ctx, requestID); rerr != nil {
 				s.log.WarnContext(ctx, "request review: requeue on wait", "request", requestID, "err", rerr)
+			} else {
+				s.log.InfoContext(ctx, "request review deferred while gateway cools down", "request", requestID, "why", waitErr.why, "until", waitErr.until.UTC().Format(time.RFC3339))
 			}
 			return
 		}
@@ -604,6 +580,9 @@ func shouldFallbackWithoutExclude(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
+	if isTransientBarCooldown(err) {
+		return false
+	}
 	var le *llmError
 	if errors.As(err, &le) {
 		if le.noModelAtBar() {
@@ -623,6 +602,9 @@ func shouldFallbackWithoutExclude(err error) bool {
 	}
 	var me *modelError
 	if errors.As(err, &me) {
+		if me.noModelAtBar() {
+			return true
+		}
 		return classifyModelError(err) == "unavailable"
 	}
 	return false

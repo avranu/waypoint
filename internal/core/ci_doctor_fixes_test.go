@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -151,7 +152,7 @@ func TestSweepCIHealthPartialTellsHostsKeepsKeys(t *testing.T) {
 	if n := told(); n != 1 {
 		t.Fatalf("told %d times after a partial sweep, want the silent host once", n)
 	}
-	if !has(ciNotifiedKey + "host_silent:runner2") {
+	if !has(fmt.Sprintf("%shost_silent:%d:runner2", ciNotifiedKey, be.f.ID)) {
 		t.Errorf("the silent host's key wasn't kept")
 	}
 	if !has(old) {

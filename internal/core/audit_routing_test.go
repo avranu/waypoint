@@ -801,7 +801,7 @@ func TestGatewayRoutingHintsContract(t *testing.T) {
 			t.Fatalf("top-level contract broken: %v", payload)
 		}
 		rt, _ := payload["routing"].(map[string]any)
-		if rt["paid"] != "fallback" || rt["weakest"] != reviewFloorBar || rt["purpose"] != "audit" || rt["session_key"] != "pr:77" {
+		if rt["paid"] != "fallback" || !weakestMatches(rt["weakest"], reviewFloorBar) || rt["purpose"] != "audit" || rt["session_key"] != "pr:77" {
 			t.Fatalf("routing object = %v", rt)
 		}
 		rawFams, _ := rt["prior_families"].([]any)

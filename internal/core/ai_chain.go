@@ -461,8 +461,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		if p.ID == gwID {
 			w := s.askParkedTask(p.ID, names, priorityOf(ctx), aiTaskOf(ctx))
-			if w == nil && routing != nil && !routing.safetyFloor && routing.paid == "never" {
-				w = s.askParkedTask(p.ID, freeBarParkNames(aiTaskOf(ctx), names), priorityOf(ctx), aiTaskOf(ctx))
+			if w == nil {
+				if key, isolated := barParkKey(routing, aiTaskOf(ctx), names); isolated {
+					w = s.askParkedTask(p.ID, key, priorityOf(ctx), aiTaskOf(ctx))
+				}
 			}
 			if w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
 				if !retrying {

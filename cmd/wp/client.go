@@ -215,8 +215,8 @@ func (c *cli) emit(raw []byte, text func() string) error {
 		if err != nil {
 			return err
 		}
-		c.println(string(b))
-		return nil
+		_, err = fmt.Fprintln(c.out, string(b))
+		return err
 	}
 	s := text()
 	if s != "" && !strings.HasSuffix(s, "\n") {

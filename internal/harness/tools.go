@@ -393,11 +393,10 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 	}
 	return b
 }
-
 func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
 	args := decodeMap(rawArgs)
-	lowTool := strings.ToLower(strings.TrimSpace(rawTool))
-	switch lowTool {
+	low := strings.ToLower(strings.TrimSpace(rawTool))
+	switch low {
 	case "bash", "shell":
 		out := map[string]any{}
 		if cmd := firstString(args, "command", "cmd"); cmd != "" {
@@ -432,18 +431,19 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 		}
 		return ToolWrite, marshalCanonical(out, rawArgs)
 	case "edit", "multiedit", "patch", "apply_patch":
-		isPatchTool := lowTool == "patch" || lowTool == "apply_patch"
-		if lowTool == "apply_patch" ||
-			(args != nil && firstString(args, "patchText", "patch") != "") ||
-			(isPatchTool && args != nil && firstString(args, "input") != "") {
-			if patchText := firstString(args, "patchText", "patch", "input"); patchText != "" {
-				var paths []string
-				if p := firstString(args, "filePath", "file_path", "path"); p != "" {
-					paths = append(paths, p)
-				}
-				cwd := firstString(args, "workdir", "cwd", "working_directory")
-				return codexPatchEdit(patchText, paths, cwd, rawArgs)
+		patchText := firstString(args, "patchText", "patch")
+		if (low == "apply_patch" || low == "patch") && patchText == "" {
+			patchText = firstString(args, "input")
+		}
+		if patchText != "" {
+			var paths []string
+			if p := firstString(args, "filePath", "file_path", "path"); p != "" {
+				paths = append(paths, p)
 			}
+			cwd := firstString(args, "workdir", "cwd", "working_directory")
+			return codexPatchEdit(patchText, paths, cwd, rawArgs)
+		}
+		if low == "apply_patch" {
 			return normalizeCodexTool("apply_patch", rawArgs)
 		}
 		if args != nil {
@@ -517,48 +517,45 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 			if p := firstString(args, "prompt", "message", "task"); p != "" {
 				out["prompt"] = p
 			}
-			if mod := firstString(args, "model"); mod != "" {
-				out["model"] = mod
-			}
 			return ToolAgent, marshalCanonical(out, rawArgs)
 		}
 		return ToolAgent, rawArgs
 	case "grep":
 		if args != nil {
+			out := maps.Clone(args)
 			if p := firstString(args, "pattern", "query"); p != "" {
-				out := maps.Clone(args)
 				out["pattern"] = p
-				return ToolGrep, marshalCanonical(out, rawArgs)
 			}
+			return ToolGrep, marshalCanonical(out, rawArgs)
 		}
 		return ToolGrep, rawArgs
 	case "glob", "list":
 		if args != nil {
+			out := maps.Clone(args)
 			if p := firstString(args, "pattern", "path"); p != "" {
-				out := maps.Clone(args)
 				out["pattern"] = p
-				return ToolGlob, marshalCanonical(out, rawArgs)
 			}
+			return ToolGlob, marshalCanonical(out, rawArgs)
 		}
 		return ToolGlob, rawArgs
 	case "question":
 		return ToolAskUserQuestion, normalizeOpenCodeQuestions(rawArgs)
 	case "webfetch", "web_fetch":
 		if args != nil {
+			out := maps.Clone(args)
 			if u := firstString(args, "url", "URL"); u != "" {
-				out := maps.Clone(args)
 				out["url"] = u
-				return ToolWebFetch, marshalCanonical(out, rawArgs)
 			}
+			return ToolWebFetch, marshalCanonical(out, rawArgs)
 		}
 		return ToolWebFetch, rawArgs
 	case "websearch", "web_search":
 		if args != nil {
-			if q := firstString(args, "query"); q != "" {
-				out := maps.Clone(args)
+			out := maps.Clone(args)
+			if q := firstString(args, "query", "Query"); q != "" {
 				out["query"] = q
-				return ToolWebSearch, marshalCanonical(out, rawArgs)
 			}
+			return ToolWebSearch, marshalCanonical(out, rawArgs)
 		}
 		return ToolWebSearch, rawArgs
 	case "skill":

@@ -144,7 +144,7 @@ func TestRequestReviewDispatchesViaOpenLLMsAndExcludesFilingFamily(t *testing.T)
 	if got.Routing["paid"] != "never" {
 		t.Errorf("routing.paid = %v, want never", got.Routing["paid"])
 	}
-	if got.Routing["weakest"] != elevatedAuditBar {
+	if !weakestMatches(got.Routing["weakest"], elevatedAuditBar) {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
 	if len(got.Messages) < 2 || !strings.Contains(got.Messages[1].Content, "GOMEMLIMIT=2GiB") {
@@ -3099,7 +3099,7 @@ func TestRequestReviewDefenseInDepthOnUnverifiedDownload(t *testing.T) {
 	}
 	got := calls[0]
 	// 1. Model floor bar must be elevatedAuditBar ("claude haiku"), not reviewFloorBar.
-	if got.Routing["weakest"] != elevatedAuditBar {
+	if !weakestMatches(got.Routing["weakest"], elevatedAuditBar) {
 		t.Errorf("routing.weakest = %v, want %q", got.Routing["weakest"], elevatedAuditBar)
 	}
 	// 2. Prompt must include visible sibling projects (GD, CA) with credentials stripped,
@@ -3184,7 +3184,11 @@ func TestRequestReviewFloorMissDoesNotParkCodeReview(t *testing.T) {
 	if w := r.s.askParkedTask(gwID, freeBarParkNames(requestReviewAITask, "review,free"), "", requestReviewAITask); w == nil {
 		t.Fatalf("expected request_review to be parked after no_model_at_bar + Retry-After")
 	}
-	if w := r.s.requestReviewAIWait(r.ctx, []ChainModel{{ProviderID: gwID, Model: gatewayReviewRoute}}); w == nil {
+	chain, err := r.s.requestReviewChain(r.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := r.s.requestReviewAIWait(r.ctx, chain); w == nil {
 		t.Fatalf("expected requestReviewAIWait to report the floor-miss wait")
 	}
 	// Code review sharing "review,free" at reviewFloorBar MUST NOT be parked!

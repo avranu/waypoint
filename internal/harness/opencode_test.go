@@ -362,3 +362,66 @@ func TestOpenCodeEncodeDecisions(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenCodeAndAntigravityUnifiedToolNormalization(t *testing.T) {
+	// OpenCode view alias + large offset integer preserved.
+	tool, args := NormalizeTool("opencode", "view", json.RawMessage(`{"filePath":"x.go","offset":9007199254740993,"limit":25}`))
+	if tool != ToolRead || !strings.Contains(string(args), `"file_path":"x.go"`) || !strings.Contains(string(args), `9007199254740993`) || !strings.Contains(string(args), `"limit":25`) {
+		t.Fatalf("opencode view = (%q, %s)", tool, args)
+	}
+
+	// OpenCode patch accepts "input" fallback alongside "patchText"/"patch".
+	patch := "*** Begin Patch\n*** Update File: main.go\n-old\n+new\n*** End Patch"
+	tool, args = NormalizeTool("opencode", "patch", json.RawMessage(`{"input":`+mustJSON(t, patch)+`,"cwd":"/repo"}`))
+	if tool != ToolEdit || !strings.Contains(string(args), `"/repo/main.go"`) || !strings.Contains(string(args), `"edits":[`) {
+		t.Fatalf("opencode patch(input) = (%q, %s)", tool, args)
+	}
+
+	// OpenCode grep preserves path/include while canonicalizing query -> pattern.
+	tool, args = NormalizeTool("opencode", "grep", json.RawMessage(`{"query":"needle","path":"src","include":"*.go"}`))
+	if tool != ToolGrep || !strings.Contains(string(args), `"pattern":"needle"`) || !strings.Contains(string(args), `"path":"src"`) || !strings.Contains(string(args), `"include":"*.go"`) {
+		t.Fatalf("opencode grep = (%q, %s)", tool, args)
+	}
+
+	// OpenCode list alias maps path -> pattern while preserving extra fields.
+	tool, args = NormalizeTool("opencode", "list", json.RawMessage(`{"path":"internal/","depth":2}`))
+	if tool != ToolGlob || !strings.Contains(string(args), `"pattern":"internal/"`) || !strings.Contains(string(args), `"depth":2`) {
+		t.Fatalf("opencode list = (%q, %s)", tool, args)
+	}
+
+	// OpenCode webfetch/websearch canonicalize URL/Query while preserving extra fields.
+	tool, args = NormalizeTool("opencode", "webfetch", json.RawMessage(`{"URL":"https://example.com","format":"markdown"}`))
+	if tool != ToolWebFetch || !strings.Contains(string(args), `"url":"https://example.com"`) || !strings.Contains(string(args), `"format":"markdown"`) {
+		t.Fatalf("opencode webfetch = (%q, %s)", tool, args)
+	}
+	tool, args = NormalizeTool("opencode", "web_search", json.RawMessage(`{"Query":"waypoint","num":5}`))
+	if tool != ToolWebSearch || !strings.Contains(string(args), `"query":"waypoint"`) || !strings.Contains(string(args), `"num":5`) {
+		t.Fatalf("opencode web_search = (%q, %s)", tool, args)
+	}
+
+	// OpenCode skill maps name/skill -> Skill{skill}.
+	tool, args = NormalizeTool("opencode", "skill", json.RawMessage(`{"name":"pr-workflow"}`))
+	if tool != "Skill" || !strings.Contains(string(args), `"skill":"pr-workflow"`) {
+		t.Fatalf("opencode skill = (%q, %s)", tool, args)
+	}
+
+	// OpenCode task preserves model and falls back description to prompt.
+	tool, args = NormalizeTool("opencode", "task", json.RawMessage(`{"agent":"explore","prompt":"find files","model":"flash"}`))
+	if tool != ToolAgent || !strings.Contains(string(args), `"subagent_type":"explore"`) || !strings.Contains(string(args), `"description":"find files"`) || !strings.Contains(string(args), `"model":"flash"`) {
+		t.Fatalf("opencode task = (%q, %s)", tool, args)
+	}
+
+	// Antigravity search_web, read_url_content, and send_message.
+	tool, args = NormalizeTool("antigravity", "search_web", json.RawMessage(`{"query":"go json"}`))
+	if tool != ToolWebSearch || !strings.Contains(string(args), `"query":"go json"`) {
+		t.Fatalf("antigravity search_web = (%q, %s)", tool, args)
+	}
+	tool, args = NormalizeTool("antigravity", "read_url_content", json.RawMessage(`{"Url":"https://example.org"}`))
+	if tool != ToolWebFetch || !strings.Contains(string(args), `"url":"https://example.org"`) {
+		t.Fatalf("antigravity read_url_content = (%q, %s)", tool, args)
+	}
+	tool, args = NormalizeTool("antigravity", "send_message", json.RawMessage(`{"Recipient":"sub-1","Message":"hello"}`))
+	if tool != "SendMessage" || !strings.Contains(string(args), `"to":"sub-1"`) || !strings.Contains(string(args), `"message":"hello"`) {
+		t.Fatalf("antigravity send_message = (%q, %s)", tool, args)
+	}
+}

@@ -9,7 +9,10 @@ import (
 )
 
 // verifyMax bounds the model calls one push can cost.
-const verifyMax = 10
+const (
+	verifyMax      = 10
+	fixCheckAITask = "fix_check"
+)
 
 const verifySystem = `You check whether a code review finding still applies to the code as it is now.
 You get the finding and the file twice: as it was when the finding was raised, and as it is now. Lines may have moved.
@@ -52,8 +55,8 @@ var verifySchema = map[string]any{
 
 // verifyOutcome counts what checking earlier findings found.
 type verifyOutcome struct {
-	checked, fixed, present, unclear, skipped int
-	log                                       []ModelAttempt
+	checked, fixed, present, unclear, skipped, deferred int
+	log                                                 []ModelAttempt
 }
 
 func (v verifyOutcome) summary() string {
@@ -133,6 +136,11 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	var verdicts []verdict
 	var unchanged []int64
+	// Deferred findings stay unchecked until a later push so fix_check
+	// cooldown never blocks paid-allowed PR reviews (post-cooldown resume is
+	// tracked in WP-2960).
+	var deferred bool
+	var deferredUntil time.Time
 	for _, fnd := range sr.findings {
 		if fnd.State != FindingOpen || fnd.checkedSHA == head || fnd.Path == "" || fnd.headSHA == "" {
 			continue
@@ -146,6 +154,16 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		}
 		if now.err == nil && then.text == now.text {
 			unchanged = append(unchanged, fnd.ID)
+			continue
+		}
+		if deferred {
+			out.deferred++
+			continue
+		}
+		if w := s.taskChainWait(ctx, fixCheckAITask, chain); w != nil {
+			deferred = true
+			deferredUntil = w.until
+			out.deferred++
 			continue
 		}
 		line, radius := 0, 40
@@ -165,7 +183,7 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 			Reason  string `json:"reason"`
 		}
 		checked++
-		vctx := withGatewayRouting(aiContext(ctx, "fix_check"), fixCheckRouting(r.ID))
+		vctx := withGatewayRouting(aiContext(ctx, fixCheckAITask), fixCheckRouting(r.ID))
 		if fixToolCfg != nil {
 			vctx = withLLMTools(vctx, fixToolCfg)
 		}
@@ -175,7 +193,26 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 			if ctx.Err() != nil {
 				break
 			}
+			var waitErr *aiWaitError
+			// Only treat the whole sweep as deferred on aiWaitError when every
+			// runnable entry in chain is actually parked; if an unparked
+			// fallback provider failed on this single finding (e.g. bad_output),
+			// keep checking the rest (Audit #6944.4).
+			if errors.As(err, &waitErr) && s.taskChainWait(ctx, fixCheckAITask, chain) != nil {
+				deferred = true
+				deferredUntil = waitErr.until
+				out.deferred++
+				continue
+			}
 			s.log.WarnContext(ctx, "verify a finding", "finding", fnd.ID, "err", err)
+			// When every attempt in this call ended in no_model_at_bar (or a
+			// parked rate_limit) with no unparked fallback trying and failing
+			// for its own reason, skip the remaining findings on the same push
+			// because they share the identical chain and routing (WP-2951).
+			if allAttemptsBarBlocked(attempts) {
+				deferred = true
+				out.deferred++
+			}
 			continue
 		}
 		out.checked++
@@ -190,6 +227,13 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 			out.unclear++
 		}
 		verdicts = append(verdicts, v)
+	}
+	if out.deferred > 0 {
+		if !deferredUntil.IsZero() {
+			s.log.InfoContext(ctx, "verify findings deferred while gateway cools down", "run", r.ID, "deferred", out.deferred, "until", deferredUntil.UTC().Format(time.RFC3339))
+		} else {
+			s.log.InfoContext(ctx, "verify findings deferred after no_model_at_bar", "run", r.ID, "deferred", out.deferred)
+		}
 	}
 	if len(verdicts) == 0 && len(unchanged) == 0 {
 		return out
@@ -230,4 +274,24 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 	}
 	s.closeFindingThreads(ctx, pr, toClose)
 	return out
+}
+
+// allAttemptsBarBlocked reports whether a failed chain call saw at least one
+// no_model_at_bar refusal and every attempt in the call was bar-blocked (never
+// an unparked fallback failing for its own per-finding reason, including a real
+// HTTP 429 from a direct provider; Audit #7002.5).
+func allAttemptsBarBlocked(attempts []ModelAttempt) bool {
+	sawNoBar := false
+	for _, a := range attempts {
+		switch {
+		case a.Outcome == "no_model_at_bar":
+			sawNoBar = true
+		case a.Outcome == "rate_limit" && a.status == 0 && a.providerID == 0:
+			// Locally skipped parked gateway batch (ai_chain.go records no
+			// HTTP status or providerID); a real provider HTTP 429 has status>0.
+		default:
+			return false
+		}
+	}
+	return sawNoBar
 }
