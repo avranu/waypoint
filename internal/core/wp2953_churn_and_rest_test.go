@@ -1924,3 +1924,188 @@ func TestCancelHeldChurnDiagnosisStaleJobIDLeavesRunnerJobUntouched(t *testing.T
 		t.Fatalf("stale b.JobID cancelled runner job #%d (state=%q), want queued untouched (7163.2)", jobID, st)
 	}
 }
+
+// WP-2953 (c13005, c13006):
+//   - A finished ChurnDiagnose round whose agent wrote a bare Question without
+//     Because still escalates to BabysitNeedsPerson (never silently resting),
+//     preserves the agent's question text in the escalated question and park
+//     request, persists ParkedChurn=true atomically in the single park write,
+//     and unparks cleanly when `wp pr diagnose` is recorded.
+//   - If persisting the park fails, escalateUnresolvedChurnDiagnosis restores
+//     the in-memory round, returns false without emitting an escalation event,
+//     and retries cleanly on the next step with ParkedChurn=true in DB.
+func TestChurnEscalationPreservesBareAgentQuestionAndPersistsParkedChurnAtomically(t *testing.T) {
+	setupFinishedDiagnose := func(t *testing.T, answer string) (*bsEnv, *PullRequest, int64) {
+		t.Helper()
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		be.push(pr.HeadSHA)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-30 * time.Minute),
+			Assessor: true, Parked: "pre-churn park", ParkSHA: pr.HeadSHA,
+			RestedAt: now.Add(-10 * time.Minute), RestUntil: now.Add(12 * time.Hour),
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[0]))
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+
+		jobs := be.jobs()
+		if len(jobs) != 1 {
+			t.Fatalf("expected 1 diagnosis job, got %d", len(jobs))
+		}
+		jobID := jobs[0]
+		resRaw, _ := json.Marshal(map[string]any{"answer": answer, "pushed": false})
+		if err := be.s.write(be.ctx, SystemActor(), func(tx *tx) error {
+			return tx.finishRunnerJob(be.ctx, jobID, "done", nil, resRaw, "")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return be, pr, jobID
+	}
+
+	t.Run("bareQuestionWithoutBecausePreservedAndUnparksOnDiagnose", func(t *testing.T) {
+		agentQuestion := "Should we split the legacy schema migration into a separate PR?"
+		be, pr, _ := setupFinishedDiagnose(t, "Analysis complete.\n\nQuestion: "+agentQuestion+"\n")
+
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson {
+			t.Fatalf("expected BabysitNeedsPerson for bare-Question unresolved diagnosis (c13006), got state=%q wait=%q", b.State, b.Wait)
+		}
+		r := lastRound(b)
+		if r == nil || !r.ParkedChurn || r.Parked == "" {
+			t.Fatalf("expected ParkedChurn=true and Parked set in DB after escalation, got %+v", r)
+		}
+		if !strings.Contains(r.Question, agentQuestion) {
+			t.Fatalf("expected escalated Question to preserve agent question %q (c13006), got %q", agentQuestion, r.Question)
+		}
+		if !strings.Contains(r.Question, "wp pr diagnose") {
+			t.Fatalf("expected escalated Question to mention wp pr diagnose, got %q", r.Question)
+		}
+		var reqTitle string
+		if err := be.s.db.R.QueryRowContext(be.ctx,
+			`SELECT title FROM requests WHERE agent = 'waypoint/babysit' AND state = ? ORDER BY id DESC LIMIT 1`,
+			RequestOpen).Scan(&reqTitle); err != nil {
+			t.Fatalf("expected open park request for owner: %v", err)
+		}
+		if !strings.Contains(reqTitle, agentQuestion) {
+			t.Fatalf("expected park request title to preserve agent question %q, got %q", agentQuestion, reqTitle)
+		}
+
+		// Recording a diagnosis verdict lifts the escalation and withdraws the request.
+		if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
+			Verdict: "simplify",
+			Summary: "Split schema migration cleanly.",
+		}); err != nil {
+			t.Fatalf("RecordPRDiagnosis: %v", err)
+		}
+		be.s.Wait()
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+		after := be.babysit()
+		if r2 := lastRound(after); r2 == nil || r2.Reply == "" {
+			t.Fatalf("expected wp pr diagnose to unpark churn escalation cleanly, got state=%q round=%+v", after.State, r2)
+		}
+	})
+
+	t.Run("writeFailureRestoresRoundAndRetriesWithAtomicParkedChurn", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		be.push(pr.HeadSHA)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N:             1,
+			SHA:           pr.HeadSHA,
+			At:            now.Add(-15 * time.Minute),
+			EndedAt:       now.Add(-5 * time.Minute),
+			To:            "runner",
+			Assessor:      true,
+			ChurnHold:     true,
+			ChurnDiagnose: true,
+			ChurnEpoch:    0,
+			Outcome:       "done, nothing pushed",
+			Answer:        "Could not clear churn hold.",
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		b = be.babysit()
+		pr = be.pr(pr.Number)
+
+		// Inject a write failure on babysits.rounds to prove parkBabysitWith
+		// restores the round and returns false with no partial state or event.
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`CREATE TRIGGER fail_babysits_rounds BEFORE UPDATE OF rounds ON babysits BEGIN SELECT RAISE(ABORT, 'injected write failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if be.s.escalateUnresolvedChurnDiagnosis(be.ctx, b, pr) {
+			t.Fatal("expected escalateUnresolvedChurnDiagnosis to return false when park persistence fails (c13005)")
+		}
+		r := lastRound(b)
+		if r == nil || r.Parked != "" || r.ParkedChurn || r.Question != "" || r.Because != "" {
+			t.Fatalf("expected failed park write to restore in-memory round cleanly, got %+v", r)
+		}
+		var auditCount int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT COUNT(*) FROM audit_log WHERE action = 'pr.churn_diagnose_escalated'`).Scan(&auditCount); err != nil {
+			t.Fatal(err)
+		}
+		if auditCount != 0 {
+			t.Fatalf("expected no escalation audit entry after failed park write, got %d", auditCount)
+		}
+
+		// Drop the failing trigger and add a write-counting trigger to prove
+		// Parked and ParkedChurn=true persist together in a single write.
+		if _, err := be.s.db.W.ExecContext(be.ctx, `DROP TRIGGER fail_babysits_rounds`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx,
+			`CREATE TABLE rounds_writes (rounds TEXT);
+			 CREATE TRIGGER count_babysits_rounds AFTER UPDATE OF rounds ON babysits BEGIN INSERT INTO rounds_writes(rounds) VALUES (NEW.rounds); END`); err != nil {
+			t.Fatal(err)
+		}
+		if !be.s.escalateUnresolvedChurnDiagnosis(be.ctx, b, pr) {
+			t.Fatal("expected retry of escalateUnresolvedChurnDiagnosis to succeed")
+		}
+		var writeCount int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT COUNT(*) FROM rounds_writes`).Scan(&writeCount); err != nil {
+			t.Fatal(err)
+		}
+		if writeCount != 1 {
+			t.Fatalf("expected exactly 1 babysits.rounds write for atomic ParkedChurn persistence (c13005), got %d", writeCount)
+		}
+		reloaded := be.babysit()
+		r2 := lastRound(reloaded)
+		if reloaded.State != BabysitNeedsPerson || r2 == nil || r2.Parked == "" || !r2.ParkedChurn {
+			t.Fatalf("expected DB-reloaded round to have BabysitNeedsPerson + Parked + ParkedChurn=true (c13005), got state=%q round=%+v",
+				reloaded.State, r2)
+		}
+	})
+}

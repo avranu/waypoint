@@ -508,13 +508,24 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // an open request, or another pull request parked over the same check waits
 // on one, it waits on that instead, and its closing is the answer.
 func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string) {
+	s.parkBabysitWith(ctx, b, pr, why, question, failed, conflict, comments, findings, false)
+}
+
+// parkBabysitWith is parkBabysit with explicit control over whether this park
+// is a Waypoint-generated CHURN HOLD escalation (churnEscalation=true), which
+// atomically persists ParkedChurn=true in the single babysit write so recording
+// `wp pr diagnose` cleanly lifts the escalation and withdraws its request. It
+// returns false without mutating the stored round if persistence fails
+// (WP-2953, c13005).
+func (s *Service) parkBabysitWith(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string, churnEscalation bool) bool {
 	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
 	if r == nil {
 		s.setNeedsPerson(ctx, b, pr, parkWait+why, needsperson.ReasonParkedNoRound, needsperson.SiteParkNoRound)
-		return
+		return false
 	}
+	origRound := *r
 	// A re-park (question "") takes the round it parks again with its old
 	// closing lines: they ask nobody once their request was closed, as a
 	// push or a dismissal closes it (askAboutPark won't file them again).
@@ -607,8 +618,10 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 		r.WaitsOn = s.sharedWaits(ctx, pr, liftChecks)
 	}
 	r.ParkedChecks = slices.Clone(liftChecks)
-	// A diagnosis answers neither a person's question nor a request.
-	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
+	// A diagnosis answers neither an agent's question nor a request, except
+	// for Waypoint's own CHURN HOLD escalation whose purpose is to ask for
+	// `wp pr diagnose` (WP-2953, c13005).
+	r.ParkedChurn = churnEscalation || (parkedChurn && len(r.WaitsOn) == 0 && !asks)
 	r.ParkedAuditVerify = verifyEligible && len(r.WaitsOn) == 0
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
@@ -626,7 +639,8 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	raw, _ := json.Marshal(b.Rounds)
 	rounds := string(raw)
 	if err := s.setBabysit(ctx, b, map[string]any{"rounds": rounds}); err != nil {
-		return
+		*r = origRound
+		return false
 	}
 	if len(r.WaitsOn) > 0 {
 		waits := parkWaitsText(r.WaitsOn)
@@ -634,17 +648,18 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 		s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 			"%s#%d is out of the merge line: Waypoint's rounds didn't settle it (%s). It waits on %s, which asks a person already, instead of asking again; it goes on when that is closed, its failing checks pass, or a push arrives (%s).",
 			pr.Repo, pr.Number, why, waits, pr.URL))
-		return
+		return true
 	}
 	if rest {
 		s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
 		s.log.Info("babysit rests out of the merge line", "repo", pr.Repo, "number", pr.Number, "why", why, "until", r.RestUntil)
-		return
+		return true
 	}
 	s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(question, 200), needsperson.ReasonParkedQuestion, needsperson.SiteParkQuestion)
 	s.askAboutPark(ctx, b, pr, r, question)
 	s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 		"%s#%d is out of the merge line until its owner answers: %s (%s).", pr.Repo, pr.Number, question, pr.URL))
+	return true
 }
 
 // blocker is what a round was over, as one value: two rounds with the same
