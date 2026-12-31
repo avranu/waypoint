@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // finishWith ends a round's job with the agent's own last words.
@@ -177,16 +178,15 @@ func TestClosingLinesAndAskAboutParkPreserveLongQuestionBeyond500Chars(t *testin
 		t.Fatalf("closingLines truncated Because (got %d bytes, want %d):\n%q", len(why), len(longBecause), why)
 	}
 
-	// Extreme >12KB lines are safely capped with valid UTF-8 and a single trailing
-	// ellipsis (no double ellipsis), while 4KB-12KB questions pass through
-	// closingLines and are preserved in full in Body by askAboutPark.
+	// Extreme >12KB lines are safely capped to maxClosingLineBytes with valid
+	// UTF-8 and a single trailing ellipsis, while 4KB-12KB questions pass
+	// through closingLines and are preserved in full in Body by askAboutPark.
 	huge := "Question: " + strings.Repeat("é", 7000) // 14000 bytes
 	hq, _, _ := closingLines(huge)
-	if len(hq) > maxClosingLineBytes {
-		t.Fatalf("huge closingLines exceeded %d bytes: got %d", maxClosingLineBytes, len(hq))
-	}
-	if strings.HasSuffix(hq, "……") {
-		t.Fatalf("huge closingLines produced double ellipsis")
+	wantHuge := strings.Repeat("é", (maxClosingLineBytes-len("…"))/len("é")) + "…"
+	if len(hq) > maxClosingLineBytes || !utf8.ValidString(hq) || hq != wantHuge {
+		t.Fatalf("huge closingLines = len %d valid=%v suffix=%q, want len %d ending in single ellipsis",
+			len(hq), utf8.ValidString(hq), hq[max(0, len(hq)-12):], len(wantHuge))
 	}
 
 	// Behavioral end-to-end: askAboutPark stores the full >500-char question intact.

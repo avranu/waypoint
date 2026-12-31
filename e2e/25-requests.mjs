@@ -204,7 +204,7 @@ async function run(width, scheme) {
   const waiting = await api("GET", "/waiting");
   ok(
     waiting.requests.length === 3 &&
-      waiting.flagged_requests?.length === 2 &&
+      waiting.flagged_requests.length === 2 &&
       waiting.flagged_count === 2 &&
       waiting.total >= 3,
     `${tag} API: ${waiting.requests.length} clear + ${waiting.flagged_count} flagged requests (total=${waiting.total})`,

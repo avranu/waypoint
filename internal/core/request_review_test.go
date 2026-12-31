@@ -3011,3 +3011,68 @@ func TestRequestReviewNotificationRestoredOnEveryUnholdTransition(t *testing.T) 
 		}
 	})
 }
+
+// TestTasklessRequestReviewBounceMovesByBranch verifies c12897: a queued
+// reqrev: bounce for a request without an issue_id stays off unrelated
+// branches when the asking session ends, and re-homes to a new session on the
+// same branch in the same working directory.
+func TestTasklessRequestReviewBounceMovesByBranch(t *testing.T) {
+	r := newReqEnv(t)
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET branch = 'feat/ops' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Needs concrete command details.",
+		})
+	})
+
+	req := r.ask(RequestInput{
+		Project: r.p.Key,
+		Kind:    RequestAction,
+		Title:   "Taskless flagged request",
+	})
+	r.s.Wait()
+
+	// Confirm the bounce is queued on the asking session and the request has no issue_id.
+	var queuedSID int64
+	key := requestReviewBounceKey(req.ID, 1)
+	if err := r.s.db.R.QueryRow(`SELECT session_id FROM session_messages WHERE step_key = ? AND state = 'queued'`, key).Scan(&queuedSID); err != nil {
+		t.Fatalf("expected queued bounce for %s: %v", key, err)
+	}
+	if queuedSID != r.session {
+		t.Fatalf("bounce queued on session %d, want %d", queuedSID, r.session)
+	}
+
+	// End the asking session before it takes the bounce.
+	if _, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{hook("box", "cli-1", "SessionEnd", nil)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A new session in the same cwd on a different branch must NOT take the bounce.
+	agOther := agentActor(r.ana, "anthropic/claude-code")
+	otherOut, err := r.s.SessionHook(r.ctx, agOther, []HookEvent{hook("box", "cli-other", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "feat/other"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherOut.Messages) != 0 {
+		t.Fatalf("other-branch session received taskless reqrev bounce: %+v", otherOut.Messages)
+	}
+
+	// A new session in the same cwd on the SAME branch must take and receive the bounce.
+	agSame := agentActor(r.ana, "anthropic/claude-code")
+	sameOut, err := r.s.SessionHook(r.ctx, agSame, []HookEvent{hook("box", "cli-same", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "feat/ops"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sameOut.Messages) != 1 || !strings.Contains(sameOut.Messages[0].Body, req.Ref) {
+		t.Fatalf("same-branch session did not receive taskless reqrev bounce: %+v", sameOut.Messages)
+	}
+}

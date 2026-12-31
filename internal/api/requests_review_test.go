@@ -75,6 +75,14 @@ func TestRequestAdversarialReviewAPI(t *testing.T) {
 		t.Fatalf("expected error review on first attempt, got %+v", got.AdversarialReview)
 	}
 
+	// When nothing is held, /api/v1/waiting returns an empty array (not null or omitted)
+	// for flagged_requests, matching requests and hooks (c12899).
+	if code, raw := e.person.do("GET", "/api/v1/waiting", nil); code != http.StatusOK {
+		t.Fatalf("waiting (no held) status = %d", code)
+	} else if !strings.Contains(string(raw), `"flagged_requests":[]`) || !strings.Contains(string(raw), `"flagged_count":0`) {
+		t.Fatalf("waiting (no held) JSON missing empty flagged_requests/flagged_count: %s", string(raw))
+	}
+
 	// Agents cannot trigger manual review retries.
 	if code, _ := e.agent.do("POST", "/api/v1/requests/"+created.Ref+"/review", nil); code != http.StatusForbidden {
 		t.Fatalf("agent POST /review status = %d, want 403", code)
