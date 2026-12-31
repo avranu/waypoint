@@ -470,7 +470,7 @@ func (s *Service) runnerByID(ctx context.Context, q queryer, id int64) (*Runner,
 	if err != nil {
 		return nil, err
 	}
-	if runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) && !slices.Contains(r.Features, FeatureOpenLLMs) {
+	if runnerNeedsOpenLLMsProxy(r) {
 		applyOpenLLMsProxyFeature(r, s.hasOpenLLMsProxyQ(ctx, q))
 	}
 	return r, nil
@@ -484,6 +484,10 @@ type openLLMsProxyLLM interface {
 
 func runnerHasOpencode(r *Runner) bool {
 	return r != nil && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "opencode" })
+}
+
+func runnerNeedsOpenLLMsProxy(r *Runner) bool {
+	return runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) && !slices.Contains(r.Features, FeatureOpenLLMs)
 }
 
 // HasOpenLLMsProxy reports whether Waypoint server has an OpenAI-compatible
@@ -522,15 +526,10 @@ func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {
 // has opencode installed and advertises FeatureOpenLLMsProxy when Waypoint
 // server has an OpenLLMs gateway configured (WP-3057).
 func applyOpenLLMsProxyFeature(r *Runner, serverProxy bool) {
-	if r == nil || !serverProxy {
+	if !serverProxy || !runnerNeedsOpenLLMsProxy(r) {
 		return
 	}
-	if slices.Contains(r.Features, FeatureOpenLLMs) {
-		return
-	}
-	if runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) {
-		r.Features = append(r.Features, FeatureOpenLLMs)
-	}
+	r.Features = append(r.Features, FeatureOpenLLMs)
 }
 
 // RegisterRunner records the machine the caller's `wp runner` runs on (the
@@ -624,23 +623,32 @@ func (s *Service) ListRunners(ctx context.Context, actor *Actor, all bool) ([]*R
 		}
 		q, args = ``, nil
 	}
-	hasProxy := s.hasOpenLLMsProxyQ(ctx, s.db.R)
 	// #nosec G202 -- q is one of two fixed clauses; the owner is bound
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id`+q+` ORDER BY r.name COLLATE NOCASE, r.id`, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []*Runner{}
 	for rows.Next() {
 		r, err := s.scanRunner(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		applyOpenLLMsProxyFeature(r, hasProxy)
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if slices.ContainsFunc(out, runnerNeedsOpenLLMsProxy) {
+		hasProxy := s.hasOpenLLMsProxyQ(ctx, s.db.R)
+		for _, r := range out {
+			applyOpenLLMsProxyFeature(r, hasProxy)
+		}
+	}
+	return out, nil
 }
 
 // GetRunner returns one runner: its owner's, or any for an admin.

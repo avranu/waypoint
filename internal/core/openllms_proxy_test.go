@@ -496,13 +496,24 @@ func TestOpenLLMsProxyAuditHelperIsolationAndUpstreamTimeout(t *testing.T) {
 	}
 }
 
-// TestCIDoctorSurfacesOpenLLMsRunnerReadError proves audit #7487.5:
-// doctorRunnerFindings propagates ListRunners errors instead of silently
-// dropping the runner_missing_openllms check.
+// TestCIDoctorSurfacesOpenLLMsRunnerReadError proves audits #7487.5 and #7497.8:
+// a real SQLite query failure in ListRunners propagates out of
+// doctorOpenLLMsRunnerFindings and doctorRunnerFindings and surfaces in
+// CIDoctor.Missing rather than silently hiding runner_missing_openllms.
 func TestCIDoctorSurfacesOpenLLMsRunnerReadError(t *testing.T) {
 	e := newEnv(t)
-	if _, err := e.s.doctorRunnerFindings(e.ctx, nil, CIDoctorPool{}, e.clockNow(), func(int64, string) bool { return true }); err == nil {
-		t.Fatal("doctorRunnerFindings swallowed ListRunners error (nil actor)")
+	e.exec(`PRAGMA foreign_keys = OFF`)
+	e.exec(`DROP TABLE runners`)
+	_, err := e.s.doctorRunnerFindings(e.ctx, e.admin, CIDoctorPool{}, e.clockNow(), func(int64, string) bool { return true })
+	if err == nil || !strings.Contains(err.Error(), "read the runners' OpenLLMs status") {
+		t.Fatalf("doctorRunnerFindings err = %v, want wrapped OpenLLMs status read error", err)
+	}
+	doc, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatalf("CIDoctor: %v", err)
+	}
+	if !slices.ContainsFunc(doc.Missing, func(m string) bool { return strings.Contains(m, "the hosts' runs") }) {
+		t.Fatalf("CIDoctor.Missing = %v, want runners step failure surfaced", doc.Missing)
 	}
 }
 

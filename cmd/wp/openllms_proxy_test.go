@@ -562,3 +562,163 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 		t.Fatalf("warning count after recover+drop = %d, want 2 (logs:\n%s)", n, logs.String())
 	}
 }
+
+// TestLoopbackProxyAbortsMidStreamUpstreamDrop proves audit #7497.1:
+// when the upstream (Waypoint server proxy or direct OpenLLMs) aborts a chunked
+// 200 SSE stream mid-flight, openLLMsRoutingProxy records the stream error and
+// aborts the loopback response via http.ErrAbortHandler rather than sending a
+// clean chunked EOF to opencode.
+func TestLoopbackProxyAbortsMidStreamUpstreamDrop(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runner/jobs/77/openllms/chat/completions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		chunk := "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+		_, _ = rw.WriteString("3b\r\n" + chunk + "\r\n")
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+	}
+	p.setServerOpenLLMsProxy(true)
+
+	drv, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Permission: "edit_run",
+		JobID:      77,
+	}, "Fix", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver: %v", err)
+	}
+	defer drv.close()
+
+	var cfg struct {
+		Provider struct {
+			OpenLLMs struct {
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+			} `json:"openllms"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(drv.env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, cfg.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(`{"model":"code","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+cfg.Provider.OpenLLMs.Options.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("loopback POST: %v", err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatal("loopback proxy turned mid-stream upstream drop into clean HTTP 200 EOF")
+	}
+	if _, _, _, ferr := drv.finish(nil); ferr == nil || !strings.Contains(ferr.Error(), "stream_aborted") {
+		t.Fatalf("drv.finish error = %v, want stream_aborted error summary", ferr)
+	}
+}
+
+// TestExecAgentProxiesOpenLLMsThroughWaypointServerWithoutLocalKeys proves
+// audit #7497.7: driving execAgent (with in.JobID == 0 and run.id == 91) on a
+// runner without local OpenLLMs credentials routes opencode/openllms/* jobs
+// through /api/v1/runner/jobs/91/openllms/chat/completions and records served_model.
+func TestExecAgentProxiesOpenLLMsThroughWaypointServerWithoutLocalKeys(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	var (
+		mu        sync.Mutex
+		gotPath   string
+		gotAuth   string
+		callCount int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/jobs/91/openllms/chat/completions" {
+			mu.Lock()
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			callCount++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-code")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"done"}}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	remote := newGitRepo(t)
+	fakeCLI(t, "opencode", `#!/bin/sh
+case "$*" in *"--help"*) echo "  --format  format: default or json"; exit 0;; esac
+python3 - "$OPENCODE_CONFIG_CONTENT" <<'PY'
+import json, sys, urllib.request
+cfg = json.loads(sys.argv[1])
+opts = cfg["provider"]["openllms"]["options"]
+assert opts["baseURL"].startswith("http://127.0.0.1:"), opts["baseURL"]
+assert opts["apiKey"] != "runner-exec-tok"
+req = urllib.request.Request(
+    opts["baseURL"].rstrip("/") + "/chat/completions",
+    data=json.dumps({"model": "code", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+    headers={"Authorization": "Bearer " + opts["apiKey"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert resp.status == 200
+PY
+echo '{"type":"text","part":{"text":"{\"summary\":\"ok\",\"findings\":[]}"}}'
+echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
+`)
+
+	var logs bytes.Buffer
+	p := &runnerProc{
+		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-exec-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
+	}
+	p.setServerOpenLLMsProxy(true)
+	run := newRun(time.Minute)
+	run.id = 91
+
+	o := p.execAgent(context.Background(), run, "audit", agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Repo:       remote,
+		Prompt:     "Audit",
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if o.State != "done" {
+		t.Fatalf("execAgent state=%q err=%q", o.State, o.Error)
+	}
+	mu.Lock()
+	if callCount != 1 || gotPath != "/api/v1/runner/jobs/91/openllms/chat/completions" || gotAuth != "Bearer runner-exec-tok" {
+		t.Fatalf("server proxy saw count=%d path=%q auth=%q", callCount, gotPath, gotAuth)
+	}
+	mu.Unlock()
+	res, _ := o.Result.(map[string]any)
+	if res["served_model"] != "openllms/deepseek/deepseek-v4.1-code" {
+		t.Fatalf("served_model = %v, want openllms/deepseek/deepseek-v4.1-code", res["served_model"])
+	}
+}

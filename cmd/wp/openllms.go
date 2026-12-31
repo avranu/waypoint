@@ -443,7 +443,16 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 			}
 		}
 		if rerr != nil {
-			return
+			if errors.Is(rerr, io.EOF) || req.Context().Err() != nil {
+				return
+			}
+			// Headers and possibly partial SSE chunks were already sent; record
+			// the stream abort and terminate the loopback transfer as broken so
+			// opencode sees a transport error rather than clean HTTP 200 EOF (audit #7497.1).
+			if trackPrimary {
+				p.noteError(http.StatusBadGateway, "stream_aborted", rerr.Error())
+			}
+			panic(http.ErrAbortHandler)
 		}
 	}
 }

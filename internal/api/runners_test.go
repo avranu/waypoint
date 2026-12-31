@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -797,6 +798,7 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	}
 
 	chatPath := "/api/v1/runner/jobs/" + rid(job.ID) + "/openllms/chat/completions"
+	responsesPath := "/api/v1/runner/jobs/" + rid(job.ID) + "/openllms/responses"
 	modelsPath := "/api/v1/runner/jobs/" + rid(job.ID) + "/openllms/models"
 	validBody := map[string]any{
 		"model":    "code",
@@ -867,6 +869,28 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 		t.Fatalf("stream leaked server secret/URL: %s", full)
 	}
 
+	// GET /openllms/models and POST /openllms/responses succeed at the HTTP layer (audit #7497.5).
+	if code, raw := rc.do("GET", modelsPath, nil); code != http.StatusOK || !strings.Contains(string(raw), `"code"`) {
+		t.Fatalf("GET models: %d %s", code, raw)
+	}
+	if code, raw := rc.do("POST", responsesPath, map[string]any{"model": "code", "input": "ping"}); code != http.StatusOK || !strings.Contains(string(raw), "chunk1") {
+		t.Fatalf("POST responses: %d %s", code, raw)
+	}
+
+	// Oversized body is rejected at the HTTP layer with 413 (audit #7497.6).
+	oversizedReq, _ := http.NewRequest(http.MethodPost, ts.URL+chatPath, io.LimitReader(zeroReader{}, core.OpenLLMsProxyBodyMax+1024))
+	oversizedReq.Header.Set("Authorization", "Bearer "+rc.token)
+	oversizedReq.Header.Set("Content-Type", "application/json")
+	oversizedResp, err := http.DefaultClient.Do(oversizedReq)
+	if err != nil {
+		t.Fatalf("oversized POST: %v", err)
+	}
+	_, _ = io.ReadAll(oversizedResp.Body)
+	_ = oversizedResp.Body.Close()
+	if oversizedResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want 413", oversizedResp.StatusCode)
+	}
+
 	// Mid-stream upstream drop MUST abort the HTTP response rather than sending
 	// a clean chunked EOF (audit #7487.4).
 	abortMidStream = true
@@ -891,5 +915,54 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	}
 	if code, b := rc.do("POST", chatPath, validBody); code != http.StatusBadRequest {
 		t.Fatalf("finished job: %d %s, want 400", code, b)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = ' '
+	}
+	return len(p), nil
+}
+
+// TestStreamAbortLogsWarnWithoutPanicStack proves audit #7497.4: intentional
+// http.ErrAbortHandler aborts (used by runnerOpenLLMsProxy and transcriptRead)
+// still terminate the HTTP transfer as broken, while logging at WARN without an
+// ERROR "request panicked" record or stack trace.
+func TestStreamAbortLogsWarnWithoutPanicStack(t *testing.T) {
+	rl := &recordedLog{}
+	s := &Server{done: make(chan struct{}), log: slog.New(rl), abandonedAfter: time.Hour}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/runner/jobs/{id}/openllms/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("data: partial\n\n"))
+		w.(http.Flusher).Flush()
+		if n := noteFrom(r); n != nil {
+			n.err = io.ErrUnexpectedEOF
+		}
+		panic(http.ErrAbortHandler)
+	})
+	ts := httptest.NewServer(s.middleware(mux))
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/v1/runner/jobs/1/openllms/chat/completions", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr == nil {
+		t.Fatal("aborted stream returned clean EOF")
+	}
+	if errs := rl.above(slog.LevelError); len(errs) != 0 {
+		t.Fatalf("expected no ERROR log on http.ErrAbortHandler, got %+v", errs)
+	}
+	warns := rl.above(slog.LevelWarn)
+	if len(warns) != 1 || warns[0].Level != slog.LevelWarn || warns[0].Message != "request stream aborted" {
+		t.Fatalf("expected 1 WARN 'request stream aborted', got %+v", warns)
+	}
+	if _, m := attrsOf(warns[0]); m["stack"] != nil || m["panic"] != nil {
+		t.Fatalf("aborted stream log unexpectedly included panic/stack attrs: %v", m)
 	}
 }
