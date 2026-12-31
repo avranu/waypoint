@@ -16,7 +16,12 @@ const (
 	doctorSlowRuns    = 5
 	doctorSlowFactor  = 1.6
 	doctorSlowMargin  = 60.0
-	doctorTimeLimits  = 24 * time.Hour
+	// doctorSlowOutlierRatio controls when a multi-job host_slow headline adds
+	// "(median; up to X.Xx)" — only when the slowest single job is at least
+	// 25% above the host's median ratio so near-uniform ratios stay concise
+	// while outlier jobs are clearly distinguished from typical slowness.
+	doctorSlowOutlierRatio = 1.25
+	doctorTimeLimits       = 24 * time.Hour
 )
 
 // ciHostRun is a job a host ran, as it reported; ended is 0 while it runs,
@@ -251,10 +256,20 @@ func slowHostFindings(runs []ciHostRun, show func(int64, string) bool) []CIFindi
 			}
 			lines = append(lines, l.text)
 		}
-		out = append(out, CIFinding{Level: "warn", Kind: "host_slow",
-			Title:  fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than the other hosts", host, len(list), plural(len(list)), list[0].ratio),
-			Detail: strings.Join(lines, "\n") + "\nA job near its time limit fails here and passes elsewhere.",
-			Next:   "file a draft task for the project that owns the host", Key: "host_slow:" + strings.ToLower(host)})
+		ratios := make([]float64, len(list))
+		for i, l := range list {
+			ratios[i] = l.ratio
+		}
+		medRatio := percentile(ratios, 50)
+		maxRatio := list[0].ratio
+		title := fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than other hosts", host, len(list), plural(len(list)), medRatio)
+		if len(list) > 1 && maxRatio >= medRatio*doctorSlowOutlierRatio {
+			title = fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than other hosts (median; up to %.1fx)", host, len(list), plural(len(list)), medRatio, maxRatio)
+		}
+		out = append(out, CIFinding{Level: "info", Kind: "host_slow",
+			Title:  title,
+			Detail: strings.Join(lines, "\n") + "\nHost speed differences are secondary unless jobs are timing out on this host or the runner pool is saturated; check PR flow and pipeline stages before treating host speed as the bottleneck.",
+			Key:    "host_slow:" + strings.ToLower(host)})
 	}
 	return out
 }

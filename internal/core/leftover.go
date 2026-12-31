@@ -138,6 +138,27 @@ func (s *Service) nitpicksDue(ctx context.Context, prID int64) bool {
 	return due
 }
 
+// retryNitpickSweeps sweeps again the merged pull requests whose sweep
+// skipped a comment on a failed safety screen: nothing else need ever happen
+// to a merged pull request (WP-2710, c12655).
+func (s *Service) retryNitpickSweeps(ctx context.Context) {
+	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM pull_requests WHERE nitpicks_retry_at IS NOT NULL ORDER BY nitpicks_retry_at, id LIMIT 20`)
+	if err != nil {
+		s.log.WarnContext(ctx, "list the nitpick sweeps to retry", "err", err)
+		return
+	}
+	for _, id := range ids {
+		// To the back of the line first, so one that can't finish doesn't keep the rest out.
+		if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = ? WHERE id = ?`, s.nowMS(), id); err != nil {
+			s.log.WarnContext(ctx, "queue a nitpick sweep again", "pr", id, "err", err)
+			continue
+		}
+		if _, err := s.sweepNitpicks(ctx, id); err != nil {
+			s.log.WarnContext(ctx, "sweep the nitpicks left open", "pr", id, "err", err)
+		}
+	}
+}
+
 // leftoverDue is the cheap check before a sweep: the pull request is merged,
 // belongs to a project, and has findings to turn into an audit or no count
 // of others' comments yet.

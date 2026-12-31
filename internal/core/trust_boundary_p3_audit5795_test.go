@@ -253,3 +253,24 @@ func TestTrustBoundaryP3_StoredRuleOnlyClearIsNotTrusted(t *testing.T) {
 		t.Fatalf("re-screen of a legacy clear with no model should hold, got %q", verdict)
 	}
 }
+
+// c11684, c12656: section text is escaped before chunking and every budget is
+// measured on the escaped bytes, so '<'/'>' growing fourfold can't push a
+// chunk past screenTextMax, whether a section is split or packed with others.
+func TestScreenPromptChunksStayBoundedOnDenseAngleBrackets(t *testing.T) {
+	for _, n := range []int{1000, screenTextMax / 4, screenTextMax / 2, screenTextMax} {
+		in := &screenInput{textAgent: "claude", title: strings.Repeat("<", 200), desc: strings.Repeat("<>", n/2)}
+		for range 3 {
+			in.comments = append(in.comments, screenComment{body: strings.Repeat(">", 3000)})
+		}
+		chunks, capped := screenPromptChunks("T-3", in)
+		if capped || len(chunks) == 0 {
+			t.Fatalf("n=%d: capped=%v chunks=%d", n, capped, len(chunks))
+		}
+		for i, c := range chunks {
+			if len(c) > screenTextMax {
+				t.Fatalf("n=%d: chunk %d is %d bytes, over %d", n, i+1, len(c), screenTextMax)
+			}
+		}
+	}
+}
