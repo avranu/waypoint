@@ -344,15 +344,9 @@ func (s *Service) botHeld(ctx context.Context, prID int64, rc *PRReviewComment) 
 }
 
 const (
-	botScreenCacheMax = 4096
-	botScreenErrTTL   = 30 * time.Second
+	botScreenErrTTL     = 30 * time.Second
+	botScreenVerdictTTL = 1 * time.Hour
 )
-
-type botScreenCacheEntry struct {
-	why       string
-	transient bool
-	expiresAt time.Time
-}
 
 // botTextScreen says why relayed bot text (a CodeRabbit review, a Dependabot
 // changelog) must wait for a person, or nil when it may be read, and whether
@@ -361,10 +355,11 @@ type botScreenCacheEntry struct {
 // screen. It fails closed (WP-2710): the injection rules hold what they match;
 // any other text is held unless a safety screen model is configured and read
 // all of it (every overlapping chunk, see screenByModel). Model verdicts are
-// remembered by text hash after confirming a screen model is still configured;
-// transient failures are cached for botScreenErrTTL so repeated packet and
-// poll passes do not hammer a failing model (audit 5832.3).
-// It makes a model call on a miss: call it outside a transaction.
+// remembered by model config, system prompt, and text hash with a bounded TTL
+// (botScreenVerdictTTL); transient failures are cached for botScreenErrTTL so
+// repeated packet and poll passes do not hammer a failing model (audit 5832.3,
+// c12917, c12920). It makes a model call on a miss: call it outside a
+// transaction.
 // botScreenConfigKey returns a fingerprint of the active task_safety model
 // configuration so cached bot-text verdicts never survive a model or fallback
 // chain change (c12208).
@@ -399,20 +394,17 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 		return []string{screenUnconfiguredReason}, false
 	}
 	textKey := textHash(text)
-	cacheKey := cfgKey + "\x00" + textKey
+	cacheKey := cfgKey + "\x00" + textHash(screenSystem) + "\x00" + textKey
 	now := s.now()
-	if v, ok := s.botScreens.Load(cacheKey); ok {
-		e := v.(botScreenCacheEntry)
-		if e.expiresAt.IsZero() || now.Before(e.expiresAt) {
-			if e.why != "" {
-				return []string{e.why}, e.transient
-			}
-			return nil, false
+	if e, ok := s.botScreens.get(cacheKey, now); ok {
+		if e.why != "" {
+			return []string{e.why}, e.transient
 		}
-		s.botScreens.Delete(cacheKey)
+		return nil, false
 	}
 	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: textKey}, false)
-	entry := botScreenCacheEntry{}
+	now = s.now()
+	entry := botScreenCacheEntry{expiresAt: now.Add(botScreenVerdictTTL)}
 	switch {
 	case errors.Is(err, errScreenOversize):
 		entry.why = screenOversizeReason
@@ -425,12 +417,7 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 			entry.why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
 		}
 	}
-	n := 0
-	s.botScreens.Range(func(any, any) bool { n++; return n < botScreenCacheMax })
-	if n >= botScreenCacheMax {
-		s.botScreens.Clear()
-	}
-	s.botScreens.Store(cacheKey, entry)
+	s.botScreens.put(cacheKey, entry, now)
 	if entry.why != "" {
 		return []string{entry.why}, entry.transient
 	}

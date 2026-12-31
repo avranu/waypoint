@@ -770,7 +770,13 @@ func (s *Service) estimateConfigured(ctx context.Context) (bool, error) {
 // runAITaskConfigured, "none set up" is (false, nil) and an error is a
 // lookup that failed: the caller must not read it as "none".
 func (s *Service) aiTaskSetUp(ctx context.Context, task string) (bool, error) {
-	ok, err := s.runAITaskConfigured(ctx, task)
+	return s.aiTaskSetUpOn(ctx, s.db.R, task)
+}
+
+// aiTaskSetUpOn is aiTaskSetUp using q so callers holding a transaction stay
+// on that snapshot (c12210, c12916).
+func (s *Service) aiTaskSetUpOn(ctx context.Context, q queryer, task string) (bool, error) {
+	ok, err := s.runAITaskConfiguredOn(ctx, q, task)
 	var inv *InvalidError
 	if err != nil && errors.As(err, &inv) {
 		return false, nil
@@ -837,8 +843,12 @@ func (s *Service) sweepEstimates(ctx context.Context) {
 }
 
 func (s *Service) runAITaskConfigured(ctx context.Context, task string) (bool, error) {
+	return s.runAITaskConfiguredOn(ctx, s.db.R, task)
+}
+
+func (s *Service) runAITaskConfiguredOn(ctx context.Context, q queryer, task string) (bool, error) {
 	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = ?`, task).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = ?`, task).Scan(&n); err != nil {
 		return false, err
 	}
 	if n == 0 {

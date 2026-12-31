@@ -1,10 +1,14 @@
 package core
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -746,4 +750,353 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("c12916: screenConfiguredOn shares aiTaskSetUpOn with screenConfigured", func(t *testing.T) {
+		e := newEnv(t)
+		tx, err := e.s.db.R.BeginTx(e.ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+
+		ok1, err := e.s.screenConfigured(e.ctx)
+		if err != nil || ok1 {
+			t.Fatalf("unconfigured screenConfigured = (%v, %v), want (false, nil)", ok1, err)
+		}
+		ok2, err := e.s.screenConfiguredOn(e.ctx, tx)
+		if err != nil || ok2 {
+			t.Fatalf("unconfigured screenConfiguredOn = (%v, %v), want (false, nil)", ok2, err)
+		}
+		tx.Rollback()
+
+		if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+			t.Fatal(err)
+		}
+		tx2, err := e.s.db.R.BeginTx(e.ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback()
+
+		ok1, err = e.s.screenConfigured(e.ctx)
+		if err != nil || !ok1 {
+			t.Fatalf("configured screenConfigured = (%v, %v), want (true, nil)", ok1, err)
+		}
+		ok2, err = e.s.screenConfiguredOn(e.ctx, tx2)
+		if err != nil || !ok2 {
+			t.Fatalf("configured screenConfiguredOn = (%v, %v), want (true, nil)", ok2, err)
+		}
+	})
+
+	t.Run("c12918: rescheduleUnconfiguredScreens preserves draft, done, and canceled holds", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.project(e.admin, "Inactive", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+		// Create 4 issues while unconfigured so each records an unconfigured hold.
+		issTodo := e.issue(writer, IssueInput{Project: p.Key, Title: "Active todo issue", Description: "Normal refactor.", Agent: "claude"})
+		issDraft := e.issue(writer, IssueInput{Project: p.Key, Title: "Draft issue", Description: "Normal draft.", Agent: "claude"})
+		issDone := e.issue(writer, IssueInput{Project: p.Key, Title: "Done issue", Description: "Normal done.", Agent: "claude"})
+		issCanceled := e.issue(writer, IssueInput{Project: p.Key, Title: "Canceled issue", Description: "Normal canceled.", Agent: "claude"})
+		e.s.bg.Wait()
+
+		// Move draft/done/canceled into their inactive states after their unconfigured hold is stored.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET draft = 1 WHERE id = ?`, issDraft.ID); err != nil {
+			t.Fatal(err)
+		}
+		var doneID, canceledID int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = ? LIMIT 1`, p.ID, CatDone).Scan(&doneID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = ? LIMIT 1`, p.ID, CatCanceled).Scan(&canceledID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET status_id = ? WHERE id = ?`, doneID, issDone.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET status_id = ? WHERE id = ?`, canceledID, issCanceled.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Configure task_safety (triggers rescheduleUnconfiguredScreens).
+		e.s.LLM = &auditScreenFakeLLM{onComplete: func(_, _ string) (string, error) {
+			return `{"flags":[],"reason":""}`, nil
+		}}
+		if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+			t.Fatal(err)
+		}
+		e.s.bg.Wait()
+
+		// Active todo issue was rescheduled and cleared.
+		if got := e.get(e.admin, issTodo.Key); got.Safety == nil || got.Safety.Verdict != SafetyClear {
+			t.Fatalf("c12918: active todo issue safety = %+v, want clear", got.Safety)
+		}
+		// Draft, done, and canceled issues kept their SafetyHold row and reason intact.
+		for _, tc := range []struct {
+			name string
+			id   int64
+		}{
+			{"draft", issDraft.ID},
+			{"done", issDone.ID},
+			{"canceled", issCanceled.ID},
+		} {
+			var verdict, reason string
+			if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict, reason FROM task_safety WHERE issue_id = ?`, tc.id).Scan(&verdict, &reason); err != nil {
+				t.Fatalf("c12918 (%s): read task_safety: %v", tc.name, err)
+			}
+			if verdict != SafetyHold || reason != screenUnconfiguredReason {
+				t.Fatalf("c12918 (%s): task_safety = (%q, %q), want (%q, %q)", tc.name, verdict, reason, SafetyHold, screenUnconfiguredReason)
+			}
+		}
+	})
+
+	t.Run("c12919: mixed decider+chat multi-chunk screen attributes model to chat and preserves empty-model fallback", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.project(e.admin, "Mixed", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+
+		// Two-chunk payload (>40KB) with distinct markers so chunk 1 goes to
+		// chat model and chunk 2 is cleared by the decision model.
+		chunk1Body := "CHUNK_ONE_NEEDS_CHAT " + strings.Repeat("alpha beta gamma delta. ", 1500)
+		chunk2Body := "CHUNK_TWO_DECIDER_CLEAR " + strings.Repeat("epsilon zeta eta theta. ", 1500)
+		in := &screenInput{
+			title:     "Mixed multi-chunk screen",
+			desc:      chunk1Body + "\n" + chunk2Body,
+			textAgent: "claude",
+			hash:      "mixed-hash",
+		}
+		chunks, capped := screenPromptChunks("MIX-1", in)
+		if capped || len(chunks) < 2 {
+			t.Fatalf("expected >= 2 chunks, got %d (capped=%v)", len(chunks), capped)
+		}
+
+		var chatModelName string
+		var chatCalls int
+		fake := &mixedDeciderLLM{
+			onDecide: func(state string, questions map[string]jevQuestion) (map[string]jevAnswer, string, error) {
+				ans := make(map[string]jevAnswer, len(questions))
+				for k := range questions {
+					ans[k] = jevAnswer{Type: "noul", Noul: 0.0}
+				}
+				// Chunk 1 does NOT clear via decider; later chunks DO clear via decider.
+				if strings.Contains(state, "CHUNK_ONE_NEEDS_CHAT") {
+					ans["web"] = jevAnswer{Type: "noul", Noul: 0.9}
+				}
+				return ans, "jev-1.14.0", nil
+			},
+			onComplete: func(_ *AIProvider, model, _, _ string) (string, string, error) {
+				chatCalls++
+				if chatModelName == "EMPTY_MODEL" {
+					return `{"flags":["web"],"reason":"reads docs"}`, "", nil
+				}
+				return `{"flags":["web"],"reason":"reads docs"}`, model, nil
+			},
+		}
+		e.s.LLM = fake
+		gwURL := "http://gw.example.test"
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gwURL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Subcase 1: Chunk 1 runs chat model (guarded flag "web"), chunk 2 clears via decider.
+		// Must attribute model to the chat model (NOT jev-1.14.0).
+		ans, model, _, err := e.s.screenWithID(e.ctx, "issue", "MIX-1", in, true)
+		if err != nil {
+			t.Fatalf("screenWithID mixed: %v", err)
+		}
+		if chatCalls == 0 {
+			t.Fatalf("expected chunk 1 to invoke chat model")
+		}
+		if strings.Contains(model, "jev") || model == "" {
+			t.Fatalf("c12919: mixed screen returned model = %q, want chat model (not decider)", model)
+		}
+		if len(ans.Flags) != 1 || ans.Flags[0] != "web" || ans.Reason != "reads docs" {
+			t.Fatalf("c12919: unexpected answer = %+v", ans)
+		}
+
+		// Subcase 2: All chunks cleared by decider -> returns decider model.
+		chatCalls = 0
+		allClearIn := &screenInput{
+			title:     "All decider clear",
+			desc:      strings.Repeat("purely benign chunk text. ", 2500),
+			textAgent: "claude",
+			hash:      "decider-only-hash",
+		}
+		_, decModel, _, err := e.s.screenWithID(e.ctx, "issue", "MIX-2", allClearIn, true)
+		if err != nil {
+			t.Fatalf("screenWithID decider-only: %v", err)
+		}
+		if chatCalls != 0 || !strings.Contains(decModel, "jev") {
+			t.Fatalf("c12919: decider-only screen got chatCalls=%d model=%q, want 0 / jev", chatCalls, decModel)
+		}
+
+		// Subcase 3: Mixed screen where the chat model returns an empty model name
+		// (provider deleted or unnamed) must NOT be attributed to the decider, so
+		// runScreen applies its "screen model" fallback instead of storing jev.
+		chatModelName = "EMPTY_MODEL"
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE ai_tasks SET model = '' WHERE task = 'task_safety'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE ai_providers SET name = ''`); err != nil {
+			t.Fatal(err)
+		}
+		// Force provider lookup in runAIAnswer to yield empty model name by using a
+		// task_safety row pointing to a non-existent provider while keeping a row.
+		// Verify screenWithID returns "" when runSafetyAI returns empty model name
+		// on chunk 1 and decider clears chunk 2 via runScreen.
+		iss := e.issue(writer, IssueInput{
+			Project:     p.Key,
+			Title:       "Mixed empty chat model fallback",
+			Description: chunk1Body + "\n" + chunk2Body,
+			Agent:       "claude",
+		})
+		e.s.bg.Wait()
+		if err := e.s.runScreen(e.ctx, iss.ID); err != nil {
+			t.Fatalf("runScreen mixed empty model: %v", err)
+		}
+		var storedModel, storedVerdict string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT model, verdict FROM task_safety WHERE issue_id = ?`, iss.ID).Scan(&storedModel, &storedVerdict); err != nil {
+			t.Fatal(err)
+		}
+		if storedVerdict != SafetyClear || strings.Contains(storedModel, "jev") {
+			t.Fatalf("c12919: mixed screen stored verdict=%q model=%q, must not attribute to decider", storedVerdict, storedModel)
+		}
+	})
+
+	t.Run("c12917 and c12920: botScreenCache evicts atomically, preserves transient backoffs, expires clears, and invalidates on prompt change", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		var clockMu sync.Mutex
+		e.s.SetClock(func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		})
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		var calls atomic.Int32
+		var failText atomic.Value
+		failText.Store("")
+		e.s.LLM = &auditScreenFakeLLM{onComplete: func(_, prompt string) (string, error) {
+			calls.Add(1)
+			if ft, _ := failText.Load().(string); ft != "" && strings.Contains(prompt, ft) {
+				return "", errors.New("503 transient backend error")
+			}
+			return `{"flags":[],"reason":""}`, nil
+		}}
+		if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Store an active transient-error backoff for transientText.
+		const transientText = "TRANSIENT_RATE_LIMITED_COMMENT"
+		failText.Store(transientText)
+		reasons, trans := e.s.botTextScreen(e.ctx, transientText)
+		if len(reasons) == 0 || !trans {
+			t.Fatalf("c12917: expected transient hold, got reasons=%v trans=%v", reasons, trans)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("expected 1 LLM call, got %d", got)
+		}
+
+		// 2. Fill the cache up to botScreenCacheMax with non-transient entries, then
+		// push past capacity via botTextScreen: the active transient backoff must
+		// survive eviction (not be wiped by Clear()) and cache size must stay <= botScreenCacheMax.
+		for i := 0; i < botScreenCacheMax-1; i++ {
+			e.s.botScreens.put(fmt.Sprintf("seed-%d", i), botScreenCacheEntry{
+				expiresAt: now.Add(botScreenVerdictTTL),
+			}, now.Add(-time.Duration(botScreenCacheMax-i)*time.Millisecond))
+		}
+		// Trigger multiple concurrent misses past capacity to verify atomic eviction under -race.
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				r, tr := e.s.botTextScreen(e.ctx, fmt.Sprintf("clean burst comment %d", idx))
+				if len(r) != 0 || tr {
+					t.Errorf("burst %d: got reasons=%v trans=%v", idx, r, tr)
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		e.s.botScreens.mu.Lock()
+		cacheSize := len(e.s.botScreens.entries)
+		e.s.botScreens.mu.Unlock()
+		if cacheSize > botScreenCacheMax {
+			t.Fatalf("c12917: cache size = %d, exceeds max %d", cacheSize, botScreenCacheMax)
+		}
+
+		// The transient-error entry for transientText must still be cached (no new LLM call).
+		beforeTransientRecheck := calls.Load()
+		reasons, trans = e.s.botTextScreen(e.ctx, transientText)
+		if len(reasons) == 0 || !trans {
+			t.Fatalf("c12917: transient entry lost after capacity eviction: reasons=%v trans=%v", reasons, trans)
+		}
+		if calls.Load() != beforeTransientRecheck {
+			t.Fatalf("c12917: transient backoff was wiped by eviction (LLM calls %d -> %d)", beforeTransientRecheck, calls.Load())
+		}
+
+		// 3. c12920: clear verdicts expire after botScreenVerdictTTL.
+		failText.Store("")
+		const clearText = "Clean Dependabot release notes for TTL check."
+		beforeClear := calls.Load()
+		if r, tr := e.s.botTextScreen(e.ctx, clearText); len(r) != 0 || tr {
+			t.Fatalf("c12920: expected clear, got reasons=%v trans=%v", r, tr)
+		}
+		if calls.Load() != beforeClear+1 {
+			t.Fatalf("c12920: expected 1 LLM call on miss, got delta %d", calls.Load()-beforeClear)
+		}
+		// Still cached before TTL.
+		advance(botScreenVerdictTTL / 2)
+		if r, tr := e.s.botTextScreen(e.ctx, clearText); len(r) != 0 || tr {
+			t.Fatalf("c12920: expected cached clear before TTL, got reasons=%v trans=%v", r, tr)
+		}
+		if calls.Load() != beforeClear+1 {
+			t.Fatalf("c12920: unexpected LLM call before TTL expiry")
+		}
+		// Expired past TTL -> re-screens.
+		advance(botScreenVerdictTTL)
+		if r, tr := e.s.botTextScreen(e.ctx, clearText); len(r) != 0 || tr {
+			t.Fatalf("c12920: expected re-screen clear after TTL, got reasons=%v trans=%v", r, tr)
+		}
+		if calls.Load() != beforeClear+2 {
+			t.Fatalf("c12920: clear verdict did not expire after botScreenVerdictTTL (calls delta=%d, want 2)", calls.Load()-beforeClear)
+		}
+
+		// 4. c12920: changing screenSystem invalidates cached verdicts immediately.
+		origSystem := screenSystem
+		t.Cleanup(func() { screenSystem = origSystem })
+		screenSystem = origSystem + "\nExtra rule test."
+		if r, tr := e.s.botTextScreen(e.ctx, clearText); len(r) != 0 || tr {
+			t.Fatalf("c12920: expected re-screen after screenSystem change, got reasons=%v trans=%v", r, tr)
+		}
+		if calls.Load() != beforeClear+3 {
+			t.Fatalf("c12920: changing screenSystem did not invalidate cached verdict (calls delta=%d, want 3)", calls.Load()-beforeClear)
+		}
+	})
+}
+
+type mixedDeciderLLM struct {
+	onDecide   func(state string, questions map[string]jevQuestion) (map[string]jevAnswer, string, error)
+	onComplete func(p *AIProvider, model, system, prompt string) (string, string, error)
+}
+
+func (m *mixedDeciderLLM) Models(context.Context, *AIProvider) ([]AIModel, error) { return nil, nil }
+
+func (m *mixedDeciderLLM) Complete(_ context.Context, p *AIProvider, model, system, prompt string, _ map[string]any) (json.RawMessage, string, error) {
+	ans, served, err := m.onComplete(p, model, system, prompt)
+	if err != nil {
+		return nil, served, err
+	}
+	return json.RawMessage(ans), served, nil
+}
+
+func (m *mixedDeciderLLM) Decide(_ context.Context, _ *AIProvider, _, state string, questions map[string]jevQuestion) (map[string]jevAnswer, string, error) {
+	return m.onDecide(state, questions)
 }
