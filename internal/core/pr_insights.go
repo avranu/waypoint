@@ -506,8 +506,12 @@ type prLink struct {
 // prLinks are the issues linked to the pull requests that the actor can
 // see: by URL, or by repo and number (a link pasted in another spelling).
 func (s *Service) prLinks(ctx context.Context, actor *Actor, ids []any) ([]prLink, error) {
-	q, args := prLinksSQL(actor, ids)
-	rows, err := s.db.R.QueryContext(ctx, q, args...)
+	return s.prLinksQ(ctx, s.db.R, actor, ids)
+}
+
+func (s *Service) prLinksQ(ctx context.Context, q queryer, actor *Actor, ids []any) ([]prLink, error) {
+	query, args := prLinksSQL(actor, ids)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

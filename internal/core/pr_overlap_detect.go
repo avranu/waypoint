@@ -227,7 +227,13 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
-				if sameHeads && sameRels && cur.BaseRef == low.BaseRef {
+				sugChanged := false
+				if cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusQueued {
+					if sugParent, _, _ := proverlap.SuggestStackOrder(prToSummary(low), prToSummary(high), rels); sugParent != 0 && sugParent != cur.SuggestedParentPRID {
+						sugChanged = true
+					}
+				}
+				if sameHeads && sameRels && !sugChanged && cur.BaseRef == low.BaseRef {
 					activeJob := proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0
 					terminal := proverlap.IsTerminal(cur.Status) &&
 						(cur.Status != proverlap.StatusResolved || cur.Action == proverlap.ActionKeepSeparate)
@@ -402,12 +408,16 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 // from an absence of explicit relations (WP-2906). Relations it did read come
 // back alongside the error.
 func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
+	return s.issueRelationsBetweenPRsErrQ(ctx, s.db.R, low, high)
+}
+
+func (s *Service) issueRelationsBetweenPRsErrQ(ctx context.Context, dbq queryer, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
 	sys := SystemActor()
-	linksA, errA := s.prLinks(ctx, sys, []any{low.ID})
+	linksA, errA := s.prLinksQ(ctx, dbq, sys, []any{low.ID})
 	if errA != nil {
 		return nil, errA
 	}
-	linksB, errB := s.prLinks(ctx, sys, []any{high.ID})
+	linksB, errB := s.prLinksQ(ctx, dbq, sys, []any{high.ID})
 	if errB != nil {
 		return nil, errB
 	}
@@ -459,7 +469,7 @@ func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *Pu
 		  AND (kind != 'follows' OR (coalesce(basis, '') != 'inferred' AND coalesce(found, '') NOT IN ('session', 'files')))`
 	args := append(slices.Clone(allIDs), allIDs...)
 	var readErrs []error
-	rows, err := s.db.R.QueryContext(ctx, q, args...)
+	rows, err := dbq.QueryContext(ctx, q, args...)
 	if err != nil {
 		readErrs = append(readErrs, err)
 	}
@@ -503,7 +513,7 @@ func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *Pu
 	}
 
 	// #nosec G202 -- idList builds fixed ? placeholders; values are bound
-	pRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
+	pRows, err := dbq.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
 	if err != nil {
 		readErrs = append(readErrs, err)
 	}
@@ -876,15 +886,13 @@ func (s *Service) buildPROverlapContext(ctx context.Context, row *prOverlapRow, 
 	}
 	visibleRels := s.filterOverlapRelationsForActor(ctx, ownerActor, projectID, row.Relations)
 	sugParent, sugChild, orderNote := proverlap.SuggestStackOrder(sumA, sumB, visibleRels)
-	if sugParent == 0 {
-		sugParent = row.SuggestedParentPRID
-		sugChild = prB.ID
-		switch sugParent {
-		case prB.ID:
-			sugChild = prA.ID
-		case 0:
-			sugParent = prA.ID
+	if row.Stage != "" && row.Stage != proverlap.StageAssess && row.ParentPRID != 0 && row.ChildPRID != 0 {
+		// In Stage 2, keep the approved Stage-1 stack order so the evidence
+		// section never disagrees with PriorDecision (c12893).
+		if sugParent != row.ParentPRID {
+			orderNote = ""
 		}
+		sugParent, sugChild = row.ParentPRID, row.ChildPRID
 	}
 
 	sig := proverlap.OverlapSignal{

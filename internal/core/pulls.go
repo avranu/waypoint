@@ -565,9 +565,9 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if pr.Outside {
 			return nil
 		}
-		// ci-urgent added on the forge; labelPRUrgent emits this for its own.
-		if old != nil && !old.urgent() && pr.urgent() && attached != 0 {
-			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: "urgent", Data: map[string]any{"pr_id": pr.ID}})
+		// ci-urgent toggled on the forge; labelPRUrgent emits this for its own.
+		if old != nil && old.urgent() != pr.urgent() && attached != 0 {
+			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: map[bool]string{true: "urgent", false: "not urgent"}[pr.urgent()], Data: map[string]any{"pr_id": pr.ID}})
 		}
 		if len(history) > 0 && attached != 0 {
 			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: history[len(history)-1].kind, Data: map[string]any{"pr_id": pr.ID}})
