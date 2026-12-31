@@ -533,9 +533,27 @@ func TestPROverlapStage2ApplyGatesOnlyTargetBranchAndPreventsConcurrentPush(t *t
 	})
 	be.s.babysitStep(be.ctx, pr906.ID, true)
 	be.s.Wait()
+	b906Held, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr906.ID)
+	if err != nil || b906Held == nil || isPROverlapWait(b906Held.Wait) || !isStackedParentHoldWait(b906Held.Wait) {
+		t.Fatalf("5831.15: expected target #906 to leave overlap wait and hold behind CI-failed stacked parent #905, got %+v err=%v", b906Held, err)
+	}
+
+	// Once parent #905 settles (CI green, babysit watching), #906's babysitter resumes and dispatches a round!
+	be.sg.setChecks(pr905.HeadSHA, CommitCheck{Name: "ci / lint", State: CheckSuccess})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ? WHERE id = ?`, CIPassed, pr905.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'watching', job_id = NULL WHERE pr_id = ? AND ended_at IS NULL`, BabysitWatching, pr905.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ? WHERE last_seen_at IS NOT NULL`, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.s.babysitStep(be.ctx, pr906.ID, true)
+	be.s.Wait()
 	b906After, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr906.ID)
 	if err != nil || b906After == nil || b906After.JobID == 0 || isPROverlapWait(b906After.Wait) {
-		t.Fatalf("5831.15: expected target #906 babysitter to resume after Stage-2 apply finished, got %+v err=%v", b906After, err)
+		t.Fatalf("5831.15: expected target #906 babysitter to resume after Stage-2 apply finished and parent #905 settled, got %+v err=%v", b906After, err)
 	}
 }
 
