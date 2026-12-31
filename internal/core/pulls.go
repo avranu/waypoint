@@ -260,11 +260,34 @@ func (s *Service) botProjects(ctx context.Context, forgeID int64, repo string) (
 // and names who opened the original in its first line.
 var mirrorAuthorRE = lazyre.New(`^_Opened on GitHub by \*\*([^*\n]+)\*\* as `)
 
-// effectiveAuthor is who wrote a pull request: for a mirror's copies of
-// GitHub pull requests, the GitHub author.
-func effectiveAuthor(author, body string) string {
-	if m := mirrorAuthorRE.FindStringSubmatch(strings.TrimSpace(body)); m != nil {
-		return m[1]
+// isForgeSyncBranch reports whether ref is a forge-sync mirror branch
+// (forge-sync/pr/*).
+func isForgeSyncBranch(ref string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ref)), "forge-sync/pr/")
+}
+
+// isMirrored reports whether pr is a mirrored copy (a forge-sync/pr/* branch
+// or a PR whose unwrapped Author differs from its forge-reported forgeAuthor,
+// which only occurs for MirrorAccount copies).
+func (pr *PullRequest) isMirrored() bool {
+	if pr == nil {
+		return false
+	}
+	if isForgeSyncBranch(pr.HeadRef) {
+		return true
+	}
+	return pr.forgeAuthor != "" && pr.Author != "" && !strings.EqualFold(strings.TrimSpace(pr.forgeAuthor), strings.TrimSpace(pr.Author))
+}
+
+// effectiveAuthor is who wrote a pull request: for f's configured mirror
+// account copying GitHub pull requests, the GitHub author named on the first
+// line; for any other account (or when no mirror account is configured), the
+// forge-reported author as-is (WP-2706).
+func effectiveAuthor(f *Forge, author, body string) string {
+	if isMirrorAccount(f, author) {
+		if m := mirrorAuthorRE.FindStringSubmatch(strings.TrimSpace(body)); m != nil {
+			return m[1]
+		}
 	}
 	return author
 }
@@ -272,27 +295,35 @@ func effectiveAuthor(author, body string) string {
 // knownBots are accounts that aren't people, beyond GitHub's "[bot]" logins.
 var knownBots = []string{"renovate", "dependabot", "github-actions", "forgejo-actions", "llm-review", "automerge", "release-please"}
 
-// isBotLogin says whether an account is a bot.
+// isBotLogin reports whether login is a GitHub App "[bot]" login (with a valid
+// non-empty bot prefix) or an exact match in knownBots. Heuristic "-bot" /
+// "_bot" suffixes and "<known>-" prefixes are rejected because any user can
+// register such accounts (WP-2707).
 func isBotLogin(login string) bool {
-	l := strings.ToLower(login)
-	if strings.HasSuffix(l, "[bot]") || strings.HasSuffix(l, "-bot") || strings.HasSuffix(l, "_bot") {
+	l := strings.ToLower(strings.TrimSpace(login))
+	if l == "" {
+		return false
+	}
+	if validTrustedRelayedReviewBot(l) {
 		return true
 	}
-	return slices.ContainsFunc(knownBots, func(b string) bool { return l == b || strings.HasPrefix(l, b+"-") })
+	return slices.Contains(knownBots, l)
 }
 
 // onForgePull records a pull request webhook and, when it brings a new
 // head, readiness or a reopening, fires pr.updated in each project with bots
-// on for the repo.
-func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *ForgePR) {
+// on for the repo. It returns any recordPR error so callers skip mention
+// scanning on unscreened text (audit 5940.2).
+func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *ForgePR) error {
 	var attached int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM project_repos WHERE forge_id = ? AND repo = ? COLLATE NOCASE`, f.ID, repo).Scan(&attached); err != nil || attached == 0 {
-		return
+		return nil
 	}
+	orig := fp
 	if fp.HeadSHA == "" || fp.Author == "" {
 		if c, ok := s.Forges.(ForgePRs); ok {
 			if full, err := c.GetPR(ctx, f, repo, fp.Number); err == nil {
-				full.actor, full.MergedBy, full.requested = fp.actor, cmp(full.MergedBy, fp.MergedBy), fp.requested
+				full.actor, full.hookAction, full.addedLabel, full.MergedBy, full.requested = fp.actor, fp.hookAction, fp.addedLabel, cmp(full.MergedBy, fp.MergedBy), fp.requested
 				if full.OpenedAt == nil {
 					full.OpenedAt = fp.OpenedAt
 				}
@@ -308,11 +339,15 @@ func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *Fo
 		}
 	}
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
+	if orig != nil && fp != orig {
+		orig.botChecked, orig.botHold, orig.botSkippedText = fp.botChecked, fp.botHold, fp.botSkippedText
+	}
 	if err != nil {
 		s.log.WarnContext(ctx, "record pull request", "repo", repo, "number", fp.Number, "err", err)
-		return
+		return err
 	}
 	s.afterPRRecorded(ctx, f, pr)
+	return nil
 }
 
 // recordPR stores a pull request as its forge reports it, and what changed
@@ -338,6 +373,37 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	if fire && len(fp.requested) > 0 && len(projects) > 0 {
 		botLogin = s.forgeBotLogin(ctx, f)
 	}
+	live := fp.State == "open" || fp.State == "draft"
+	var keepOldTitleOnTransient bool
+	prevPR, prevErr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number)
+	if isDependencyBotPR(prevPR, fp) {
+		reasons, transient := s.botTextScreen(ctx, fp.Title+"\n\n"+fp.Body)
+		if transient {
+			// Never fall through into mention/link scanning on unscreened
+			// dependency-bot text during a transient screen outage, whether the
+			// PR is already recorded, first-seen, or already held (audit 5940.2, 5947.1).
+			fp.botSkippedText = true
+		}
+		if transient && prevErr == nil && prevPR != nil && !prevPR.Outside {
+			if live {
+				// Transient safety-screen failure on an already-recorded,
+				// non-outside open/draft dependency-bot PR: fail closed for
+				// this sync or merge without destructively disarming or
+				// revoking its gate (audit 5832.1).
+				return nil, fmt.Errorf("screen dependency-bot pull request %s#%d: %s", repo, fp.Number, strings.Join(reasons, "; "))
+			}
+			// Closing or merging a previously-clean dependency-bot PR must not
+			// be blocked by a transient screen outage (audit 5919.5): record
+			// the state transition while keeping the previously-screened title
+			// and skipping unscreened body mention extraction.
+			keepOldTitleOnTransient = true
+			fp.botChecked = true
+			fp.botHold = false
+		} else {
+			fp.botChecked = true
+			fp.botHold = len(reasons) > 0
+		}
+	}
 	voice := s.prVoice(ctx, f)
 	// A push that only merged the base in carries the earlier review (WP-1808).
 	// Decided here, from the diff, and applied in the transaction that records
@@ -348,7 +414,8 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	// the edit start a run of the checks? Asked before the transaction.
 	var readyEditRuns bool
 	if fp.HeadSHA != "" && (fp.State == "open" || fp.State == "draft") {
-		if prev, perr := s.prByNumber(ctx, s.db.R, f.ID, repo, fp.Number); perr == nil {
+		if prevErr == nil {
+			prev := prevPR
 			if prev != nil && prev.State == "draft" && fp.State == "open" && prev.HeadSHA == fp.HeadSHA && !sameSHA(prev.readySHA, fp.HeadSHA) {
 				var rerr error
 				if readyEditRuns, rerr = s.ciRunsOnEdit(ctx, f, repo, fp.HeadSHA); rerr != nil {
@@ -362,7 +429,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared, headChanged bool
-	var reheld, reholdQueued, reholdGateGreen bool
+	var reheld, reholdQueued, reholdGateGreen, releasedOutside bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -383,13 +450,19 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			labels = []string{}
 		}
 		lb, _ := json.Marshal(labels)
-		author := effectiveAuthor(fp.Author, fp.Body)
-		if fp.Author == "" || (!isMirrorAccount(f, fp.Author) && voice.outside(ctx, t, fp.Author)) {
-			author = fp.Author
-		}
+		author := effectiveAuthor(f, fp.Author, fp.Body)
 		now := s.nowMS()
-		live := fp.State == "open" || fp.State == "draft"
 		ended = !live && old != nil && (old.State == "open" || old.State == "draft")
+		storeTitle := excerpt(stripWIP(fp.Title), 300)
+		skipUnscreenedText := false
+		if keepOldTitleOnTransient {
+			if old != nil && !old.Outside {
+				storeTitle = old.Title
+				skipUnscreenedText = true
+			} else {
+				fp.botHold = true
+			}
+		}
 		merged, closed := nullTime(fp.MergedAt), nullTime(fp.ClosedAt)
 		if fp.State == "merged" && merged == nil && (old == nil || old.MergedAt == nil) {
 			merged = now
@@ -433,7 +506,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				agent = CASE WHEN excluded.agent = '' THEN agent ELSE excluded.agent END,
 				additions = coalesce(excluded.additions, additions), deletions = coalesce(excluded.deletions, deletions),
 				changed_files = coalesce(excluded.changed_files, changed_files), commits = coalesce(excluded.commits, commits)`,
-			f.ID, repo, fp.Number, excerpt(stripWIP(fp.Title), 300), author, fp.URL, fp.BaseRef, fp.HeadRef, fp.HeadSHA, fp.State, string(lb), now, now,
+			f.ID, repo, fp.Number, storeTitle, author, fp.URL, fp.BaseRef, fp.HeadRef, fp.HeadSHA, fp.State, string(lb), now, now,
 			nullTime(fp.OpenedAt), now, merged, closed, fp.MergedBy, agent,
 			nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepo, headAt, fp.Author, fp.MergeSHA,
 			nullTime(fp.OpenedAt), live, live, live)
@@ -490,10 +563,13 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
 		}
+		reheld, reholdQueued, reholdGateGreen, releasedOutside = false, false, false, false
 		if pr.Outside {
 			reheld = old != nil && !old.Outside
 			reholdQueued = wasQueued
 			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
+		} else if old != nil && old.Outside {
+			releasedOutside = true
 		}
 		if fp.wipAuto || s.ownDraftComing(f.ID, repo, fp) {
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
@@ -519,11 +595,13 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			pr.Mergeable = fp.Mergeable
 		}
 		mergeableCleared = live && !pr.Outside && !fp.mergeMute && old != nil && old.Mergeable != nil && !*old.Mergeable && fp.Mergeable != nil && *fp.Mergeable
-		if err := s.armByLabel(ctx, t, pr, live); err != nil {
+		if err := s.armByLabel(ctx, t, f, old, pr, fp, live); err != nil {
 			return err
 		}
 		out = pr
-		s.recordPRMentions(ctx, t, f.ID, repo, pr.ID, stripWIP(fp.Title)+"\n"+fp.Body)
+		if !pr.Outside && !skipUnscreenedText {
+			s.recordPRMentions(ctx, t, f.ID, repo, pr.ID, stripWIP(fp.Title)+"\n"+fp.Body)
+		}
 		history := prHistory(old, pr, fp.actor, now)
 		if err := s.savePREvents(ctx, t, pr, history, attached, old != nil); err != nil {
 			return err
@@ -594,11 +672,18 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.skipStaleRuns(bg) })
 	}
+	if err == nil && out != nil && mergeableCleared {
+		bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
+		s.goBG(func() { s.nudgeHeldStackedChildrenByPRID(bg, prID) })
+	}
 	if err == nil && out != nil && (mergeableCleared || (headChanged && !ended && (out.State == "open" || out.State == "draft") && !out.Outside)) {
 		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {
 			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
 		}
+	}
+	if err == nil && releasedOutside && out != nil {
+		s.activateReleasedPRLinks(ctx, f, out)
 	}
 	if err == nil && out != nil && (reheld || reholdQueued || reholdGateGreen) {
 		bg, prCopy := withoutLineLocks(context.WithoutCancel(ctx)), out
@@ -1894,6 +1979,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(files) == 0 {
 		return res, &errSkip{"nothing reviewable in the diff"}
 	}
+	for i := range files {
+		files[i].index = i
+	}
 	rules := s.repoReviewRules(ctx, cl, f, pr.Repo, fp.HeadSHA)
 	earlier, rerr := s.prFindings(ctx, s.db.R, pr.ID)
 	if rerr != nil {
@@ -1912,15 +2000,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
 		ruleFound = hygieneFindings(files)
 	}
-	chunks, dropped := chunkDiff(files)
-	o.dropped = dropped
 	vchain := opts.Verifier
 	if len(vchain) == 0 && !opts.NoVerify {
 		if vchain, err = s.taskChain(ctx, "verify_review"); err != nil {
 			return res, err
 		}
 	}
-	chains := reviewerChains(chain, opts.Reviewers, s.gatewayWith(ctx, GatewayExclude))
+	origChains := reviewerChains(chain, opts.Reviewers, s.gatewayWith(ctx, GatewayExclude))
+	chains := slices.Clone(origChains)
 	arms := s.drawArms(ctx, len(vchain) > 0 && !opts.NoVerify, len(chains))
 	rec := &runRecord{set: true, arm: arms[0].key(), strategy: arms[0].strategy.name, promptVersion: arms[0].strategy.promptVersion()}
 	defer func() { s.saveRunRecord(context.WithoutCancel(ctx), r.ID, rec) }()
@@ -1994,81 +2081,363 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			byReviewer[i] = append(byReviewer[i], fnd)
 		}
 	}
-	var fbCtx context.Context
-	var fbOwnerID int64
-	var fbChain []ChainModel
-	var useFallback, fallbackFailed bool
-	answered := 0
-	for n, ch := range chunks {
-		if n > 0 {
-			if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
-				return res, &errSkip{why}
+	churnFor := func(fs []fileDiff) string {
+		if churnStatus == nil || !churnStatus.Report.Tripped {
+			return ""
+		}
+		ps := make([]string, len(fs))
+		for i, fd := range fs {
+			ps[i] = fd.path
+		}
+		return prchurn.RenderReviewerSection(churnStatus.Report, ps)
+	}
+	cov := newReviewCoverage(files, len(chains))
+	slotSegs := make([][]chainSegment, len(chains))
+	slotSegExhausted := make([][]bool, len(chains))
+	for i := range chains {
+		slotSegs[i] = splitChainSegments(chains[i])
+		slotSegExhausted[i] = make([]bool, len(slotSegs[i]))
+	}
+	type runnerChunkAns struct {
+		ch  reviewChunk
+		ans reviewerAnswer
+	}
+	type runnerReviewOutcome struct {
+		results      []runnerChunkAns
+		failedChunks int
+		planned      []bool
+		log          []ModelAttempt
+		err          error
+	}
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
+	runRunnerChain := func(runCtx context.Context, runnerChain []ChainModel, targetFiles []fileDiff) runnerReviewOutcome {
+		var out runnerReviewOutcome
+		if len(targetFiles) == 0 {
+			return out
+		}
+		allHits := hitsIn(ruleFound, targetFiles)
+		allConv := reviewConversationFor(earlier, sr.threads, targetFiles, ours)
+		allChurn := churnFor(targetFiles)
+		inlineBudget := runnerInlineBudget(fp, rules, opts.Focus, allConv, intent, history, allChurn, allHits)
+		canCheckoutDiff := s.runnerSupportsReviewDiff(runCtx, runnerChain)
+		plan := planRunnerReview(targetFiles, inlineBudget, canCheckoutDiff)
+		out.planned = make([]bool, len(files))
+		for _, ch := range plan.chunks {
+			for _, fd := range ch.files {
+				if fd.index >= 0 && fd.index < len(out.planned) {
+					out.planned[fd.index] = true
+				}
 			}
 		}
-		o.cut = o.cut || ch.cut
-		ch.hits = hitsIn(ruleFound, ch.files)
-		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
-		churnText := ""
-		if churnStatus != nil && churnStatus.Report.Tripped {
-			chPaths := make([]string, len(ch.files))
-			for i, fd := range ch.files {
-				chPaths[i] = fd.path
+		for n, ch := range plan.chunks {
+			if n > 0 {
+				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+					out.err = &errSkip{why}
+					return out
+				}
 			}
-			churnText = prchurn.RenderReviewerSection(churnStatus.Report, chPaths)
-		}
-		prompts := make([]string, len(chains))
-		for i := range chains {
-			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
-		}
-		var answers []reviewerAnswer
-		reviewed := false
-		if useFallback && !fallbackFailed {
-			fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
-			res.log = append(res.log, fbAns.log...)
-			if ctx.Err() != nil {
-				return res, ctx.Err()
-			}
-			if fbAns.err == nil {
-				recordAnswer(0, fbAns)
-				reviewed = true
+			var conv, churn string
+			if len(plan.chunks) == 1 {
+				ch.hits, conv, churn = allHits, allConv, allChurn
 			} else {
-				fallbackFailed = true
-				answers = []reviewerAnswer{fbAns}
+				ch.hits = hitsIn(ruleFound, ch.files)
+				conv = reviewConversationFor(earlier, sr.threads, ch.files, ours)
+				churn = churnFor(ch.files)
+			}
+			manifest := ""
+			if n == 0 && len(plan.chunks) == 1 {
+				manifest = plan.manifest
+			}
+			prompt := reviewPromptForRunner(fp, rules, opts.Focus, conv, intent, history, churn, manifest, ch, n+1, len(plan.chunks))
+			callCtx := withLLMTools(aiContext(runCtx, "review"), reviewToolCfg)
+			if n == 0 && len(plan.reviewDiff) > 0 {
+				callCtx = withRunnerReviewDiff(callCtx, plan.reviewDiff)
+			}
+			ans := s.reviewOnce(callCtx, runnerChain, prompt)
+			out.log = append(out.log, ans.log...)
+			if ctx.Err() != nil {
+				out.err = ctx.Err()
+				return out
+			}
+			out.results = append(out.results, runnerChunkAns{ch: ch, ans: ans})
+			if ans.err != nil {
+				out.failedChunks++
+				if len(plan.chunks) > 1 && (quotaWait([]reviewerAnswer{ans}) != nil || providersDown([]reviewerAnswer{ans})) {
+					// Record the aborting outage/quota answer against remaining
+					// unattempted chunks (without duplicating out.log) so tail
+					// files outside HTTP's cap still preserve the failure cause.
+					for _, rem := range plan.chunks[n+1:] {
+						out.results = append(out.results, runnerChunkAns{ch: rem, ans: ans})
+						out.failedChunks++
+					}
+					break
+				}
+			}
+		}
+		return out
+	}
+
+	// Phase A: run any reviewer slot whose leading segment is agentic runner
+	// CLIs (claude, opencode) in one unified whole-PR session instead of
+	// splitting the diff into 35 KB HTTP chunks (WP-2862). If a slot's leading
+	// runner segment fails completely or only partially covers the PR (e.g.
+	// multi-chunk pre-FeatureReviewDiff runner), advance to any remaining
+	// segments (HTTP fallback) in Phase B to cover the uncovered files.
+	type leadJob struct {
+		slot    int
+		runners []ChainModel
+		out     runnerReviewOutcome
+	}
+	var leadJobs []leadJob
+	for i := range chains {
+		if len(slotSegs[i]) > 0 && slotSegs[i][0].runner {
+			leadJobs = append(leadJobs, leadJob{slot: i, runners: slotSegs[i][0].models})
+		}
+	}
+	if len(leadJobs) == 1 {
+		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
+	} else if len(leadJobs) > 1 {
+		var wg sync.WaitGroup
+		for j := range leadJobs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				leadJobs[j].out = runRunnerChain(ctx, leadJobs[j].runners, files)
+			}()
+		}
+		wg.Wait()
+	}
+	var deferredLeadFails []runnerChunkAns
+	for _, lj := range leadJobs {
+		res.log = append(res.log, lj.out.log...)
+		if lj.out.err != nil {
+			return res, lj.out.err
+		}
+		slotAnswered := 0
+		var slotFailed []runnerChunkAns
+		for _, rc := range lj.out.results {
+			if rc.ans.err == nil {
+				recordAnswer(lj.slot, rc.ans)
+				cov.markCovered(lj.slot, rc.ch, false)
+				slotAnswered++
+			} else {
+				slotFailed = append(slotFailed, rc)
+			}
+		}
+		if slotAnswered > 0 && lj.out.failedChunks == 0 {
+			cov.completeRunnerPlan(files, lj.out.planned)
+			if cov.slotAllCovered(lj.slot, files) {
+				slotSegs[lj.slot] = nil
+				slotSegExhausted[lj.slot] = nil
+			} else {
+				slotSegs[lj.slot] = slotSegs[lj.slot][1:]
+				slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
 			}
 		} else {
-			answers = s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
-			for i, a := range answers {
+			slotSegs[lj.slot] = slotSegs[lj.slot][1:]
+			slotSegExhausted[lj.slot] = slotSegExhausted[lj.slot][1:]
+			if len(slotSegs[lj.slot]) == 0 {
+				for _, rc := range slotFailed {
+					cov.recordFileFail(rc.ch.files, rc.ans)
+				}
+			} else {
+				deferredLeadFails = append(deferredLeadFails, slotFailed...)
+			}
+		}
+	}
+
+	// Phase B: run remaining HTTP/provider reviewer slots with chunkDiff, and
+	// when a slot's primary HTTP segment fails on a chunk, walk that slot's
+	// remaining fallback segments (runner and/or HTTP) in order without
+	// discarding its primary HTTP segment for later chunks (WP-2862).
+	hasHTTPSlots := false
+	for i := range chains {
+		if len(slotSegs[i]) > 0 && !slotSegs[i][0].runner {
+			hasHTTPSlots = true
+			break
+		}
+	}
+	if hasHTTPSlots {
+		chunks, _ := chunkDiff(files)
+		inHTTPChunks := make([]bool, len(files))
+		var httpPlanned []fileDiff
+		for _, ch := range chunks {
+			for _, fd := range ch.files {
+				if fd.index >= 0 && fd.index < len(inHTTPChunks) && !inHTTPChunks[fd.index] {
+					inHTTPChunks[fd.index] = true
+					httpPlanned = append(httpPlanned, fd)
+				}
+			}
+		}
+		for _, rc := range deferredLeadFails {
+			for _, fd := range rc.ch.files {
+				if fd.index >= 0 && fd.index < len(inHTTPChunks) && !inHTTPChunks[fd.index] {
+					cov.recordFileFail([]fileDiff{fd}, rc.ans)
+				}
+			}
+		}
+		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
+		var fallbackFailed bool
+		for n, ch := range chunks {
+			if n > 0 {
+				if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+					return res, &errSkip{why}
+				}
+			}
+			var activeSlots []int
+			for i := range chains {
+				if len(slotSegs[i]) > 0 && !slotSegs[i][0].runner && !cov.slotAllCovered(i, ch.files) {
+					activeSlots = append(activeSlots, i)
+				}
+			}
+			if len(activeSlots) == 0 {
+				continue
+			}
+			ch.hits = hitsIn(ruleFound, ch.files)
+			conversation := reviewConversationFor(earlier, sr.threads, ch.files, ours)
+			churnText := churnFor(ch.files)
+			chunkChains := make([][]ChainModel, len(activeSlots))
+			chunkPrompts := make([]string, len(activeSlots))
+			for k, i := range activeSlots {
+				chunkChains[k] = slotSegs[i][0].models
+				chunkPrompts[k] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+			}
+			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts)
+			reviewed := false
+			slotAnsweredHTTP := make([]bool, len(activeSlots))
+			for k, a := range answers {
+				i := activeSlots[k]
 				res.log = append(res.log, a.log...)
 				if a.err != nil {
 					continue
 				}
 				reviewed = true
+				slotAnsweredHTTP[k] = true
 				recordAnswer(i, a)
+				cov.markCovered(i, ch, true)
 			}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
 			}
-			if !reviewed && !fallbackFailed {
-				cands, ownerID, draining := s.localReviewFallback(ctx, cur, chains)
-				if len(cands) > 0 {
-					if fbCtx == nil || fbOwnerID != ownerID {
-						fbCtx = withRunnerFallback(ctx, ownerID)
-						fbOwnerID = ownerID
+			// Walk remaining fallback segments for any slot whose primary HTTP
+			// segment failed on this chunk.
+			for k, a := range answers {
+				i := activeSlots[k]
+				if a.err == nil {
+					continue
+				}
+				if len(slotSegs[i]) <= 1 {
+					cov.markSlotHTTPFailed(i)
+					continue
+				}
+				fbHTTPCtx := httpCtxBase
+				if k > 0 && answers[0].err == nil && answers[0].model != "" {
+					fbHTTPCtx = withGatewayExclude(httpCtxBase, []string{answers[0].model})
+				}
+				for segIdx := 1; segIdx < len(slotSegs[i]); segIdx++ {
+					if slotSegExhausted[i][segIdx] {
+						continue
 					}
-					fbChain = cands
-					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
-						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", fbChain[0].CLI, "model", fbChain[0].Model, "candidates", len(fbChain), "owner", ownerID)
-					fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
+					seg := slotSegs[i][segIdx]
+					if seg.runner {
+						trTarget := uncoveredFiles(files, cov.slotUncut[i])
+						trOut := runRunnerChain(ctx, seg.models, trTarget)
+						res.log = append(res.log, trOut.log...)
+						if trOut.err != nil {
+							return res, trOut.err
+						}
+						trAnswered := 0
+						for _, rc := range trOut.results {
+							if rc.ans.err == nil {
+								recordAnswer(i, rc.ans)
+								cov.markCovered(i, rc.ch, false)
+								trAnswered++
+							} else {
+								answers = append(answers, rc.ans)
+								cov.recordFileFail(rc.ch.files, rc.ans)
+							}
+						}
+						if trAnswered > 0 && trOut.failedChunks == 0 {
+							cov.completeRunnerPlan(trTarget, trOut.planned)
+							if cov.slotAllCovered(i, trTarget) {
+								reviewed = true
+								slotSegs[i] = nil
+								slotSegExhausted[i] = nil
+								break
+							}
+							slotSegExhausted[i][segIdx] = true
+							if cov.slotAllCovered(i, ch.files) {
+								reviewed = true
+								break
+							}
+							continue
+						}
+						// This runner segment already ran on all remaining
+						// files and failed completely or partially; skip it on
+						// later chunks without disturbing slotSegs[i][0] or
+						// later segments.
+						slotSegExhausted[i][segIdx] = true
+						if trAnswered > 0 && cov.slotAllCovered(i, ch.files) {
+							reviewed = true
+							break
+						}
+						continue
+					}
+					fbAns := s.reviewOnce(fbHTTPCtx, seg.models, chunkPrompts[k])
 					res.log = append(res.log, fbAns.log...)
 					if ctx.Err() != nil {
 						return res, ctx.Err()
 					}
 					if fbAns.err == nil {
-						recordAnswer(0, fbAns)
 						reviewed = true
-						useFallback = true
+						slotAnsweredHTTP[k] = true
+						recordAnswer(i, fbAns)
+						cov.markCovered(i, ch, true)
+						break
+					}
+					answers = append(answers, fbAns)
+				}
+				if !slotAnsweredHTTP[k] {
+					cov.markSlotHTTPFailed(i)
+				}
+			}
+			if !reviewed && !fallbackFailed && (cov.answered == 0 || !cov.allCovered(ch.files)) {
+				cands, ownerID, draining := s.localReviewFallback(ctx, cur, origChains)
+				if len(cands) > 0 {
+					fbCtx := withRunnerFallback(ctx, ownerID)
+					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
+						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
+					fbTarget := uncoveredFiles(files, cov.uncut)
+					fbOut := runRunnerChain(fbCtx, cands, fbTarget)
+					res.log = append(res.log, fbOut.log...)
+					if fbOut.err != nil {
+						return res, fbOut.err
+					}
+					fbAnswered := 0
+					for _, rc := range fbOut.results {
+						if rc.ans.err == nil {
+							recordAnswer(0, rc.ans)
+							cov.markCovered(0, rc.ch, false)
+							fbAnswered++
+						} else {
+							answers = append(answers, rc.ans)
+							cov.recordFileFail(rc.ch.files, rc.ans)
+						}
+					}
+					if fbAnswered > 0 && fbOut.failedChunks == 0 {
+						cov.completeRunnerPlan(fbTarget, fbOut.planned)
+						if cov.allCovered(files) {
+							break
+						}
+						fallbackFailed = true
+						if cov.allCovered(ch.files) {
+							reviewed = true
+						}
 					} else {
 						fallbackFailed = true
+						if fbAnswered > 0 && cov.allCovered(ch.files) {
+							reviewed = true
+						}
 					}
 				} else if draining {
 					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
@@ -2078,25 +2447,33 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					}
 				}
 			}
+			if !reviewed {
+				if cov.answered > 0 && cov.allCovered(files) {
+					break
+				}
+				if cov.answered > 0 && cov.allResolved(ch.files) {
+					continue
+				}
+				chunkAnswers := cov.chunkFailureAnswers(ch, answers)
+				if w := quotaWait(chunkAnswers); w != nil {
+					return res, w
+				}
+				if providersDown(chunkAnswers) {
+					return res, &errProvidersDown{noBar: anyNoBar(chunkAnswers)}
+				}
+				cov.recordFileFail(ch.files, answers...)
+				continue
+			}
 		}
-		if !reviewed {
-			if w := quotaWait(answers); w != nil {
-				return res, w
-			}
-			if providersDown(answers) {
-				return res, &errProvidersDown{noBar: anyNoBar(answers)}
-			}
-			o.failedChunks++
-			for _, fd := range ch.files {
-				o.dropped = append(o.dropped, fd.path)
-			}
-			continue
-		}
-		answered++
+		cov.completeHTTPPlan(httpPlanned, inHTTPChunks)
 	}
-	if answered == 0 {
-		return res, errAllModelsFailed
+	dropped, cut, failedFiles, err := cov.finalize()
+	if err != nil {
+		return res, err
 	}
+	o.dropped = dropped
+	o.cut = cut
+	o.failedChunks = failedFiles
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
 	// The rules' findings join the reviewers' as they are: neither is dropped or
 	// changed for the other (review_hygiene.go).

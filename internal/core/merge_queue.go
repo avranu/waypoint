@@ -276,7 +276,7 @@ var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('op
 // shared timeout), which a step of the line takes too.
 func (s *Service) nudgeLine(ctx context.Context, pr *PullRequest) {
 	s.rereadQueue(ctx, pr)
-	s.lineChangedAsync(lineOf(pr))
+	s.lineChangedAsync(s.rootLineOf(ctx, pr))
 }
 
 // rereadQueueMax bounds the pull requests rereadQueue reads after a merge.

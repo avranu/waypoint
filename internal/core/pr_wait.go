@@ -236,7 +236,10 @@ func (s *Service) prWaitRead(ctx context.Context, pr *PullRequest, force bool) s
 	}
 	cur, err := s.recordPR(ctx, f, pr.Repo, fp, false)
 	if err != nil || cur == nil {
-		return fp.HeadSHA
+		if err != nil {
+			s.log.WarnContext(ctx, "wait: record the pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
+		}
+		return ""
 	}
 	switch {
 	case cur.HeadSHA != pr.HeadSHA || cur.ciSHA != cur.HeadSHA:
@@ -245,7 +248,7 @@ func (s *Service) prWaitRead(ctx context.Context, pr *PullRequest, force bool) s
 		s.goBG(func() { s.maybeAutoMerge(ctx, cur.ID) })
 	}
 	s.prWait.wake(&Event{Data: map[string]any{"pr_id": pr.ID}})
-	return fp.HeadSHA
+	return cur.HeadSHA
 }
 
 // headSuperseded says whether the forge already has a newer head than the
@@ -406,17 +409,26 @@ func (s *Service) reviewGoing(ctx context.Context, pr *PullRequest) (bool, strin
 // setting, the review runs or the audits, for a caller that must not start
 // a round on a read it couldn't make (WP-748).
 func (s *Service) reviewGoingErr(ctx context.Context, pr *PullRequest) (bool, string, error) {
-	return s.reviewGoingBy(ctx, pr, false)
+	return s.reviewGoingBy(ctx, pr, false, false)
+}
+
+// reviewGoingForLine is reviewGoingErr for a merge-line member. When
+// skipAuditGoing is true (the pull request is already pinned in a live
+// running/passed candidate at unchanged HeadSHA), transient background audit
+// queued->running transitions cannot evict it mid-candidate (WP-ADR179);
+// finished audits with blocking findings still hold via reviewHolds.
+func (s *Service) reviewGoingForLine(ctx context.Context, pr *PullRequest, skipAuditGoing bool) (bool, string, error) {
+	return s.reviewGoingBy(ctx, pr, false, skipAuditGoing)
 }
 
 // babysitReviewGoing is reviewGoingErr for the babysit's own step: a
 // footprint check runs beside its comments, rounds and re-runs and holds only
 // the merge (WP-1853), so it doesn't count as a review going.
 func (s *Service) babysitReviewGoing(ctx context.Context, pr *PullRequest) (bool, string, error) {
-	return s.reviewGoingBy(ctx, pr, true)
+	return s.reviewGoingBy(ctx, pr, true, false)
 }
 
-func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootprint bool) (bool, string, error) {
+func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootprint, skipAuditGoing bool) (bool, string, error) {
 	on, _, err := s.gateConfigErr(ctx, pr.ForgeID, pr.Repo)
 	if err != nil {
 		return false, "", err
@@ -469,15 +481,17 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if runningFresh > 0 || (runningRetry > 0 && !waitOver) {
 		return true, "a review is running", nil
 	}
-	id, going, err := s.auditGoingErr(ctx, pr.ID)
-	if err == nil && going && notFootprint {
-		id, going, err = s.auditGoingExceptFootprint(ctx, pr.ID)
-	}
-	if err != nil {
-		return false, "", err
-	}
-	if going {
-		return true, fmt.Sprintf("audit #%d%s is running", id, s.auditKind(ctx, id)), nil
+	if !skipAuditGoing {
+		id, going, err := s.auditGoingErr(ctx, pr.ID)
+		if err == nil && going && notFootprint {
+			id, going, err = s.auditGoingExceptFootprint(ctx, pr.ID)
+		}
+		if err != nil {
+			return false, "", err
+		}
+		if going {
+			return true, fmt.Sprintf("audit #%d%s is running", id, s.auditKind(ctx, id)), nil
+		}
 	}
 	if queued == 0 || waitOver {
 		return false, "", nil
