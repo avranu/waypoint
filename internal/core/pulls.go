@@ -2149,7 +2149,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				manifest = plan.manifest
 			}
 			prompt := reviewPromptForRunner(fp, rules, opts.Focus, conv, intent, history, churn, manifest, ch, n+1, len(plan.chunks))
-			callCtx := withLLMTools(aiContext(runCtx, "review"), reviewToolCfg)
+			// The runner path carries the run's gateway routing like Phase B's
+			// HTTP calls do: openllms/* jobs read it in runnerAttempt for their
+			// capability bar, and an HTTP entry in such a chain asks the gateway
+			// under the run's request ids.
+			callCtx := withLLMTools(withGatewayRouting(aiContext(runCtx, "review"), reviewRouting(r.ID)), reviewToolCfg)
 			if n == 0 && len(plan.reviewDiff) > 0 {
 				callCtx = withRunnerReviewDiff(callCtx, plan.reviewDiff)
 			}
@@ -2197,12 +2201,24 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(leadJobs) == 1 {
 		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
 	} else if len(leadJobs) > 1 {
+		// WP-365 model diversity, as reviewChunk gives HTTP slots: the first
+		// lead slot answers first, then the rest run at once with the gateway
+		// asked to leave out the model that answered, so two openllms leads
+		// do not pick the same upstream model.
+		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
+		restCtx := ctx
+		for _, rc := range leadJobs[0].out.results {
+			if rc.ans.err == nil && rc.ans.model != "" {
+				restCtx = withGatewayExclude(ctx, []string{rc.ans.model})
+				break
+			}
+		}
 		var wg sync.WaitGroup
-		for j := range leadJobs {
+		for j := 1; j < len(leadJobs); j++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				leadJobs[j].out = runRunnerChain(ctx, leadJobs[j].runners, files)
+				leadJobs[j].out = runRunnerChain(restCtx, leadJobs[j].runners, files)
 			}()
 		}
 		wg.Wait()
