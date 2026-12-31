@@ -33,6 +33,7 @@ fresh checkout). It shows the plan and asks once; --yes skips the question.`,
 		"wp setup --allow ~/code --allow /srv/projects",
 		"wp setup --yes --no-runner",
 		"curl -fsSL https://waypoint.example.com/setup | sh -s -- --yes",
+		"irm https://waypoint.example.com/setup.ps1 | iex",
 	},
 	run:  cmdSetup,
 	subs: []*command{setupDoctorCmd},
@@ -58,10 +59,12 @@ var openAnswers = func() io.ReadCloser {
 	if stdinIsTerminal() {
 		return io.NopCloser(os.Stdin)
 	}
-	if runtime.GOOS != "windows" {
-		if f, err := os.Open("/dev/tty"); err == nil {
-			return f
-		}
+	tty := "/dev/tty"
+	if runtime.GOOS == "windows" {
+		tty = "CONIN$"
+	}
+	if f, err := os.Open(tty); err == nil {
+		return f
 	}
 	return nil
 }
@@ -302,6 +305,8 @@ func serviceKind() string {
 		return "a systemd user service"
 	case "darwin":
 		return "a launchd agent"
+	case "windows":
+		return "a Windows scheduled task"
 	}
 	return "a command to start yourself (no service on " + runtime.GOOS + " yet)"
 }

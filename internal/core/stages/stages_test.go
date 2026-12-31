@@ -1292,7 +1292,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got[0].SessionID != nil {
 		t.Fatalf("UnbindLapsedIssueTx must clear lapsed idle session binding on StateFailed, got %v", *got[0].SessionID)
 	}
-	if lastAuthorSession(got[0].Reflexion) != sessIdle {
+	if LastAuthorSession(got[0].Reflexion) != sessIdle {
 		t.Fatalf("UnbindLapsedIssueTx must preserve StateFailed author session %d in reflexion, got %+v", sessIdle, got[0].Reflexion)
 	}
 
@@ -1364,7 +1364,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got3[0].SessionID != nil {
 		t.Fatalf("FailStage must clear lapsed session_id to nil, got %v", *got3[0].SessionID)
 	}
-	if lastAuthorSession(got3[0].Reflexion) != sessIdle {
+	if LastAuthorSession(got3[0].Reflexion) != sessIdle {
 		t.Fatalf("FailStage must preserve DB curSessID %d in reflexion_json, got %+v", sessIdle, got3[0].Reflexion)
 	}
 
@@ -1403,7 +1403,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if err != nil || got4[0].State != StateFailed || got4[0].SessionID != nil {
 		t.Fatalf("expected failed unbound stage, got %+v err=%v", got4, err)
 	}
-	if lastAuthorSession(got4[0].Reflexion) != sessIdle {
+	if LastAuthorSession(got4[0].Reflexion) != sessIdle {
 		t.Fatalf("FailStage must preserve concurrent UnbindSessionTx author %d from DB reflexion_json, got %+v", sessIdle, got4[0].Reflexion)
 	}
 
@@ -1467,7 +1467,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got5[0].SessionID != nil {
 		t.Fatalf("expected reviewing unbind to clear session_id, got %v", *got5[0].SessionID)
 	}
-	if lastAuthorSession(got5[0].Reflexion) != sessWaiting {
+	if LastAuthorSession(got5[0].Reflexion) != sessWaiting {
 		t.Fatalf("expected reviewing unbind to preserve author %d, got %+v", sessWaiting, got5[0].Reflexion)
 	}
 
@@ -1507,7 +1507,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got6[0].SessionID != nil {
 		t.Fatalf("FailStage on non-reviewing stage must not rebind unbound row to stale session %d, got %v", sessIdle, *got6[0].SessionID)
 	}
-	if lastAuthorSession(got6[0].Reflexion) != sessIdle {
+	if LastAuthorSession(got6[0].Reflexion) != sessIdle {
 		t.Fatalf("FailStage must still preserve stale author %d in reflexion_json, got %+v", sessIdle, got6[0].Reflexion)
 	}
 

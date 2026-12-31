@@ -108,7 +108,7 @@ schedule: schedule.go schedule_*.go
 wakeups: wakeups.go wakeups_*.go
 stalled: stalled.go stalled_*.go
 draft: draft.go draft_*.go
-outside: outside.go outside_*.go
+outside: outside.go outside_*.go relay_screen.go
 leftover: leftover.go leftover_*.go
 mistake: mistake.go mistake_*.go
 prep: prep_*.go task_prep.go

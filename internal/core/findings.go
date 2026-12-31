@@ -284,7 +284,10 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 	if err != nil {
 		return nil, err
 	}
-	threads = s.screenThreads(ctx, f, pr, threads)
+	threads, err = s.screenThreads(ctx, f, pr, threads)
+	if err != nil {
+		return nil, err
+	}
 	res.threads = threads
 	findings, err := s.prFindings(ctx, s.db.R, pr.ID)
 	if err != nil {
@@ -402,9 +405,34 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 
 // isFindingReplyAuthor reports whether c is a finding-thread reply Waypoint
 // should answer: written by a mapped Waypoint person (user_id IS NOT NULL), or
-// an outsider comment a person explicitly approved in outside_pr_text. Listed
-// forge agent accounts (user_id NULL) return false.
+// a non-bot outsider comment a person explicitly approved in outside_pr_text.
+// Mapped people take precedence over login-name bot heuristics, while listed
+// forge agent accounts (user_id NULL), allowlisted bots, unmapped bot logins,
+// and headerless mirror posts return false.
 func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge, prID int64, c ThreadComment) (bool, error) {
+	if isMirrorAccount(f, c.Author) {
+		res, err := s.screenForgeContentErr(ctx, q, f, c.Author, c.Body, relayContentComment, true)
+		if err != nil {
+			return false, err
+		}
+		if !res.RelayValid || res.TrustedBot {
+			return false, nil
+		}
+		if res.Person {
+			return true, nil
+		}
+		if isBotLogin(res.Author) {
+			return false, nil
+		}
+		isAgent, err := s.relayedAgentAccountErr(ctx, q, f, res.SourceKind, res.Author)
+		if err != nil {
+			return false, err
+		}
+		if isAgent {
+			return false, nil
+		}
+		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
+	}
 	kind, _, err := s.forgeAccountErr(ctx, q, f, c.Author)
 	if err != nil {
 		return false, err
@@ -415,12 +443,10 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 	case forgeLoginAgentAcct:
 		return false, nil
 	default:
-		if c.ID == "" {
+		if isBotLogin(c.Author) {
 			return false, nil
 		}
-		var approved bool
-		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved')`, prID, c.ID).Scan(&approved)
-		return approved, err
+		return s.isOutsidePRApprovedErr(ctx, q, prID, c.ID, c.Body)
 	}
 }
 
@@ -437,7 +463,7 @@ func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *F
 		if isWaypointText(c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if !isPersonComment(c) {
+		if isBotText(c.Body) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)
@@ -837,7 +863,12 @@ func (s *Service) reopenFindingThread(ctx context.Context, pr *PullRequest, fnd 
 		return err
 	}
 	ours := s.waypointPosters(ctx, f)
-	for _, th := range s.screenThreads(ctx, f, pr, threads) {
+	screened, err := s.screenThreads(ctx, f, pr, threads)
+	if err != nil {
+		s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr, "screen_err", err)
+		return invalid("the forge didn't reopen the finding's thread (%v) and its threads couldn't be screened (%v): try again", uerr, err)
+	}
+	for _, th := range screened {
 		if len(th.Comments) == 0 {
 			continue
 		}

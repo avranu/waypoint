@@ -196,6 +196,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/cli/login/{code}/approve", a(s.cliLoginApprove))
 	mux.HandleFunc("GET /cli", s.cliInstall)
 	mux.HandleFunc("GET /setup", s.cliSetup)
+	mux.HandleFunc("GET /cli.ps1", s.cliInstallPS)
+	mux.HandleFunc("GET /setup.ps1", s.cliSetupPS)
 	mux.HandleFunc("GET /cli/{file}", s.cliFile)
 
 	mux.HandleFunc("GET /api/v1/ai/tasks", a(s.aiTasks))

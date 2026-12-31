@@ -137,37 +137,107 @@ type ShippingRun struct {
 }
 
 // changesRequestedBy lists the people whose latest review of the pull
-// request asked for changes.
+// request asked for changes. Mirrored reviews are keyed by (relayed_from,
+// relay_author) so distinct source-forge reviewers never collapse onto the
+// shared mirror transport account; unattributed mirror transport rows
+// (relay_author=") are never attributed to the mirror account itself, and
+// source-forge listed agent accounts (user_id IS NULL, not mapped to a person)
+// are excluded just like native agent accounts while mapped people and
+// unmapped human reviewers hold merge fail-safely (WP-2705).
+//
+// A mirror row not yet attributed (recorded before WP-2705 stored relay
+// identity, or backfill still pending after a failed boot quarantine) is
+// attributed at read time from its stored relay header — the fallback
+// screenStoredTimelineBody uses — so a mapped person's request for changes
+// still holds the merge. Rows whose header does not parse (blank transport
+// rows) never hold anything, so they cannot wedge the gate.
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.kind FROM pr_events e
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.relay_author, e.relayed_from, e.kind, e.body, coalesce(fg.mirror_account, '') FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges fg ON fg.id = p.forge_id
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
-		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
-			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+		WHERE e.pr_id = ? AND e.actor != '' AND e.kind IN ('approved','changes_requested')
+			AND (e.bot = 0 OR (fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+				AND e.relay_author = ''))
+			AND CASE
+				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+				THEN e.relay_author = ''
+					OR (e.relayed_from NOT IN ('', 'mirror')
+						AND (
+							EXISTS (
+								SELECT 1 FROM forge_people sfp
+								JOIN forges sg ON sg.id = sfp.forge_id
+								WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NOT NULL
+									AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+							)
+							OR NOT EXISTS (
+								SELECT 1 FROM forge_people sfp
+								JOIN forges sg ON sg.id = sfp.forge_id
+								WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NULL
+									AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+							)
+						))
+				ELSE NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+			END
 		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	last := map[string]string{}
-	var order []string
+	type evRow struct {
+		actor, relayAuthor, relayedFrom, kind, body, mirror string
+	}
+	var evs []evRow
 	for rows.Next() {
-		var who, kind string
-		if err := rows.Scan(&who, &kind); err != nil {
+		var r evRow
+		if err := rows.Scan(&r.actor, &r.relayAuthor, &r.relayedFrom, &r.kind, &r.body, &r.mirror); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if _, ok := last[who]; !ok {
-			order = append(order, who)
+		evs = append(evs, r)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	last := map[string]string{}
+	display := map[string]string{}
+	var order []string
+	for _, r := range evs {
+		who := cmp(r.relayAuthor, r.actor)
+		source := r.relayedFrom
+		if r.relayAuthor == "" && r.mirror != "" && strings.EqualFold(r.actor, r.mirror) {
+			// Unattributed mirror row (regardless of relayed_from): attribute
+			// it from its stored header or ignore it (blank transport rows
+			// hold nothing and must never be attributed to the mirror itself).
+			author, parsedSource, ok := relayHeaderOf(r.body)
+			if !ok || author == "" {
+				continue
+			}
+			isBot, berr := s.relayedPREventBotErr(ctx, s.db.R, nil, parsedSource, author, true)
+			if berr != nil {
+				return nil, berr
+			}
+			if isBot {
+				continue
+			}
+			who, source = author, parsedSource
 		}
-		last[who] = kind
+		key := strings.ToLower(source) + "\x00" + strings.ToLower(who)
+		if _, ok := last[key]; !ok {
+			order = append(order, key)
+		}
+		display[key] = who
+		last[key] = r.kind
 	}
 	var out []string
-	for _, who := range order {
-		if last[who] == "changes_requested" {
-			out = append(out, who)
+	for _, key := range order {
+		if last[key] == "changes_requested" {
+			out = append(out, display[key])
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // readiness works out whether pr can be merged, from what Waypoint knows;
@@ -313,6 +383,10 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	}
 	for _, p := range people {
 		no("%s asked for changes", p)
+	}
+	if pr.rereadComments {
+		no("review comments haven't been re-read from the forge after mirror screening")
+		retry()
 	}
 	undealt, err := s.undealtComments(ctx, pr)
 	if err != nil {

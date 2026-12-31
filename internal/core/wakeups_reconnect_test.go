@@ -3281,9 +3281,25 @@ func TestStageTakeoverAndWakeupsReconciliation(t *testing.T) {
 		if err != nil || resolvedB == nil || resolvedB.ID != sB2.Session {
 			t.Fatalf("resolveLiveStageSession via AuthorSession T3 reconnect = (%+v, %v), want session %d", resolvedB, err, sB2.Session)
 		}
+		// WP-2679: reviewing rows keep their unbound state on message delivery
+		// so receiving a review message never rebinds ownership prematurely;
+		// once the stage transitions to revising, resolveLiveStageSession
+		// rebinds it to the reconnected T3 session.
 		var boundB int64
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runsB[0].ID).Scan(&boundB); err != nil || boundB != 0 {
+			t.Fatalf("expected reviewing stage B to stay unbound, got %d (err=%v)", boundB, err)
+		}
+		execWake(t, a, `UPDATE structured_stage_runs SET state = ? WHERE id = ?`, stages.StateRevising, runsB[0].ID)
+		runsBRev, err := a.s.GetIssueStageRuns(a.ctx, a.admin, a.p.Key, issB.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedBRev, err := a.s.resolveLiveStageSession(a.ctx, issB.Issue, runsBRev[0])
+		if err != nil || resolvedBRev == nil || resolvedBRev.ID != sB2.Session {
+			t.Fatalf("resolveLiveStageSession during revising via AuthorSession T3 reconnect = (%+v, %v), want session %d", resolvedBRev, err, sB2.Session)
+		}
 		if err := a.s.db.R.QueryRow(`SELECT coalesce(session_id, 0) FROM structured_stage_runs WHERE id = ?`, runsB[0].ID).Scan(&boundB); err != nil || boundB != sB2.Session {
-			t.Fatalf("expected stage B rebound to %d, got %d (err=%v)", sB2.Session, boundB, err)
+			t.Fatalf("expected revising stage B rebound to %d, got %d (err=%v)", sB2.Session, boundB, err)
 		}
 	})
 
