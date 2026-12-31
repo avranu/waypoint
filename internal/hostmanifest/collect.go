@@ -83,11 +83,15 @@ func CollectFallback(opts CollectOpts) *Document {
 		hostname = "unknown"
 	}
 
+	var collectedAt uint64
+	if ts := time.Now().Unix(); ts > 0 {
+		collectedAt = uint64(ts)
+	}
 	doc := &Document{
 		SchemaVersion: SchemaVersion,
 		Tool:          SourceFallback,
 		Version:       opts.Version,
-		CollectedAt:   uint64(time.Now().Unix()),
+		CollectedAt:   collectedAt,
 		Redacted:      false,
 		HostManifest: Manifest{
 			Hostname: hostname,

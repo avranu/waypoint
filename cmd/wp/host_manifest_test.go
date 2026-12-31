@@ -412,7 +412,7 @@ func TestSessionStartContextBudgetWithHostManifest(t *testing.T) {
 	idxHint := strings.Index(ctx, sessionHint)
 	idxHost := strings.Index(ctx, hostBlock)
 	idxKit := strings.Index(ctx, "From the agent kit:")
-	if !(idxRule >= 0 && idxRule < idxHint && idxHint < idxHost && idxHost < idxKit) {
+	if idxRule < 0 || idxRule >= idxHint || idxHint >= idxHost || idxHost >= idxKit {
 		t.Fatalf("unexpected section ordering: rule=%d hint=%d host=%d kit=%d", idxRule, idxHint, idxHost, idxKit)
 	}
 

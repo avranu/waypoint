@@ -65,7 +65,7 @@ func readOSRelease(info *OSInfo) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var name, prettyName, version, versionID, id string
 	sc := bufio.NewScanner(f)
@@ -118,7 +118,7 @@ func readCPUInfo(hw *HardwareInfo) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var model string
 	var flagsLine string
@@ -201,7 +201,7 @@ func readMemInfo(hw *HardwareInfo) {
 	if err != nil {
 		return
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -256,7 +256,7 @@ func readLinuxMounts() []MountCapability {
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	type rawMount struct {
 		path    string
