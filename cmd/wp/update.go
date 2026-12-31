@@ -220,7 +220,7 @@ func (c *cli) installRelease(ctx context.Context, want string) (got, exe, sum st
 		return "", "", "", err
 	}
 	if throwawayBuild(exe) {
-		return "", exe, "", errors.New("this wp is a temporary build (go run, go test); install one with curl -fsSL " + orDash(c.server()) + "/cli | sh")
+		return "", exe, "", errors.New("this wp is a temporary build (go run, go test); install one with " + installCLIHint(c.server()))
 	}
 	name := cliAsset()
 	wantSum, err := c.cliSum(ctx)
@@ -238,7 +238,7 @@ func (c *cli) installRelease(ctx context.Context, want string) (got, exe, sum st
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(exe), ".wp-update-*"+ext)
 	if err != nil {
-		return "", exe, "", fmt.Errorf("can't write next to %s (%w); reinstall with curl -fsSL %s/cli | sh", exe, err, orDash(c.server()))
+		return "", exe, "", fmt.Errorf("can't write next to %s (%w); reinstall with %s", exe, err, installCLIHint(c.server()))
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
 	h := sha256.New()

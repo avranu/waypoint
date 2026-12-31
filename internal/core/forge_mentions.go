@@ -474,9 +474,10 @@ func (s *Service) scanComment(ctx context.Context, f *Forge, repo string, onPR b
 	if action != "deleted" {
 		refs = scanKeyRefs(kind, place, c.Body)
 	}
-	trusted := !s.prVoice(ctx, f).outside(ctx, s.db.R, c.Author)
+	res := s.prVoice(ctx, f).screenComment(ctx, s.db.R, c.Author, c.Body, onPR)
+	trusted := !res.Outside
 	if _, err := s.recordForgeMentions(ctx, forgeText{f: f, repo: repo, kind: kind, item: item, sourceURL: c.URL, places: []string{place},
-		trusted: trusted, author: c.Author}, refs); err != nil {
+		trusted: trusted, author: res.Author}, refs); err != nil {
 		s.log.WarnContext(ctx, "record forge mentions", "url", c.URL, "err", err)
 	}
 }
