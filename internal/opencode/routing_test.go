@@ -114,4 +114,18 @@ func TestApplyRoutingSharedPolicy(t *testing.T) {
 			t.Errorf("AllowExclude=false leaked key %q: %s", k, noExclDoc[k])
 		}
 	}
+
+	// Audit #7549.2: invalid Weakest returns a validation error on non-free routes.
+	var badWeakestDoc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(`{"model":"code"}`), &badWeakestDoc); err != nil {
+		t.Fatal(err)
+	}
+	badPolicy := policy
+	badPolicy.Weakest = "deepseek-v4.1-flash, ;bad"
+	if _, err := ApplyRouting(badWeakestDoc, "code", badPolicy, RoutingApplyOptions{
+		AllowRouting: true,
+		AllowExclude: true,
+	}); err == nil {
+		t.Fatal("ApplyRouting accepted invalid Weakest")
+	}
 }

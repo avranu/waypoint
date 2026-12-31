@@ -704,4 +704,113 @@ func TestCIDoctorFlagsRunnerMissingOpenLLMs(t *testing.T) {
 	}
 }
 
+// TestOpenLLMsProxyGuardBranches proves audit #7549.1: covers the 503 no_gateway
+// response, valid-JSON oversized body rejection, per-job call accounting on
+// post-reservation validation errors, 502 unreachable mapping, client-canceled
+// context propagation, and corrupted runner_jobs.input handling.
+func TestOpenLLMsProxyGuardBranches(t *testing.T) {
+	e := newEnv(t)
+	yes := true
+	box, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "guard-box", Hostname: "guard-box", OS: "linux", Arch: "amd64", Version: "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &yes}},
+		Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureOpenLLMsProxy},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Repo:       "https://git.example.com/me/app.git",
+		Permission: "edit_run",
+		Prompt:     "Fix",
+	})
+	job, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: e.admin.User.ID,
+		Input:   rawIn,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	work, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: box.ID, Wait: &zero})
+	if err != nil || work.Job == nil || work.Job.ID != job.ID {
+		t.Fatalf("RunnerPoll: work=%+v err=%v", work, err)
+	}
+
+	// 1. Valid JSON body exceeding OpenLLMsProxyBodyMax is rejected by the size guard
+	// (not json.Unmarshal) with "request body too large".
+	prefix := `{"model":"code","pad":"`
+	suffix := `"}`
+	validOversized := make([]byte, OpenLLMsProxyBodyMax+16)
+	copy(validOversized, prefix)
+	for i := len(prefix); i < len(validOversized)-len(suffix); i++ {
+		validOversized[i] = 'a'
+	}
+	copy(validOversized[len(validOversized)-len(suffix):], suffix)
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", validOversized); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("valid oversized JSON err = %v, want 'too large'", err)
+	}
+
+	// 2. Without a configured LLM gateway, OpenLLMsProxy returns HTTP 503 no_gateway.
+	noGWResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("no_gateway OpenLLMsProxy err = %v, want 503 response", err)
+	}
+	noGWBody, _ := io.ReadAll(noGWResp.Body)
+	_ = noGWResp.Body.Close()
+	if noGWResp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(noGWBody), `"no_gateway"`) {
+		t.Fatalf("no_gateway resp = %d %s, want 503 no_gateway", noGWResp.StatusCode, noGWBody)
+	}
+
+	// 3. Configure a closed/unreachable upstream gateway: test call-cap accounting
+	// on a rejected model after reserveOpenLLMsProxyCall, 502 unreachable, and
+	// client-canceled context propagation.
+	closedGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedGW.URL
+	closedGW.Close()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    closedURL,
+		APIKey:     "gw-key",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"forbidden-model","messages":[{"role":"user","content":"hi"}]}`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("disallowed model err = %v, want not allowed", err)
+	}
+	e.s.runners.mu.Lock()
+	callsAfterReject := e.s.runners.openLLMsProxyCalls[job.ID]
+	e.s.runners.mu.Unlock()
+	if callsAfterReject != 1 {
+		t.Fatalf("openLLMsProxyCalls after rejected model = %d, want 1", callsAfterReject)
+	}
+
+	unreachResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("unreachable OpenLLMsProxy err = %v, want 502 response", err)
+	}
+	unreachBody, _ := io.ReadAll(unreachResp.Body)
+	_ = unreachResp.Body.Close()
+	if unreachResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(unreachBody), `"unreachable"`) {
+		t.Fatalf("unreachable resp = %d %s, want 502 unreachable", unreachResp.StatusCode, unreachBody)
+	}
+
+	canceledCtx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	if _, err := e.s.OpenLLMsProxy(canceledCtx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	}
+
+	// 4. Corrupted runner_jobs.input in SQLite surfaces "has unreadable input".
+	e.exec(`UPDATE runner_jobs SET input = '{not-json' WHERE id = ?`, job.ID)
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)); err == nil || !strings.Contains(err.Error(), "unreadable input") {
+		t.Fatalf("corrupted input err = %v, want 'unreadable input'", err)
+	}
+}
+
 var _ = context.Background
