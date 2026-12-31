@@ -1902,7 +1902,9 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				childPR = freshChild
 			}
 			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
-				_ = s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why)
+				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
+					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", row.Stage, "err", derr)
+				}
 				return
 			}
 			note := fmt.Sprintf("retargeted #%d onto %s (#%d); dispatching branch integration on #%d", childPR.Number, parentPR.HeadRef, parentPR.Number, childPR.Number)
@@ -1915,7 +1917,9 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			why, err := s.retargetPRUnlessBlocked(ctx, f, projectID, parentPR, childPR, dec.Summary)
 			if why != "" {
-				_ = s.downgradeBlockedStackLocked(ctx, f, projectID, row, applySnap, 0, prA, prB, parentPR, childPR, dec, why)
+				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, applySnap, 0, prA, prB, parentPR, childPR, dec, why); derr != nil {
+					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", proverlap.StageApply, "err", derr)
+				}
 				return
 			}
 			if err != nil {
@@ -1973,7 +1977,9 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		} else {
 			why, err = s.retargetPRUnlessBlocked(ctx, f, projectID, parentPR, childPR, dec.Summary)
 			if why != "" {
-				_ = s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why)
+				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
+					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", row.Stage, "err", derr)
+				}
 				return
 			}
 		}
@@ -3074,9 +3080,11 @@ func (s *Service) retargetPRUnlessBlocked(ctx context.Context, f *Forge, project
 		if undoErr := rb.EditPRBase(ctx, f, curChild.Repo, curChild.Number, origBase); undoErr != nil {
 			// Forge still has curParent.HeadRef; record it in DB so retry/revert
 			// paths know the base must still be restored to origBase.
-			_ = s.write(ctx, SystemActor(), func(t *tx) error {
+			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
 				return setPRBase(ctx, t, curChild.ID, curParent.HeadRef, s.now())
-			})
+			}); werr != nil {
+				s.log.WarnContext(ctx, "record forge base after failed undo retarget", "pr", curChild.ID, "base", curParent.HeadRef, "err", werr)
+			}
 			return "", fmt.Errorf("undo retarget of #%d back to %s after %s failed: %w", curChild.Number, origBase, blockedWhy, undoErr)
 		}
 		return blockedWhy, nil
