@@ -262,13 +262,57 @@ func renumberKey(order, prs []*PullRequest) (string, map[int64]int) {
 // not read) with key, without asking the forge.
 func (s *Service) renumberMemoStands(m renumberMemo, key, tip string) bool {
 	now := s.nowMS()
-	if m.rest != key || (m.until != 0 && now >= m.until) {
+	if m.rest != key {
 		return false
+	}
+	if m.until != 0 {
+		if now >= m.until {
+			return false
+		}
+		return tip == "" || tip == m.tip
 	}
 	if m.defBranch != "" && now >= m.checked+renumberRetry {
 		return false
 	}
-	return tip == m.tip || (tip == "" && now < m.checked+renumberRetry)
+	return (tip != "" && tip == m.tip) || (tip == "" && m.tip != "" && now < m.checked+renumberRetry)
+}
+
+// resolveRenumberDefault resolves the repository's default branch and its head
+// SHA when ref.base is not the default branch. When ref.base is the default
+// branch, it returns ("", "", true). When fresh is false and a cached default
+// branch's head cannot be read, it re-checks the default branch fresh once in
+// case the default branch was renamed and the old branch deleted.
+func (s *Service) resolveRenumberDefault(ctx context.Context, rt *renumberTools, ref lineRef, fresh bool) (defBranch, defTip string, ok bool) {
+	def, ok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, fresh)
+	if !ok {
+		s.log.WarnContext(ctx, "renumber: read the repository's default branch", "repo", ref.repo, "base", ref.base)
+		return "", "", false
+	}
+	def = strings.TrimPrefix(def, "refs/heads/")
+	base := strings.TrimPrefix(ref.base, "refs/heads/")
+	if def == base {
+		return "", "", true
+	}
+	defTip, err := rt.rd.BranchHead(ctx, rt.f, ref.repo, def)
+	if err == nil && defTip != "" {
+		return def, defTip, true
+	}
+	if !fresh {
+		if freshDef, fok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, true); fok {
+			freshDef = strings.TrimPrefix(freshDef, "refs/heads/")
+			if freshDef != def {
+				if freshDef == base {
+					return "", "", true
+				}
+				if defTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, freshDef); err == nil && defTip != "" {
+					return freshDef, defTip, true
+				}
+				def = freshDef
+			}
+		}
+	}
+	s.log.WarnContext(ctx, "renumber: read the default branch's head", "repo", ref.repo, "base", ref.base, "default", def, "err", err)
+	return "", "", false
 }
 
 // renumberPass renames what clashes among the open pull requests into a base.
@@ -298,48 +342,45 @@ func (s *Service) renumberPass(ctx context.Context, ref lineRef, tip string, ord
 		}
 		last = &m
 	}
+	// Every forge-calling exit records a memo: clean passes stand until state
+	// changes; incomplete or moved passes back off for renumberRetry.
+	complete := false
+	var defBranch, defTip string
+	defer func() {
+		now := s.nowMS()
+		m := renumberMemo{tip: tip, rest: key, moved: moved, checked: now}
+		if complete {
+			m.defBranch, m.defTip = defBranch, defTip
+		}
+		if !complete || moved {
+			m.until = now + renumberRetry
+		}
+		renumberSeen.Store(seenKey, m)
+	}()
 	if tip == "" {
 		if tip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, ref.base); err != nil || tip == "" {
 			s.log.WarnContext(ctx, "renumber: read the base's head", "repo", ref.repo, "base", ref.base, "err", err)
 			return false
 		}
-		if last != nil && last.defBranch == "" && s.renumberMemoStands(*last, key, tip) {
-			last.checked = s.nowMS()
-			renumberSeen.Store(seenKey, *last)
-			return last.moved
-		}
 	}
-	var cachedDefBranch, cachedDefTip string
-	if last != nil && last.defBranch != "" && last.defTip != "" && last.rest == key && (last.until == 0 || s.nowMS() < last.until) && tip == last.tip {
-		def, ok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, true)
+	// Revalidate a finished clean memo without re-reading the repo tree.
+	var resolvedDefault bool
+	if last != nil && last.until == 0 && last.rest == key && tip == last.tip {
+		if last.defBranch == "" {
+			complete, moved = true, last.moved
+			return moved
+		}
+		defBranch, defTip, ok = s.resolveRenumberDefault(ctx, rt, ref, true)
 		if !ok {
-			s.log.WarnContext(ctx, "renumber: read the repository's default branch", "repo", ref.repo, "base", ref.base)
 			return false
 		}
-		def = strings.TrimPrefix(def, "refs/heads/")
-		if def == last.defBranch {
-			if cachedDefTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, def); err != nil || cachedDefTip == "" {
-				s.log.WarnContext(ctx, "renumber: read the default branch's head", "repo", ref.repo, "base", ref.base, "default", def, "err", err)
-				return false
-			}
-			cachedDefBranch = def
-			if cachedDefTip == last.defTip {
-				last.checked = s.nowMS()
-				renumberSeen.Store(seenKey, *last)
-				return last.moved
-			}
+		resolvedDefault = true
+		if defBranch == last.defBranch && defTip == last.defTip {
+			complete, moved = true, last.moved
+			return moved
 		}
 	}
-	complete := true
-	var defBranch, defTip string
-	defer func() {
-		m := renumberMemo{tip: tip, defBranch: defBranch, defTip: defTip, rest: key, moved: moved, checked: s.nowMS()}
-		if !complete || moved {
-			m.until = s.nowMS() + renumberRetry
-		}
-		renumberSeen.Store(seenKey, m)
-	}()
-	defBranch, defTip, complete, moved = s.renumberRun(ctx, rt, ref, tip, cachedDefBranch, cachedDefTip, prs, place)
+	defBranch, defTip, complete, moved = s.renumberRun(ctx, rt, ref, tip, resolvedDefault, defBranch, defTip, prs, place)
 	return moved
 }
 
@@ -350,7 +391,7 @@ func (s *Service) renumberPass(ctx context.Context, ref lineRef, tip string, ord
 // branch and tip (empty when ref.base is the default branch or there are no
 // numbered patterns), whether it read everything it needed, and whether it
 // renamed files of a pull request in the line.
-func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRef, tip, prefetchedDefBranch, prefetchedDefTip string, prs []*PullRequest, place map[int64]int) (defBranch, defTip string, complete, moved bool) {
+func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRef, tip string, resolvedDefault bool, defBranch, defTip string, prs []*PullRequest, place map[int64]int) (string, string, bool, bool) {
 	attrs, err := rt.rd.FileAt(ctx, rt.f, ref.repo, ".gitattributes", tip)
 	if errors.Is(err, ErrNotFound) {
 		return "", "", true, false
@@ -365,53 +406,28 @@ func (s *Service) renumberRun(ctx context.Context, rt *renumberTools, ref lineRe
 	if len(pats) == 0 {
 		return "", "", true, false
 	}
-	def, ok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, false)
-	if !ok {
-		s.log.WarnContext(ctx, "renumber: read the repository's default branch", "repo", ref.repo, "base", ref.base)
-		return "", "", false, false
-	}
-	def = strings.TrimPrefix(def, "refs/heads/")
-	if def != strings.TrimPrefix(ref.base, "refs/heads/") {
-		defBranch = def
-		if prefetchedDefBranch == defBranch && prefetchedDefTip != "" {
-			defTip = prefetchedDefTip
-		} else {
-			if defTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, defBranch); err != nil || defTip == "" {
-				// Re-check default branch fresh in case it was renamed and the
-				// old branch was deleted before defaultBranchTTL expired.
-				if freshDef, ok := s.repoDefaultBranch(ctx, ref.forge, ref.repo, true); ok {
-					freshDef = strings.TrimPrefix(freshDef, "refs/heads/")
-					if freshDef != defBranch {
-						if freshDef == strings.TrimPrefix(ref.base, "refs/heads/") {
-							defBranch, defTip, err = "", "", nil
-						} else {
-							defBranch = freshDef
-							defTip, err = rt.rd.BranchHead(ctx, rt.f, ref.repo, defBranch)
-						}
-					}
-				}
-				if defBranch != "" && (err != nil || defTip == "") {
-					s.log.WarnContext(ctx, "renumber: read the default branch's head", "repo", ref.repo, "base", ref.base, "default", defBranch, "err", err)
-					return "", "", false, false
-				}
-			}
+	if !resolvedDefault {
+		var ok bool
+		defBranch, defTip, ok = s.resolveRenumberDefault(ctx, rt, ref, false)
+		if !ok {
+			return "", "", false, false
 		}
 	}
 	baseFiles, onBase, onDefault, err := s.renumberBase(ctx, rt, ref, tip, defBranch, defTip, pats)
 	if err != nil {
-		return defBranch, defTip, false, false
+		return "", "", false, false
 	}
 	in, byID, sure := s.renumberInputs(ctx, rt, ref, pats, onBase, onDefault, place, prs)
 	if !sure {
 		// A plan that can't see a pull request's numbers may land on them.
-		return defBranch, defTip, false, false
+		return "", "", false, false
 	}
 	moves, stuck, dups := numbering.Plan(baseFiles, in)
 	if len(stuck) > 0 {
 		s.log.WarnContext(ctx, "renumber: files whose next number is wider than theirs were not renamed", "repo", ref.repo, "base", ref.base, "files", stuck)
 	}
 	s.reportRenumberDuplicates(ctx, ref, defBranch, onBase, onDefault, prs, byID, dups)
-	complete, moved = s.renumberCarryAll(ctx, rt, cmp(defBranch, ref.base), byID, in, moves)
+	complete, moved := s.renumberCarryAll(ctx, rt, cmp(defBranch, ref.base), byID, in, moves)
 	return defBranch, defTip, complete, moved
 }
 

@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1401,34 +1402,69 @@ func TestRenumberRootLineStackedChildMergingMainNoFalseClash(t *testing.T) {
 	}
 }
 
-// Audit #7336.1, #7336.2, c12751: transient BranchHead read failures for base
-// or default branch must NOT wedge renumberSeen into skipping future passes,
-// and an initial default-branch head read failure must not cache an empty defTip
-// alongside a non-empty defBranch.
+type countingRenumberForge struct {
+	*shipForge
+	branchHeadCalls    atomic.Int64
+	defaultBranchCalls atomic.Int64
+}
+
+func (g *countingRenumberForge) BranchHead(ctx context.Context, f *Forge, repo, branch string) (string, error) {
+	g.branchHeadCalls.Add(1)
+	return g.shipForge.BranchHead(ctx, f, repo, branch)
+}
+
+func (g *countingRenumberForge) DefaultBranch(ctx context.Context, f *Forge, repo string) (string, error) {
+	g.defaultBranchCalls.Add(1)
+	return g.shipForge.DefaultBranch(ctx, f, repo)
+}
+
+// Audit #7336.1, #7336.2, #7505.1, c12751: transient BranchHead or DefaultBranch
+// read failures (for base or default branch, initial or cached-memo revalidation)
+// must back off for renumberRetry instead of hammering the forge on every step,
+// must never cache defBranch with an empty defTip, and must retry cleanly once
+// renumberRetry elapses without clearing renumberSeen.
 func TestRenumberTransientHeadReadFailureRetries(t *testing.T) {
-	t.Run("base head read failure retries without clearing memo", func(t *testing.T) {
+	t.Run("base head read failure backs off and retries without clearing memo", func(t *testing.T) {
 		se := renumberEnv(t, "me/app")
+		cf := &countingRenumberForge{shipForge: se.sg}
+		se.s.Forges = cf
 		delete(se.sg.tips, "main")
 
-		// First call with tip="" fails to read base head (line 250).
+		// First call with tip="" fails to read base head.
 		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
 		se.s.Wait()
 		if len(se.sg.union.log) != 0 {
 			t.Fatalf("committed despite missing base head: %q", se.sg.union.log)
 		}
+		callsAfterFirst := cf.branchHeadCalls.Load()
+		if callsAfterFirst == 0 {
+			t.Fatalf("expected BranchHead call on initial failure")
+		}
 
-		// Restore base head and retry WITHOUT clearing renumberSeen.
+		// Repeated calls at the same clock time must back off with zero extra forge calls.
+		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
+		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
+		se.s.Wait()
+		if got := cf.branchHeadCalls.Load(); got != callsAfterFirst {
+			t.Fatalf("base head failure did not back off: BranchHead calls grew %d -> %d", callsAfterFirst, got)
+		}
+
+		// After renumberRetry elapses, restore base head and retry WITHOUT clearing renumberSeen.
+		later := se.s.now().Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return later })
 		se.sg.tips["main"] = "tip-1"
 		se.s.renumberPass(se.ctx, rnRef(se), "", nil)
 		se.s.Wait()
 		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0002_new_thing.sql to 0003_new_thing.sql") {
-			t.Fatalf("second pass did not retry after transient base head read failure: %q", se.sg.union.log)
+			t.Fatalf("pass did not retry after base head failure backoff expired: %q", se.sg.union.log)
 		}
 	})
 
-	t.Run("default branch head read failure retries without clearing memo", func(t *testing.T) {
+	t.Run("default branch lookup and head read failures back off and retry without clearing memo", func(t *testing.T) {
 		se := newShipEnv(t, "forgejo")
 		se.noWaits()
+		cf := &countingRenumberForge{shipForge: se.sg}
+		se.s.Forges = cf
 
 		const (
 			stackBase = "stack-retry"
@@ -1474,7 +1510,8 @@ func TestRenumberTransientHeadReadFailureRetries(t *testing.T) {
 		}
 		ref := lineRef{forge: se.f.ID, repo: "me/app", base: stackBase}
 
-		// Initial failure inside renumberRun must not store defBranch with empty defTip (c12751).
+		// 1. Initial failure inside renumberRun must store a retry memo without
+		// defBranch/empty defTip (c12751) and back off on repeated calls.
 		delete(se.sg.tips, "main")
 		renumberSeen.Delete(se.s.lineRunKey(ref))
 		se.s.renumberPass(se.ctx, ref, baseTip, nil)
@@ -1484,8 +1521,15 @@ func TestRenumberTransientHeadReadFailureRetries(t *testing.T) {
 		} else if m := v.(renumberMemo); m.defBranch != "" && m.defTip == "" {
 			t.Fatalf("memo stored defBranch=%q with empty defTip: %+v", m.defBranch, m)
 		}
+		bh1, db1 := cf.branchHeadCalls.Load(), cf.defaultBranchCalls.Load()
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if cf.branchHeadCalls.Load() != bh1 || cf.defaultBranchCalls.Load() != db1 {
+			t.Fatalf("initial default head failure did not back off: BranchHead %d->%d, DefaultBranch %d->%d",
+				bh1, cf.branchHeadCalls.Load(), db1, cf.defaultBranchCalls.Load())
+		}
 
-		// After retry window, restore mainTip1 and establish clean memo.
+		// 2. After retry window, restore mainTip1 and establish clean memo.
 		t1 := se.s.now().Add(6 * time.Minute)
 		se.s.SetClock(func() time.Time { return t1 })
 		se.sg.tips["main"] = mainTip1
@@ -1495,22 +1539,60 @@ func TestRenumberTransientHeadReadFailureRetries(t *testing.T) {
 			t.Fatalf("unexpected commit: %q", se.sg.union.log)
 		}
 
-		// Expire checked window, fail BranchHead(main) once, then recover with mainTip2
-		// and call renumberPass again WITHOUT clearing renumberSeen (7336.2).
+		// 3. Expire checked window, fail DefaultBranch lookup in cached-memo path:
+		// repeated calls at the same clock time must back off with zero extra forge calls.
 		t2 := t1.Add(6 * time.Minute)
 		se.s.SetClock(func() time.Time { return t2 })
+		se.sg.defaultBranch = "-"
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		bh2, db2 := cf.branchHeadCalls.Load(), cf.defaultBranchCalls.Load()
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if cf.branchHeadCalls.Load() != bh2 || cf.defaultBranchCalls.Load() != db2 {
+			t.Fatalf("cached-memo DefaultBranch failure did not back off: BranchHead %d->%d, DefaultBranch %d->%d",
+				bh2, cf.branchHeadCalls.Load(), db2, cf.defaultBranchCalls.Load())
+		}
+
+		// Recover DefaultBranch after backoff and re-establish clean memo.
+		t3 := t2.Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return t3 })
+		se.sg.defaultBranch = ""
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if len(se.sg.union.log) != 0 {
+			t.Fatalf("unexpected commit after DefaultBranch recovery: %q", se.sg.union.log)
+		}
+
+		// 4. Expire checked window, fail BranchHead(main) in cached-memo path (7505.1):
+		// repeated calls at the same clock time must back off with zero extra forge calls.
+		t4 := t3.Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return t4 })
 		delete(se.sg.tips, "main")
 		se.s.renumberPass(se.ctx, ref, baseTip, nil)
 		se.s.Wait()
 		if len(se.sg.union.log) != 0 {
 			t.Fatalf("committed despite missing default branch head: %q", se.sg.union.log)
 		}
+		bh3, db3 := cf.branchHeadCalls.Load(), cf.defaultBranchCalls.Load()
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.renumberPass(se.ctx, ref, baseTip, nil)
+		se.s.Wait()
+		if cf.branchHeadCalls.Load() != bh3 || cf.defaultBranchCalls.Load() != db3 {
+			t.Fatalf("cached-memo BranchHead(default) failure did not back off (7505.1): BranchHead %d->%d, DefaultBranch %d->%d",
+				bh3, cf.branchHeadCalls.Load(), db3, cf.defaultBranchCalls.Load())
+		}
 
+		// 5. After backoff expires, restore mainTip2 and call renumberPass WITHOUT
+		// clearing renumberSeen: must retry and renumber (7336.2).
+		t5 := t4.Add(6 * time.Minute)
+		se.s.SetClock(func() time.Time { return t5 })
 		se.sg.tips["main"] = mainTip2
 		se.s.renumberPass(se.ctx, ref, baseTip, nil)
 		se.s.Wait()
 		if len(se.sg.union.log) != 1 || !strings.Contains(se.sg.union.log[0], "0421_pr_new.sql to 0422_pr_new.sql") {
-			t.Fatalf("second pass did not retry after transient default head failure: %q", se.sg.union.log)
+			t.Fatalf("pass did not retry after cached-memo default head failure backoff expired: %q", se.sg.union.log)
 		}
 	})
 }
