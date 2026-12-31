@@ -460,6 +460,8 @@ type burnTree struct {
 	// Assumed maps each model id of no listed price to the row it was
 	// counted at (burnGuardPrice).
 	Assumed map[string]string `json:"assumed_as,omitempty"`
+	// Unpriced lists model ids with no listed or fallback price (counted at $0).
+	Unpriced map[string]bool `json:"unpriced,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -702,14 +704,23 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 	t.recordBurn(a, model, ctx, cost, cr, ts)
 }
 
-// price is burnGuardPrice, noting the models whose price was assumed.
+// price is burnGuardPrice, noting the models whose price was assumed or unpriced.
 func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
 	p, basis := burnGuardPrice(prices, model)
-	if basis == burnFamily || basis == burnBlind {
+	switch basis {
+	case burnFamily, burnBlind:
 		if t.Assumed == nil {
 			t.Assumed = map[string]string{}
 		}
 		t.Assumed[model] = p.Model
+	case burnUnpriced:
+		_, _, _, deleted := burnPriceLookup(prices, model)
+		if deleted || !strength.IsFreeModel(model) {
+			if t.Unpriced == nil {
+				t.Unpriced = map[string]bool{}
+			}
+			t.Unpriced[model] = true
+		}
 	}
 	return p
 }
@@ -871,6 +882,9 @@ type burnReport struct {
 	// AssumedPrices are the model ids of no listed price, each with the
 	// row it was counted at ("claude-opus-4-1 as claude-opus-4-8").
 	AssumedPrices []string `json:"assumed_prices,omitempty"`
+	// UnpricedModels are the model ids with no listed or fallback price, left
+	// out of dollar totals.
+	UnpricedModels []string `json:"unpriced_models,omitempty"`
 }
 
 func cmdBurn(c *cli, args []string) error {
@@ -923,6 +937,10 @@ func (t *burnTree) report(path string) burnReport {
 		r.AssumedPrices = append(r.AssumedPrices, m+" as "+as)
 	}
 	sort.Strings(r.AssumedPrices)
+	for m := range t.Unpriced {
+		r.UnpricedModels = append(r.UnpricedModels, m)
+	}
+	sort.Strings(r.UnpricedModels)
 	return r
 }
 
@@ -943,6 +961,9 @@ func (r burnReport) text() string {
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
 	if len(r.AssumedPrices) > 0 {
 		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of its vendor", strings.Join(r.AssumedPrices, ", "))
+	}
+	if len(r.UnpricedModels) > 0 {
+		fmt.Fprintf(&b, "\nno price is listed for %s: left out of dollar totals", strings.Join(r.UnpricedModels, ", "))
 	}
 	return b.String()
 }

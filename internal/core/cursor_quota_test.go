@@ -401,7 +401,16 @@ func TestCursorQuotaPaceStandaloneSelfCalibration(t *testing.T) {
 		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 0, nil, now.Add(-time.Hour))
 		p := se.s.CursorQuotaPace(se.ctx, uid, now)
 		if p.Kind != PoolPaceUnknown {
-			t.Fatalf("unweighted done audit must make the estimate Unknown, got %+v", p)
+			t.Fatalf("unweighted done audit with low counted tokens must make the estimate Unknown, got %+v", p)
+		}
+
+		// WP-2839: once counted weighted tokens alone exceed the ahead-of-pace
+		// burst cap (16M / 20M = 80% > 65% at 50% elapsed), real usage can only
+		// be higher, so the lower bound still reports PoolPaceAhead.
+		insertCursorTestAudit(t, se, uid, AuditDone, "cursor/grok-4.7-high", 14_000_000, nil, now.Add(-30*time.Minute))
+		p = se.s.CursorQuotaPace(se.ctx, uid, now)
+		if p.Kind != PoolPaceAhead {
+			t.Fatalf("unweighted done audit whose counted lower bound exceeds burstCap must report Ahead, got %+v", p)
 		}
 	})
 

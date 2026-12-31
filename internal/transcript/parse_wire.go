@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"io"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/transcript/wire"
@@ -82,10 +83,10 @@ func parseViaWire(r io.Reader, opts wire.Options) (*Result, error) {
 		} else if lastTS > 0 {
 			s.NearAt = ptr(lastTS)
 		}
-		uid := name + "=" + value + "@" + itoa64(when)
+		uid := name + "=" + value + "@" + strconv.FormatInt(when, 10)
 		settingUID[uid]++
 		if n := settingUID[uid]; n > 1 {
-			uid = uid + "#" + itoa64(int64(n))
+			uid = uid + "#" + strconv.Itoa(n)
 		}
 		s.Row = Row{Uid: uid, Seq: seq, At: at, Thread: MainThread}
 		res.Settings = append(res.Settings, s)
@@ -404,26 +405,4 @@ func usageContextTokens(input, cacheRead, cacheWrite *int64) *int64 {
 		sum += *cacheWrite
 	}
 	return &sum
-}
-
-func itoa64(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [24]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

@@ -774,7 +774,7 @@ func (s *Service) transcriptReviewChain(ctx context.Context, authorFam, modelOve
 	if gwID != 0 {
 		hasRoutes := s.gatewayWith(ctx, GatewayRoutes) == gwID
 		// On a routes-capable gateway, DefaultCrossFamilyModel ("deepseek-v4.1-flash")
-		// is the routing.weakest floor (matching reviewFloorBar), while any other
+		// is the default floor sentinel (which routes via reviewFloorBar), while any other
 		// configured model or any model on a non-routed gateway is requested directly
 		// before falling back to routes/default gateway model (audit 3780.5).
 		if overrideOK && (!hasRoutes || modelOverride != pipeline.DefaultCrossFamilyModel) {

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // LLM is what Waypoint needs from a language model provider: the models it
@@ -603,8 +605,12 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 		if a.priority != "" {
 			routing["priority"] = a.priority
 		}
-		if a.weakest != "" {
-			routing["weakest"] = a.weakest
+		w, err := opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
+		if w != nil {
+			routing["weakest"] = w
 		}
 		if len(routing) > 0 {
 			body["routing"] = routing

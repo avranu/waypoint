@@ -12,6 +12,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/quota"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -287,25 +288,38 @@ func auditAskedModel(ran []string, m AgentModel) bool {
 }
 
 // nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
-// the round's quality bar (WP-2393). Gateway models enforce bar via
+// the round's quality bar (WP-2393, WP-3004). Gateway models enforce bar via
 // GatewayWeakest (gatewayMeetsBar says whether one is there to meet it); for
-// non-gateway CLIs at trustedAuditBar (high-stakes), only models in
-// trustedCursorAuditModels (Grok 4.7 high/medium) are accepted so unrated
-// family_targets CLI models never audit a high-stakes change below its bar.
+// non-gateway CLIs at trustedAuditBar (high-stakes), trusted Cursor models
+// (Grok 4.7 high/medium) and ranked non-free mid/flagship models (e.g.
+// Antigravity Gemini Neon/Helium at medium+ effort, Opus, Sonnet, GPT-5+) are
+// accepted, while Tier 1 (Haiku, Gemini Flash, mini/oss) and unranked/free CLI
+// models are rejected so a high-stakes change is never audited below its bar.
 func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
 		return true
 	}
-	return slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
+	if slices.ContainsFunc(trustedCursorAuditModels, func(c AgentModel) bool {
 		return strings.EqualFold(c.CLI, m.CLI) && strings.EqualFold(c.Model, m.Model)
-	})
+	}) {
+		return true
+	}
+	if strength.IsFreeModel(m.Model) {
+		return false
+	}
+	p := strength.Parse(m.Model, "")
+	if !p.Known() || p.Effort == "minimal" || p.Effort == "low" {
+		return false
+	}
+	v, _ := strength.Compare(p, strength.Parse(bar, ""))
+	return v == strength.AtLeast
 }
 
 // gatewayBarKey is the gatewayRefused key under which a gateway audit's
 // no_model_at_bar answer parks its bar, for the one family it was aimed at or,
 // with family "", for any (parkGatewayBar).
 func gatewayBarKey(bar, family string) string {
-	return gatewayRefusalKey("bar:"+strings.ToLower(strings.TrimSpace(bar)), family)
+	return gatewayRefusalKey("bar:"+canonicalWeakestKey(bar), family)
 }
 
 // parkGatewayBar keeps low-quota routing from counting the gateway as
@@ -316,7 +330,7 @@ func gatewayBarKey(bar, family string) string {
 // parks nothing, since the next round may be answered by one of those (review
 // c10464).
 func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64) {
-	if a.Weakest == "" || a.Weakest == reviewFloorBar {
+	if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 		return
 	}
 	if a.targetFamily == "" {
@@ -331,7 +345,16 @@ func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64)
 			return
 		}
 		own := authorFamilyExclude(a)
-		if slices.ContainsFunc(job.GatewayExclude, func(g string) bool { return !slices.Contains(own, g) }) {
+		if len(job.GatewayFamilies) > 0 || slices.ContainsFunc(job.GatewayExclude, func(g string) bool { return !slices.Contains(own, g) }) {
+			return
+		}
+		var ownFams []string
+		if len(own) > 0 {
+			if f := modelFamilyOf(a.authorModel); f != "" {
+				ownFams = []string{f}
+			}
+		}
+		if slices.ContainsFunc(job.GatewayExcludeFamilies, func(f string) bool { return !slices.Contains(ownFams, f) }) {
 			return
 		}
 	}
@@ -346,7 +369,7 @@ func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64)
 // model for only sends the round to the same refusal before it defers
 // (review c10337).
 func (s *Service) gatewayMeetsBar(bar, family string) bool {
-	if bar == "" || bar == reviewFloorBar {
+	if bar == "" || isReviewFloorBar(bar) {
 		return true
 	}
 	for _, key := range []string{gatewayBarKey(bar, ""), gatewayBarKey(bar, family)} {
@@ -370,6 +393,10 @@ func (s *Service) gatewayMeetsBar(bar, family string) bool {
 // takes its audit jobs. family is the one the audit is aimed at ("" for any):
 // the gateway must be able to run that family.
 func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar, family string) func(AgentModel) bool {
+	return s.offClaudeRunnableFor(ctx, userID, 0, bar, family)
+}
+
+func (s *Service) offClaudeRunnableFor(ctx context.Context, userID, projectID int64, bar, family string) func(AgentModel) bool {
 	if userID == 0 {
 		return func(AgentModel) bool { return false }
 	}
@@ -389,26 +416,76 @@ func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar, fami
 	}
 	_, _, gwWhy := s.gatewayTasksLLM(ctx)
 	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI, "") && s.gatewayMeetsBar(bar, family)
+	now := s.now()
 	return func(m AgentModel) bool {
-		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") || !nonGatewayModelMeetsBar(m, bar) {
+		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") || modelFamilyOf(m.Model) == "claude" || !nonGatewayModelMeetsBar(m, bar) {
 			return false
 		}
 		if m.CLI == GatewayCLI {
 			return hasGW && s.gatewayAuditWhyFor(ctx, m.Model, family) == ""
 		}
-		return hasOnlineFor(m.CLI, m.Model)
+		if !hasOnlineFor(m.CLI, m.Model) {
+			return false
+		}
+		if s.auditModelSpent(ctx, userID, m, now) {
+			return false
+		}
+		if pool := auditQuotaPool(m); pool != "" {
+			if hold, qerr := s.poolQuotaHoldFor(ctx, s.db.R, userID, projectID, pool); qerr != nil {
+				if readFault(qerr) {
+					s.log.WarnContext(ctx, "review round: read quota pool for off-Claude model", "user", userID, "pool", pool, "err", qerr)
+				}
+			} else if hold != nil {
+				return false
+			}
+		}
+		return true
 	}
 }
 
-// offClaudeOf is chain's models that pass offClaudeRunnable at bar for an audit
-// aimed at family ("" for any), in its order and each once. It only narrows:
-// with none it is empty, and what stands in for them is the caller's choice
-// (offClaudeChainFrom's, for an audit aimed at no family).
-func (s *Service) offClaudeOf(ctx context.Context, userID int64, bar, family string, chain []AgentModel) []AgentModel {
+// offClaudeAntigravityGeminiModels returns the healthy non-Claude Antigravity
+// Gemini frontier models available for fallback when Claude quota is low or
+// paused and OpenLLMs/Cursor cannot serve the review (WP-3004): latest
+// discovered Neon (flagship) first, then latest discovered Helium (frontier
+// worker, paired with an OpenLLMs cross-family companion in review_council.go).
+func (s *Service) offClaudeAntigravityGeminiModels(ctx context.Context, userID int64) []AgentModel {
+	neonDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "gemini-neon")
+	if neonDisc == "" {
+		neonDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "gemini-neon")
+	}
+	heliumDisc := s.latestDiscoveredModelForProvider(ctx, userID, "cli", assessorCLI, "gemini-helium")
+	if heliumDisc == "" {
+		heliumDisc = s.latestDiscoveredModelForProvider(ctx, userID, "t3", assessorCLI, "gemini-helium")
+	}
+	neon := antigravityAuditModel
+	if neonDisc != "" {
+		neon = AgentModel{CLI: assessorCLI, Model: neonDisc + "-high"}
+	}
+	helium := AgentModel{CLI: assessorCLI, Model: "gemini-helium-high"}
+	if heliumDisc != "" {
+		helium = AgentModel{CLI: assessorCLI, Model: heliumDisc + "-high"}
+	}
+	// Prefer actually-discovered models first: Neon (Tier 3 flagship) ahead of
+	// Helium (Tier 2 frontier) when both or neither are discovered, and Helium
+	// first when only Helium is discovered on online runners.
+	if neonDisc == "" && heliumDisc != "" {
+		return []AgentModel{helium, neon}
+	}
+	if strings.EqualFold(helium.Model, neon.Model) {
+		return []AgentModel{neon}
+	}
+	return []AgentModel{neon, helium}
+}
+
+// offClaudeOfFor is chain's models that pass offClaudeRunnableFor at bar for
+// an audit aimed at family ("" for any), in its order and each once. It only
+// narrows: with none it is empty, and what stands in for them is the caller's
+// choice (offClaudeChainFrom's, for an audit aimed at no family).
+func (s *Service) offClaudeOfFor(ctx context.Context, userID, projectID int64, bar, family string, chain []AgentModel) []AgentModel {
 	if len(chain) == 0 {
 		return nil
 	}
-	ok := s.offClaudeRunnable(ctx, userID, bar, family)
+	ok := s.offClaudeRunnableFor(ctx, userID, projectID, bar, family)
 	var out []AgentModel
 	seen := map[string]bool{}
 	for _, m := range chain {
@@ -421,13 +498,13 @@ func (s *Service) offClaudeOf(ctx context.Context, userID int64, bar, family str
 }
 
 // offClaudeChainFrom is what an audit asked with chain, aimed at no family,
-// may run under low or paused Claude quota (WP-2393): chain's models that pass
-// offClaudeRunnable, in its order; with none, competentOffClaudeChain.
+// may run under low or paused Claude quota (WP-2393, WP-3004): chain's models
+// that pass offClaudeRunnable, in its order; with none, competentOffClaudeChain.
 // auditForRound asks it for the round's own audits and planReview reads it for
 // what a :other audit would ask, so the two never disagree on what was tried
 // (reviews c10338, c10340).
 func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel) []AgentModel {
-	if out := s.offClaudeOf(ctx, userID, bar, "", chain); len(out) > 0 {
+	if out := s.offClaudeOfFor(ctx, userID, projectID, bar, "", chain); len(out) > 0 {
 		return out
 	}
 	all := slices.Concat(s.defaultAuditChain(ctx), s.builtInAuditChain(ctx))
@@ -446,7 +523,8 @@ func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int6
 			}
 		}
 	}
-	return s.offClaudeOf(ctx, userID, bar, "", all)
+	all = append(all, s.offClaudeAntigravityGeminiModels(ctx, userID)...)
+	return s.offClaudeOfFor(ctx, userID, projectID, bar, "", all)
 }
 
 // offClaudeOtherChain is what a round's :other audit asks under low or paused

@@ -894,3 +894,47 @@ func TestDetectHarnessSubagentsPrecedence(t *testing.T) {
 		t.Fatalf("DetectHarness(custom-codex.jsonl, codex) = %q, want codex", got)
 	}
 }
+
+func TestClaudeSidechainSystemAttachmentBranchAndMultiBlockResultBytes(t *testing.T) {
+	input := strings.Join([]string{
+		`{"type":"system","subtype":"compact_boundary","uuid":"sys-1","isSidechain":true,"agentId":"sub-1","timestamp":"2026-12-25T10:00:00Z"}`,
+		`{"type":"attachment","uuid":"att-1","isSidechain":true,"agentId":"sub-1","timestamp":"2026-12-25T10:00:01Z","attachment":{"type":"invoked_skills","skills":[{"name":"tdd","content":"hello"}]}}`,
+		`{"type":"attachment","uuid":"att-2","isSidechain":true,"agentId":"sub-1","timestamp":"2026-12-25T10:00:02Z","attachment":{"type":"file","filename":"notes.md"}}`,
+		`{"type":"user","uuid":"u-res","timestamp":"2026-12-25T10:00:03Z","cwd":"/work/app","gitBranch":"feat/wire","message":{"content":[{"type":"tool_result","tool_use_id":"tu-multi","content":[{"type":"text","text":"line1"},{"type":"text","text":"line2"}]}]}}`,
+	}, "\n") + "\n"
+
+	blocks, _, err := DecodeAll(strings.NewReader(input), Options{File: "main", Kind: "main", RawSession: "sess-claude-side"})
+	if err != nil {
+		t.Fatalf("DecodeAll: %v", err)
+	}
+	var sysCount int
+	var gotResult *Block
+	for i := range blocks {
+		b := &blocks[i]
+		if b.Kind == BlockSystem {
+			sysCount++
+			if !b.Sidechain {
+				t.Fatalf("system/attachment block %q (%s) has Sidechain=false, want true", b.UID, b.RawType)
+			}
+		}
+		if b.Kind == BlockToolResult {
+			gotResult = b
+		}
+	}
+	if sysCount != 3 {
+		t.Fatalf("system/attachment blocks = %d, want 3", sysCount)
+	}
+	if gotResult == nil || gotResult.Result == nil {
+		t.Fatalf("missing BlockToolResult")
+	}
+	if gotResult.GitBranch != "feat/wire" {
+		t.Fatalf("tool_result GitBranch = %q, want feat/wire", gotResult.GitBranch)
+	}
+	const wantText = "line1\nline2"
+	if gotResult.Result.Output != wantText {
+		t.Fatalf("tool_result Output = %q, want %q", gotResult.Result.Output, wantText)
+	}
+	if gotResult.Result.OutputBytes == nil || *gotResult.Result.OutputBytes != int64(len(wantText)) {
+		t.Fatalf("tool_result OutputBytes = %v, want %d", gotResult.Result.OutputBytes, len(wantText))
+	}
+}
