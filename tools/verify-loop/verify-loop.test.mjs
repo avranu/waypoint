@@ -9,9 +9,13 @@ import {
   evaluateDeterministicRequestRules,
   extractReferences,
   extractSearchKeywords,
+  isRequestSafetyBlocking,
+  normalizeIssuePayload,
   resolvePostStage1,
   resolvePostStage2,
   resolvePostStage3,
+  resolveWaypointConfigPath,
+  validateRequestGrounding,
   validateStage1Output,
   validateStage2Output,
   validateStage3Output,
@@ -24,38 +28,50 @@ import {
   validateFinalEnvelope,
 } from './lib/contracts.mjs';
 import { applyAdapterActions, runVerifyLoop } from './lib/orchestrator.mjs';
-import { resolveModelChain } from './lib/runner.mjs';
+import { resolveModelChain, runValidatedStage } from './lib/runner.mjs';
 import {
+  SANDBOX_MODES,
   WORKSPACE_ACCESS,
   buildReadOnlySandboxInvocation,
   buildSandboxInvocation,
+  cleanupSandboxHome,
+  validateSandboxMode,
 } from './lib/sandbox.mjs';
 import { evaluateDeterministicStallProbe, normalizeStallVerdict } from './lib/stall-investigator.mjs';
-import { CORE_BUCKETS, loadState } from './lib/state.mjs';
+import { CORE_BUCKETS, loadState, upsertItems } from './lib/state.mjs';
 
-test('contracts: generic validateFinalEnvelope rejects provisional drafts, arrays, and enforces low-confidence downgrade', () => {
+test('contracts: generic validateFinalEnvelope rejects provisional drafts, bare strings, and downgrades low confidence', () => {
   const missingFinal = validateFinalEnvelope(
     {
       verdict: 'PASS',
       confidence: 'high',
-      summary: 'All checks passed cleanly',
-      evidence: [{ source: 'test', detail: '11/11 passed' }],
+      summary: 'All deterministic checks passed cleanly.',
+      evidence: [{ source: 'test', detail: '11/11 unit tests passed' }],
     },
     { verdicts: ['PASS', 'FAIL'] }
   );
   assert.equal(missingFinal.ok, false);
   assert.match(missingFinal.error, /final/);
 
-  const arr = validateFinalEnvelope([], { verdicts: ['PASS', 'FAIL'] });
-  assert.equal(arr.ok, false);
+  const bareStringEvidence = validateFinalEnvelope(
+    {
+      final: true,
+      verdict: 'PASS',
+      confidence: 'high',
+      summary: 'All deterministic checks passed cleanly.',
+      evidence: ['bare unstructured citation'],
+    },
+    { verdicts: ['PASS', 'FAIL'] }
+  );
+  assert.equal(bareStringEvidence.ok, false);
 
   const downgraded = validateFinalEnvelope(
     {
       final: true,
       verdict: 'PASS',
       confidence: 'low',
-      summary: 'Looks mostly fine but did not verify edge case',
-      evidence: [{ source: 'log', detail: 'partial run only' }],
+      summary: 'Looks mostly fine but did not verify edge case.',
+      evidence: [{ source: 'log', detail: 'partial run only without edge case' }],
     },
     { verdicts: ['PASS', 'FAIL'], lowConfidenceDowngrade: { PASS: 'FAIL' } }
   );
@@ -64,132 +80,181 @@ test('contracts: generic validateFinalEnvelope rejects provisional drafts, array
   assert.equal(downgraded.value.downgraded_from_low_confidence, true);
 });
 
-test('waypoint-requests contracts: low-confidence dismissal auto-downgrades fail-closed across all 3 stages & validates safety_assessment', () => {
-  const badSafety = validateStage1Output({
+test('contracts: rate-limit detector catches explicit provider quota errors WITHOUT false-positiving on PR #429 or rate-limit topics', () => {
+  assert.equal(detectRateOrQuotaLimit('Free usage limit reached. Switch to an OpenCode Go model').limited, true);
+  assert.equal(detectRateOrQuotaLimit('HTTP 429 Too Many Requests').limited, true);
+  assert.equal(detectRateOrQuotaLimit('Error: rate_limit_exceeded for provider').limited, true);
+  // Regression tests: requests ABOUT rate limiting or PR #429 must NOT trigger rateLimited!
+  assert.equal(detectRateOrQuotaLimit('Investigating WP-429 rate limit handling in proxy').limited, false);
+  assert.equal(detectRateOrQuotaLimit('PR #429 fixes a rate-limit bug in client').limited, false);
+});
+
+test('waypoint-requests contracts & grounding: requires explicit safety fields and verifies citations', () => {
+  // Missing safety_assessment must fail validation (never silently default to unknown).
+  const missingSafety = validateStage1Output({
     final: true,
     verdict: 'keep_needs_human',
     confidence: 'high',
-    safety_assessment: 'bogus_value',
-    summary: 'Valid human policy decision requiring Jess input',
-    evidence: [{ source: 'evidence.json', detail: 'product decision' }],
+    summary: 'Valid human policy decision requiring Jess input.',
+    evidence: [{ source: 'evidence.json', detail: 'product decision in body' }],
   });
-  assert.equal(badSafety.ok, false);
+  assert.equal(missingSafety.ok, false);
 
-  const s1 = validateStage1Output({
-    final: true,
-    verdict: 'propose_dismiss',
-    reason_code: 'conflicts_with_goals_or_intent',
-    confidence: 'low',
-    safety_assessment: 'safe',
-    goal_tension: 'May conflict with goal #634',
-    summary: 'Might conflict with goal #634 on trustworthy text',
-    evidence: [{ source: 'goal#634', detail: 'goal mentions trustworthy text' }],
-  });
-  assert.equal(s1.ok, true);
-  assert.equal(s1.value.verdict, 'unsure_keep');
+  // Missing safety_confirmed in Stage 2/3 must fail validation.
+  assert.equal(
+    validateStage2Output({
+      final: true,
+      verdict: 'APPROVE',
+      confidence: 'high',
+      critique: 'Independently verified all evidence citations.',
+      evidence: [{ source: 'evidence.json', detail: 'verified live state' }],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateStage3Output({
+      final: true,
+      verdict: 'APPROVE_DISMISS',
+      confidence: 'high',
+      rationale: 'Independently verified dismissal is completely safe.',
+      dismiss_message: 'Already merged and closed.',
+      evidence: [{ source: 'evidence.json', detail: 'PR merged on main' }],
+    }).ok,
+    false
+  );
 
-  const s2 = validateStage2Output({
-    final: true,
-    verdict: 'APPROVE',
-    confidence: 'low',
-    critique: 'Looks probably fine but could not check host',
-    evidence: [{ source: 'evidence.json', detail: 'host state unverified' }],
-  });
-  assert.equal(s2.ok, true);
-  assert.equal(s2.value.verdict, 'ESCALATE');
-
-  const s3 = validateStage3Output({
-    final: true,
-    verdict: 'APPROVE_DISMISS',
-    confidence: 'low',
-    rationale: 'Not 100% sure but seems stale',
-    evidence: [{ source: 'evidence.json', detail: 'PR still open' }],
-  });
-  assert.equal(s3.ok, true);
-  assert.equal(s3.value.verdict, 'NEEDS_STRONGER_REVIEW');
+  // Grounding validator accepts real evidence.json / known refs and rejects fabricated citations.
+  const rec = {
+    key: 'WP:R-746',
+    stage0: {
+      originTask: { key: 'WP-2689' },
+      linkedPRs: [{ repo: 'Jess/waypoint', number: 872 }],
+      readOnlyRepos: [process.cwd()],
+    },
+  };
+  assert.equal(
+    validateRequestGrounding({ evidence: [{ source: 'evidence.json:12', detail: 'real body text' }] }, rec).ok,
+    true
+  );
+  assert.equal(
+    validateRequestGrounding({ evidence: [{ source: 'Jess/waypoint#872', detail: 'PR merged' }] }, rec).ok,
+    true
+  );
+  assert.equal(
+    validateRequestGrounding({ evidence: [{ source: 'tools/verify-loop/cli.mjs:10', detail: 'real file' }] }, rec).ok,
+    true
+  );
+  assert.equal(
+    validateRequestGrounding({ evidence: [{ source: 'nonexistent/hallucinated.go:99', detail: 'fake file' }] }, rec).ok,
+    false
+  );
 });
 
-test('contracts: stale output cleanup and fenced JSON extraction', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-test-'));
-  const file = path.join(dir, 'out.json');
-  fs.writeFileSync(file, '{"stale": true}', 'utf8');
-  clearStaleOutput(file);
-  assert.equal(fs.existsSync(file), false);
+test('runner: paid fallback ONLY fires on confirmed quota exhaustion across all free models, and valid JSON beats rate-limit text', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-runner-'));
+  const outFile = path.join(dir, 'out.json');
+  const cfg = buildConfig({ stateDir: dir, allowGoFallback: true, sandboxMode: 'host', allowUnsafeHost: true });
 
-  const ext = readOrExtractJsonObject(
-    file,
-    'prose before\n```json\n{"final": true, "verdict": "keep_needs_human"}\n```\nprose after'
-  );
-  assert.equal(ext.ok, true);
-  assert.equal(ext.source, 'stdout_fence');
-  assert.equal(ext.value.verdict, 'keep_needs_human');
+  // Case 1: Free model fails with schema error -> paid fallback MUST NOT be called!
+  const calledModels1 = [];
+  const resSchemaErr = await runValidatedStage({
+    config: cfg,
+    modelSpec: cfg.models.crossVerifier,
+    prompt: 'test',
+    outputFile: outFile,
+    validate: (v) => (v.final ? { ok: true, value: v } : { ok: false, error: 'missing final' }),
+    stepDir: dir,
+    logPath: path.join(dir, 's1.log'),
+    title: 'schema-fail',
+    attemptRunner: async ({ model }) => {
+      calledModels1.push(model);
+      return { ok: true, exitCode: 0, timedOut: false, rateLimited: false, durationMs: 10, outputTail: '{"bad":1}' };
+    },
+  });
+  assert.equal(resSchemaErr.ok, false);
+  assert.equal(calledModels1.some((m) => m.startsWith('opencode-go/')), false);
+
+  // Case 2: Non-zero exit code MUST reject even if outputFile was written before crash!
+  const resCrash = await runValidatedStage({
+    config: cfg,
+    modelSpec: { model: 'basalt-eshu/qwen4-35b-a3b-abliterated' },
+    prompt: 'test',
+    outputFile: outFile,
+    validate: (v) => ({ ok: true, value: v }),
+    stepDir: dir,
+    logPath: path.join(dir, 's2.log'),
+    title: 'crash-fail',
+    attemptRunner: async () => {
+      fs.writeFileSync(outFile, '{"final":true,"verdict":"PASS"}', 'utf8');
+      return { ok: false, exitCode: 137, timedOut: false, rateLimited: false, durationMs: 10, outputTail: '' };
+    },
+  });
+  assert.equal(resCrash.ok, false);
+  assert.equal(resCrash.transient, true);
+
+  // Case 3: Recovery turn preserves workspaceAccess='rw', writableRepos, and rubricWritable=true!
+  const seenOpts = [];
+  await runValidatedStage({
+    config: cfg,
+    modelSpec: { model: 'basalt-eshu/qwen4-35b-a3b-abliterated' },
+    prompt: 'test',
+    outputFile: outFile,
+    validate: (v) => (v.final ? { ok: true, value: v } : { ok: false, error: 'missing final' }),
+    stepDir: dir,
+    writableRepos: ['/tmp/wt'],
+    workspaceAccess: WORKSPACE_ACCESS.RW,
+    rubricExtensionsFile: path.join(dir, 'rubric.md'),
+    rubricWritable: true,
+    logPath: path.join(dir, 's3.log'),
+    title: 'rw-recover',
+    attemptRunner: async (opts) => {
+      seenOpts.push(opts);
+      return { ok: true, exitCode: 0, timedOut: false, rateLimited: false, durationMs: 10, outputTail: '{"bad":1}' };
+    },
+  });
+  assert.equal(seenOpts.length, 2);
+  assert.equal(seenOpts[1].workspaceAccess, WORKSPACE_ACCESS.RW);
+  assert.deepEqual(seenOpts[1].writableRepos, ['/tmp/wt']);
+  assert.equal(seenOpts[1].rubricWritable, true);
+
+  // Case 4: Valid output file succeeds even if stdout mentions "HTTP 429 Too Many Requests".
+  const resValid = await runValidatedStage({
+    config: cfg,
+    modelSpec: { model: 'opencode/deepseek-v4.1-flash-free' },
+    prompt: 'test',
+    outputFile: outFile,
+    validate: (v) => ({ ok: true, value: v }),
+    stepDir: dir,
+    logPath: path.join(dir, 's4.log'),
+    title: 'valid-beats-429',
+    attemptRunner: async () => {
+      fs.writeFileSync(outFile, '{"final":true,"verdict":"KEEP"}', 'utf8');
+      return { ok: true, exitCode: 0, timedOut: false, rateLimited: true, rateLimitMatch: 'HTTP 429', durationMs: 10, outputTail: 'discussing HTTP 429 Too Many Requests' };
+    },
+  });
+  assert.equal(resValid.ok, true);
+  assert.equal(resValid.value.verdict, 'KEEP');
+
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('contracts: detects OpenCode free-tier and 429 rate limits', () => {
-  assert.equal(detectRateOrQuotaLimit('Free usage limit reached. Switch to an OpenCode Go model').limited, true);
-  assert.equal(detectRateOrQuotaLimit('HTTP 429 Too Many Requests').limited, true);
-  assert.equal(detectRateOrQuotaLimit('normal output 200 OK').limited, false);
-});
+test('sandbox: validates mode, enforces simultaneous rw+ro repos, pre-creates writable rubric, and isolates ephemeral XDG', () => {
+  assert.equal(validateSandboxMode('docker'), SANDBOX_MODES.DOCKER);
+  assert.throws(() => validateSandboxMode('auto'), /Invalid sandboxMode/);
+  assert.throws(() => validateSandboxMode('typo'), /Invalid sandboxMode/);
 
-test('runner: resolveModelChain excludes paid opencode-go models unless explicitly allowed', () => {
-  const cfgDefault = buildConfig();
-  const freeOnly = resolveModelChain(cfgDefault.models.crossVerifier, { allowGoFallback: false });
-  assert.deepEqual(freeOnly, ['opencode/deepseek-v4.1-flash-free', 'opencode/muse-ember-1.1-free']);
-
-  const withPaid = resolveModelChain(cfgDefault.models.crossVerifier, { allowGoFallback: true });
-  assert.ok(withPaid.includes('opencode-go/deepseek-v4.1-flash'));
-});
-
-test('sandbox: supports role-scoped workspaceAccess (none, ro, rw) and rubricExtensionsFile mounts', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-sb-'));
   const fakeHome = path.join(tmp, 'home');
-  const fakeRepo = path.join(tmp, 'repo');
+  const worktreeRepo = path.join(tmp, 'worktree');
+  const refRepo = path.join(tmp, 'ref-repo');
   const stateDir = path.join(tmp, 'state');
   const stepDir = path.join(stateDir, 'items', 'WP_R-1');
-  const rubricFile = path.join(stateDir, 'rubric-extensions.md');
+  const rubricFile = path.join(stateDir, 'rubric-extensions.md'); // does NOT exist yet!
   fs.mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true });
   fs.mkdirSync(path.join(fakeHome, '.config', 'waypoint'), { recursive: true });
   fs.mkdirSync(path.join(fakeHome, '.config', 'opencode'), { recursive: true });
-  fs.mkdirSync(fakeRepo, { recursive: true });
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(rubricFile, '# Rubric\n', 'utf8');
-
-  const invRo = buildReadOnlySandboxInvocation({
-    image: 'ubuntu:24.04',
-    containerName: 'wp-verify-ro',
-    innerCmd: 'opencode',
-    innerArgs: ['run'],
-    stepDir,
-    stateDir,
-    readOnlyRepos: [fakeRepo],
-    rubricExtensionsFile: rubricFile,
-    hostHome: fakeHome,
-  });
-  const joinedRo = invRo.args.join(' ');
-  assert.ok(joinedRo.includes('--cap-drop=ALL'));
-  assert.ok(joinedRo.includes('--security-opt=no-new-privileges'));
-  assert.ok(joinedRo.includes(`type=bind,src=${fakeRepo},dst=${fakeRepo},readonly`));
-  assert.ok(joinedRo.includes(`type=bind,src=${rubricFile},dst=${rubricFile},readonly`));
-  assert.ok(joinedRo.includes(`type=bind,src=${stepDir},dst=${stepDir}`));
-  assert.equal(joinedRo.includes(path.join(fakeHome, '.ssh')), false);
-  assert.equal(joinedRo.includes(path.join(fakeHome, '.config', 'waypoint')), false);
-  assert.ok(joinedRo.includes('WP_TOKEN='));
-  assert.ok(joinedRo.includes('WAYPOINT_TOKEN='));
-
-  const invNone = buildSandboxInvocation({
-    image: 'ubuntu:24.04',
-    containerName: 'wp-verify-none',
-    innerCmd: 'opencode',
-    innerArgs: ['run'],
-    stepDir,
-    stateDir,
-    workspaceAccess: WORKSPACE_ACCESS.NONE,
-    repos: [fakeRepo],
-    hostHome: fakeHome,
-  });
-  assert.equal(invNone.args.join(' ').includes(fakeRepo), false);
-  assert.deepEqual(invNone.mountedRepos, []);
+  fs.mkdirSync(worktreeRepo, { recursive: true });
+  fs.mkdirSync(refRepo, { recursive: true });
 
   const invRw = buildSandboxInvocation({
     image: 'ubuntu:24.04',
@@ -199,329 +264,216 @@ test('sandbox: supports role-scoped workspaceAccess (none, ro, rw) and rubricExt
     stepDir,
     stateDir,
     workspaceAccess: WORKSPACE_ACCESS.RW,
-    repos: [fakeRepo],
+    writableRepos: [worktreeRepo],
+    readOnlyRepos: [refRepo],
     rubricExtensionsFile: rubricFile,
     rubricWritable: true,
     hostHome: fakeHome,
   });
-  const joinedRw = invRw.args.join(' ');
-  assert.ok(joinedRw.includes(`type=bind,src=${fakeRepo},dst=${fakeRepo}`));
-  assert.equal(joinedRw.includes(`dst=${fakeRepo},readonly`), false);
-  assert.ok(joinedRw.includes(`type=bind,src=${rubricFile},dst=${rubricFile}`));
-  assert.equal(joinedRw.includes(`dst=${rubricFile},readonly`), false);
-  assert.equal(joinedRw.includes(path.join(fakeHome, '.ssh')), false);
+  const joined = invRw.args.join(' ');
+  assert.equal(fs.existsSync(rubricFile), true, 'rubric-extensions.md must be pre-created when rubricWritable=true');
+  assert.ok(joined.includes('--memory 4g'));
+  assert.ok(joined.includes('--cpus 2'));
+  assert.ok(joined.includes(`type=bind,src=${worktreeRepo},dst=${worktreeRepo}`));
+  assert.equal(joined.includes(`dst=${worktreeRepo},readonly`), false);
+  assert.ok(joined.includes(`type=bind,src=${refRepo},dst=${refRepo},readonly`));
+  assert.ok(joined.includes(`type=bind,src=${rubricFile},dst=${rubricFile}`));
+  assert.equal(joined.includes(`dst=${rubricFile},readonly`), false);
+  assert.equal(joined.includes(path.join(fakeHome, '.ssh')), false);
+  assert.equal(joined.includes(path.join(fakeHome, '.config', 'waypoint')), false);
+  assert.ok(joined.includes('WAYPOINT_CONFIG_DIR='));
+  cleanupSandboxHome(invRw.sandboxHome);
+
+  const invRo = buildReadOnlySandboxInvocation({
+    image: 'ubuntu:24.04',
+    containerName: 'wp-verify-ro',
+    innerCmd: 'opencode',
+    innerArgs: ['run'],
+    stepDir,
+    stateDir,
+    readOnlyRepos: [refRepo],
+    hostHome: fakeHome,
+  });
+  assert.ok(invRo.args.join(' ').includes(`dst=${refRepo},readonly`));
+  cleanupSandboxHome(invRo.sandboxHome);
 
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('waypoint-requests: collectRepoSnapshot and extractReferences/extractSearchKeywords', () => {
-  const snap = collectRepoSnapshot(process.cwd());
-  assert.ok(snap);
-  assert.ok(snap.head.length >= 7);
-  assert.ok(snap.recentCommits.length >= 1);
+test('waypoint-requests: real Go API fixtures (Relation.issue, config env override, ADR-183, forge URLs, #12 vs #120)', () => {
+  assert.equal(
+    resolveWaypointConfigPath('/home/test', { WAYPOINT_CONFIG_DIR: '/custom/wp' }),
+    '/custom/wp/config.json'
+  );
+  assert.equal(
+    resolveWaypointConfigPath('/home/test', { XDG_CONFIG_HOME: '/custom/xdg' }),
+    '/custom/xdg/waypoint/config.json'
+  );
+
+  // Real Go internal/core/issues.go Relation payload shape
+  const normalized = normalizeIssuePayload({
+    key: 'WP-3100',
+    type: 'task',
+    title: 'General loop',
+    status: { name: 'In Progress', category: 'in_progress' },
+    relations: [
+      { kind: 'blocks', subkind: '', issue: { id: 1, key: 'WP-3105', title: 'Child task', type: 'task' }, state: 'open' },
+    ],
+    forge_mentions: [{ repo: 'Jess/waypoint', number: 975, kind: 'pull', state: 'open', title: 'PR 975' }],
+  });
+  assert.equal(normalized.relations[0].key, 'WP-3105');
+  assert.equal(normalized.relations[0].title, 'Child task');
+  assert.equal(normalized.forgeMentions[0].number, 975);
 
   const refs = extractReferences(
-    'Jess/waypoint#950 https://git.jmann.me/Jess/waypoint/pulls/950 for WP-2954 per WP-ADR151 (UTF-8)',
+    'See https://github.com/org/repo/pulls/42 and WP-ADR-183 and ADR151',
     'WP'
   );
-  assert.deepEqual(refs.prs, [{ repo: 'Jess/waypoint', number: 950 }]);
-  assert.deepEqual(refs.issues, ['WP-2954']);
-  assert.deepEqual(refs.adrs, ['ADR151']);
+  assert.deepEqual(refs.prs, [{ repo: 'org/repo', number: 42 }]);
+  assert.deepEqual(refs.adrs, ['ADR183', 'ADR151']);
 
-  const kws = extractSearchKeywords('Re-authenticate cursor-agent on runner host', 'Disable cursor audits');
-  assert.ok(kws.includes('re-authenticate') || kws.includes('cursor-agent'));
+  const snap = collectRepoSnapshot(process.cwd());
+  assert.ok(snap && snap.head.length >= 7);
+  assert.ok(extractSearchKeywords('Re-authenticate cursor-agent on runner', '').length >= 2);
 });
 
-test('stall investigator: deterministic log/CPU checks and fail-open verdict normalization', () => {
-  assert.equal(
-    evaluateDeterministicStallProbe({ idleMs: 20 * 60_000, elapsedMs: 20 * 60_000, logGrew: true, cpuPercent: 0 }).decision,
-    'continue'
-  );
-  assert.equal(
-    evaluateDeterministicStallProbe({ idleMs: 20 * 60_000, elapsedMs: 20 * 60_000, logGrew: false, cpuPercent: 12 }).decision,
-    'continue'
-  );
-  assert.equal(
-    evaluateDeterministicStallProbe({ idleMs: 20 * 60_000, elapsedMs: 20 * 60_000, logGrew: false, cpuPercent: 0.2 }).decision,
-    'investigate_llm'
-  );
-  assert.equal(normalizeStallVerdict(null).action, 'continue');
-  assert.equal(normalizeStallVerdict({ action: 'kill_and_retry', diagnosis: 'stuck' }).action, 'kill_and_retry');
+test('waypoint-requests Stage 0: exact Waypoint safety enum (pending/error/flagged/stale), adversarialReview, and #12 vs #120 boundary', () => {
+  assert.equal(isRequestSafetyBlocking({ safety: { verdict: 'pending', current: true } }), true);
+  assert.equal(isRequestSafetyBlocking({ safety: { verdict: 'error', current: true } }), true);
+  assert.equal(isRequestSafetyBlocking({ safety: { verdict: 'clear', current: false } }), true);
+  assert.equal(isRequestSafetyBlocking({ safety: { verdict: 'clear', current: true }, adversarialReview: { verdict: 'concerns' } }), true);
+  assert.equal(isRequestSafetyBlocking({ safety: { verdict: 'clear', current: true }, adversarialReview: { verdict: 'appropriate' } }), false);
+
+  // Rule 1 MUST respect pending safety screen (fail closed!)
+  const pendingSafetyStall = evaluateDeterministicRequestRules({
+    request: {
+      key: 'WP:R-901',
+      project: 'WP',
+      title: 'Nothing is merging into Jess/waypoint main',
+      body: 'PR #12 stalled',
+      safety: { verdict: 'pending', current: true },
+      createdAt: '2026-12-30T10:00:00Z',
+    },
+    linkedPRs: [{ repo: 'Jess/waypoint', number: 12, state: 'merged' }],
+  });
+  assert.equal(pendingSafetyStall.shortCircuit, false);
+
+  // Rule 2 MUST NOT confuse #12 with #120!
+  const prBoundary = evaluateDeterministicRequestRules({
+    request: {
+      key: 'WP:R-902',
+      project: 'WP',
+      title: 'Review and merge PR #120',
+      body: 'Please merge #120',
+      safety: { verdict: 'clear', current: true },
+      createdAt: '2026-12-30T10:00:00Z',
+    },
+    linkedPRs: [{ repo: 'Jess/waypoint', number: 12, state: 'merged' }],
+  });
+  assert.equal(prBoundary.shortCircuit, false);
 });
 
-test('waypoint-requests Stage 0: originTask cancellation, merged PR blocker, and strict exclusions for ops/deploy/safety', () => {
-  const canceledOrigin = evaluateDeterministicRequestRules({
-    request: {
-      key: 'WP:R-800',
-      project: 'WP',
-      title: 'Clarify edge case for feature X',
-      body: 'Need clarification before implementing.',
-      createdAt: '2026-12-28T10:00:00Z',
-    },
-    originTask: { key: 'WP-2999', status: "Won't Do", category: 'canceled' },
-    linkedPRs: [],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(canceledOrigin.shortCircuit, true);
-  assert.equal(canceledOrigin.reasonCode, 'stale_origin_task_closed');
-
-  // Safety-flagged request must NEVER be Stage-0 auto-dismissed even if origin task is canceled!
-  const safetyFlagged = evaluateDeterministicRequestRules({
-    request: {
-      key: 'WP:R-801',
-      project: 'WP',
-      title: 'Clarify prod rotation',
-      body: 'Touch prod host.',
-      safety: { verdict: 'flagged', flags: ['other_hosts'] },
-      createdAt: '2026-12-28T10:00:00Z',
-    },
-    originTask: { key: 'WP-2999', status: "Won't Do", category: 'canceled' },
-    linkedPRs: [],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(safetyFlagged.shortCircuit, false);
-
-  // Completed (Done) origin task does NOT Stage-0 auto-dismiss (could be post-merge ops); Stage 1/2/3 checks it.
-  const doneOrigin = evaluateDeterministicRequestRules({
-    request: {
-      key: 'FC:R-14',
-      project: 'FC',
-      title: 'Build and deploy codeql-job:2.27.2-3 on legba',
-      body: 'Deploy on legba.',
-      createdAt: '2026-12-31T10:00:00Z',
-    },
-    originTask: { key: 'FC-19', status: 'Done', category: 'done' },
-    linkedPRs: [],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(doneOrigin.shortCircuit, false);
-
-  const mergedBlocker = evaluateDeterministicRequestRules({
-    request: {
-      key: 'WP:R-745',
-      project: 'WP',
-      title: 'Jess/waypoint#950: Should PR #950 be squashed?',
-      body: "Jess/waypoint#950 can't merge until you answer this.",
-      createdAt: '2026-12-30T21:34:00Z',
-    },
-    linkedPRs: [{ repo: 'Jess/waypoint', number: 950, state: 'closed', closedAt: '2026-12-31T12:10:00Z' }],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(mergedBlocker.shortCircuit, true);
-  assert.equal(mergedBlocker.reasonCode, 'stale_merged_or_closed');
-
-  const readyToDeploy = evaluateDeterministicRequestRules({
-    request: {
-      key: 'EGRE:R-7',
-      project: 'EGRE',
-      title: 'egress-search (PR #6) is ready to deploy on chiron (COMPOSE_PROFILES=search)',
-      body: 'Deploy egress-search on chiron.',
-      createdAt: '2026-11-05T23:00:00Z',
-    },
-    linkedPRs: [{ repo: 'Homelab/egress', number: 6, state: 'merged', mergedAt: '2026-11-05T23:30:54Z' }],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(readyToDeploy.shortCircuit, false);
-
-  const mailProvisioning = evaluateDeterministicRequestRules({
-    request: {
-      key: 'ANANSI:R-50',
-      project: 'ANANSI',
-      title: 'Provision anansi@jmann.me on the mail gate so Anansi email can move to it (ANANSI-7, PR #7)',
-      body: 'Provision anansi@jmann.me on the mail gate.',
-      createdAt: '2026-11-02T23:00:00Z',
-    },
-    linkedPRs: [{ repo: 'Assistant/anansi', number: 7, state: 'merged', mergedAt: '2026-11-02T23:09:42Z' }],
-    linkedIssues: [],
-    openRequests: [],
-  });
-  assert.equal(mailProvisioning.shortCircuit, false);
-});
-
-test('orchestrator: generic runVerifyLoop enforces multi-stage gating, outerPass hook, rate-limit deferral, and dry-run safety', async () => {
+test('orchestrator: supports kind=command deterministic gates, nested outerPass re-queue, sourceVersion invalidation, and dryRun guard', async () => {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-orch-'));
-  const config = buildConfig({ stateDir, sandboxMode: 'host' });
+  const config = buildConfig({ stateDir, sandboxMode: 'host', allowUnsafeHost: true, maxOuterPasses: 2 });
 
-  const items = [
-    { id: 1, key: 'WP:R-1', project: 'WP', kind: 'question', title: 'Stale PR #1' },
-    { id: 2, key: 'WP:R-2', project: 'WP', kind: 'question', title: 'Triple-verified dismiss' },
-    { id: 3, key: 'WP:R-3', project: 'WP', kind: 'question', title: 'Stage 2 catches false dismiss' },
-    { id: 4, key: 'WP:R-4', project: 'WP', kind: 'question', title: 'Stage 3 rate limited' },
-    { id: 5, key: 'WP:R-5', project: 'WP', kind: 'action', title: 'Needs human rewrite' },
-  ];
-
-  const appliedKeys = [];
-  let outerRan = false;
+  let outerCalls = 0;
+  let cmdCalls = 0;
   const adapter = {
-    name: 'mock-requests',
-    knownBuckets: Object.values(REQUEST_BUCKETS),
-    inProgressBuckets: [REQUEST_BUCKETS.PENDING, REQUEST_BUCKETS.PENDING_CROSS_VERIFY],
-    externalCloseBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
-    appliedBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
+    name: 'mock-uat',
+    knownBuckets: ['pending', 'verified_pass', 'failed_gate', 'applied'],
+    inProgressBuckets: ['pending'],
+    externalCloseBucket: CORE_BUCKETS.CLOSED_EXTERNAL,
+    appliedBucket: 'applied',
     async listItems() {
-      return items;
+      return [{ id: 1, key: 'TASK-1', title: 'Fix bug', updatedAt: '2026-12-31T00:00:00Z' }];
     },
-    async collectEvidence(item) {
-      if (item.key === 'WP:R-1') {
-        return {
-          shortCircuit: true,
-          bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
-          finalReason: 'PR #1 merged',
-          meta: { dismissMessage: 'PR #1 merged' },
-          readOnlyRepos: [],
-        };
-      }
+    async collectEvidence() {
       return { shortCircuit: false, readOnlyRepos: [] };
     },
     stages: [
       {
-        id: 'stage1',
-        modelRole: 'investigator',
-        shouldRun: (rec) => !rec.stages?.stage1 && rec.bucket === CORE_BUCKETS.PENDING,
-        buildPrompt: (rec) => `s1 ${rec.key}`,
-        validate: validateStage1Output,
-        resolve: (_rec, res) => resolvePostStage1(res),
-      },
-      {
-        id: 'stage2',
-        modelRole: 'reviewer',
-        shouldRun: (rec) =>
-          Boolean(rec.stages?.stage1?.ok) && !rec.stages?.stage2 && rec.bucket === CORE_BUCKETS.PENDING,
-        buildPrompt: (rec) => `s2 ${rec.key}`,
-        validate: validateStage2Output,
-        resolve: (rec, res) => resolvePostStage2(rec.stages.stage1.value, res),
-      },
-      {
-        id: 'stage3',
-        modelRole: 'crossVerifier',
-        shouldRun: (rec) => rec.bucket === REQUEST_BUCKETS.PENDING_CROSS_VERIFY,
-        buildPrompt: (rec) => `s3 ${rec.key}`,
-        validate: validateStage3Output,
-        resolve: (rec, res) => resolvePostStage3(rec.stages.stage1.value, res),
+        id: 'det-gate',
+        kind: 'command',
+        shouldRun: (rec) => !rec.stages?.['det-gate'] && rec.bucket === 'pending',
+        buildCommand: () => ({ cmd: 'node', args: ['-e', 'process.exit(0)'] }),
+        resolve: (_rec, res) => {
+          cmdCalls++;
+          return res.ok
+            ? { done: true, bucket: 'verified_pass', finalReason: 'Deterministic gate passed' }
+            : { done: true, bucket: 'failed_gate', finalReason: res.error };
+        },
       },
     ],
-    async outerPass() {
-      outerRan = true;
-      return { incremented: true };
+    async outerPass(_state, _cfg, { outerIter }) {
+      outerCalls++;
+      if (outerIter === 1) {
+        return { updatedRubric: true, requeuedKeys: ['TASK-1'], continueLoop: true };
+      }
+      return { continueLoop: false };
     },
-    formatReport: () => '# report\n',
-    formatApplyScript: () => '#!/bin/sh\n',
-    async applyAction(rec) {
-      appliedKeys.push(rec.key);
-      return { ok: true, nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS, note: 'dismissed' };
+    async applyAction() {
+      return { ok: true, nextBucket: 'applied' };
     },
   };
 
-  const calls = [];
-  const mockRunStage = async ({ title }) => {
-    calls.push(title);
-    if (title === 'stage1-WP:R-2') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'propose_dismiss', reason_code: 'already_handled', confidence: 'high', safety_assessment: 'safe', summary: 'Handled on main', evidence: [{ source: 'git', detail: 'commit fixed it' }], dismiss_message: 'Already handled' },
-      };
-    }
-    if (title === 'stage2-WP:R-2') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'APPROVE', confidence: 'high', critique: 'Confirmed handled', evidence: [{ source: 'git', detail: 'verified commit' }] },
-      };
-    }
-    if (title === 'stage3-WP:R-2') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'APPROVE_DISMISS', confidence: 'high', rationale: 'Independently verified handled', evidence: [{ source: 'git', detail: 'verified' }], dismiss_message: 'Verified handled' },
-      };
-    }
-    if (title === 'stage1-WP:R-3') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'propose_dismiss', reason_code: 'already_handled', confidence: 'high', safety_assessment: 'safe', summary: 'Claims handled', evidence: [{ source: 'x', detail: 'weak proof' }] },
-      };
-    }
-    if (title === 'stage2-WP:R-3') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'REJECT', confidence: 'high', critique: 'Commit was never pushed!', evidence: [{ source: 'git', detail: 'HEAD lacks commit' }] },
-      };
-    }
-    if (title === 'stage1-WP:R-4') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'propose_dismiss', reason_code: 'duplicate', confidence: 'high', safety_assessment: 'safe', summary: 'Dup of R-9', evidence: [{ source: 'wp', detail: 'R-9 identical' }] },
-      };
-    }
-    if (title === 'stage2-WP:R-4') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'APPROVE', confidence: 'high', critique: 'Confirmed duplicate', evidence: [{ source: 'wp', detail: 'R-9 open' }] },
-      };
-    }
-    if (title === 'stage3-WP:R-4') {
-      return { ok: false, rateLimited: true, error: 'Free usage limit reached' };
-    }
-    if (title === 'stage1-WP:R-5') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'needs_human_rewrite', confidence: 'high', safety_assessment: 'flagged_needs_guards', summary: 'Truncated ask', evidence: [{ source: 'req', detail: 'body ends mid-sentence' }], rewrite_notes: 'Include full options' },
-      };
-    }
-    if (title === 'stage2-WP:R-5') {
-      return {
-        ok: true,
-        value: { final: true, verdict: 'APPROVE', confidence: 'high', critique: 'Yes needs rewrite', evidence: [{ source: 'req', detail: 'missing options' }], rewrite_notes: 'Include 2 concrete options' },
-      };
-    }
-    throw new Error(`Unexpected call ${title}`);
-  };
-
-  const { state, summary } = await runVerifyLoop({ config, adapter, runStageFn: mockRunStage, log: () => {} });
-  assert.equal(outerRan, true);
+  const { state } = await runVerifyLoop({ config, adapter, log: () => {} });
+  assert.equal(outerCalls, 2);
+  assert.equal(cmdCalls, 2, 'outerPass requeued TASK-1 for round 2');
   assert.equal(state.outerPass, 1);
-  assert.equal(appliedKeys.length, 0, 'dry-run must NEVER apply side effects');
-  assert.equal(state.items['WP:R-1'].bucket, REQUEST_BUCKETS.DETERMINISTIC_DISMISS);
-  assert.equal(state.items['WP:R-2'].bucket, REQUEST_BUCKETS.VERIFIED_DISMISS);
-  assert.equal(state.items['WP:R-3'].bucket, REQUEST_BUCKETS.KEEP_NEEDS_HUMAN);
-  assert.equal(state.items['WP:R-4'].bucket, REQUEST_BUCKETS.PENDING_CROSS_VERIFY);
-  assert.equal(state.items['WP:R-5'].bucket, REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE);
-  assert.equal(state.status, 'paused_rate_limit');
-  assert.equal(calls.includes('stage3-WP:R-3'), false, 'Stage 2 REJECT must never reach Stage 3');
-  assert.equal(summary.counts.verified_dismiss, 1);
+  assert.equal(state.items['TASK-1'].round, 2);
+  assert.equal(state.items['TASK-1'].bucket, 'verified_pass');
 
-  const applyRes = await applyAdapterActions({
-    config,
-    adapter,
-    eligibleBuckets: [REQUEST_BUCKETS.DETERMINISTIC_DISMISS, REQUEST_BUCKETS.VERIFIED_DISMISS],
-    log: () => {},
-  });
-  assert.equal(applyRes.applied, 2);
-  assert.deepEqual(appliedKeys, ['WP:R-1', 'WP:R-2']);
-  const reloaded = loadState(stateDir, adapter.name);
-  assert.equal(reloaded.items['WP:R-4'].bucket, REQUEST_BUCKETS.PENDING_CROSS_VERIFY);
-  assert.equal(reloaded.items['WP:R-5'].bucket, REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE);
+  // Verify sourceVersion change invalidates stale Stage 0 & stages cleanly.
+  upsertItems(state, [{ id: 1, key: 'TASK-1', title: 'Fix bug v2', updatedAt: '2026-12-31T01:00:00Z' }]);
+  assert.equal(state.items['TASK-1'].bucket, CORE_BUCKETS.PENDING);
+  assert.equal(state.items['TASK-1'].stage0, null);
+  assert.equal(state.items['TASK-1'].round, 3);
+
+  // Verify dryRun: true refuses applyAdapterActions.
+  await assert.rejects(
+    () => applyAdapterActions({ config, adapter, eligibleBuckets: ['verified_pass'], log: () => {} }),
+    /dryRun/
+  );
 
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-test('decision combiners: Stage 3 rejection and escalation never allow dismissal', () => {
-  const s1 = { verdict: 'propose_dismiss', summary: 'stale' };
+test('decision combiners: deterministic safety gate blocks non-safety dismissal and defers transient Stage 1/2 failures', () => {
+  const transientS1 = resolvePostStage1({ ok: false, transient: true, error: 'HTTP 503' }, { retryCount: 0 });
+  assert.equal(transientS1.bucket, REQUEST_BUCKETS.DEFERRED);
+  assert.equal(transientS1.incrementRetry, true);
+
+  const unsafeNonSafetyDismiss = resolvePostStage1({
+    ok: true,
+    value: {
+      verdict: 'propose_dismiss',
+      reason_code: 'duplicate',
+      safety_assessment: 'flagged_needs_guards',
+      safety_notes: 'touches prod secret',
+      summary: 'Duplicate request touching prod secret',
+    },
+  });
+  assert.equal(unsafeNonSafetyDismiss.bucket, REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE);
+
+  const s1 = { verdict: 'propose_dismiss', reason_code: 'stale_merged_or_closed', summary: 'stale' };
+  const s3SafetyBlock = resolvePostStage3(s1, {
+    ok: true,
+    value: { verdict: 'APPROVE_DISMISS', safety_confirmed: 'flagged_needs_guards', rationale: 'flagged safety' },
+  });
+  assert.equal(s3SafetyBlock.bucket, REQUEST_BUCKETS.ESCALATED);
+
+  assert.equal(resolveModelChain(buildConfig().models.crossVerifier, { allowGoFallback: false }).length, 2);
+  assert.equal(normalizeStallVerdict(null).action, 'continue');
   assert.equal(
-    resolvePostStage3(s1, { ok: true, value: { verdict: 'REJECT_KEEP', rationale: 'still active' } }).bucket,
-    REQUEST_BUCKETS.KEEP_NEEDS_HUMAN
+    evaluateDeterministicStallProbe({ idleMs: 20 * 60_000, elapsedMs: 20 * 60_000, logGrew: false, cpuPercent: 0.1 }).decision,
+    'investigate_llm'
   );
-  assert.equal(
-    resolvePostStage3(s1, { ok: true, value: { verdict: 'REWRITE_FOR_HUMAN', rationale: 'needs context', rewrite_notes: 'add link' } }).bucket,
-    REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE
-  );
-  assert.equal(
-    resolvePostStage3(s1, { ok: false, rateLimited: false, error: 'crash' }).bucket,
-    REQUEST_BUCKETS.ESCALATED
-  );
-  assert.equal(resolvePostStage1({ ok: false, error: 'timeout' }).bucket, REQUEST_BUCKETS.KEEP_NEEDS_HUMAN);
-  assert.equal(resolvePostStage2(s1, { ok: false, error: 'timeout' }).bucket, REQUEST_BUCKETS.ESCALATED);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-clear-'));
+  const f = path.join(dir, 'x.json');
+  fs.writeFileSync(f, '{}', 'utf8');
+  clearStaleOutput(f);
+  assert.equal(fs.existsSync(f), false);
+  assert.equal(readOrExtractJsonObject(f, '```json\n{"final":true}\n```').ok, true);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

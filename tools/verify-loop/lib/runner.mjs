@@ -11,10 +11,13 @@ import {
   SANDBOX_MODES,
   WORKSPACE_ACCESS,
   buildSandboxInvocation,
+  cleanupSandboxHome,
   isDockerAvailable,
+  prepareSandboxHome,
   sanitizeContainerName,
   selectDockerImage,
   stopDockerContainerSafe,
+  validateSandboxMode,
 } from './sandbox.mjs';
 import {
   buildStallInvestigationPrompt,
@@ -23,6 +26,28 @@ import {
   normalizeStallVerdict,
   readLogTail,
 } from './stall-investigator.mjs';
+
+const activeContainers = new Set();
+let signalHandlersInstalled = false;
+
+function installSignalCleanup(dockerBin) {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  const cleanup = () => {
+    for (const name of [...activeContainers]) {
+      stopDockerContainerSafe(name, dockerBin);
+      activeContainers.delete(name);
+    }
+  };
+  process.once('SIGINT', () => {
+    cleanup();
+    process.exit(130);
+  });
+  process.once('SIGTERM', () => {
+    cleanup();
+    process.exit(143);
+  });
+}
 
 function killPidSafe(pid) {
   if (!pid || !Number.isInteger(pid) || pid <= 1) return;
@@ -48,7 +73,7 @@ function killPidSafe(pid) {
   }, 5000).unref();
 }
 
-export function buildOpenCodeInvocation(config, model, prompt, { title = 'triage' } = {}) {
+export function buildOpenCodeInvocation(config, model, prompt, { title = 'verify' } = {}) {
   return {
     cmd: config.opencodeBin,
     args: [
@@ -66,21 +91,40 @@ export function buildOpenCodeInvocation(config, model, prompt, { title = 'triage
 }
 
 /**
- * Expands a model spec into the ordered list of allowed models respecting
- * allowGoFallback (paid opencode-go models are NEVER used unless explicitly enabled).
+ * Splits a model spec into free/local models vs opt-in paid models so paid fallbacks
+ * are ONLY ever used after ALL free models fail with confirmed quota/rate-limit exhaustion
+ * (never after a schema error, crash, or timeout).
  */
-export function resolveModelChain(modelSpec, { allowGoFallback = false } = {}) {
-  const chain = [];
-  if (modelSpec?.model) chain.push(modelSpec.model);
+export function resolveModelTiers(modelSpec, { allowGoFallback = false } = {}) {
+  const freeModels = [];
+  if (modelSpec?.model) freeModels.push(modelSpec.model);
   for (const m of modelSpec?.freeFallbacks || []) {
-    if (m && !chain.includes(m)) chain.push(m);
+    if (m && !freeModels.includes(m)) freeModels.push(m);
   }
+  const paidModels = [];
   if (allowGoFallback) {
     for (const m of modelSpec?.paidFallbacks || []) {
-      if (m && !chain.includes(m)) chain.push(m);
+      if (m && !freeModels.includes(m) && !paidModels.includes(m)) paidModels.push(m);
     }
   }
-  return chain;
+  return { freeModels, paidModels };
+}
+
+export function resolveModelChain(modelSpec, { allowGoFallback = false } = {}) {
+  const { freeModels, paidModels } = resolveModelTiers(modelSpec, { allowGoFallback });
+  return [...freeModels, ...paidModels];
+}
+
+function appendRollingTail(chunks, buf, maxBytes) {
+  chunks.push(buf);
+  let total = chunks.reduce((s, b) => s + b.length, 0);
+  while (total > maxBytes && chunks.length > 1) {
+    const removed = chunks.shift();
+    total -= removed.length;
+  }
+  if (total > maxBytes && chunks.length === 1) {
+    chunks[0] = chunks[0].subarray(chunks[0].length - maxBytes);
+  }
 }
 
 async function runSingleAttempt({
@@ -88,6 +132,7 @@ async function runSingleAttempt({
   model,
   prompt,
   stepDir,
+  writableRepos = [],
   readOnlyRepos = [],
   workspaceAccess = WORKSPACE_ACCESS.RO,
   rubricExtensionsFile = '',
@@ -101,41 +146,67 @@ async function runSingleAttempt({
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.mkdirSync(stepDir, { recursive: true });
 
+  const mode = validateSandboxMode(config.sandboxMode || SANDBOX_MODES.DOCKER);
   const baseInv = buildOpenCodeInvocation(config, model, prompt, { title });
   let cmd = baseInv.cmd;
   let args = baseInv.args;
   let containerName = '';
   let sandboxTag = 'host';
+  let ephemeralSb = null;
+  let spawnEnv = process.env;
 
-  const mode = config.sandboxMode || SANDBOX_MODES.AUTO;
-  const wantDocker = mode === SANDBOX_MODES.DOCKER || mode === SANDBOX_MODES.AUTO;
-  if (wantDocker) {
+  if (mode === SANDBOX_MODES.DOCKER) {
     const dockerOk = isDockerAvailable(config.dockerBin);
     const img = dockerOk
       ? selectDockerImage({ preferredImage: config.dockerImage, dockerBin: config.dockerBin })
       : '';
-    if (dockerOk && img) {
-      containerName = sanitizeContainerName('wp-verify', title);
-      const wrapped = buildSandboxInvocation({
-        image: img,
-        containerName,
-        innerCmd: baseInv.cmd,
-        innerArgs: baseInv.args,
-        stepDir,
-        stateDir: config.stateDir,
-        workspaceAccess,
-        readOnlyRepos,
-        rubricExtensionsFile: rubricExtensionsFile || config.rubricExtensionsFile || '',
-        rubricWritable,
-        hostHome: config.hostHome,
-        dockerBin: config.dockerBin,
-      });
-      cmd = wrapped.cmd;
-      args = wrapped.args;
-      sandboxTag = `docker:${img}:${workspaceAccess}(${wrapped.mountedRepos.length})`;
-    } else if (mode === SANDBOX_MODES.DOCKER) {
-      throw new Error('sandboxMode=docker requested, but Docker or a cached image is unavailable.');
+    if (!dockerOk || !img) {
+      throw new Error(
+        `Fail-closed sandbox error: sandboxMode=docker requires Docker and a cached image (dockerOk=${dockerOk}, image=${img || 'none'}). Pass --sandbox host --allow-unsafe-host explicitly to override.`
+      );
     }
+    installSignalCleanup(config.dockerBin);
+    containerName = sanitizeContainerName('wp-verify', title);
+    const wrapped = buildSandboxInvocation({
+      image: img,
+      containerName,
+      innerCmd: baseInv.cmd,
+      innerArgs: baseInv.args,
+      stepDir,
+      stateDir: config.stateDir,
+      workspaceAccess,
+      writableRepos,
+      readOnlyRepos,
+      rubricExtensionsFile: rubricExtensionsFile || config.rubricExtensionsFile || '',
+      rubricWritable,
+      memoryLimit: config.dockerMemory || '4g',
+      cpuLimit: config.dockerCpus || '2',
+      hostHome: config.hostHome,
+      dockerBin: config.dockerBin,
+    });
+    cmd = wrapped.cmd;
+    args = wrapped.args;
+    ephemeralSb = wrapped.sandboxHome;
+    sandboxTag = `docker:${img}:${workspaceAccess}(rw=${wrapped.writableRepos.length},ro=${wrapped.readOnlyRepos.length})`;
+  } else {
+    // Explicit host mode: refuse read-only/none unless allowUnsafeHost is explicitly acknowledged.
+    if (workspaceAccess !== WORKSPACE_ACCESS.RW && !config.allowUnsafeHost) {
+      throw new Error(
+        `Fail-closed sandbox error: sandboxMode=host cannot enforce workspaceAccess=${workspaceAccess}. Use --sandbox docker or explicitly pass --allow-unsafe-host.`
+      );
+    }
+    ephemeralSb = prepareSandboxHome(path.join(config.stateDir, '.sandbox-homes'), config.hostHome);
+    spawnEnv = {
+      ...process.env,
+      HOME: ephemeralSb.sbHome,
+      XDG_CONFIG_HOME: ephemeralSb.xdgConfig,
+      XDG_DATA_HOME: ephemeralSb.xdgData,
+      XDG_CACHE_HOME: ephemeralSb.xdgCache,
+      XDG_STATE_HOME: ephemeralSb.xdgState,
+      WP_TOKEN: '',
+      WAYPOINT_TOKEN: '',
+      WAYPOINT_CONFIG_DIR: path.join(ephemeralSb.xdgConfig, 'waypoint-disabled'),
+    };
   }
 
   const startedAt = Date.now();
@@ -152,39 +223,41 @@ async function runSingleAttempt({
     `\n=== VERIFY WORKER START title=${title} model=${model} sandbox=${sandboxTag} stepDir=${stepDir} at ${new Date(startedAt).toISOString()} ===\n`
   );
 
+  if (containerName) activeContainers.add(containerName);
   const child = spawn(cmd, args, {
     cwd: stepDir,
-    env: containerName
-      ? process.env
-      : {
-          ...process.env,
-          WP_TOKEN: '',
-          WAYPOINT_TOKEN: '',
-        },
+    env: spawnEnv,
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  const chunks = [];
-  let capturedBytes = 0;
-  const MAX_CAPTURE_BYTES = 512 * 1024;
-  const onChunk = (buf) => {
+  const tailChunks = [];
+  const stderrChunks = [];
+  const MAX_TAIL_BYTES = 512 * 1024;
+  const onStdout = (buf) => {
     lastOutputAt = Date.now();
     totalBytes += buf.length;
     logStream.write(buf);
-    if (capturedBytes < MAX_CAPTURE_BYTES) {
-      chunks.push(buf);
-      capturedBytes += buf.length;
-    }
+    appendRollingTail(tailChunks, buf, MAX_TAIL_BYTES);
   };
-  child.stdout?.on('data', onChunk);
-  child.stderr?.on('data', onChunk);
+  const onStderr = (buf) => {
+    lastOutputAt = Date.now();
+    totalBytes += buf.length;
+    logStream.write(buf);
+    appendRollingTail(tailChunks, buf, MAX_TAIL_BYTES);
+    appendRollingTail(stderrChunks, buf, 64 * 1024);
+  };
+  child.stdout?.on('data', onStdout);
+  child.stderr?.on('data', onStderr);
 
   const terminate = (reason) => {
     timedOut = true;
     timeoutReason = reason;
     logStream.write(`\n=== WORKER KILLED (${reason}) ===\n`);
-    if (containerName) stopDockerContainerSafe(containerName, config.dockerBin);
+    if (containerName) {
+      stopDockerContainerSafe(containerName, config.dockerBin);
+      activeContainers.delete(containerName);
+    }
     killPidSafe(child.pid);
   };
 
@@ -241,7 +314,9 @@ async function runSingleAttempt({
         probeInFlight = false;
         return;
       }
-      const invChain = resolveModelChain(config.models.stallInvestigator, { allowGoFallback: false });
+      const { freeModels: invChain } = resolveModelTiers(config.models.stallInvestigator, {
+        allowGoFallback: false,
+      });
       const invModel = invChain[0];
       if (!invModel) {
         probeInFlight = false;
@@ -261,7 +336,7 @@ async function runSingleAttempt({
         model: invModel,
         prompt: stallPrompt,
         stepDir: path.join(stepDir, 'stall-probe'),
-        readOnlyRepos: [],
+        workspaceAccess: WORKSPACE_ACCESS.NONE,
         logPath: logPath.replace(/\.log$/, '.stall-probe.log'),
         title: `probe-${title}`,
         hardTimeoutMs: 2 * 60_000,
@@ -301,11 +376,18 @@ async function runSingleAttempt({
 
   clearInterval(interval);
   await new Promise((resolve) => logStream.end(resolve));
-  if (containerName) stopDockerContainerSafe(containerName, config.dockerBin);
+  if (containerName) {
+    stopDockerContainerSafe(containerName, config.dockerBin);
+    activeContainers.delete(containerName);
+  }
   killPidSafe(child.pid);
+  cleanupSandboxHome(ephemeralSb);
 
-  const outputTail = Buffer.concat(chunks).toString('utf8');
-  const limitCheck = detectRateOrQuotaLimit(outputTail);
+  const outputTail = Buffer.concat(tailChunks).toString('utf8');
+  const stderrTail = Buffer.concat(stderrChunks).toString('utf8');
+  const limitCheck = detectRateOrQuotaLimit(stderrTail) .limited
+    ? detectRateOrQuotaLimit(stderrTail)
+    : detectRateOrQuotaLimit(outputTail);
 
   return {
     ok: !timedOut && exitCode === 0,
@@ -322,11 +404,12 @@ async function runSingleAttempt({
 }
 
 /**
- * Runs a fail-closed validated read-only triage stage with:
+ * Runs a fail-closed validated LLM stage with:
  *  - Stale output clearing before every attempt,
- *  - Model fallback across free/allowed models on rate limits,
- *  - One constrained JSON recovery turn if output fails validation,
- *  - Clean `rateLimited: true` return when all free models are throttled.
+ *  - Strict exitCode === 0 check before accepting JSON output,
+ *  - Output extraction BEFORE rate-limit classification so valid JSON about rate limits is never discarded,
+ *  - Paid opencode-go/* fallback ONLY when ALL free models fail due to confirmed quota/rate-limit exhaustion,
+ *  - Full sandbox option parity (workspaceAccess, writableRepos, rubricWritable) on recovery turns.
  */
 export async function runValidatedStage({
   config,
@@ -334,7 +417,9 @@ export async function runValidatedStage({
   prompt,
   outputFile,
   validate,
+  validateGrounding = null,
   stepDir,
+  writableRepos = [],
   readOnlyRepos = [],
   workspaceAccess = WORKSPACE_ACCESS.RO,
   rubricExtensionsFile = '',
@@ -342,112 +427,152 @@ export async function runValidatedStage({
   logPath,
   title,
   onHeartbeat = () => {},
+  attemptRunner = runSingleAttempt,
 }) {
-  const chain = resolveModelChain(modelSpec, { allowGoFallback: config.allowGoFallback });
-  if (chain.length === 0) {
-    return { ok: false, error: 'No models configured in model chain', rateLimited: false };
+  const { freeModels, paidModels } = resolveModelTiers(modelSpec, {
+    allowGoFallback: config.allowGoFallback,
+  });
+  if (freeModels.length === 0) {
+    return { ok: false, error: 'No models configured in model chain', rateLimited: false, transient: false };
   }
 
-  let sawRateLimit = false;
-  let lastError = '';
-  let lastAttempt = null;
+  const runTier = async (models) => {
+    let rateLimitedCount = 0;
+    let lastError = '';
+    let lastAttempt = null;
+    let lastTransient = false;
 
-  for (const model of chain) {
-    clearStaleOutput(outputFile);
-    const attempt = await runSingleAttempt({
-      config,
-      model,
-      prompt,
-      stepDir,
-      readOnlyRepos,
-      workspaceAccess,
-      rubricExtensionsFile,
-      rubricWritable,
-      logPath,
-      title,
-      hardTimeoutMs: config.timeouts.stepTimeoutMs,
-      onHeartbeat,
-    });
-    lastAttempt = attempt;
+    for (const model of models) {
+      clearStaleOutput(outputFile);
+      const attempt = await attemptRunner({
+        config,
+        model,
+        prompt,
+        stepDir,
+        writableRepos,
+        readOnlyRepos,
+        workspaceAccess,
+        rubricExtensionsFile,
+        rubricWritable,
+        logPath,
+        title,
+        hardTimeoutMs: config.timeouts.stepTimeoutMs,
+        onHeartbeat,
+      });
+      lastAttempt = attempt;
 
-    if (attempt.rateLimited) {
-      sawRateLimit = true;
-      lastError = `Rate/quota limit on ${model}: ${attempt.rateLimitMatch}`;
-      continue;
-    }
+      const checkExtracted = (att) => {
+        if (!att.ok) {
+          return {
+            ok: false,
+            error: att.timedOut
+              ? `Worker timed out (${att.timeoutReason})`
+              : `Worker exited with code ${att.exitCode}`,
+            transient: true,
+          };
+        }
+        const extracted = readOrExtractJsonObject(outputFile, att.outputTail);
+        if (!extracted.ok) return { ok: false, error: extracted.error, transient: false };
+        const checked = validate(extracted.value);
+        if (!checked.ok) return { ok: false, error: checked.error, transient: false };
+        if (typeof validateGrounding === 'function') {
+          const grounded = validateGrounding(checked.value);
+          if (!grounded.ok) return { ok: false, error: grounded.error, transient: false };
+        }
+        return { ok: true, value: checked.value, source: extracted.source };
+      };
 
-    const extracted = readOrExtractJsonObject(outputFile, attempt.outputTail);
-    if (extracted.ok) {
-      const checked = validate(extracted.value);
-      if (checked.ok) {
+      const first = checkExtracted(attempt);
+      if (first.ok) {
         return {
           ok: true,
-          value: checked.value,
+          value: first.value,
           model,
           durationMs: attempt.durationMs,
-          source: extracted.source,
+          source: first.source,
           logPath,
         };
       }
-      lastError = checked.error;
-    } else {
-      lastError = extracted.error;
-    }
 
-    // One constrained JSON-only recovery turn on the same model.
-    if (!attempt.timedOut) {
-      clearStaleOutput(outputFile);
-      const recoveryPrompt = [
-        prompt,
-        '',
-        '---',
-        buildJsonRecoveryPrompt(outputFile, lastError),
-      ].join('\n');
-      const recAttempt = await runSingleAttempt({
-        config,
-        model,
-        prompt: recoveryPrompt,
-        stepDir,
-        readOnlyRepos,
-        logPath,
-        title: `${title}-recover`,
-        hardTimeoutMs: Math.min(config.timeouts.stepTimeoutMs, 5 * 60_000),
-        onHeartbeat,
-        enableStallInvestigation: false,
-      });
-      lastAttempt = recAttempt;
-      if (recAttempt.rateLimited) {
-        sawRateLimit = true;
-        lastError = `Rate/quota limit on ${model} recovery: ${recAttempt.rateLimitMatch}`;
+      // Only treat as rate-limited AFTER failing to produce valid final JSON!
+      if (attempt.rateLimited) {
+        rateLimitedCount++;
+        lastError = `Rate/quota limit on ${model}: ${attempt.rateLimitMatch}`;
+        lastTransient = true;
         continue;
       }
-      const recExtracted = readOrExtractJsonObject(outputFile, recAttempt.outputTail);
-      if (recExtracted.ok) {
-        const recChecked = validate(recExtracted.value);
-        if (recChecked.ok) {
+
+      lastError = first.error;
+      lastTransient = Boolean(first.transient);
+
+      // One constrained JSON-only recovery turn (only if the worker exited cleanly with bad/missing JSON).
+      if (attempt.ok && !attempt.timedOut) {
+        clearStaleOutput(outputFile);
+        const recoveryPrompt = [
+          prompt,
+          '',
+          '---',
+          buildJsonRecoveryPrompt(outputFile, lastError, {
+            readOnly: workspaceAccess !== WORKSPACE_ACCESS.RW,
+          }),
+        ].join('\n');
+        const recAttempt = await attemptRunner({
+          config,
+          model,
+          prompt: recoveryPrompt,
+          stepDir,
+          writableRepos,
+          readOnlyRepos,
+          workspaceAccess,
+          rubricExtensionsFile,
+          rubricWritable,
+          logPath,
+          title: `${title}-recover`,
+          hardTimeoutMs: Math.min(config.timeouts.stepTimeoutMs, 5 * 60_000),
+          onHeartbeat,
+          enableStallInvestigation: false,
+        });
+        lastAttempt = recAttempt;
+        const rec = checkExtracted(recAttempt);
+        if (rec.ok) {
           return {
             ok: true,
-            value: recChecked.value,
+            value: rec.value,
             model,
             durationMs: attempt.durationMs + recAttempt.durationMs,
-            source: recExtracted.source,
+            source: rec.source,
             recovered: true,
             logPath,
           };
         }
-        lastError = recChecked.error;
-      } else {
-        lastError = recExtracted.error;
+        if (recAttempt.rateLimited) {
+          rateLimitedCount++;
+          lastError = `Rate/quota limit on ${model} recovery: ${recAttempt.rateLimitMatch}`;
+          lastTransient = true;
+          continue;
+        }
+        lastError = rec.error;
+        lastTransient = Boolean(rec.transient);
       }
     }
-  }
 
-  return {
-    ok: false,
-    error: lastError || 'Worker failed without valid JSON output',
-    rateLimited: sawRateLimit,
-    model: lastAttempt?.model || chain[0],
-    durationMs: lastAttempt?.durationMs || 0,
-    logPath,
+    return {
+      ok: false,
+      error: lastError || 'Worker failed without valid JSON output',
+      rateLimited: rateLimitedCount > 0 && rateLimitedCount === models.length,
+      transient: lastTransient,
+      model: lastAttempt?.model || models[0],
+      durationMs: lastAttempt?.durationMs || 0,
+      logPath,
+    };
   };
+
+  const freeRes = await runTier(freeModels);
+  if (freeRes.ok) return freeRes;
+
+  // Paid fallback is strictly gated on ALL free models failing with confirmed quota/rate-limit exhaustion.
+  if (freeRes.rateLimited && paidModels.length > 0) {
+    return runTier(paidModels);
+  }
+  return freeRes;
 }

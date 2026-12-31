@@ -8,6 +8,7 @@ import { CORE_BUCKETS } from '../lib/state.mjs';
 
 export const REQUEST_BUCKETS = Object.freeze({
   PENDING: CORE_BUCKETS.PENDING,
+  DEFERRED: CORE_BUCKETS.DEFERRED,
   DETERMINISTIC_DISMISS: 'deterministic_dismiss',
   VERIFIED_DISMISS: 'verified_dismiss',
   PENDING_CROSS_VERIFY: 'pending_cross_verify',
@@ -16,6 +17,7 @@ export const REQUEST_BUCKETS = Object.freeze({
   KEEP_NEEDS_HUMAN: 'keep_needs_human',
   ESCALATED: 'escalated',
   APPLIED_DISMISS: 'applied_dismiss',
+  CLOSED_EXTERNAL: CORE_BUCKETS.CLOSED_EXTERNAL,
 });
 
 export const STAGE1_VERDICTS = Object.freeze([
@@ -60,14 +62,13 @@ export const STAGE3_VERDICTS = Object.freeze([
   'NEEDS_STRONGER_REVIEW',
 ]);
 
-const PR_URL_RE = /https?:\/\/git\.jmann\.me\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pulls\/(\d+)/g;
+// Matches any forge host PR URL (not hardcoded to a single hostname).
+const PR_URL_RE = /https?:\/\/[^/\s]+\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pulls\/(\d+)/g;
 const PR_REF_RE = /\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g;
 const BARE_PR_RE = /\b(?:PR|pull request)\s*#?(\d{1,6})\b/gi;
 const ISSUE_KEY_RE = /\b([A-Z]{2,8})-(\d{1,6})\b/g;
-const ADR_CODE_RE = /\b(?:[A-Z]{2,8}-)?(ADR\d{1,4})\b/gi;
+const ADR_CODE_RE = /\b(?:[A-Z]{2,8}-)?ADR-?(\d{1,4})\b/gi;
 
-// Post-merge / deploy / provisioning / ops requests must NOT be auto-dismissed by Stage 0
-// just because a cited PR merged — they must go through full Stage 1->2->3 verification.
 const NON_PR_BLOCKER_OPS_RE =
   /\b(after\s+(?:pr\s*)?#?\d+|after\s+[A-Z]{2,8}-\d+|once\s+(?:pr\s*)?#?\d+|post-merge|after\s+.*\bmerges?\b|after\s+.*\bdeploys?\b|ready\s+to\s+deploy|deploy\s+(?:on|to|in)\b|provision\b|roll\s*out|rotate\b|delete\s+(?:obsolete|old|the)|configure\b|set\s*up\b|mail\s*gate|dns\b|secret\b|credential\b|api\s*key|token\b)/i;
 
@@ -82,15 +83,29 @@ const SEARCH_STOPWORDS = new Set([
   'cant', 'dont', 'does', 'doesnt', 'isnt', 'arent', 'nothing', 'merging', 'pull', 'request',
 ]);
 
-export function readWaypointConfig(hostHome = os.homedir()) {
-  const cfgPath = path.join(hostHome, '.config', 'waypoint', 'config.json');
+/**
+ * Resolves Waypoint's config.json honoring WAYPOINT_CONFIG_DIR and XDG_CONFIG_HOME
+ * (matching cmd/wp/config.go) before falling back to ~/.config/waypoint/config.json.
+ */
+export function resolveWaypointConfigPath(hostHome = os.homedir(), env = process.env) {
+  if (env.WAYPOINT_CONFIG_DIR) {
+    return path.join(env.WAYPOINT_CONFIG_DIR, 'config.json');
+  }
+  if (env.XDG_CONFIG_HOME) {
+    return path.join(env.XDG_CONFIG_HOME, 'waypoint', 'config.json');
+  }
+  return path.join(hostHome, '.config', 'waypoint', 'config.json');
+}
+
+export function readWaypointConfig(hostHome = os.homedir(), env = process.env) {
+  const cfgPath = resolveWaypointConfigPath(hostHome, env);
   const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   const server = String(raw.server || raw.url || '').replace(/\/+$/, '');
   const token = String(raw.token || '');
   if (!server || !token) {
     throw new Error(`Missing server/token in ${cfgPath}`);
   }
-  return { server, token };
+  return { server, token, cfgPath };
 }
 
 async function wpApiGet(wpCfg, apiPath) {
@@ -171,7 +186,7 @@ export function extractReferences(text = '', projectKey = '') {
   }
   const adrs = new Set();
   for (const m of String(text).matchAll(ADR_CODE_RE)) {
-    adrs.add(m[1].toUpperCase());
+    adrs.add(`ADR${m[1]}`);
   }
   return {
     prs: [...prs.values()],
@@ -248,15 +263,93 @@ function scoreKeywordOverlap(text, keywords) {
   return score;
 }
 
+function mentionsPrNumber(text, prNumber) {
+  const n = Number(prNumber);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  const re = new RegExp(`(?:#|PR\\s+|/pulls/)${n}(?!\\d)`, 'i');
+  return re.test(String(text || ''));
+}
+
+/**
+ * Checks Waypoint's exact RequestSafety (`pending|clear|flagged|error`, `current`) and
+ * adversarialReview (`concerns|misdirected`) states fail-closed.
+ * Any non-`clear` or stale safety screen or adverse review blocks Stage-0 auto-dismissal.
+ */
+export function isRequestSafetyBlocking(request) {
+  const safety = request?.safety || null;
+  if (safety) {
+    const v = String(safety.verdict || '').toLowerCase();
+    if (v && v !== 'clear') return true;
+    if (safety.current === false) return true;
+  }
+  const adv = request?.adversarialReview || request?.adversarial_review || null;
+  if (adv) {
+    const av = String(adv.verdict || '').toLowerCase();
+    if (av === 'concerns' || av === 'misdirected') return true;
+  }
+  return false;
+}
+
+/**
+ * Maps a Waypoint issue API payload (`internal/core/issues.go`) accurately — including
+ * nested `Relation.issue.{key,title}`, `ExternalLink`, and `forge_mentions`.
+ */
+export function normalizeIssuePayload(v, fallbackKey = '') {
+  if (!v || typeof v !== 'object') return null;
+  const statusObj = v.status && typeof v.status === 'object' ? v.status : null;
+  const linkedPRs = (v.links || [])
+    .filter((l) => l.kind === 'pull')
+    .map((l) => ({
+      repo: l.repo || '',
+      number: l.number,
+      title: String(l.title || '').slice(0, 120),
+      state: l.state || '',
+      url: l.url || '',
+    }));
+  const relations = (v.relations || []).slice(0, 10).map((r) => ({
+    kind: r.kind || '',
+    subkind: r.subkind || '',
+    key: r.issue?.key || r.target_key || r.key || '',
+    title: String(r.issue?.title || r.target_title || r.title || '').slice(0, 120),
+    state: r.state || '',
+    status: r.status || '',
+    resolvedAt: r.resolved_at || null,
+  }));
+  const forgeMentions = (v.forge_mentions || []).slice(0, 8).map((m) => ({
+    repo: m.repo || '',
+    number: m.number,
+    kind: m.kind || '',
+    state: m.state || '',
+    title: String(m.title || '').slice(0, 120),
+  }));
+  return {
+    key: v.key || fallbackKey,
+    type: v.type || '',
+    title: String(v.title || '').slice(0, 160),
+    status: statusObj ? String(statusObj.name || statusObj.category || '') : String(v.status || ''),
+    category: statusObj ? String(statusObj.category || '') : '',
+    resolvedAt: v.resolved_at || null,
+    resolvedAgent: v.resolved_agent || null,
+    updatedAt: v.updated_at || null,
+    childProgress: v.child_count ? `${v.child_done || 0}/${v.child_count}` : null,
+    descriptionExcerpt: String(v.description || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+    linkedPRs,
+    relations,
+    forgeMentions,
+    safety: v.safety || null,
+  };
+}
+
 /**
  * Pure deterministic Stage-0 staleness check (0 LLM tokens).
- * Fires ONLY on 100%-objective factual closure proofs; never auto-dismisses deploy/ops tasks
- * or safety-flagged non-PR requests.
+ * Fires ONLY on 100%-objective factual closure proofs; NEVER auto-dismisses deploy/ops tasks
+ * or any request with a non-clear/stale safety screen or adverse review verdict.
  */
 export function evaluateDeterministicRequestRules({
   request,
   originTask = null,
   linkedPRs = [],
+  totalExtractedPRs = null,
   linkedIssues = [],
   openRequests = [],
 }) {
@@ -264,12 +357,24 @@ export function evaluateDeterministicRequestRules({
   const body = String(request.body || '');
   const fullText = `${title}\n${body}`;
   const isOpsOrPostMergeTask = NON_PR_BLOCKER_OPS_RE.test(fullText);
-  const safetyVerdict = String(request.safety?.verdict || '').toLowerCase();
-  const isSafetyFlagged = safetyVerdict === 'flagged' || safetyVerdict === 'blocked' || safetyVerdict === 'unsafe';
+  const safetyBlocked = isRequestSafetyBlocking(request);
 
-  // Rule 1: "Nothing is merging into <repo> <branch>" stall nag whose cited PRs are all closed/merged.
+  // Uniform fail-closed safety & ops guard across ALL Stage 0 rules.
+  if (safetyBlocked || isOpsOrPostMergeTask) {
+    return {
+      shortCircuit: false,
+      deterministicDismiss: false,
+      reasonCode: '',
+      finalReason: '',
+      deterministicReason: '',
+      dismissMessage: '',
+    };
+  }
+
+  // Rule 1: "Nothing is merging into <repo> <branch>" stall nag whose ALL cited PRs are closed/merged.
   const isStallNag = /^Nothing is merging into\s+/i.test(title);
-  if (isStallNag && linkedPRs.length > 0) {
+  const prListComplete = totalExtractedPRs == null || linkedPRs.length >= totalExtractedPRs;
+  if (isStallNag && linkedPRs.length > 0 && prListComplete) {
     const allClosedOrMerged = linkedPRs.every((p) => p.state === 'merged' || p.state === 'closed');
     if (allClosedOrMerged) {
       const desc = linkedPRs.map((p) => `${p.repo}#${p.number} (${p.state})`).join(', ');
@@ -285,15 +390,11 @@ export function evaluateDeterministicRequestRules({
     }
   }
 
-  // Rule 2: PR-lifecycle blocker (review/merge/close/CI/babysit/waiver) whose sole referenced PR
-  // is ALREADY merged or closed — strictly excluding deploy, provisioning, secret, and post-merge ops tasks.
-  if (!isOpsOrPostMergeTask && linkedPRs.length === 1) {
+  // Rule 2: PR-lifecycle blocker whose sole referenced PR is ALREADY merged or closed.
+  if (linkedPRs.length === 1 && prListComplete) {
     const pr = linkedPRs[0];
     const prMentionedInTitle =
-      title.includes(`#${pr.number}`) ||
-      title.includes(`PR ${pr.number}`) ||
-      title.includes(`/pulls/${pr.number}`) ||
-      body.includes("can't merge until you answer this");
+      mentionsPrNumber(title, pr.number) || body.includes("can't merge until you answer this");
     const isPrLifecycleRequest =
       PR_LIFECYCLE_PHRASE_RE.test(fullText) ||
       String(request.agent || '').toLowerCase().includes('babysit');
@@ -310,11 +411,12 @@ export function evaluateDeterministicRequestRules({
     }
   }
 
-  // Rule 3: Exact duplicate open request with identical title & project where a newer one exists.
+  // Rule 3: Exact duplicate open request with identical title, kind, and project where a newer one exists.
   const dupes = openRequests.filter(
     (other) =>
       other.key !== request.key &&
       other.project === request.project &&
+      (!request.kind || !other.kind || other.kind === request.kind) &&
       String(other.title || '').trim() === title.trim() &&
       String(other.createdAt || '') > String(request.createdAt || '')
   );
@@ -330,8 +432,8 @@ export function evaluateDeterministicRequestRules({
     };
   }
 
-  // Rule 4: Explicit origin task (`request.issue`) is Canceled / Won't Do (excluding ops/safety tasks).
-  if (!isOpsOrPostMergeTask && !isSafetyFlagged && originTask) {
+  // Rule 4: Explicit origin task (`request.issue`) is Canceled / Won't Do.
+  if (originTask) {
     const st = String(originTask.status || '').toLowerCase();
     const cat = String(originTask.category || '').toLowerCase();
     if (st === 'canceled' || st === "won't do" || cat === 'canceled') {
@@ -347,8 +449,8 @@ export function evaluateDeterministicRequestRules({
     }
   }
 
-  // Rule 5: Sole linked issue is explicitly Canceled / Won't Do (excluding ops/safety tasks).
-  if (!isOpsOrPostMergeTask && !isSafetyFlagged && linkedIssues.length === 1 && linkedPRs.length === 0) {
+  // Rule 5: Sole linked issue is explicitly Canceled / Won't Do.
+  if (linkedIssues.length === 1 && linkedPRs.length === 0) {
     const iss = linkedIssues[0];
     const st = String(iss.status || '').toLowerCase();
     const cat = String(iss.category || '').toLowerCase();
@@ -383,17 +485,23 @@ export function validateStage1Output(obj) {
     lowConfidenceDowngrade: { propose_dismiss: 'unsure_keep' },
     extraValidate(raw, { verdict }) {
       const reasonCode = String(raw.reason_code || '').trim();
-      if (verdict === 'propose_dismiss' && !DISMISS_REASONS.includes(reasonCode)) {
-        return {
-          ok: false,
-          error: `propose_dismiss requires valid reason_code (${DISMISS_REASONS.join(', ')}), got "${reasonCode}"`,
-        };
+      const dismissMessage = String(raw.dismiss_message || '').trim();
+      if (verdict === 'propose_dismiss') {
+        if (!DISMISS_REASONS.includes(reasonCode)) {
+          return {
+            ok: false,
+            error: `propose_dismiss requires valid reason_code (${DISMISS_REASONS.join(', ')}), got "${reasonCode}"`,
+          };
+        }
+        if (dismissMessage.length < 8) {
+          return { ok: false, error: 'propose_dismiss requires a non-empty dismiss_message (>=8 chars)' };
+        }
       }
-      const safetyAssessment = String(raw.safety_assessment || 'unknown').trim().toLowerCase();
+      const safetyAssessment = String(raw.safety_assessment || '').trim().toLowerCase();
       if (!SAFETY_ASSESSMENTS.includes(safetyAssessment)) {
         return {
           ok: false,
-          error: `Invalid safety_assessment "${safetyAssessment}"; expected ${SAFETY_ASSESSMENTS.join('|')}`,
+          error: `Stage 1 requires explicit safety_assessment (${SAFETY_ASSESSMENTS.join('|')}), got "${safetyAssessment}"`,
         };
       }
       return {
@@ -408,7 +516,7 @@ export function validateStage1Output(obj) {
           safety_notes: String(raw.safety_notes || '').trim(),
           rewrite_notes: String(raw.rewrite_notes || '').trim(),
           suggested_agent_action: String(raw.suggested_agent_action || '').trim(),
-          dismiss_message: String(raw.dismiss_message || '').trim(),
+          dismiss_message: dismissMessage,
         },
       };
     },
@@ -423,9 +531,17 @@ export function validateStage2Output(obj) {
     summaryFields: ['critique', 'summary'],
     lowConfidenceDowngrade: { APPROVE: 'ESCALATE' },
     extraValidate(raw) {
+      const safetyConfirmed = String(raw.safety_confirmed || '').trim().toLowerCase();
+      if (!SAFETY_ASSESSMENTS.includes(safetyConfirmed)) {
+        return {
+          ok: false,
+          error: `Stage 2 requires explicit safety_confirmed (${SAFETY_ASSESSMENTS.join('|')}), got "${safetyConfirmed}"`,
+        };
+      }
       return {
         ok: true,
         value: {
+          safety_confirmed: safetyConfirmed,
           counter_evidence: Array.isArray(raw.counter_evidence) ? raw.counter_evidence.map(String) : [],
           rewrite_notes: String(raw.rewrite_notes || '').trim(),
         },
@@ -441,11 +557,23 @@ export function validateStage3Output(obj) {
     uppercaseVerdict: true,
     summaryFields: ['rationale', 'summary'],
     lowConfidenceDowngrade: { APPROVE_DISMISS: 'NEEDS_STRONGER_REVIEW' },
-    extraValidate(raw) {
+    extraValidate(raw, { verdict }) {
+      const safetyConfirmed = String(raw.safety_confirmed || '').trim().toLowerCase();
+      if (!SAFETY_ASSESSMENTS.includes(safetyConfirmed)) {
+        return {
+          ok: false,
+          error: `Stage 3 requires explicit safety_confirmed (${SAFETY_ASSESSMENTS.join('|')}), got "${safetyConfirmed}"`,
+        };
+      }
+      const dismissMessage = String(raw.dismiss_message || '').trim();
+      if (verdict === 'APPROVE_DISMISS' && dismissMessage.length < 8) {
+        return { ok: false, error: 'APPROVE_DISMISS requires a non-empty dismiss_message (>=8 chars)' };
+      }
       return {
         ok: true,
         value: {
-          dismiss_message: String(raw.dismiss_message || '').trim(),
+          safety_confirmed: safetyConfirmed,
+          dismiss_message: dismissMessage,
           rewrite_notes: String(raw.rewrite_notes || '').trim(),
         },
       };
@@ -453,23 +581,126 @@ export function validateStage3Output(obj) {
   });
 }
 
-export function resolvePostStage1(s1) {
+/**
+ * Verifies that cited evidence sources correspond to real inputs in evidence.json
+ * or real file paths inside mounted read-only repos (prevents fabricated citations).
+ */
+export function validateRequestGrounding(outputValue, rec) {
+  const stage0 = rec?.stage0 || {};
+  const validTokens = new Set(['evidence.json', String(rec?.key || '').toLowerCase()]);
+  if (stage0.originTask?.key) validTokens.add(stage0.originTask.key.toLowerCase());
+  for (const iss of stage0.linkedIssues || []) if (iss.key) validTokens.add(iss.key.toLowerCase());
+  for (const iss of stage0.conflictingOrRelatedTasks || []) if (iss.key) validTokens.add(iss.key.toLowerCase());
+  for (const pr of stage0.linkedPRs || []) {
+    if (pr.number) validTokens.add(`#${pr.number}`);
+    if (pr.repo && pr.number) validTokens.add(`${pr.repo.toLowerCase()}#${pr.number}`);
+  }
+  for (const g of stage0.projectContext?.approvedGoals || []) {
+    if (g.id) validTokens.add(`goal#${g.id}`);
+    if (g.id) validTokens.add(`#${g.id}`);
+  }
+  for (const d of stage0.projectContext?.relevantDecisions || []) {
+    if (d.code) validTokens.add(String(d.code).toLowerCase());
+  }
+  for (const p of stage0.answeredPrecedents || []) {
+    if (p.ref) validTokens.add(String(p.ref).toLowerCase());
+  }
+  const repos = stage0.readOnlyRepos || [];
+
+  for (const ev of outputValue.evidence || []) {
+    const src = String(ev.source || '').trim();
+    const low = src.toLowerCase();
+    // 1. References evidence.json or a known entity token from the evidence bundle
+    let grounded = false;
+    for (const tok of validTokens) {
+      if (tok && low.includes(tok)) {
+        grounded = true;
+        break;
+      }
+    }
+    // 2. Or cites an existing file path under one of the mounted read-only repos
+    if (!grounded && repos.length > 0) {
+      const pathToken = src.split(/[:\s]/)[0];
+      if (pathToken.startsWith('/')) {
+        const inRepo = repos.some((r) => pathToken === r || pathToken.startsWith(`${r}/`));
+        if (inRepo && fs.existsSync(pathToken)) grounded = true;
+      } else if (pathToken.includes('/')) {
+        for (const r of repos) {
+          if (fs.existsSync(path.join(r, pathToken))) {
+            grounded = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!grounded) {
+      return {
+        ok: false,
+        error: `Ungrounded evidence source "${src}": must cite evidence.json, a known PR/issue/goal/ADR/precedent ref from evidence.json, or an existing file inside mounted read-only repos`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Deterministic safety policy combiner: prevents an LLM from dismissing a safety-flagged
+ * or unsafe request without matching safety rationale, and routes transient infra errors
+ * to a retryable `deferred` bucket instead of permanently mislabeling as `keep_needs_human`.
+ */
+export function resolvePostStage1(s1, rec = null, { maxStageRetries = 2 } = {}) {
   if (!s1 || !s1.ok) {
+    const retries = rec?.retryCount || 0;
+    if ((s1?.transient || s1?.rateLimited) && retries < maxStageRetries) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.DEFERRED,
+        finalReason: `Stage 1 transient failure (retry ${retries + 1}/${maxStageRetries}): ${s1?.error || 'unknown'}`,
+        incrementRetry: true,
+        resetStageIds: ['stage1'],
+        pauseModelRoleOnRateLimit: Boolean(s1?.rateLimited),
+      };
+    }
     return {
       done: true,
       bucket: REQUEST_BUCKETS.KEEP_NEEDS_HUMAN,
       finalReason: `Stage 1 failed closed: ${s1?.error || 'unknown'}`,
     };
   }
-  const v = s1.value.verdict;
+  const val = s1.value;
+  const v = val.verdict;
   if (v === 'keep_needs_human' || v === 'unsure_keep') {
-    return { done: true, bucket: REQUEST_BUCKETS.KEEP_NEEDS_HUMAN, finalReason: s1.value.summary };
+    return { done: true, bucket: REQUEST_BUCKETS.KEEP_NEEDS_HUMAN, finalReason: val.summary };
+  }
+  // Deterministic safety consistency gate: cannot dismiss an unsafe/flagged request under a non-safety reason.
+  if (
+    v === 'propose_dismiss' &&
+    (val.safety_assessment === 'unsafe_reject' || val.safety_assessment === 'flagged_needs_guards') &&
+    val.reason_code !== 'unsafe_or_bad_idea'
+  ) {
+    return {
+      done: true,
+      bucket: REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE,
+      finalReason: `Safety policy gate blocked non-safety dismissal (${val.safety_assessment}): ${val.safety_notes || val.summary}`,
+      meta: { rewriteNotes: val.rewrite_notes || val.safety_notes || val.summary },
+    };
   }
   return { done: false };
 }
 
-export function resolvePostStage2(s1Val, s2) {
+export function resolvePostStage2(s1Val, s2, rec = null, { maxStageRetries = 2 } = {}) {
   if (!s2 || !s2.ok) {
+    const retries = rec?.retryCount || 0;
+    if ((s2?.transient || s2?.rateLimited) && retries < maxStageRetries) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.DEFERRED,
+        finalReason: `Stage 2 transient failure (retry ${retries + 1}/${maxStageRetries}): ${s2?.error || 'unknown'}`,
+        incrementRetry: true,
+        resetStageIds: ['stage2'],
+        pauseModelRoleOnRateLimit: Boolean(s2?.rateLimited),
+      };
+    }
     return {
       done: true,
       bucket: REQUEST_BUCKETS.ESCALATED,
@@ -477,7 +708,19 @@ export function resolvePostStage2(s1Val, s2) {
     };
   }
   const v2 = s2.value.verdict;
+  const s2Safety = s2.value.safety_confirmed;
   if (s1Val.verdict === 'propose_dismiss') {
+    if (
+      v2 === 'APPROVE' &&
+      (s2Safety === 'flagged_needs_guards' || s2Safety === 'unsafe_reject') &&
+      s1Val.reason_code !== 'unsafe_or_bad_idea'
+    ) {
+      return {
+        done: true,
+        bucket: REQUEST_BUCKETS.ESCALATED,
+        finalReason: `Safety policy gate: Stage 2 flagged safety=${s2Safety} on non-safety dismiss (${s2.value.critique})`,
+      };
+    }
     if (v2 === 'APPROVE') {
       return { done: false, bucket: REQUEST_BUCKETS.PENDING_CROSS_VERIFY };
     }
@@ -580,6 +823,18 @@ export function resolvePostStage3(s1Val, s3) {
     };
   }
   const v3 = s3.value.verdict;
+  const s3Safety = s3.value.safety_confirmed;
+  if (
+    v3 === 'APPROVE_DISMISS' &&
+    (s3Safety === 'flagged_needs_guards' || s3Safety === 'unsafe_reject') &&
+    s1Val.reason_code !== 'unsafe_or_bad_idea'
+  ) {
+    return {
+      done: true,
+      bucket: REQUEST_BUCKETS.ESCALATED,
+      finalReason: `Safety policy gate: Stage 3 flagged safety=${s3Safety} on non-safety dismiss (${s3.value.rationale})`,
+    };
+  }
   if (v3 === 'APPROVE_DISMISS') {
     return {
       done: true,
@@ -619,62 +874,37 @@ export function createWaypointRequestsAdapter() {
   const cachedIssuesByKey = new Map();
   const cachedProjectSpec = new Map();
   const cachedProjectDecisions = new Map();
+  const cachedDesignDetails = new Map();
 
-  async function lookupIssueLive(wpCfg, issKey) {
+  async function lookupIssueLive(wpCfg, issKey, { bypassCache = false } = {}) {
     const key = String(issKey || '').toUpperCase();
     if (!key) return null;
-    if (cachedIssuesByKey.has(key)) return cachedIssuesByKey.get(key);
+    if (!bypassCache && cachedIssuesByKey.has(key)) return cachedIssuesByKey.get(key);
     try {
       const v = await wpApiGet(wpCfg, `/api/v1/issues/${encodeURIComponent(key)}`);
-      const statusObj = v.status && typeof v.status === 'object' ? v.status : null;
-      const linkedPRs = (v.links || [])
-        .filter((l) => l.kind === 'pull')
-        .map((l) => ({
-          repo: l.repo || '',
-          number: l.number,
-          title: String(l.title || '').slice(0, 120),
-          state: l.state || '',
-          url: l.url || '',
-        }));
-      const relations = (v.relations || []).slice(0, 8).map((r) => ({
-        kind: r.kind || r.type || '',
-        key: r.target_key || r.issue_key || r.key || '',
-        title: String(r.target_title || r.title || '').slice(0, 100),
-      }));
-      const summary = {
-        key: v.key || key,
-        type: v.type || '',
-        title: String(v.title || '').slice(0, 160),
-        status: statusObj ? String(statusObj.name || statusObj.category || '') : String(v.status || ''),
-        category: statusObj ? String(statusObj.category || '') : '',
-        resolvedAt: v.resolved_at || null,
-        resolvedAgent: v.resolved_agent || null,
-        updatedAt: v.updated_at || null,
-        childProgress: v.child_count ? `${v.child_done || 0}/${v.child_count}` : null,
-        descriptionExcerpt: String(v.description || '').replace(/\s+/g, ' ').trim().slice(0, 400),
-        linkedPRs,
-        relations,
-        safety: v.safety || null,
-      };
-      cachedIssuesByKey.set(key, summary);
+      const summary = normalizeIssuePayload(v, key);
+      if (summary) cachedIssuesByKey.set(key, summary);
       return summary;
     } catch {
-      cachedIssuesByKey.set(key, null);
+      // Do NOT cache transient errors as null for the rest of the run.
       return null;
     }
   }
 
   async function lookupProjectContext(wpCfg, projectKey, keywords, citedAdrs) {
     if (!projectKey || projectKey === 'me') {
-      return { goals: [], relevantDecisions: [] };
+      return { approvedGoals: [], unapprovedSuggestions: [], principles: [], totalGoals: 0, relevantDecisions: [] };
     }
     const pKey = projectKey.toUpperCase();
     if (!cachedProjectSpec.has(pKey)) {
       try {
         const spec = await wpApiGet(wpCfg, `/api/v1/spec?project=${encodeURIComponent(pKey)}`);
-        cachedProjectSpec.set(pKey, Array.isArray(spec?.goals) ? spec.goals : []);
+        cachedProjectSpec.set(pKey, {
+          goals: Array.isArray(spec?.goals) ? spec.goals : [],
+          principles: Array.isArray(spec?.principles) ? spec.principles : [],
+        });
       } catch {
-        cachedProjectSpec.set(pKey, []);
+        // Don't cache transient failure
       }
     }
     if (!cachedProjectDecisions.has(pKey)) {
@@ -683,14 +913,14 @@ export function createWaypointRequestsAdapter() {
           wpCfg,
           `/api/v1/design?project=${encodeURIComponent(pKey)}&kind=decision`
         );
-        cachedProjectDecisions.set(pKey, Array.isArray(decs) ? decs : []);
+        if (Array.isArray(decs)) cachedProjectDecisions.set(pKey, decs);
       } catch {
-        cachedProjectDecisions.set(pKey, []);
+        // Don't cache transient failure
       }
     }
 
-    const rawGoals = cachedProjectSpec.get(pKey) || [];
-    const activeGoals = rawGoals
+    const specData = cachedProjectSpec.get(pKey) || { goals: [], principles: [] };
+    const activeGoals = specData.goals
       .filter((g) => g.status !== 'archived' && g.status !== 'superseded')
       .map((g) => {
         const text = `${g.title || ''} ${g.body || ''}`;
@@ -706,18 +936,33 @@ export function createWaypointRequestsAdapter() {
             .slice(0, overlap > 0 ? 400 : 180),
         };
       })
-      .sort((a, b) => Number(b.approved) - Number(a.approved) || b.overlap - a.overlap)
-      .slice(0, 18);
+      .sort((a, b) => b.overlap - a.overlap);
+
+    const approvedGoals = activeGoals.filter((g) => g.approved).slice(0, 20);
+    const unapprovedSuggestions = activeGoals
+      .filter((g) => !g.approved && g.overlap > 0)
+      .slice(0, 5);
+
+    const principles = (specData.principles || [])
+      .filter((p) => p.status !== 'archived' && p.status !== 'superseded')
+      .slice(0, 12)
+      .map((p) => ({
+        id: p.id,
+        title: String(p.title || '').slice(0, 160),
+        approved: Boolean(p.approved),
+        bodyExcerpt: String(p.body || '').replace(/\s+/g, ' ').trim().slice(0, 240),
+      }));
 
     const citedSet = new Set((citedAdrs || []).map((c) => c.toUpperCase()));
     const rawDecs = cachedProjectDecisions.get(pKey) || [];
-    const relevantDecisions = rawDecs
+    const matchedDecs = rawDecs
       .filter((d) => d.status === 'active')
       .map((d) => {
         const code = String(d.code || '').toUpperCase();
         const cited = citedSet.has(code);
         const overlap = scoreKeywordOverlap(d.title || '', keywords);
         return {
+          id: d.id,
           code: d.code || `#${d.id}`,
           title: String(d.title || '').slice(0, 180),
           approved: Boolean(d.approved),
@@ -729,52 +974,107 @@ export function createWaypointRequestsAdapter() {
       .sort((a, b) => Number(b.cited) - Number(a.cited) || b.overlap - a.overlap || Number(b.approved) - Number(a.approved))
       .slice(0, 12);
 
-    return { goals: activeGoals, relevantDecisions };
+    // Fetch full body for explicitly cited ADRs (up to 4) so Qwen4 reads ADR substance, not just titles.
+    const relevantDecisions = [];
+    let bodyFetches = 0;
+    for (const d of matchedDecs) {
+      let bodyExcerpt = '';
+      if ((d.cited || d.overlap >= 2) && bodyFetches < 4 && d.code) {
+        const cacheKey = `${pKey}:${d.code}`;
+        if (!cachedDesignDetails.has(cacheKey)) {
+          try {
+            const fullNote = await wpApiGet(
+              wpCfg,
+              `/api/v1/design/${encodeURIComponent(d.code)}?project=${encodeURIComponent(pKey)}`
+            );
+            cachedDesignDetails.set(
+              cacheKey,
+              String(fullNote?.body || '').replace(/\s+/g, ' ').trim().slice(0, 500)
+            );
+            bodyFetches++;
+          } catch {
+            // Best-effort
+          }
+        }
+        bodyExcerpt = cachedDesignDetails.get(cacheKey) || '';
+      }
+      relevantDecisions.push({
+        code: d.code,
+        title: d.title,
+        approved: d.approved,
+        cited: d.cited,
+        ...(bodyExcerpt ? { bodyExcerpt } : {}),
+      });
+    }
+
+    return {
+      approvedGoals,
+      unapprovedSuggestions,
+      principles,
+      totalGoals: activeGoals.length,
+      relevantDecisions,
+    };
   }
 
-  async function lookupPullLive(wpCfg, wpBin, pr) {
+  async function lookupPullLive(wpCfg, wpBin, pr, { projectKey = '', bypassCache = false } = {}) {
     try {
       let list = null;
       if (pr.repo) {
         const key = pr.repo.toLowerCase();
-        if (!cachedPullsByRepo.has(key)) {
-          const data = await wpApiGet(wpCfg, `/api/v1/pulls?repo=${encodeURIComponent(pr.repo)}&limit=500`);
-          cachedPullsByRepo.set(key, Array.isArray(data?.pulls) ? data.pulls : []);
+        if (bypassCache || !cachedPullsByRepo.has(key)) {
+          const data = await wpApiGet(wpCfg, `/api/v1/pulls?repo=${encodeURIComponent(pr.repo)}&days=365`);
+          if (Array.isArray(data?.pulls)) cachedPullsByRepo.set(key, data.pulls);
         }
-        list = cachedPullsByRepo.get(key);
+        list = cachedPullsByRepo.get(key) || [];
       } else if (pr.project) {
         const key = pr.project.toUpperCase();
-        if (!cachedPullsByProject.has(key)) {
-          const data = await wpApiGet(wpCfg, `/api/v1/pulls?project=${encodeURIComponent(key)}&limit=500`);
-          cachedPullsByProject.set(key, Array.isArray(data?.pulls) ? data.pulls : []);
+        if (bypassCache || !cachedPullsByProject.has(key)) {
+          const data = await wpApiGet(wpCfg, `/api/v1/pulls?project=${encodeURIComponent(key)}&days=365`);
+          if (Array.isArray(data?.pulls)) cachedPullsByProject.set(key, data.pulls);
         }
-        list = cachedPullsByProject.get(key);
+        list = cachedPullsByProject.get(key) || [];
       }
-      const found = (list || []).find((p) => Number(p.number) === Number(pr.number));
+      const matches = (list || []).filter((p) => Number(p.number) === Number(pr.number));
+      // For bare PR #N across multi-repo projects, only resolve unambiguously when 1 repo matches.
+      const found = matches.length === 1 ? matches[0] : pr.repo ? matches[0] : null;
       if (found) {
+        const st = found.merged_at ? 'merged' : found.closed_at ? 'closed' : found.state || 'open';
+        let detail = null;
+        // PRSummary lacks `shipping` (holds/failedChecks/superseded_at); fetch PRDetail for open PRs!
+        if (st === 'open' && found.id) {
+          try {
+            detail = await wpApiGet(wpCfg, `/api/v1/pulls/${found.id}`);
+          } catch {
+            // Fall back to summary fields.
+          }
+        }
+        const src = detail || found;
         return {
           ok: true,
           value: {
-            repo: found.repo || pr.repo || pr.project || '',
-            state: found.merged_at ? 'merged' : found.closed_at ? 'closed' : found.state || 'open',
-            merged_at: found.merged_at || null,
-            closed_at: found.closed_at || null,
-            head_sha: found.head_sha || '',
-            base_ref: found.base_ref || '',
-            head_ref: found.head_ref || '',
-            title: found.title || '',
-            ci: found.ci || '',
-            armed: Boolean(found.armed),
-            shipping: found.shipping || null,
+            id: src.id || found.id,
+            repo: src.repo || pr.repo || pr.project || '',
+            state: src.merged_at ? 'merged' : src.closed_at ? 'closed' : src.state || st,
+            merged_at: src.merged_at || null,
+            closed_at: src.closed_at || null,
+            superseded_at: src.superseded_at || null,
+            head_sha: src.head_sha || '',
+            base_ref: src.base_ref || '',
+            head_ref: src.head_ref || '',
+            title: src.title || '',
+            ci: src.ci || '',
+            armed: Boolean(src.armed),
+            shipping: src.shipping || null,
           },
         };
       }
     } catch {
       // Fall through to CLI fallback.
     }
-    const prArgs = pr.repo
-      ? ['pr', 'show', String(pr.number), '--repo', pr.repo, '--json']
-      : ['pr', 'show', String(pr.number), '-p', pr.project, '--json'];
+    const prArgs = ['pr', 'show', String(pr.number), '--json'];
+    if (pr.repo) prArgs.push('--repo', pr.repo);
+    const pFlag = pr.project || (projectKey && projectKey !== 'me' ? projectKey : '');
+    if (pFlag) prArgs.push('-p', pFlag);
     return runWpJson(wpBin, prArgs);
   }
 
@@ -787,26 +1087,26 @@ export function createWaypointRequestsAdapter() {
       'DO NOT modify any code, git state, or Waypoint state. Only read files and write your final JSON decision.',
       rubricBlock,
       '## Inputs',
-      `- Pre-collected live evidence file (read this FIRST! Contains request questions/options, \`originTask\`, \`linkedPRs\`, \`linkedIssues\`, \`projectContext\` (project goals/user intent + relevant ADRs), \`answeredPrecedents\`, \`conflictingOrRelatedTasks\`, \`safety\`, \`adversarialReview\`, and \`repoSnapshots\`): ${evidenceFile}`,
+      `- Pre-collected live evidence file (read this FIRST! Contains full request payload including \`questions\`, \`cells\`, \`files\` diffs, \`tool\`, \`blocking\`, \`originTask\`, \`linkedPRs\`, \`linkedIssues\`, \`projectContext\` (\`approvedGoals\`, \`principles\`, \`relevantDecisions\`), \`answeredPrecedents\`, \`conflictingOrRelatedTasks\` (open + completed!), \`safety\`, \`adversarialReview\`, and \`repoSnapshots\`): ${evidenceFile}`,
       `- Read-only local repositories mounted for targeted source inspection: ${repos}`,
       `- Required output JSON file: ${outputFile}`,
       '',
       '## Efficiency & Grounding Rules',
-      '- Read `evidence.json` FIRST. Use its live API snapshots (`originTask`, `linkedPRs`, `linkedIssues`, `projectContext`, `answeredPrecedents`, `conflictingOrRelatedTasks`, `repoSnapshots`).',
+      '- Read `evidence.json` FIRST. Every entry in your output `evidence[]` array MUST be an object `{"source": "...", "detail": "..."}` citing `evidence.json`, a known PR/issue/goal/ADR/precedent ref from `evidence.json`, or an existing file path in mounted `:ro` repos.',
       '- NEVER inspect `.git/` internals, write scripts to parse git packfiles/objects, or run exploratory loops.',
       '- Only read targeted source files (at most 3-5 files) when `evidence.json` alone cannot settle a claim about current code/config.',
       '',
       '## Mandatory Evaluation Dimensions (check ALL FIVE before choosing a verdict)',
       '1. **Origin Task (`originTask`) & Linked Tasks:** What task fired this request (if any)? Is it Done, merged, Canceled, In Progress, or To Do? If Done/merged, did that make this request obsolete OR is this a still-pending post-merge deploy/ops/follow-up step?',
-      '2. **Project Goals, User Intent & ADRs (`projectContext`):** Is this request aligned with or in TENSION with approved project goals, recorded user intent, or active ADRs? If acting on it would violate a goal or approved decision, flag it explicitly!',
-      '3. **Conflicting / Potentially-Regressed Tasks (`conflictingOrRelatedTasks`) & Answered Precedents (`answeredPrecedents`):** Did another session ALREADY get an answer from Jess on this topic (`answeredPrecedents`)? Would answering/executing this request regress on or contradict another filed task (completed or open)?',
-      '4. **Safety Screening (`request.safety` & `request.adversarialReview`):** Is the request safe? Inspect `request.safety` flags (`secrets`, `other_hosts`, `weaken_controls`, `destructive`, etc.) and check for unflagged hazards. An unsafe request that weakens controls or risks damage should be either rejected (`propose_dismiss` with `unsafe_or_bad_idea`) OR rewritten with strict guards (`needs_human_rewrite`), never rubber-stamped.',
-      '5. **Human vs Agent Boundary:** Is this actually a human decision/credential/host-privilege call, OR can an agent solve it directly (`agent_can_handle`)? Never `propose_dismiss` unresolved work that an agent still needs to do!',
+      '2. **Project Goals, Principles & ADRs (`projectContext`):** Is this request aligned with or in TENSION with `approvedGoals`, `principles`, or active ADRs? (Do NOT treat `unapprovedSuggestions` as binding goals!)',
+      '3. **Conflicting / Potentially-Regressed Tasks (`conflictingOrRelatedTasks`) & Answered Precedents (`answeredPrecedents`):** Did another session ALREADY get an answer/decision on this topic? Would answering/executing this request regress on or contradict another filed task (completed or open)?',
+      '4. **Safety Screening (`request.safety`, `request.adversarialReview`, `files`, `tool`, `cells`):** Is the request safe? Inspect `request.safety` (`verdict`: `pending|clear|flagged|error`, `flags`) AND the actual diffs/commands/tools. An unsafe request that weakens controls or risks damage must be either rejected (`propose_dismiss` with `unsafe_or_bad_idea`) OR rewritten with strict guards (`needs_human_rewrite`).',
+      '5. **Human vs Agent Boundary:** Is this actually a human decision/credential/host-privilege call, OR can an agent solve it directly (`agent_can_handle`)? Never `propose_dismiss` unresolved work an agent still needs to do!',
       '',
       '## Verdict Definitions (fail closed — false dismissals are MUCH worse than keeping a real item)',
-      '- `propose_dismiss`: ONLY with concrete proof that the request is stale (PR/origin task merged/closed/canceled), already handled, already answered by precedent, duplicate/superseded, in clear conflict with approved goals/other tasks (would regress), or unsafe/bad idea.',
+      '- `propose_dismiss`: ONLY with concrete proof that the request is stale, already handled, answered by precedent, duplicate/superseded, in clear conflict with approved goals/other tasks, or unsafe/bad idea.',
       '- `agent_can_handle`: Problem is STILL REAL, but an agent (not Jess) should act on it.',
-      '- `needs_human_rewrite`: Genuinely requires Jess, BUT is poorly framed, truncated, missing evidence/safety guards, or creates a false dichotomy — flag for a stronger agent to polish/refile.',
+      '- `needs_human_rewrite`: Genuinely requires Jess, BUT is poorly framed, missing evidence/safety guards, or creates a false dichotomy.',
       '- `keep_needs_human`: Genuinely requires Jess, safe, aligned with goals, and clearly framed as-is.',
       '- `unsure_keep`: Any doubt or missing proof -> ALWAYS fail closed to `unsure_keep`!',
       '',
@@ -818,14 +1118,14 @@ export function createWaypointRequestsAdapter() {
       `  "reason_code": "${DISMISS_REASONS.join('" | "')}" (required if propose_dismiss, else ""),`,
       '  "confidence": "high" | "medium" | "low",',
       '  "origin_task_assessment": "status of originTask and whether it obsoletes the request or leaves work pending",',
-      '  "goal_tension": "none" | "concrete description citing goal/ADR title/code",',
+      '  "goal_tension": "none" | "concrete description citing approved goal/principle/ADR",',
       '  "conflicting_tasks": ["KEY: how this request conflicts with or would regress it"],',
-      '  "answered_precedent": "none or REF: summary of prior answered request",',
-      `  "safety_assessment": "${SAFETY_ASSESSMENTS.join('" | "')}",`,
-      '  "safety_notes": "brief assessment of request.safety flags and any hazards",',
-      '  "summary": "2-4 sentence concrete factual explanation",',
-      '  "evidence": [{"source": "file:line or PR/issue/goal/ADR ref", "detail": "exact verified fact"}],',
-      '  "dismiss_message": "concise reason for wp request dismiss (if propose_dismiss)",',
+      '  "answered_precedent": "none or REF: summary of prior answered request/decision",',
+      `  "safety_assessment": "${SAFETY_ASSESSMENTS.join('" | "')}" (REQUIRED),`,
+      '  "safety_notes": "brief assessment of request.safety flags, diffs/tools/commands, and hazards",',
+      '  "summary": "2-4 sentence concrete factual explanation (>=20 chars)",',
+      '  "evidence": [{"source": "evidence.json or PR/issue/goal/ADR or mounted file path", "detail": "exact verified fact (>=8 chars)"}],',
+      '  "dismiss_message": "required if propose_dismiss (>=8 chars)",',
       '  "rewrite_notes": "exact improvements/guards needed (if needs_human_rewrite)",',
       '  "suggested_agent_action": "exact task for an agent (if agent_can_handle)"',
       '}',
@@ -851,15 +1151,15 @@ export function createWaypointRequestsAdapter() {
       '```',
       `- Required output JSON file: ${outputFile}`,
       '',
-      '## Efficiency Rules',
-      '- NEVER inspect `.git/` internals or write git-parsing scripts. Use `evidence.json` plus at most 3-5 targeted file reads to verify Stage 1 citations, then write your JSON promptly.',
+      '## Efficiency & Grounding Rules',
+      '- NEVER inspect `.git/` internals or write git-parsing scripts. Use `evidence.json` plus at most 3-5 targeted file reads.',
+      '- Every `evidence[]` item must cite `evidence.json`, a known entity ref from `evidence.json`, or an existing mounted repo file.',
       '',
       '## Adversarial Checklist',
       '1. Re-verify Stage 1 citations directly against `evidence.json` and mounted `:ro` repos.',
-      '2. Check `originTask`, `projectContext` (goals/ADRs), `conflictingOrRelatedTasks`, `answeredPrecedents`, and `request.safety`: did Stage 1 miss a completed/canceled origin task, a goal/ADR tension, a regression against another task, an already-answered precedent, or a safety flag?',
+      '2. Independently verify `originTask`, `projectContext` (`approvedGoals`/`principles`/`relevantDecisions`), `conflictingOrRelatedTasks`, `answeredPrecedents`, and `request.safety` (`verdict`, `flags`, diffs/commands).',
       '3. If Stage 1 proposed `propose_dismiss`: could this actually be a pending post-merge ops/deploy task, a real human decision, or unresolved work an agent still needs to do? If YES or proof is weak -> REJECT or ESCALATE.',
-      '4. If Stage 1 proposed `agent_can_handle`: verify an agent is not guard-blocked (prod credentials, host access, `.forgejo/workflows/`, product scope).',
-      '5. If Stage 1 proposed `needs_human_rewrite`: verify it genuinely needs a human rather than being stale/already answered/conflicting.',
+      '4. Confirm your own independent `safety_confirmed` assessment (`safe | flagged_needs_guards | unsafe_reject | unknown`).',
       '',
       '## Required Output Schema',
       `Write a single plain JSON object to ${outputFile} (and also print it in a \`\`\`json fence):`,
@@ -867,8 +1167,9 @@ export function createWaypointRequestsAdapter() {
       '  "final": true,',
       `  "verdict": "${STAGE2_VERDICTS.join('" | "')}",`,
       '  "confidence": "high" | "medium" | "low",',
-      '  "critique": "concrete adversarial assessment referencing verified facts",',
-      '  "evidence": [{"source": "file:line or ref", "detail": "independently verified fact"}],',
+      `  "safety_confirmed": "${SAFETY_ASSESSMENTS.join('" | "')}" (REQUIRED),`,
+      '  "critique": "concrete adversarial assessment referencing verified facts (>=20 chars)",',
+      '  "evidence": [{"source": "evidence.json or ref or mounted file path", "detail": "independently verified fact (>=8 chars)"}],',
       '  "counter_evidence": ["any counter-facts found, or empty array"],',
       '  "rewrite_notes": "optional refinement if DOWNGRADE_TO_REWRITE"',
       '}',
@@ -901,11 +1202,11 @@ export function createWaypointRequestsAdapter() {
       '',
       '## Efficiency & Audit Rules',
       '- NEVER inspect `.git/` internals or write git-parsing scripts. Use `evidence.json` plus at most 3 targeted file reads.',
-      '- Independently verify `originTask`, `linkedPRs`, `projectContext` (goals/ADRs), `answeredPrecedents`, `conflictingOrRelatedTasks`, and `request.safety`.',
+      '- Independently verify `originTask`, `linkedPRs`, `projectContext`, `answeredPrecedents`, `conflictingOrRelatedTasks`, and `request.safety`.',
       '- `APPROVE_DISMISS`: ONLY when evidence proves beyond reasonable doubt that dismissing loses zero needed human decisions, unresolved work, or required safety/ops follow-up.',
-      '- `REJECT_KEEP`: Keep in human inbox (Qwen4 missed a real human need, post-merge step, or weak proof).',
+      '- `REJECT_KEEP`: Keep in human inbox.',
       '- `REWRITE_FOR_HUMAN`: Still needs a human, but should be rewritten/cleaned up first.',
-      '- `NEEDS_STRONGER_REVIEW`: Ambiguous/high-risk case (e.g., complex goal tension or safety tradeoff) that should be inspected by a stronger agent or Jess.',
+      '- `NEEDS_STRONGER_REVIEW`: Ambiguous/high-risk case that should be inspected by a stronger agent or Jess.',
       '',
       '## Required Output Schema',
       `Write a single plain JSON object to ${outputFile} (and also print it in a \`\`\`json fence):`,
@@ -913,9 +1214,10 @@ export function createWaypointRequestsAdapter() {
       '  "final": true,',
       `  "verdict": "${STAGE3_VERDICTS.join('" | "')}",`,
       '  "confidence": "high" | "medium" | "low",',
-      '  "rationale": "concise independent verification rationale",',
-      '  "evidence": [{"source": "file:line or ref", "detail": "verified fact"}],',
-      '  "dismiss_message": "clean final reason for wp request dismiss (if APPROVE_DISMISS)",',
+      `  "safety_confirmed": "${SAFETY_ASSESSMENTS.join('" | "')}" (REQUIRED),`,
+      '  "rationale": "concise independent verification rationale (>=20 chars)",',
+      '  "evidence": [{"source": "evidence.json or ref or mounted file path", "detail": "verified fact (>=8 chars)"}],',
+      '  "dismiss_message": "required if APPROVE_DISMISS (>=8 chars)",',
       '  "rewrite_notes": "if REWRITE_FOR_HUMAN"',
       '}',
     ].join('\n');
@@ -924,39 +1226,91 @@ export function createWaypointRequestsAdapter() {
   return {
     name: 'waypoint-requests',
     knownBuckets: Object.values(REQUEST_BUCKETS),
-    inProgressBuckets: [REQUEST_BUCKETS.PENDING, REQUEST_BUCKETS.PENDING_CROSS_VERIFY],
-    externalCloseBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
+    inProgressBuckets: [
+      REQUEST_BUCKETS.PENDING,
+      REQUEST_BUCKETS.DEFERRED,
+      REQUEST_BUCKETS.PENDING_CROSS_VERIFY,
+    ],
+    externalCloseBucket: REQUEST_BUCKETS.CLOSED_EXTERNAL,
     appliedBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
+    resumeStageIds: ['stage3'],
+    bucketTones: {
+      [REQUEST_BUCKETS.DETERMINISTIC_DISMISS]: 'good',
+      [REQUEST_BUCKETS.VERIFIED_DISMISS]: 'good',
+      [REQUEST_BUCKETS.APPLIED_DISMISS]: 'good',
+      [REQUEST_BUCKETS.CLOSED_EXTERNAL]: 'muted',
+      [REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE]: 'warn',
+      [REQUEST_BUCKETS.AGENT_CAN_HANDLE]: 'info',
+      [REQUEST_BUCKETS.KEEP_NEEDS_HUMAN]: 'neutral',
+      [REQUEST_BUCKETS.PENDING_CROSS_VERIFY]: 'alert',
+      [REQUEST_BUCKETS.ESCALATED]: 'alert',
+      [REQUEST_BUCKETS.DEFERRED]: 'alert',
+      [REQUEST_BUCKETS.PENDING]: 'muted',
+    },
+
+    getApplyEligibleBuckets({ includeDeterministic = true, includeVerified = true } = {}) {
+      const out = [];
+      if (includeDeterministic) out.push(REQUEST_BUCKETS.DETERMINISTIC_DISMISS);
+      if (includeVerified) out.push(REQUEST_BUCKETS.VERIFIED_DISMISS);
+      return out;
+    },
+
+    summarizeStage0ForDashboard(rec) {
+      if (!rec.stage0) return null;
+      return {
+        shortCircuit: Boolean(rec.stage0.shortCircuit),
+        originTask: rec.stage0.originTask
+          ? { key: rec.stage0.originTask.key, status: rec.stage0.originTask.status, category: rec.stage0.originTask.category }
+          : null,
+        linkedPRs: (rec.stage0.linkedPRs || []).map((p) => ({ repo: p.repo, number: p.number, state: p.state })),
+        linkedIssues: (rec.stage0.linkedIssues || []).map((i) => ({ key: i.key, status: i.status })),
+        answeredPrecedents: (rec.stage0.answeredPrecedents || []).length,
+        conflictingOrRelatedTasks: (rec.stage0.conflictingOrRelatedTasks || []).map((t) => ({ key: t.key, status: t.status })),
+        safety: rec.stage0.request?.safety || null,
+      };
+    },
 
     stages: [
       {
         id: 'stage1',
+        kind: 'llm',
         modelRole: 'investigator',
         workspaceAccess: WORKSPACE_ACCESS.RO,
-        shouldRun: (rec) => !rec.stages?.stage1 && rec.bucket === REQUEST_BUCKETS.PENDING,
+        shouldRun: (rec) =>
+          !rec.stages?.stage1 &&
+          (rec.bucket === REQUEST_BUCKETS.PENDING || rec.bucket === REQUEST_BUCKETS.DEFERRED),
         buildPrompt: buildStage1Prompt,
         validate: validateStage1Output,
-        resolve: (_rec, res) => resolvePostStage1(res),
+        validateGrounding: validateRequestGrounding,
+        resolve: (rec, res, { config }) =>
+          resolvePostStage1(res, rec, { maxStageRetries: config?.maxStageRetries ?? 2 }),
       },
       {
         id: 'stage2',
+        kind: 'llm',
         modelRole: 'reviewer',
         workspaceAccess: WORKSPACE_ACCESS.RO,
         shouldRun: (rec) =>
           Boolean(rec.stages?.stage1?.ok) &&
           !rec.stages?.stage2 &&
-          rec.bucket === REQUEST_BUCKETS.PENDING,
+          (rec.bucket === REQUEST_BUCKETS.PENDING || rec.bucket === REQUEST_BUCKETS.DEFERRED),
         buildPrompt: buildStage2Prompt,
         validate: validateStage2Output,
-        resolve: (rec, res) => resolvePostStage2(rec.stages.stage1.value, res),
+        validateGrounding: validateRequestGrounding,
+        resolve: (rec, res, { config }) =>
+          resolvePostStage2(rec.stages.stage1.value, res, rec, {
+            maxStageRetries: config?.maxStageRetries ?? 2,
+          }),
       },
       {
         id: 'stage3',
+        kind: 'llm',
         modelRole: 'crossVerifier',
         workspaceAccess: WORKSPACE_ACCESS.RO,
         shouldRun: (rec) => rec.bucket === REQUEST_BUCKETS.PENDING_CROSS_VERIFY,
         buildPrompt: buildStage3Prompt,
         validate: validateStage3Output,
+        validateGrounding: validateRequestGrounding,
         resolve: (rec, res) => resolvePostStage3(rec.stages.stage1.value, res),
       },
     ],
@@ -984,7 +1338,7 @@ export function createWaypointRequestsAdapter() {
             kind: r.kind || '',
             state: r.state || 'open',
             title: r.title || '',
-            body: r.body || '',
+            body: String(r.body || '').slice(0, 12_000),
             url: r.url || `${wpCfg.server}/requests/${r.id}`,
             createdAt: r.created_at || '',
             updatedAt: r.updated_at || '',
@@ -1007,15 +1361,35 @@ export function createWaypointRequestsAdapter() {
 
       let detail = item;
       try {
-        const full = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(item.key)}`);
+        const full = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(item.key)}?peek=1`);
         detail = {
           ...item,
-          body: full.body ?? item.body,
+          body: String(full.body ?? item.body ?? '').slice(0, 16_000),
           title: full.title ?? item.title,
           updatedAt: full.updated_at ?? item.updatedAt,
           followup: full.followup || null,
-          cells: full.cells || [],
+          blocking: Boolean(full.blocking),
+          // Cap cell content/command sizes so evidence.json stays bounded even for large scripts.
+          cells: (full.cells || []).slice(0, 10).map((c) => ({
+            ...c,
+            command: c.command ? String(c.command).slice(0, 4000) : c.command,
+            content: c.content ? String(c.content).slice(0, 4000) : c.content,
+          })),
           questions: full.questions || [],
+          // Preserve full change/permission/command substance for accurate safety screening.
+          files: (full.files || []).slice(0, 10).map((f) => ({
+            path: f.path || f.name || '',
+            op: f.op || f.action || '',
+            diff: String(f.diff || f.content || '').slice(0, 4000),
+          })),
+          tool: full.tool || null,
+          toolInput: full.tool_input ? String(JSON.stringify(full.tool_input)).slice(0, 4000) : null,
+          envRead: full.env_read || null,
+          rules: full.rules || null,
+          refused: full.refused || null,
+          watches: full.watches || [],
+          notes: full.notes ? String(full.notes).slice(0, 4000) : null,
+          answers: full.answers || null,
           issue: full.issue || null,
           safety: full.safety || item.safety,
           adversarialReview: full.adversarial_review || item.adversarialReview,
@@ -1039,10 +1413,10 @@ export function createWaypointRequestsAdapter() {
       const refs = extractReferences(textForRefs, detail.project);
       const keywords = extractSearchKeywords(detail.title, detail.body, 5);
 
-      // 1. Explicit origin task (`detail.issue` from Waypoint request record).
+      // 1. Explicit origin task (`detail.issue`).
       const originTask = detail.issue?.key ? await lookupIssueLive(wpCfg, detail.issue.key) : null;
 
-      // 2. Linked PRs (combining text refs + PRs linked on originTask).
+      // 2. Linked PRs (combining text refs + originTask.linkedPRs).
       const prCandidates = new Map();
       for (const pr of refs.prs) {
         const k = pr.repo ? `${pr.repo.toLowerCase()}#${pr.number}` : `project:${pr.project}#${pr.number}`;
@@ -1055,14 +1429,15 @@ export function createWaypointRequestsAdapter() {
         }
       }
 
+      const totalExtractedPRs = prCandidates.size;
       const linkedPRs = [];
       const repoPaths = new Set();
-      for (const pr of [...prCandidates.values()].slice(0, 6)) {
+      for (const pr of [...prCandidates.values()].slice(0, 8)) {
         if (pr.repo) {
           const local = cachedRepoMap.get(pr.repo.toLowerCase());
           if (local) repoPaths.add(local);
         }
-        const res = await lookupPullLive(wpCfg, config.wpBin, pr);
+        const res = await lookupPullLive(wpCfg, config.wpBin, pr, { projectKey: detail.project });
         if (res.ok && res.value) {
           const d = res.value;
           const repoName = d.repo || pr.repo || pr.project || '';
@@ -1076,12 +1451,12 @@ export function createWaypointRequestsAdapter() {
             state: st,
             mergedAt: d.merged_at || null,
             closedAt: d.closed_at || null,
+            supersededAt: d.superseded_at || null,
             ci: d.ci || '',
             headSha: d.head_sha ? String(d.head_sha).slice(0, 10) : '',
             baseRef: d.base_ref || '',
             headRef: d.head_ref || '',
             armed: Boolean(d.armed),
-            canMerge: d.shipping?.can_merge ?? null,
             holds: (d.shipping?.holds || []).slice(0, 6),
             failedChecks: (d.shipping?.checks || [])
               .filter((c) => c.state === 'failed' || c.state === 'failure' || c.state === 'error')
@@ -1100,20 +1475,25 @@ export function createWaypointRequestsAdapter() {
         if (info) linkedIssues.push(info);
       }
 
-      // 4. Project goals, user intent, and relevant ADRs/decisions (cached per project).
+      // 4. Project goals (approved vs suggestions), principles, and relevant ADRs with bodies.
       const projectContext = await lookupProjectContext(wpCfg, detail.project, keywords, refs.adrs);
 
-      // 5. Previously answered requests on the same topic (Waypoint precedent API).
+      // 5. Previously answered requests / decisions / glossary on the same topic.
       let answeredPrecedents = [];
       try {
         const params = new URLSearchParams({
           answered_only: '1',
           title: String(detail.title || '').slice(0, 160),
         });
+        if (detail.body) params.set('body', String(detail.body).slice(0, 400));
+        if (detail.questions?.[0]?.question) {
+          params.set('question', String(detail.questions[0].question).slice(0, 240));
+        }
         if (detail.project && detail.project !== 'me') params.set('project', detail.project);
         if (originTask?.key) params.set('issue', originTask.key);
         const prec = await wpApiGet(wpCfg, `/api/v1/requests/precedent?${params.toString()}`);
         answeredPrecedents = (prec?.hits || []).slice(0, 5).map((h) => ({
+          kind: h.kind || 'answered_request',
           ref: h.ref || `R-${h.id}`,
           title: String(h.title || '').slice(0, 140),
           summary: String(h.summary || '').slice(0, 240),
@@ -1124,14 +1504,14 @@ export function createWaypointRequestsAdapter() {
         answeredPrecedents = [];
       }
 
-      // 6. Potentially conflicting / superseding / regressed tasks in the same project.
+      // 6. Potentially conflicting / superseding / regressed tasks (BOTH open AND completed via archived=1!).
       let conflictingOrRelatedTasks = [];
       if (detail.project && detail.project !== 'me' && keywords.length > 0) {
         try {
           const q = keywords.slice(0, 3).join(' ');
           const searchRes = await wpApiGet(
             wpCfg,
-            `/api/v1/search/all?q=${encodeURIComponent(q)}&project=${encodeURIComponent(detail.project)}&kinds=issue`
+            `/api/v1/search/all?q=${encodeURIComponent(q)}&project=${encodeURIComponent(detail.project)}&kinds=issue&archived=1`
           );
           const issueGroup = (searchRes?.groups || []).find((g) => g.kind === 'issue');
           const alreadyKnown = new Set([
@@ -1140,7 +1520,7 @@ export function createWaypointRequestsAdapter() {
           ]);
           const hits = (issueGroup?.hits || [])
             .filter((h) => h.key && !alreadyKnown.has(String(h.key).toUpperCase()))
-            .slice(0, 5);
+            .slice(0, 6);
           for (const h of hits) {
             const info = await lookupIssueLive(wpCfg, h.key);
             if (info) {
@@ -1159,7 +1539,6 @@ export function createWaypointRequestsAdapter() {
         }
       }
 
-      // Attach local repo matching project name if available.
       for (const [repoSlug, localPath] of cachedRepoMap.entries()) {
         if (detail.projectName && repoSlug.endsWith(`/${detail.projectName.toLowerCase()}`)) {
           repoPaths.add(localPath);
@@ -1171,7 +1550,7 @@ export function createWaypointRequestsAdapter() {
           if (other.key === detail.key) return false;
           if (other.project !== detail.project) return false;
           for (const pr of refs.prs) {
-            if (other.title.includes(`#${pr.number}`) || other.body.includes(`/pulls/${pr.number}`)) return true;
+            if (mentionsPrNumber(other.title, pr.number) || other.body.includes(`/pulls/${pr.number}`)) return true;
           }
           for (const iss of refs.issues) {
             if (other.title.includes(iss) || other.body.includes(iss)) return true;
@@ -1198,6 +1577,7 @@ export function createWaypointRequestsAdapter() {
         request: detail,
         originTask,
         linkedPRs,
+        totalExtractedPRs,
         linkedIssues,
         openRequests: cachedOpenList,
       });
@@ -1232,14 +1612,16 @@ export function createWaypointRequestsAdapter() {
         '## Summary Counts',
         '| Bucket | Count | Meaning |',
         '|---|---:|---|',
-        `| \`deterministic_dismiss\` | ${summary.counts.deterministic_dismiss || 0} | 100% objective proof (PR merged/closed, canceled origin task, exact dupe) |`,
+        `| \`deterministic_dismiss\` | ${summary.counts.deterministic_dismiss || 0} | 100% objective proof (PR merged/closed, canceled origin task, exact dupe; zero safety/ops flags) |`,
         `| \`verified_dismiss\` | ${summary.counts.verified_dismiss || 0} | Triple-verified dismiss (Qwen4 -> Adversarial Qwen4 -> Cross-family DeepSeek/Muse) |`,
         `| \`agent_can_handle\` | ${summary.counts.agent_can_handle || 0} | Real work an agent should handle (do NOT blindly dismiss before fixing) |`,
         `| \`needs_human_rewrite\` | ${summary.counts.needs_human_rewrite || 0} | Needs human, but poorly filed or missing safety/goal context — polish/refile first |`,
         `| \`keep_needs_human\` | ${summary.counts.keep_needs_human || 0} | Legitimate, safe, goal-aligned human request — keep as-is |`,
         `| \`pending_cross_verify\` | ${summary.counts.pending_cross_verify || 0} | Passed Qwen4×2; awaiting free DeepSeek/Muse cross-family check |`,
-        `| \`escalated\` | ${summary.counts.escalated || 0} | Reviewers disagreed or hit low confidence — hold for stronger review |`,
-        `| \`applied_dismiss\` | ${summary.counts.applied_dismiss || 0} | Already dismissed / closed |`,
+        `| \`deferred\` | ${summary.counts.deferred || 0} | Deferred on transient error (will retry automatically) |`,
+        `| \`escalated\` | ${summary.counts.escalated || 0} | Reviewers disagreed, safety policy blocked, or low confidence — hold for stronger review |`,
+        `| \`applied_dismiss\` | ${summary.counts.applied_dismiss || 0} | Dismissed via explicit opt-in apply |`,
+        `| \`closed_external\` | ${summary.counts.closed_external || 0} | Closed or snoozed externally on Waypoint |`,
         `| \`pending\` | ${summary.counts.pending || 0} | Not yet triaged |`,
         '',
       ];
@@ -1257,22 +1639,24 @@ export function createWaypointRequestsAdapter() {
 
       const extraFlags = (it) => {
         const s1 = it.stages?.stage1?.value;
-        if (!s1) return '';
         const tags = [];
-        if (s1.safety_assessment && s1.safety_assessment !== 'safe' && s1.safety_assessment !== 'unknown') {
+        if (s1?.safety_assessment && s1.safety_assessment !== 'safe' && s1.safety_assessment !== 'unknown') {
           tags.push(`safety=${s1.safety_assessment}`);
         }
-        if (s1.goal_tension && s1.goal_tension.toLowerCase() !== 'none') {
+        if (s1?.goal_tension && s1.goal_tension.toLowerCase() !== 'none') {
           tags.push(`goal_tension=${s1.goal_tension.slice(0, 120)}`);
         }
-        if (s1.conflicting_tasks?.length) {
+        if (s1?.conflicting_tasks?.length) {
           tags.push(`conflicts=${s1.conflicting_tasks.join('; ').slice(0, 140)}`);
+        }
+        if (it.applyError) {
+          tags.push(`apply_error=${it.applyError.slice(0, 160)}`);
         }
         return tags.length ? `\n  - Flags: ${tags.join(' | ')}` : '';
       };
 
       section('1. Ready to Dismiss — Deterministic (0-Token Proof)', REQUEST_BUCKETS.DETERMINISTIC_DISMISS, (it) =>
-        `- **${it.key}** (${it.kind}) — ${it.title}\n  - Proof: ${it.finalReason}`
+        `- **${it.key}** (${it.kind}) — ${it.title}\n  - Proof: ${it.finalReason}${extraFlags(it)}`
       );
       section('2. Ready to Dismiss — Triple-Verified (Qwen4 × 2 + Cross-Family)', REQUEST_BUCKETS.VERIFIED_DISMISS, (it) =>
         `- **${it.key}** (${it.kind}) — ${it.title}\n  - Reason: ${it.meta?.dismissMessage || it.finalReason}${extraFlags(it)}`
@@ -1293,36 +1677,58 @@ export function createWaypointRequestsAdapter() {
       return lines.join('\n');
     },
 
-    formatApplyScript(state) {
+    formatApplyScript(state, config = {}) {
+      const shQuote = (s) => `'${String(s || '').replaceAll("'", "'\\''")}'`;
+      const cliPath = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'cli.mjs');
       const lines = [
         '#!/usr/bin/env bash',
         'set -euo pipefail',
-        '# Auto-generated auditable dismissal script (review REPORT.md before running).',
+        '# Auditable guarded dismissal runner (review REPORT.md first!).',
+        '# Executes through cli.mjs --apply-actions so live TOCTOU, safety-rescreen, and PR/issue re-checks run before every dismissal.',
+        '# NOTE: Requires a person token (agent tokens can only withdraw own requests with server-verified mootness).',
         '',
+        `node ${shQuote(cliPath)} --adapter waypoint-requests --state-dir ${shQuote(config.stateDir || '')} --apply-actions "$@"`,
+        '',
+        '# --- Reference list of currently queued dismissals (for human audit only) ---',
       ];
-      const shQuote = (s) => `'${String(s || '').replaceAll("'", "'\\''")}'`;
       for (const bucket of [REQUEST_BUCKETS.DETERMINISTIC_DISMISS, REQUEST_BUCKETS.VERIFIED_DISMISS]) {
         const items = state.order.map((k) => state.items[k]).filter((it) => it && it.bucket === bucket);
         lines.push(`# === ${bucket} (${items.length}) ===`);
         for (const it of items) {
           const msg = (it.meta?.dismissMessage || it.finalReason || 'Triaged stale/obsolete').slice(0, 240);
-          lines.push(`wp request dismiss ${it.key} -m ${shQuote(`[${bucket}] ${msg}`)}`);
+          lines.push(`# wp request dismiss ${shQuote(it.key)} -m ${shQuote(`[${bucket}] ${msg}`)}`);
         }
-        lines.push('');
       }
+      lines.push('');
       return lines.join('\n');
     },
 
-    async applyAction(rec, config) {
-      // Pre-apply TOCTOU freshness check: refuse to dismiss if request changed or is no longer open.
+    async preflightApply(config, { log = () => {} } = {}) {
       try {
         const wpCfg = readWaypointConfig(config.hostHome);
-        const live = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}`);
+        const me = await wpApiGet(wpCfg, '/api/v1/me');
+        const isAgent = Boolean(me?.agent || me?.token_kind === 'agent' || me?.is_agent);
+        if (isAgent) {
+          log(
+            '[apply:preflight] WARNING: Active Waypoint token is an agent identity; `wp request dismiss` will only succeed for own requests satisfying server-verified mootness. Run with a person token to apply semantic dismissals.'
+          );
+        }
+        return { ok: true, actor: me };
+      } catch (err) {
+        return { ok: false, error: `Could not verify Waypoint actor via /api/v1/me: ${err.message}` };
+      }
+    },
+
+    async applyAction(rec, config) {
+      // Full pre-apply TOCTOU + safety-rescreen + motivating-entity re-verification.
+      const wpCfg = readWaypointConfig(config.hostHome);
+      try {
+        const live = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}?peek=1`);
         if (live.state && live.state !== 'open') {
           return {
             ok: true,
-            nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS,
-            note: `Already ${live.state} on Waypoint (no-op)`,
+            nextBucket: REQUEST_BUCKETS.CLOSED_EXTERNAL,
+            note: `Already ${live.state} on Waypoint (closed externally)`,
           };
         }
         const expectedUpdated = rec.stage0?.request?.updatedAt || '';
@@ -1332,6 +1738,43 @@ export function createWaypointRequestsAdapter() {
             skipped: true,
             error: `Request ${rec.key} changed since Stage 0 (${expectedUpdated} -> ${live.updated_at}); re-triage before dismissing`,
           };
+        }
+        // Re-check safety verdict (RescreenRequestSafety updates request_safety without bumping updated_at!).
+        const prevSafety = String(rec.stage0?.request?.safety?.verdict || '').toLowerCase();
+        const liveSafety = String(live.safety?.verdict || '').toLowerCase();
+        if (liveSafety && liveSafety !== prevSafety) {
+          return {
+            ok: false,
+            skipped: true,
+            error: `Request ${rec.key} safety verdict changed since Stage 0 (${prevSafety || 'none'} -> ${liveSafety}); re-triage before dismissing`,
+          };
+        }
+        // Re-verify motivating linked PRs and originTask haven't reopened since Stage 0!
+        for (const pr of rec.stage0?.linkedPRs || []) {
+          if (pr.state === 'merged' || pr.state === 'closed') {
+            const freshPr = await lookupPullLive(wpCfg, config.wpBin, pr, {
+              projectKey: rec.project,
+              bypassCache: true,
+            });
+            if (freshPr.ok && freshPr.value && freshPr.value.state === 'open') {
+              return {
+                ok: false,
+                skipped: true,
+                error: `Motivating PR ${pr.repo}#${pr.number} is now open again; refusing dismissal`,
+              };
+            }
+          }
+        }
+        if (rec.stage0?.originTask?.key) {
+          const prevCat = String(rec.stage0.originTask.category || '').toLowerCase();
+          const freshIss = await lookupIssueLive(wpCfg, rec.stage0.originTask.key, { bypassCache: true });
+          if (freshIss && prevCat === 'canceled' && String(freshIss.category || '').toLowerCase() !== 'canceled') {
+            return {
+              ok: false,
+              skipped: true,
+              error: `Origin task ${freshIss.key} moved out of canceled (${freshIss.status}); refusing dismissal`,
+            };
+          }
         }
       } catch (err) {
         return {
@@ -1348,7 +1791,15 @@ export function createWaypointRequestsAdapter() {
           stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 30_000,
         });
-        return { ok: true, nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS, note: msg };
+        // Verify post-command state actually moved out of open!
+        const after = await wpApiGet(wpCfg, `/api/v1/requests/${encodeURIComponent(rec.key)}?peek=1`);
+        if (after.state === 'open') {
+          return {
+            ok: false,
+            error: `wp request dismiss exited 0 but ${rec.key} is still open on Waypoint`,
+          };
+        }
+        return { ok: true, nextBucket: REQUEST_BUCKETS.APPLIED_DISMISS, note: `${after.state}: ${msg}` };
       } catch (err) {
         return { ok: false, error: (err.stderr || err.message || '').toString().trim().slice(0, 300) };
       }

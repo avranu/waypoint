@@ -2,12 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEFAULT_HARD_TIMEOUT_MS = 2 * 60 * 60_000; // 2h egregious-stall backstop
+export const DEFAULT_HARD_TIMEOUT_MS = 45 * 60_000; // 45m egregious-stall backstop
+export const DEFAULT_STEP_TIMEOUT_MS = 25 * 60_000; // 25m per-attempt default
 export const DEFAULT_STALL_PROBE_IDLE_MS = 10 * 60_000;
-export const DEFAULT_LONG_RUN_PROBE_MS = 25 * 60_000;
-export const DEFAULT_STALL_PROBE_INTERVAL_MS = 10 * 60_000;
-export const DEFAULT_FORCE_LLM_STALL_AFTER_MS = 45 * 60_000;
-export const DEFAULT_STEP_TIMEOUT_MS = 20 * 60_000;
+export const DEFAULT_LONG_RUN_PROBE_MS = 15 * 60_000;
+export const DEFAULT_STALL_PROBE_INTERVAL_MS = 5 * 60_000;
+export const DEFAULT_FORCE_LLM_STALL_AFTER_MS = 30 * 60_000;
 export const DEFAULT_DASHBOARD_PORT = 21580;
 
 export const DEFAULT_MODELS = Object.freeze({
@@ -56,10 +56,16 @@ export function buildConfig(overrides = {}) {
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
 
-  const crossVerifier = {
-    ...DEFAULT_MODELS.crossVerifier,
-    ...(overrides.models?.crossVerifier || {}),
-  };
+  const mergedModels = {};
+  for (const [role, spec] of Object.entries(DEFAULT_MODELS)) {
+    mergedModels[role] = { ...spec, ...(overrides.models?.[role] || {}) };
+  }
+  // Preserve any custom adapter-defined model roles without hardcoding a 4-role ceiling.
+  for (const [role, spec] of Object.entries(overrides.models || {})) {
+    if (!mergedModels[role] && spec && typeof spec === 'object') {
+      mergedModels[role] = { ...spec };
+    }
+  }
 
   return {
     adapter: adapterName,
@@ -84,16 +90,24 @@ export function buildConfig(overrides = {}) {
       ]),
     dockerBin: overrides.dockerBin || 'docker',
     dockerImage: overrides.dockerImage || '',
-    sandboxMode: overrides.sandboxMode || 'auto', // 'docker' | 'auto' | 'host'
+    dockerMemory: overrides.dockerMemory || '4g',
+    dockerCpus: overrides.dockerCpus || '2',
+    sandboxMode: overrides.sandboxMode || 'docker', // fail-closed default: 'docker' | 'host'
+    allowUnsafeHost: Boolean(overrides.allowUnsafeHost),
     allowGoFallback,
     dryRun: overrides.dryRun !== false,
     limit: Number.isFinite(overrides.limit) && overrides.limit > 0 ? overrides.limit : 0,
+    concurrency:
+      Number.isFinite(overrides.concurrency) && overrides.concurrency > 0
+        ? Math.min(overrides.concurrency, 8)
+        : 1,
     dashboardPort:
       Number.isFinite(overrides.dashboardPort) && overrides.dashboardPort > 0
         ? overrides.dashboardPort
         : DEFAULT_DASHBOARD_PORT,
-    dashboardHost: overrides.dashboardHost || '0.0.0.0',
+    dashboardHost: overrides.dashboardHost || '127.0.0.1',
     maxStageRetries: overrides.maxStageRetries ?? 2,
+    maxOuterPasses: overrides.maxOuterPasses ?? 3,
     timeouts: {
       hardTimeoutMs: overrides.hardTimeoutMs ?? DEFAULT_HARD_TIMEOUT_MS,
       stepTimeoutMs: overrides.stepTimeoutMs ?? DEFAULT_STEP_TIMEOUT_MS,
@@ -102,14 +116,6 @@ export function buildConfig(overrides = {}) {
       stallProbeIntervalMs: overrides.stallProbeIntervalMs ?? DEFAULT_STALL_PROBE_INTERVAL_MS,
       forceLlmStallAfterMs: overrides.forceLlmStallAfterMs ?? DEFAULT_FORCE_LLM_STALL_AFTER_MS,
     },
-    models: {
-      investigator: { ...DEFAULT_MODELS.investigator, ...(overrides.models?.investigator || {}) },
-      reviewer: { ...DEFAULT_MODELS.reviewer, ...(overrides.models?.reviewer || {}) },
-      crossVerifier,
-      stallInvestigator: {
-        ...DEFAULT_MODELS.stallInvestigator,
-        ...(overrides.models?.stallInvestigator || {}),
-      },
-    },
+    models: mergedModels,
   };
 }

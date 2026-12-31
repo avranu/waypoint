@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { REQUEST_BUCKETS, createWaypointRequestsAdapter } from './adapters/waypoint-requests.mjs';
+import { createWaypointRequestsAdapter } from './adapters/waypoint-requests.mjs';
 import { buildConfig } from './lib/config.mjs';
 import { startDashboardServer } from './lib/dashboard.mjs';
 import { applyAdapterActions, runVerifyLoop, writeReports } from './lib/orchestrator.mjs';
-import { loadState, summarizeState } from './lib/state.mjs';
+import { SANDBOX_MODES, validateSandboxMode } from './lib/sandbox.mjs';
+import { loadHeartbeat, loadState, summarizeState } from './lib/state.mjs';
 
 const ADAPTERS = {
   'waypoint-requests': createWaypointRequestsAdapter,
@@ -12,14 +13,15 @@ const ADAPTERS = {
 function parseArgs(argv) {
   const opts = {
     adapter: 'waypoint-requests',
-    mode: 'status', // run | stage0-only | cross-verify-only | status | report | dashboard | apply-dismiss
+    mode: 'status', // run | stage0-only | cross-verify-only | status | report | dashboard | apply
     stateDir: '',
     limit: 0,
-    sandboxMode: 'auto',
+    sandboxMode: SANDBOX_MODES.DOCKER,
+    allowUnsafeHost: false,
     allowGoFallback: false,
     dashboard: false,
     dashboardPort: 21580,
-    dashboardHost: '0.0.0.0',
+    dashboardHost: '127.0.0.1',
     includeDeterministic: true,
     includeVerified: true,
   };
@@ -34,13 +36,14 @@ function parseArgs(argv) {
     else if (a === '--apply-dismiss' || a === '--apply-actions') opts.mode = 'apply';
     else if (a === '--dashboard') opts.dashboard = true;
     else if (a === '--allow-go-fallback') opts.allowGoFallback = true;
+    else if (a === '--allow-unsafe-host') opts.allowUnsafeHost = true;
     else if (a === '--deterministic-only') {
       opts.includeDeterministic = true;
       opts.includeVerified = false;
     } else if (a === '--adapter' && argv[i + 1]) opts.adapter = argv[++i];
     else if (a === '--state-dir' && argv[i + 1]) opts.stateDir = argv[++i];
     else if (a === '--limit' && argv[i + 1]) opts.limit = Number.parseInt(argv[++i], 10) || 0;
-    else if (a === '--sandbox' && argv[i + 1]) opts.sandboxMode = argv[++i];
+    else if (a === '--sandbox' && argv[i + 1]) opts.sandboxMode = validateSandboxMode(argv[++i]);
     else if (a === '--port' && argv[i + 1]) opts.dashboardPort = Number.parseInt(argv[++i], 10) || 21580;
     else if (a === '--host' && argv[i + 1]) opts.dashboardHost = argv[++i];
     else if (a === '-h' || a === '--help') {
@@ -49,8 +52,8 @@ function parseArgs(argv) {
 Modes:
   --run                  Run Stage 0 + adapter inner stages (and optional outer pass)
   --stage0-only          Run ONLY deterministic Stage 0 evidence collection (0 LLM tokens)
-  --cross-verify-only    Resume ONLY stage3 cross-family verification for deferred items
-  --status               Print live JSON summary from state.json
+  --cross-verify-only    Resume ONLY deferred cross-family verification stages
+  --status               Print live JSON summary from state.json + heartbeat.json
   --report               Regenerate REPORT.md & apply-actions.sh from state.json
   --dashboard-only       Serve the live HTML dashboard without running workers
   --apply-actions        Explicitly execute opt-in adapter actions (alias: --apply-dismiss)
@@ -59,12 +62,17 @@ Options:
   --adapter NAME         Adapter name (default: waypoint-requests)
   --state-dir DIR        Persistent resumable state directory
   --limit N              Process at most N items in this invocation
-  --sandbox MODE         auto (default, hardened Docker) | docker | host
-  --allow-go-fallback    Allow paid opencode-go/* fallback if free models hit daily caps (default: off)
+  --sandbox MODE         docker (default, fail-closed hardened container) | host
+  --allow-unsafe-host    Explicit acknowledgement required if --sandbox host is used for ro/none stages
+  --allow-go-fallback    Allow paid opencode-go/* fallback ONLY when ALL free models hit quota limits (default: off)
   --dashboard            Also run the live HTML dashboard while --run executes
+  --host ADDR            Dashboard bind address (default: 127.0.0.1; pass 0.0.0.0 for LAN access)
   --port PORT            Dashboard port (default: 21580)
   --deterministic-only   With --apply-actions, only apply deterministic Stage 0 items`);
       process.exit(0);
+    } else {
+      console.error(`Unknown argument "${a}". Use --help for usage.`);
+      process.exit(2);
     }
   }
   return opts;
@@ -83,13 +91,17 @@ async function main() {
     stateDir: opts.stateDir || undefined,
     limit: opts.limit,
     sandboxMode: opts.sandboxMode,
+    allowUnsafeHost: opts.allowUnsafeHost,
     allowGoFallback: opts.allowGoFallback,
+    dryRun: opts.mode !== 'apply',
     dashboardPort: opts.dashboardPort,
     dashboardHost: opts.dashboardHost,
   });
 
   if (opts.mode === 'status') {
     const state = loadState(config.stateDir, adapter.name);
+    const beat = loadHeartbeat(config.stateDir);
+    if (beat) state.heartbeat = beat;
     console.log(
       JSON.stringify(
         summarizeState(state, {
@@ -117,6 +129,8 @@ async function main() {
       knownBuckets: adapter.knownBuckets,
       inProgressBuckets: adapter.inProgressBuckets,
       stageIds: (adapter.stages || []).map((s) => s.id),
+      summarizeStage0: adapter.summarizeStage0ForDashboard,
+      bucketTones: adapter.bucketTones,
       host: config.dashboardHost,
       port: config.dashboardPort,
     });
@@ -125,9 +139,13 @@ async function main() {
   }
 
   if (opts.mode === 'apply') {
-    const eligibleBuckets = [];
-    if (opts.includeDeterministic) eligibleBuckets.push(REQUEST_BUCKETS.DETERMINISTIC_DISMISS);
-    if (opts.includeVerified) eligibleBuckets.push(REQUEST_BUCKETS.VERIFIED_DISMISS);
+    const eligibleBuckets =
+      typeof adapter.getApplyEligibleBuckets === 'function'
+        ? adapter.getApplyEligibleBuckets({
+            includeDeterministic: opts.includeDeterministic,
+            includeVerified: opts.includeVerified,
+          })
+        : [];
     const res = await applyAdapterActions({
       config,
       adapter,
@@ -146,6 +164,8 @@ async function main() {
       knownBuckets: adapter.knownBuckets,
       inProgressBuckets: adapter.inProgressBuckets,
       stageIds: (adapter.stages || []).map((s) => s.id),
+      summarizeStage0: adapter.summarizeStage0ForDashboard,
+      bucketTones: adapter.bucketTones,
       host: config.dashboardHost,
       port: config.dashboardPort,
     });
@@ -157,7 +177,7 @@ async function main() {
       config,
       adapter,
       stage0Only: opts.mode === 'stage0-only',
-      onlyStageIds: opts.mode === 'cross-verify-only' ? ['stage3'] : null,
+      onlyStageIds: opts.mode === 'cross-verify-only' ? adapter.resumeStageIds || null : null,
     });
     console.log(JSON.stringify(summary, null, 2));
   } finally {

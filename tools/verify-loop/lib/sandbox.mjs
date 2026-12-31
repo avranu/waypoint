@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const SANDBOX_MODES = Object.freeze({
-  AUTO: 'auto',
   DOCKER: 'docker',
   HOST: 'host',
 });
@@ -14,6 +13,14 @@ export const WORKSPACE_ACCESS = Object.freeze({
   RO: 'ro',
   RW: 'rw',
 });
+
+export function validateSandboxMode(mode) {
+  const m = String(mode || '').trim().toLowerCase();
+  if (!Object.values(SANDBOX_MODES).includes(m)) {
+    throw new Error(`Invalid sandboxMode "${mode}"; expected one of ${Object.values(SANDBOX_MODES).join('|')}`);
+  }
+  return m;
+}
 
 export function isDockerAvailable(dockerBin = 'docker') {
   try {
@@ -46,12 +53,13 @@ export function selectDockerImage({ preferredImage = '', dockerBin = 'docker' } 
 }
 
 /**
- * Prepares an isolated writable home/XDG directory under stateDir/sandbox-home.
- * Copies ONLY opencode's auth.json (never ~/.config/waypoint tokens or ~/.ssh)
- * so read-only triage workers are physically unable to mutate Waypoint or git remotes.
+ * Prepares an ephemeral per-attempt isolated home/XDG directory so concurrent workers
+ * and stall probes never share mutable XDG state or poison later runs.
+ * Copies ONLY opencode's auth.json (never ~/.config/waypoint tokens or ~/.ssh).
  */
-export function prepareSandboxHome(stateDir, hostHome = os.homedir()) {
-  const sbHome = path.join(stateDir, 'sandbox-home');
+export function prepareSandboxHome(baseDir, hostHome = os.homedir()) {
+  fs.mkdirSync(baseDir, { recursive: true });
+  const sbHome = fs.mkdtempSync(path.join(baseDir, 'sb-'));
   const xdgConfig = path.join(sbHome, 'xdg-config');
   const xdgData = path.join(sbHome, 'xdg-data');
   const xdgCache = path.join(sbHome, 'xdg-cache');
@@ -67,13 +75,22 @@ export function prepareSandboxHome(stateDir, hostHome = os.homedir()) {
   if (fs.existsSync(hostAuth)) {
     try {
       fs.copyFileSync(hostAuth, sbAuth);
-      fs.chmodSync(sbAuth, 0o600);
+      fs.chmodSync(sbAuth, 0o400);
     } catch {
       // Best-effort copy; local basalt endpoint works without OpenCode auth.json.
     }
   }
 
   return { sbHome, xdgConfig, xdgData, xdgCache, xdgState, tmpDir };
+}
+
+export function cleanupSandboxHome(sb) {
+  if (!sb?.sbHome) return;
+  try {
+    fs.rmSync(sb.sbHome, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup.
+  }
 }
 
 export function sanitizeContainerName(prefix, title) {
@@ -88,12 +105,12 @@ export function sanitizeContainerName(prefix, title) {
 /**
  * Wraps an opencode verification/audit/UAT worker in a hardened ephemeral Docker sandbox:
  *  - Host $HOME, ~/.ssh, and ~/.config/waypoint are NEVER mounted.
- *  - Role-scoped repo mounts via workspaceAccess:
- *      - 'none': no repository paths mounted (pure artifact/spec/log audit)
- *      - 'ro':   target repos mounted strictly `:ro` (read-only audit/triage/review)
- *      - 'rw':   isolated worktree repos mounted `:rw` (fix⇄verify / UAT implementer)
- *  - Optional `rubricExtensionsFile` mounted `:ro` for inner/verifiers or `:rw` for outer passes.
- *  - ONLY stepDir, sandbox-home XDG dirs, and (if workspaceAccess === 'rw') isolated repo paths are writable.
+ *  - Per-stage repo roles:
+ *      - `writableRepos`: mounted `:rw` ONLY when `workspaceAccess === 'rw'` (isolated worktree)
+ *      - `readOnlyRepos`: ALWAYS mounted `:ro` whenever `workspaceAccess !== 'none'`
+ *      - `workspaceAccess === 'none'`: mounts NO repositories at all
+ *  - Pre-creates `rubricExtensionsFile` when `rubricWritable: true` so outer passes can write it.
+ *  - Enforces `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=512`, `--memory`, `--cpus`.
  */
 export function buildSandboxInvocation({
   image,
@@ -103,10 +120,13 @@ export function buildSandboxInvocation({
   stepDir,
   stateDir,
   workspaceAccess = WORKSPACE_ACCESS.RO,
-  repos = [],
+  writableRepos = [],
   readOnlyRepos = [],
+  repos = [], // legacy alias: mounted rw iff workspaceAccess==='rw', else ro
   rubricExtensionsFile = '',
   rubricWritable = false,
+  memoryLimit = '4g',
+  cpuLimit = '2',
   hostHome = os.homedir(),
   uid = typeof process.getuid === 'function' ? process.getuid() : 1000,
   gid = typeof process.getgid === 'function' ? process.getgid() : 1000,
@@ -120,7 +140,7 @@ export function buildSandboxInvocation({
     throw new Error(`Invalid workspaceAccess "${workspaceAccess}" (expected none|ro|rw)`);
   }
   fs.mkdirSync(stepDir, { recursive: true });
-  const sb = sandboxHome || prepareSandboxHome(stateDir, hostHome);
+  const sb = sandboxHome || prepareSandboxHome(path.join(stateDir, '.sandbox-homes'), hostHome);
 
   const args = [
     'run',
@@ -133,6 +153,10 @@ export function buildSandboxInvocation({
     '--cap-drop=ALL',
     '--security-opt=no-new-privileges',
     '--pids-limit=512',
+    '--memory',
+    String(memoryLimit),
+    '--cpus',
+    String(cpuLimit),
     '--network=host',
     '-w',
     stepDir,
@@ -153,7 +177,7 @@ export function buildSandboxInvocation({
   addMount('/etc/ssl/certs', '/etc/ssl/certs', true);
   addMount(path.join(hostHome, '.gitconfig'), path.join(hostHome, '.gitconfig'), true);
 
-  // 2. Isolated writable sandbox XDG dirs with opencode config overlaid :ro.
+  // 2. Isolated ephemeral writable sandbox XDG dirs with opencode config overlaid :ro.
   addMount(sb.xdgConfig, sb.xdgConfig, false);
   addMount(path.join(hostHome, '.config', 'opencode'), path.join(sb.xdgConfig, 'opencode'), true);
   addMount(sb.xdgData, sb.xdgData, false);
@@ -165,18 +189,40 @@ export function buildSandboxInvocation({
   addMount(stepDir, stepDir, false);
 
   // 4. Optional persistent rubric-extensions.md (:ro for inner/verifiers, :rw for outer senior pass).
-  if (rubricExtensionsFile && fs.existsSync(rubricExtensionsFile)) {
-    addMount(rubricExtensionsFile, rubricExtensionsFile, !rubricWritable);
+  if (rubricExtensionsFile) {
+    if (rubricWritable && !fs.existsSync(rubricExtensionsFile)) {
+      fs.mkdirSync(path.dirname(rubricExtensionsFile), { recursive: true });
+      fs.writeFileSync(rubricExtensionsFile, '# Rubric Extensions\n', 'utf8');
+    }
+    if (fs.existsSync(rubricExtensionsFile)) {
+      addMount(rubricExtensionsFile, rubricExtensionsFile, !rubricWritable);
+    }
   }
 
-  // 5. Role-scoped repository mounts.
-  const targetRepos = [...repos, ...readOnlyRepos].filter((p) => p && fs.existsSync(p));
-  const mountedRepos = [];
+  // 5. Role-scoped repository mounts (supports rw worktree + ro reference repos simultaneously).
+  const mountedWritable = [];
+  const mountedReadOnly = [];
   if (workspaceAccess !== WORKSPACE_ACCESS.NONE) {
-    const isReadonly = workspaceAccess !== WORKSPACE_ACCESS.RW;
-    for (const repoPath of targetRepos) {
-      addMount(repoPath, repoPath, isReadonly);
-      if (!mountedRepos.includes(repoPath)) mountedRepos.push(repoPath);
+    if (workspaceAccess === WORKSPACE_ACCESS.RW) {
+      for (const rp of [...writableRepos, ...repos]) {
+        if (rp && fs.existsSync(rp)) {
+          addMount(rp, rp, false);
+          if (!mountedWritable.includes(rp)) mountedWritable.push(rp);
+        }
+      }
+      for (const rp of readOnlyRepos) {
+        if (rp && fs.existsSync(rp) && !mountedWritable.includes(rp)) {
+          addMount(rp, rp, true);
+          if (!mountedReadOnly.includes(rp)) mountedReadOnly.push(rp);
+        }
+      }
+    } else {
+      for (const rp of [...repos, ...writableRepos, ...readOnlyRepos]) {
+        if (rp && fs.existsSync(rp)) {
+          addMount(rp, rp, true);
+          if (!mountedReadOnly.includes(rp)) mountedReadOnly.push(rp);
+        }
+      }
     }
   }
 
@@ -189,9 +235,9 @@ export function buildSandboxInvocation({
     TMPDIR: '/tmp',
     SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
     PATH: `${path.join(hostHome, '.bun', 'bin')}:${path.join(hostHome, '.local', 'bin')}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
-    // Explicitly prevent any accidental Waypoint mutation from inside the sandbox.
     WP_TOKEN: '',
     WAYPOINT_TOKEN: '',
+    WAYPOINT_CONFIG_DIR: path.join(sb.xdgConfig, 'waypoint-disabled'),
     ...envOverrides,
   };
 
@@ -206,8 +252,9 @@ export function buildSandboxInvocation({
     args,
     sandboxHome: sb,
     workspaceAccess,
-    mountedRepos,
-    readOnlyRepos: workspaceAccess === WORKSPACE_ACCESS.RO ? mountedRepos : [],
+    writableRepos: mountedWritable,
+    readOnlyRepos: mountedReadOnly,
+    mountedRepos: [...mountedWritable, ...mountedReadOnly],
   };
 }
 
@@ -218,6 +265,7 @@ export function buildReadOnlySandboxInvocation(opts) {
   return buildSandboxInvocation({
     ...opts,
     workspaceAccess: WORKSPACE_ACCESS.RO,
+    writableRepos: [],
     rubricWritable: false,
   });
 }

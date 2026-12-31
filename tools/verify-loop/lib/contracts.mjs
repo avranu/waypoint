@@ -36,7 +36,6 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
   const text = String(stdoutTail || '').trim();
   if (!text) return { ok: false, error: 'No output file written and stdout empty' };
 
-  // Try fenced ```json ... ``` blocks from last to first.
   const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
   for (const m of fenced) {
     try {
@@ -49,7 +48,6 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
     }
   }
 
-  // Fallback: scan balanced top-level JSON objects from the end.
   for (let end = text.lastIndexOf('}'); end >= 0; end = text.lastIndexOf('}', end - 1)) {
     let depth = 0;
     let inStr = false;
@@ -91,39 +89,34 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
   return { ok: false, error: 'Could not extract a plain JSON object from output' };
 }
 
+/**
+ * Validates structured evidence citations (requires `{source, detail}` objects with
+ * substantive detail; rejects bare unstructured strings).
+ */
 export function validateEvidenceList(evidence) {
   if (!Array.isArray(evidence) || evidence.length === 0) {
-    return { ok: false, error: 'evidence must be a non-empty array of concrete citations' };
+    return { ok: false, error: 'evidence must be a non-empty array of {source, detail} citations' };
   }
   const normalized = [];
   for (const item of evidence) {
-    if (typeof item === 'string' && item.trim().length >= 8) {
-      normalized.push({ source: 'citation', detail: item.trim() });
-      continue;
-    }
     if (item && typeof item === 'object' && !Array.isArray(item)) {
       const source = String(item.source || item.ref || item.path || '').trim();
       const detail = String(item.detail || item.quote || item.fact || item.quote_or_fact || '').trim();
-      if (source && detail.length >= 6) {
+      if (source.length >= 2 && detail.length >= 8) {
         normalized.push({ source, detail });
         continue;
       }
     }
-    return { ok: false, error: 'each evidence entry must cite a concrete source and factual detail' };
+    return {
+      ok: false,
+      error: 'each evidence entry must be an object with concrete source (>=2 chars) and detail (>=8 chars)',
+    };
   }
   return { ok: true, value: normalized };
 }
 
 /**
  * Generic fail-closed JSON envelope validator usable by ANY adapter (audit, mining, UAT, triage).
- * Enforces:
- *  - plain JSON object (rejects arrays/primitives)
- *  - explicit `"final": true` marker (rejects provisional drafts)
- *  - verdict in adapter-declared enum
- *  - confidence in high|medium|low
- *  - non-empty substantive explanation text (>=12 chars)
- *  - non-empty evidence[] array of concrete source/detail citations
- *  - fail-closed automatic downgrade when confidence === 'low' for listed verdicts
  */
 export function validateFinalEnvelope(
   obj,
@@ -132,6 +125,7 @@ export function validateFinalEnvelope(
     verdicts = [],
     uppercaseVerdict = false,
     summaryFields = ['summary'],
+    minSummaryLength = 20,
     lowConfidenceDowngrade = {},
     extraValidate = null,
   } = {}
@@ -166,10 +160,10 @@ export function validateFinalEnvelope(
       break;
     }
   }
-  if (explanation.length < 12) {
+  if (explanation.length < minSummaryLength) {
     return {
       ok: false,
-      error: `${summaryFields[0]} must be a substantive explanation (>=12 chars)`,
+      error: `${summaryFields[0]} must be a substantive explanation (>=${minSummaryLength} chars)`,
     };
   }
 
@@ -204,18 +198,20 @@ export function validateFinalEnvelope(
 }
 
 /**
- * Detects provider free-tier or rate-limit exhaustion in worker logs so we can
- * cleanly defer cross-family verification without silently burning paid quota.
+ * Detects explicit provider free-tier or HTTP quota/rate-limit errors.
+ * Deliberately avoids broad regexes like `/\b429\b/` or `/rate limit/` that false-positive
+ * when a worker discusses rate-limiting bugs or PR #429 in its reasoning.
  */
 export function detectRateOrQuotaLimit(outputText = '') {
   const s = String(outputText || '');
   const patterns = [
     /free usage limit reached/i,
     /switch to an opencode go model/i,
-    /rate[_\s-]?limit/i,
-    /too many requests/i,
-    /\b429\b/,
-    /quota exceeded/i,
+    /(?:http|status|code|error)[\s:=]+429\b/i,
+    /429\s+too many requests/i,
+    /rate[_\s-]?limit(?:ed)?[_\s-]*(?:exceeded|reached|error)/i,
+    /too many requests[\s.:!]*(?:please try again|retry|from)/i,
+    /quota\s+exceeded/i,
     /insufficient[_\s-]?quota/i,
   ];
   for (const re of patterns) {
@@ -225,11 +221,16 @@ export function detectRateOrQuotaLimit(outputText = '') {
   return { limited: false, match: '' };
 }
 
-export function buildJsonRecoveryPrompt(outputFile, validationError) {
-  return [
+export function buildJsonRecoveryPrompt(outputFile, validationError, { readOnly = true } = {}) {
+  const lines = [
     'Your previous response did not produce a valid final JSON object.',
     `Validation error: ${validationError}`,
     `Write ONLY a valid plain JSON object to ${outputFile} (and also print it in a \`\`\`json code block) with "final": true matching the exact schema requested.`,
-    'Do not modify any repository files. If you are unsure, choose the fail-closed conservative verdict.',
-  ].join('\n');
+  ];
+  if (readOnly) {
+    lines.push('Do not modify any repository files. If you are unsure, choose the fail-closed conservative verdict.');
+  } else {
+    lines.push('If verification is incomplete or uncertain, choose the fail-closed conservative verdict.');
+  }
+  return lines.join('\n');
 }

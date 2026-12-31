@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { loadState, summarizeState } from './state.mjs';
+import { loadHeartbeat, loadState, summarizeState } from './state.mjs';
 
 function esc(s) {
   return String(s ?? '')
@@ -19,16 +19,25 @@ function summarizeStage(stageRes) {
   return 'err';
 }
 
-function renderHtml(state, summary, stageIds = []) {
+function bucketToneClass(bucket, bucketTones = {}) {
+  const tone = bucketTones[bucket];
+  if (tone) return `t-${tone}`;
+  if (bucket === 'pending') return 't-muted';
+  if (bucket.includes('dismiss') || bucket.includes('pass') || bucket.includes('applied')) return 't-good';
+  if (bucket.includes('rewrite') || bucket.includes('warn')) return 't-warn';
+  if (bucket.includes('agent') || bucket.includes('action')) return 't-info';
+  if (bucket.includes('escalat') || bucket.includes('fail') || bucket.includes('defer') || bucket.includes('pending_')) {
+    return 't-alert';
+  }
+  return 't-neutral';
+}
+
+function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, bucketTones = {} } = {}) {
   const detectedStageIds =
     stageIds.length > 0
       ? stageIds
-      : [
-          ...new Set(
-            state.order.flatMap((k) => Object.keys(state.items[k]?.stages || {}))
-          ),
-        ];
-  const cols = detectedStageIds.length > 0 ? detectedStageIds : ['stage1', 'stage2', 'stage3'];
+      : [...new Set(state.order.flatMap((k) => Object.keys(state.items[k]?.stages || {})))];
+  const cols = detectedStageIds.length > 0 ? detectedStageIds : ['stage1'];
 
   const rows = state.order
     .map((k) => state.items[k])
@@ -36,22 +45,20 @@ function renderHtml(state, summary, stageIds = []) {
     .map((it) => {
       const stages = it.stages || {};
       const stageCells = cols.map((sid) => `<td>${esc(summarizeStage(stages[sid]))}</td>`).join('');
+      const stage0View =
+        typeof summarizeStage0 === 'function'
+          ? summarizeStage0(it)
+          : it.stage0
+            ? { shortCircuit: Boolean(it.stage0.shortCircuit), collectedAt: it.stage0.collectedAt || null }
+            : null;
       const detail = esc(
         JSON.stringify(
           {
+            round: it.round || 1,
             finalReason: it.finalReason,
+            applyError: it.applyError || undefined,
             meta: it.meta || {},
-            stage0: it.stage0
-              ? {
-                  shortCircuit: it.stage0.shortCircuit || false,
-                  originTask: it.stage0.originTask || null,
-                  linkedPRs: it.stage0.linkedPRs || [],
-                  linkedIssues: it.stage0.linkedIssues || [],
-                  answeredPrecedents: it.stage0.answeredPrecedents || [],
-                  conflictingOrRelatedTasks: it.stage0.conflictingOrRelatedTasks || [],
-                  safety: it.stage0.request?.safety || null,
-                }
-              : null,
+            stage0: stage0View,
             stages: Object.fromEntries(
               cols.map((sid) => [sid, stages[sid]?.value || stages[sid]?.error || null])
             ),
@@ -60,9 +67,10 @@ function renderHtml(state, summary, stageIds = []) {
           2
         )
       );
+      const tone = bucketToneClass(it.bucket, bucketTones);
       return `<tr data-bucket="${esc(it.bucket)}">
         <td><strong>${esc(it.key)}</strong><br><small>${esc(it.kind)}</small></td>
-        <td><span class="badge b-${esc(it.bucket)}">${esc(it.bucket)}</span></td>
+        <td><span class="badge ${tone}">${esc(it.bucket)}</span></td>
         <td>${esc(it.title)}<br><small>${esc(it.finalReason || '')}</small>
           <details><summary>evidence &amp; stages</summary><pre>${detail}</pre></details>
         </td>
@@ -74,7 +82,7 @@ function renderHtml(state, summary, stageIds = []) {
   const pills = Object.entries(summary.counts)
     .map(
       ([b, n]) =>
-        `<button class="pill b-${esc(b)}" onclick="filterBucket('${esc(b)}')">${esc(b)}: <b>${n}</b></button>`
+        `<button class="pill ${bucketToneClass(b, bucketTones)}" onclick="filterBucket('${esc(b)}')">${esc(b)}: <b>${n}</b></button>`
     )
     .join(' ');
 
@@ -93,12 +101,12 @@ function renderHtml(state, summary, stageIds = []) {
   th, td { text-align:left; border-bottom:1px solid #232938; padding:8px; vertical-align:top; }
   th { color:#9aa3b2; position:sticky; top:0; background:#0f1117; }
   .badge { padding:2px 7px; border-radius:4px; font-size:11px; white-space:nowrap; }
-  .b-deterministic_dismiss, .b-verified_dismiss, .b-applied_dismiss { background:#1c3d2e; color:#8ef0b8; }
-  .b-needs_human_rewrite { background:#3f3216; color:#ffd678; }
-  .b-agent_can_handle { background:#1c324a; color:#8ec8ff; }
-  .b-keep_needs_human { background:#2a2e3a; color:#d7dce6; }
-  .b-pending_cross_verify, .b-escalated, .b-deferred { background:#45202a; color:#ffa4b4; }
-  .b-pending { background:#1d212b; color:#8c95a6; }
+  .t-good { background:#1c3d2e; color:#8ef0b8; }
+  .t-warn { background:#3f3216; color:#ffd678; }
+  .t-info { background:#1c324a; color:#8ec8ff; }
+  .t-neutral { background:#2a2e3a; color:#d7dce6; }
+  .t-alert { background:#45202a; color:#ffa4b4; }
+  .t-muted { background:#1d212b; color:#8c95a6; }
   pre { background:#141821; padding:8px; border-radius:6px; overflow:auto; max-height:280px; font-size:11px; }
   details summary { cursor:pointer; color:#7fb3ff; font-size:12px; margin-top:4px; }
 </style></head><body>
@@ -123,11 +131,15 @@ export function startDashboardServer({
   knownBuckets = [],
   inProgressBuckets = undefined,
   stageIds = [],
-  host = '0.0.0.0',
+  summarizeStage0 = null,
+  bucketTones = {},
+  host = '127.0.0.1',
   port = 21580,
 }) {
   const server = http.createServer((req, res) => {
     const state = loadState(stateDir, adapterName);
+    const liveBeat = loadHeartbeat(stateDir);
+    if (liveBeat) state.heartbeat = liveBeat;
     const summary = summarizeState(state, { knownBuckets, inProgressBuckets });
     if (req.url === '/api/state') {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
@@ -140,7 +152,7 @@ export function startDashboardServer({
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    res.end(renderHtml(state, summary, stageIds));
+    res.end(renderHtml(state, summary, { stageIds, summarizeStage0, bucketTones }));
   });
   server.listen(port, host);
   return server;
