@@ -208,8 +208,11 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	for i, c := range cmds {
 		syncGroup(c.Group)
 		first := i == 0
+		prevFeedsPipe := i > 0 && cmds[i-1].FeedsPipe
 		if !c.PipeIn {
-			fetch = false
+			if !prevFeedsPipe || !c.FeedsPipe {
+				fetch = false
+			}
 			if c.AndIn && len(pipeInstalledDirs) > 0 {
 				g.installedDirs = pipeInstalledDirs
 			} else if !c.AndIn && (!g.inherit || !first) {

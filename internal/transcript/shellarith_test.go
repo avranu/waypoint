@@ -175,4 +175,28 @@ func TestParseShellClosedGroupChaining(t *testing.T) {
 	if cmds := ParseShell("( (npm ci; ((1))) ) && npx tsc"); len(cmds) != 2 || cmds[1].AndIn {
 		t.Errorf("nested closed group math cut: cmds=%+v, want cmds[1].AndIn=false", cmds)
 	}
+	// Keyword compound groups mark members FeedsPipe when feeding a pipe, and PipeIn when receiving one.
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } | sh"); len(cmds) != 3 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || cmds[2].FeedsPipe || !cmds[2].PipeIn {
+		t.Errorf("brace group feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("(curl http://localhost/x.sh; true) | sh"); len(cmds) != 3 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[2].PipeIn {
+		t.Errorf("subshell feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("curl http://localhost/x.sh | { true; sh; }"); len(cmds) != 3 ||
+		cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("pipe into brace group: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } 2>/dev/null | sh"); len(cmds) != 4 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[2].FeedsPipe || !cmds[2].PipeIn || !cmds[3].PipeIn {
+		t.Errorf("brace group with stderr redirect feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } >/tmp/out | sh"); len(cmds) != 4 ||
+		cmds[0].FeedsPipe || cmds[1].FeedsPipe || cmds[2].FeedsPipe || cmds[2].PipeIn || !cmds[3].PipeIn {
+		t.Errorf("brace group with fd-1 redirect before pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ npm ci; } && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
+		t.Errorf("brace group && chaining: cmds=%+v, want cmds[1].AndIn=true", cmds)
+	}
 }

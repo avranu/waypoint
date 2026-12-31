@@ -1,6 +1,9 @@
 package transcript
 
-import "strings"
+import (
+	"path"
+	"strings"
+)
 
 // ShellCmd is one simple command of a parsed shell line. The guard, the
 // usage heads and the write recogniser all read lines with this parser.
@@ -21,7 +24,11 @@ type ShellCmd struct {
 	HeredocExpands bool
 	RedirIn        bool // stdin redirected from other than a heredoc (<, <<<, <&)
 	PipeIn         bool
-	AndIn          bool
+	// FeedsPipe: the command is part of a compound group whose output feeds
+	// a following pipeline stage (e.g. `{ curl URL; true; } | sh`), so
+	// pipeline dataflow survives `;`-separated siblings inside the compound.
+	FeedsPipe bool
+	AndIn     bool
 
 	Detached bool
 
@@ -88,7 +95,18 @@ func ParseShell(s string) []*ShellCmd {
 var shellKeywords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "!": true, "{": true, "}": true, "fi": true, "done": true, "esac": true}
 
 // compoundOpeners begin a compound command, or (!) a pipeline.
-var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "{": true, "!": true}
+var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "case": true, "{": true, "!": true}
+
+// compoundClosers maps each keyword compound opener to its closing keyword.
+var compoundClosers = map[string]string{
+	"{":      "}",
+	"if":     "fi",
+	"while":  "done",
+	"until":  "done",
+	"for":    "done",
+	"select": "done",
+	"case":   "esac",
+}
 
 // beforeCompound says words are ones after which bash still reads a compound
 // command's keyword as one: time [-p] [--], coproc, function NAME. coproc NAME
@@ -158,38 +176,95 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		listStart int
 		outStart  int
 		group     *ShellGroup
-		pipeIn    bool // group (or an ancestor) receives piped stdin
+		closer    string // ")", "}", "fi", "done", "esac"
+		pipeIn    bool   // group (or an ancestor) receives piped stdin
 	}
 	var stack []groupState
 	var grp *ShellGroup
 	math := false        // a (( )) command was read, which cur holds no word of
-	closedGroup := false // a ( ) group just closed, so && / | after it still chains
+	closedGroup := false // a compound group just closed, so && / | after it still chains
+	closedStart := 0     // start index in out of the compound group that just closed
 	cut := false         // a (( )) not joined by && stands between cur and the command before
+	redirOut := false    // cur redirected fd 1 to a static non-stdout target
+	dupOut := false      // cur duplicated fd 1 before redirecting it (e.g. 2>&1 >/tmp/out)
+	const (
+		pipeNone = iota
+		pipeStdout
+		pipeBoth
+	)
 	hasCur := func() bool {
 		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0
 	}
-	flush := func(nextPipe bool) bool {
+	markFeedsPipe := func() {
+		for _, x := range out[closedStart:] {
+			x.FeedsPipe = true
+		}
+	}
+	pushGroup := func(closer string, subshell bool) {
+		closedGroup = false
+		parentPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
+		stack = append(stack, groupState{
+			listStart: listStart,
+			outStart:  len(out),
+			group:     grp,
+			closer:    closer,
+			pipeIn:    pipe || parentPipe,
+		})
+		pipe = false
+		if subshell && (grp == nil || grp.depth < shellMaxGroups) {
+			d := 0
+			if grp != nil {
+				d = grp.depth
+			}
+			grp = &ShellGroup{Parent: grp, depth: d + 1}
+		}
+		listStart = len(out)
+	}
+	popGroup := func(closer string) bool {
+		n := len(stack)
+		if n == 0 || stack[n-1].closer != closer {
+			return false
+		}
+		f := stack[n-1]
+		stack = stack[:n-1]
+		listStart = f.listStart
+		grp = f.group
+		closedGroup = len(out) > f.outStart
+		closedStart = f.outStart
+		return true
+	}
+	flush := func(nextPipe int) bool {
 		added := false
+		isPipe := nextPipe != pipeNone
 		// A command of only an input redirect is kept too: $(< F) reads F.
 		if hasCur() {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			groupPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
-			cur.PipeIn = pipe || groupPipe || (groupRedir && nextPipe)
+			stdoutCut := nextPipe == pipeStdout && redirOut && !dupOut
+			groupFeeds := groupRedir && isPipe && !stdoutCut
+			if groupFeeds {
+				markFeedsPipe()
+			}
+			cur.PipeIn = pipe || groupPipe || groupFeeds
+			cur.FeedsPipe = groupFeeds
 			cur.AndIn = (and || groupRedir) && !cut
 			cur.Group, cur.InLoop = grp, p.looped
 			out = append(out, cur)
-			pipe, and, cut, closedGroup, added = nextPipe, false, false, false, true
+			pipe, and, cut, closedGroup, added = isPipe, false, false, false, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
-			pipe, and, closedGroup, added = nextPipe, false, false, true
+			pipe, and, closedGroup, added = isPipe, false, false, true
 		} else if closedGroup {
 			// Preserve cut so `(cmd; ((1))) && next` does not clear the math cut.
-			pipe, and, closedGroup, added = nextPipe, false, false, true
-		} else if !nextPipe {
+			if isPipe {
+				markFeedsPipe()
+			}
+			pipe, and, closedGroup, added = isPipe, false, false, true
+		} else if !isPipe {
 			pipe = false
 		}
-		cur, math = &ShellCmd{}, false
+		cur, math, redirOut, dupOut = &ShellCmd{}, false, false, false
 		return added
 	}
 	if p.nest > shellMaxNest {
@@ -206,7 +281,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			p.i += 2 // a line continued: no word of its own
 		case c == '\n':
 			p.i++
-			flush(false)
+			flush(pipeNone)
 			listStart = len(out)
 			p.readHeredocs()
 		case c == '#':
@@ -218,17 +293,17 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			}
 		case c == ';':
 			p.i++
-			flush(false)
+			flush(pipeNone)
 			listStart = len(out)
 		case c == '&' && p.peek(1) == '&':
 			p.i += 2
-			and = flush(false)
+			and = flush(pipeNone)
 		case c == '&' && p.peek(1) == '>':
 			p.i++
-			p.redirect(cur)
+			p.redirect(cur, &redirOut, &dupOut)
 		case c == '&':
 			p.i++
-			flush(false)
+			flush(pipeNone)
 			for _, x := range out[listStart:] {
 				x.Detached = true
 			}
@@ -238,60 +313,41 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			switch p.peek(0) {
 			case '|':
 				p.i++
-				flush(false)
+				flush(pipeNone)
 			case '&':
 				p.i++
-				flush(true)
+				flush(pipeBoth)
 			default:
-				flush(true)
+				flush(pipeStdout)
 			}
 		case c == '(' && p.arithCommand(cur):
 			math = true
 		case c == '(':
 			p.i++
+			if beforeCompound(cur.Words) {
+				cur.Words, cur.Open = nil, nil
+			}
 			if hasCur() || math {
-				flush(false)
+				flush(pipeNone)
 			}
-			closedGroup = false
-			parentPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
-			stack = append(stack, groupState{
-				listStart: listStart,
-				outStart:  len(out),
-				group:     grp,
-				pipeIn:    pipe || parentPipe,
-			})
-			pipe = false
-			if grp == nil || grp.depth < shellMaxGroups {
-				d := 0
-				if grp != nil {
-					d = grp.depth
-				}
-				grp = &ShellGroup{Parent: grp, depth: d + 1}
-			}
-			listStart = len(out)
+			pushGroup(")", true)
 		case c == ')':
 			p.i++
-			flush(false)
-			if n := len(stack); n > 0 {
-				f := stack[n-1]
-				stack = stack[:n-1]
-				listStart = f.listStart
-				grp = f.group
-				closedGroup = len(out) > f.outStart
-			} else if end == ')' {
+			flush(pipeNone)
+			if !popGroup(")") && end == ')' && len(stack) == 0 {
 				return out
 			}
 		case c == '`' && end == '`':
 			p.i++
-			flush(false)
+			flush(pipeNone)
 			return out
 		case (c == '<' || c == '>') && p.peek(1) != '(':
-			p.redirect(cur)
+			p.redirect(cur, &redirOut, &dupOut)
 		case c == '}' && end == '}' && len(cur.Words) == 0 && inner == 0:
 			// The } that closes ${ cmd; }: a word of its own where a command
 			// would begin, and not the end of a { } group inside.
 			p.i++
-			flush(false)
+			flush(pipeNone)
 			return out
 		default:
 			w, quoted := p.word(cur)
@@ -313,11 +369,22 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				continue
 			}
 			if len(cur.Words) == 0 && !quoted {
+				if closer, ok := compoundClosers[w]; ok {
+					if hasCur() || math {
+						flush(pipeNone)
+					}
+					pushGroup(closer, false)
+				}
 				switch w {
 				case "while", "until", "for", "select":
 					loops++
 				case "done":
+					flush(pipeNone)
+					popGroup("done")
 					loops = max(loops-1, 0)
+				case "}", "fi", "esac":
+					flush(pipeNone)
+					popGroup(w)
 				}
 				p.looped = outerLoop || loops > 0
 				if shellKeywords[w] {
@@ -328,12 +395,29 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			cur.Open = append(cur.Open, p.open)
 		}
 	}
-	flush(false)
+	flush(pipeNone)
 	return out
 }
 
+// isStaticNonStdoutTarget says a redirect target is a concrete path that does
+// not alias fd 1 (so redirecting fd 1 there disconnects a compound from `|`).
+func isStaticNonStdoutTarget(w string) bool {
+	if w == "" || strings.Contains(w, "$") || strings.Contains(w, ShellSubPlaceholder) {
+		return false
+	}
+	clean := path.Clean(w)
+	switch {
+	case clean == "/dev/stdout", clean == "stdout", clean == "1",
+		strings.HasSuffix(clean, "/stdout"),
+		strings.HasPrefix(clean, "/dev/fd/"),
+		strings.HasPrefix(clean, "/proc/"):
+		return false
+	}
+	return true
+}
+
 // redirect reads a redirection at p.i (on its < or >) into cur.
-func (p *shellParser) redirect(cur *ShellCmd) {
+func (p *shellParser) redirect(cur *ShellCmd, redirOut, dupOut *bool) {
 	c := p.s[p.i]
 	p.i++
 	fd := p.fd
@@ -393,6 +477,9 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 	if c == '<' && w != "" {
 		cur.Ins = append(cur.Ins, w)
 	}
+	if c == '>' && amp && w == "1" && !*redirOut {
+		*dupOut = true
+	}
 	if c == '<' || w == "" || (amp && (IsDigits(w) || w == "-")) {
 		return
 	}
@@ -402,6 +489,8 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 	}
 	if fd != "" && fd != "1" {
 		cur.NotOut = append(cur.NotOut, w)
+	} else if isStaticNonStdoutTarget(w) {
+		*redirOut = true
 	}
 }
 

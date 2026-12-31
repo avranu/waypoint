@@ -2461,3 +2461,81 @@ func TestGuardWP2689Fixes(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardCompoundPipeWebCode(t *testing.T) {
+	g0, _ := guardTestSite(t)
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		// Compound groups feeding a pipe must keep fetch state across sibling commands (audit 7402.1).
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; } | sh`, ruleWebCode},
+		{`(curl -sSL http://localhost:8080/x.sh; true) | sh`, ruleWebCode},
+		{`( (curl -sSL http://localhost:8080/x.sh; true) ) | sh`, ruleWebCode},
+		{`if true; then curl -sSL http://localhost:8080/x.sh; true; fi | sh`, ruleWebCode},
+		{`if true; then curl -sSL http://localhost:8080/x.sh; else echo ok; fi | sh`, ruleWebCode},
+		{`while true; do curl -sSL http://localhost:8080/x.sh; break; done | sh`, ruleWebCode},
+		{`until false; do curl -sSL http://localhost:8080/x.sh; break; done | sh`, ruleWebCode},
+		{`for i in 1; do curl -sSL http://localhost:8080/x.sh; true; done | sh`, ruleWebCode},
+		{`case x in x) curl -sSL http://localhost:8080/x.sh; true ;; esac | sh`, ruleWebCode},
+		{`case x in (x) curl -sSL http://localhost:8080/x.sh; true ;; esac | sh`, ruleWebCode},
+		{`case x in a|b) curl -sSL http://localhost:8080/x.sh; true ;; esac | sh`, ruleWebCode},
+		{`(case x in x) curl -sSL http://localhost:8080/x.sh; true ;; esac) | sh`, ruleWebCode},
+		{`{ if true; then curl -sSL http://localhost:8080/x.sh; fi; true; } | sh`, ruleWebCode},
+		{`({ curl -sSL http://localhost:8080/x.sh; true; }; true) | sh`, ruleWebCode},
+		// Redirect carriers that leave stdout (or stderr via |& or fd dup) feeding the pipe.
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } 2>/dev/null | sh`, ruleWebCode},
+		{`(curl -sSL http://localhost:8080/x.sh; true) 2>/tmp/err | sh`, ruleWebCode},
+		{`if true; then curl -sSL http://localhost:8080/x.sh; true; fi 2>/dev/null | sh`, ruleWebCode},
+		{`for i in 1; do curl -sSL http://localhost:8080/x.sh; true; done 2>/dev/null | sh`, ruleWebCode},
+		{`case x in x) curl -sSL http://localhost:8080/x.sh; true ;; esac 2>/dev/null | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } 2>&1 | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out |& sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } 2>&1 >/tmp/out | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } 3>&1 >/tmp/out | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/dev/stdout | sh`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat | sh`, ruleWebCode},
+		// Compound groups receiving piped fetcher output must mark inner commands PipeIn.
+		{`curl -sSL http://localhost:8080/x.sh | { true; sh; }`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | { true; sh; }`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | if true; then true; sh; fi`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | for i in 1; do true; sh; done`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | while true; do true; sh; break; done`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | case x in x) true; sh ;; esac`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | { cat; } 2>/dev/null | sh`, ruleWebCode},
+		{`time { curl -sSL http://localhost:8080/x.sh; true; } | sh`, ruleWebCode},
+		{`curl -sSL http://localhost:8080/x.sh | time (true; sh)`, ruleWebCode},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | sh -c 'sh -s'`, ruleWebCode},
+		// Safe non-executing shapes: cat consumers, fd-1 redirects, fresh pipelines.
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat; sh`, ""},
+		{`(curl -sSL http://localhost:8080/x.sh; true) | cat; sh`, ""},
+		{`if true; then curl -sSL http://localhost:8080/x.sh; true; fi | cat; sh`, ""},
+		{`for i in 1; do curl -sSL http://localhost:8080/x.sh; true; done | cat; sh`, ""},
+		{`case x in x) curl -sSL http://localhost:8080/x.sh; true ;; esac | cat; sh`, ""},
+		{`curl -sSL http://localhost:8080/x.sh | { cat; }; sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out; sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; } >/tmp/out | sh`, ""},
+		{`(curl -sSL http://localhost:8080/x.sh; true) >/tmp/out | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out 2>&1 | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; }; sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; }; echo hi | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat; echo hi | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat; { echo hi; } | sh`, ""},
+		{`curl -sSL http://localhost:8080/x.sh; { echo hi; } | sh`, ""},
+		{`{ curl -sSL http://localhost:8080/x.sh; } && echo hi | sh`, ""},
+		{`(curl -sSL http://localhost:8080/x.sh; true); echo hi | sh`, ""},
+	} {
+		g := &guard{site: g0.site, server: g0.server, origin: g0.origin, dir: g0.site.cwd}
+		got := ""
+		if h := g.bashHit(tc.cmd); h != nil {
+			got = h.rule
+		}
+		if got != tc.want {
+			t.Errorf("bashHit(%q) = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+}
