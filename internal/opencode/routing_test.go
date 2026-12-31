@@ -27,9 +27,8 @@ func TestApplyRoutingSharedPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	small, err := ApplyRouting(primaryDoc, "code", policy, RoutingApplyOptions{
-		StripClientPolicy: true,
-		AllowRouting:      true,
-		AllowExclude:      true,
+		AllowRouting: true,
+		AllowExclude: true,
 	})
 	if err != nil || small {
 		t.Fatalf("ApplyRouting(primary) = (small=%v, err=%v), want (false, nil)", small, err)
@@ -57,9 +56,8 @@ func TestApplyRoutingSharedPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	smallFree, err := ApplyRouting(freeDoc, "free", policy, RoutingApplyOptions{
-		StripClientPolicy: true,
-		AllowRouting:      true,
-		AllowExclude:      true,
+		AllowRouting: true,
+		AllowExclude: true,
 	})
 	if err != nil || !smallFree {
 		t.Fatalf("ApplyRouting(free) = (small=%v, err=%v), want (true, nil)", smallFree, err)
@@ -86,9 +84,8 @@ func TestApplyRoutingSharedPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := ApplyRouting(exclOnlyDoc, "code", policy, RoutingApplyOptions{
-		StripClientPolicy: true,
-		AllowRouting:      false,
-		AllowExclude:      true,
+		AllowRouting: false,
+		AllowExclude: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -98,5 +95,23 @@ func TestApplyRoutingSharedPolicy(t *testing.T) {
 	var exclOnly []string
 	if err := json.Unmarshal(exclOnlyDoc["exclude"], &exclOnly); err != nil || !slices.Equal(exclOnly, []string{"bad/*"}) {
 		t.Fatalf("exclude-only = %v, err=%v, want [bad/*]", exclOnly, err)
+	}
+
+	// Audit #7519.3: AllowExclude=false strips any client-supplied exclude /
+	// Exclude key and never attaches policy.Exclude.
+	var noExclDoc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(`{"model":"code","exclude":["a"],"Exclude":["b"]}`), &noExclDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyRouting(noExclDoc, "code", policy, RoutingApplyOptions{
+		AllowRouting: true,
+		AllowExclude: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"exclude", "Exclude"} {
+		if _, ok := noExclDoc[k]; ok {
+			t.Errorf("AllowExclude=false leaked key %q: %s", k, noExclDoc[k])
+		}
 	}
 }

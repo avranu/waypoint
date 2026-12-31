@@ -236,9 +236,8 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		Families:        j.in.GatewayFamilies,
 		ExcludeFamilies: j.in.GatewayExcludeFamilies,
 	}, opencode.RoutingApplyOptions{
-		StripClientPolicy: true,
-		AllowRouting:      slices.Contains(exts, GatewayRouting),
-		AllowExclude:      slices.Contains(exts, GatewayExclude),
+		AllowRouting: slices.Contains(exts, GatewayRouting),
+		AllowExclude: slices.Contains(exts, GatewayExclude),
 	}); err != nil {
 		return nil, kernel.Invalid("%s", err)
 	}

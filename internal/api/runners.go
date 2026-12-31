@@ -67,7 +67,7 @@ func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) (any, er
 	return struct {
 		*core.Runner
 		ServerVersion string `json:"server_version"`
-		OpenLLMsProxy bool   `json:"openllms_proxy,omitempty"`
+		OpenLLMsProxy bool   `json:"openllms_proxy"`
 	}{run, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
 }
 
@@ -94,7 +94,7 @@ func (s *Server) runnerPoll(w http.ResponseWriter, r *http.Request) (any, error)
 	return struct {
 		*core.RunnerWork
 		ServerVersion string `json:"server_version"`
-		OpenLLMsProxy bool   `json:"openllms_proxy,omitempty"`
+		OpenLLMsProxy bool   `json:"openllms_proxy"`
 	}{work, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
 }
 

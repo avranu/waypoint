@@ -29,13 +29,12 @@ func (p RoutingPolicy) Active() bool {
 		len(p.ExcludeFamilies) > 0
 }
 
-// RoutingApplyOptions controls how ApplyRouting mutates an outgoing OpenAI
-// request JSON object.
+// RoutingApplyOptions controls which gateway extensions ApplyRouting may attach
+// to an outgoing OpenAI request JSON object. Client-supplied routing, exclude,
+// and fallbacks keys are always stripped (case-insensitively) so both the
+// runner loopback proxy and Waypoint server proxy enforce the same
+// authoritative policy (audits #7511.3, #7519.2).
 type RoutingApplyOptions struct {
-	// StripClientPolicy removes any client-supplied routing, exclude, and
-	// fallbacks keys (case-insensitively) instead of merging into an existing
-	// routing object. Used by Waypoint server's authoritative proxy.
-	StripClientPolicy bool
 	// AllowRouting controls whether the "routing" object may be attached.
 	AllowRouting bool
 	// AllowExclude controls whether the "exclude" list may be attached.
@@ -56,12 +55,10 @@ func IsOpenLLMsFreeModel(model string) bool {
 // small_model title/summary calls, which stay paid="never" without inheriting
 // primary weakest, families, or exclude constraints).
 func ApplyRouting(doc map[string]json.RawMessage, reqModel string, p RoutingPolicy, opts RoutingApplyOptions) (smallModel bool, err error) {
-	if opts.StripClientPolicy {
-		for k := range doc {
-			switch strings.ToLower(k) {
-			case "routing", "exclude", "fallbacks":
-				delete(doc, k)
-			}
+	for k := range doc {
+		switch strings.ToLower(k) {
+		case "routing", "exclude", "fallbacks":
+			delete(doc, k)
 		}
 	}
 
@@ -71,24 +68,12 @@ func ApplyRouting(doc map[string]json.RawMessage, reqModel string, p RoutingPoli
 
 	if opts.AllowRouting {
 		routingMap := map[string]any{}
-		if !opts.StripClientPolicy {
-			if existing, ok := doc["routing"]; ok && len(existing) > 0 {
-				_ = json.Unmarshal(existing, &routingMap)
-				if routingMap == nil {
-					routingMap = map[string]any{}
-				}
-			}
-		}
 		if freeReq {
-			delete(routingMap, "weakest")
 			routingMap["paid"] = "never"
 			if pr := strings.TrimSpace(p.Priority); pr != "" {
 				routingMap["priority"] = pr
 			}
-			if smallModel {
-				delete(routingMap, "families")
-				delete(routingMap, "exclude_families")
-			} else {
+			if !smallModel {
 				if len(p.Families) > 0 {
 					routingMap["families"] = p.Families
 				}

@@ -728,11 +728,26 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	var regBefore struct {
 		ID            int64    `json:"id"`
 		Features      []string `json:"features"`
-		OpenLLMsProxy bool     `json:"openllms_proxy"`
+		OpenLLMsProxy *bool    `json:"openllms_proxy"`
 	}
 	_ = json.Unmarshal(raw, &regBefore)
-	if regBefore.OpenLLMsProxy || slices.Contains(regBefore.Features, core.FeatureOpenLLMs) {
-		t.Fatalf("before gw: got openllms_proxy=%v features=%v", regBefore.OpenLLMsProxy, regBefore.Features)
+	if regBefore.OpenLLMsProxy == nil || *regBefore.OpenLLMsProxy || slices.Contains(regBefore.Features, core.FeatureOpenLLMs) {
+		t.Fatalf("before gw: got openllms_proxy=%v features=%v (raw=%s)", regBefore.OpenLLMsProxy, regBefore.Features, raw)
+	}
+
+	// Audit #7519.1: /runner/poll MUST serialize explicit "openllms_proxy": false
+	// (not omit it) when no gateway is configured so runners decoding into *bool
+	// detect proxy removal without staying stuck at true.
+	code, raw = rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": regBefore.ID, "wait": 0})
+	if code != http.StatusOK {
+		t.Fatalf("poll before gw: %d %s", code, raw)
+	}
+	var pollBefore struct {
+		OpenLLMsProxy *bool `json:"openllms_proxy"`
+	}
+	_ = json.Unmarshal(raw, &pollBefore)
+	if pollBefore.OpenLLMsProxy == nil || *pollBefore.OpenLLMsProxy {
+		t.Fatalf("poll before gw: openllms_proxy=%v (raw=%s), want explicit false", pollBefore.OpenLLMsProxy, raw)
 	}
 
 	// Configure server LLM gateway -> register returns openllms_proxy=true and FeatureOpenLLMs.

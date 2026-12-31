@@ -939,3 +939,35 @@ echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
 	}
 	mu.Unlock()
 }
+
+// TestInjectOpenLLMsRoutingStripsClientPolicy proves audit #7519.2: the runner
+// loopback proxy enforces the same authoritative client-policy stripping as the
+// server proxy (stripping client "fallbacks", "exclude", and case-variant
+// "Routing"/"Exclude"/"Fallbacks" keys even when policy.Exclude is empty).
+func TestInjectOpenLLMsRoutingStripsClientPolicy(t *testing.T) {
+	in := []byte(`{"model":"code","fallbacks":["anthropic/claude-opus-4"],"Fallbacks":["openai/gpt-5"],"routing":{"paid":"allowed","custom":"x"},"Routing":{"weakest":"tiny"},"exclude":["keep/*"],"Exclude":["also/*"],"messages":[{"role":"user","content":"hi"}]}`)
+	out, small, err := injectOpenLLMsRouting(in, openLLMsRouting{
+		PrimaryModel: "code",
+		Weakest:      "qwen3-coder-30b",
+		Paid:         "never",
+	})
+	if err != nil || small {
+		t.Fatalf("injectOpenLLMsRouting: small=%v err=%v", small, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"fallbacks", "Fallbacks", "Routing", "exclude", "Exclude"} {
+		if _, ok := doc[forbidden]; ok {
+			t.Errorf("loopback routing leaked forbidden key %q: %s", forbidden, out)
+		}
+	}
+	rt, _ := doc["routing"].(map[string]any)
+	if rt["paid"] != "never" || rt["weakest"] != "qwen3-coder-30b" {
+		t.Fatalf("unexpected routing: %+v", rt)
+	}
+	if _, ok := rt["custom"]; ok {
+		t.Errorf("loopback routing merged untrusted client key routing.custom: %+v", rt)
+	}
+}
