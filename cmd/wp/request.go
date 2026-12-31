@@ -231,7 +231,20 @@ type reqAdversarialReview struct {
 }
 
 func (rv *reqAdversarialReview) hasAssessment() bool {
-	return rv != nil && strings.TrimSpace(rv.Verdict) != ""
+	if rv == nil {
+		return false
+	}
+	switch strings.TrimSpace(rv.Verdict) {
+	case "appropriate", "concerns", "misdirected":
+		return true
+	}
+	return false
+}
+
+// isIneligibleSkip reports a review skipped because the request never
+// warranted one, so its absence says nothing about the request.
+func (rv *reqAdversarialReview) isIneligibleSkip() bool {
+	return rv.Error == "brief question without technical proposal" || rv.Error == "unsupported request kind"
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -483,11 +496,65 @@ func (r *reqView) safetyText() string {
 			b.WriteString("  note: large content was truncated before screening\n")
 		}
 	case "clear":
+		rv := r.AdversarialReview
+		reviewUnavailable := rv != nil && rv.Status == "error" && !rv.hasAssessment()
+		reviewFlagged := rv.hasAssessment() && (rv.Verdict == "concerns" || rv.Verdict == "misdirected")
+		reviewPending := rv != nil && !rv.hasAssessment() && (rv.Status == "pending" || rv.Status == "running")
+		reviewInProgress := r.State == "open" && reviewPending
+		reviewUnfinished := r.State != "open" && reviewPending
+		reviewNotRun := false
+		// A review that was wanted but skipped never looked at the request.
+		if rv != nil && !rv.hasAssessment() && rv.Status == "skipped" && !rv.isIneligibleSkip() {
+			if r.State != "open" || strings.HasPrefix(rv.Error, "request already ") {
+				reviewUnfinished = true
+			} else {
+				reviewNotRun = true
+			}
+		}
 		switch {
-		case s.Truncated && s.Model != "":
-			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload) (%s)%s\n", s.Model, stale)
 		case s.Truncated:
-			fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s\n", stale)
+			reviewNote := ""
+			switch {
+			case reviewUnavailable:
+				reviewNote = "; adversarial review unavailable"
+			case reviewFlagged:
+				reviewNote = fmt.Sprintf("; adversarial review flagged %s", rv.Verdict)
+			case reviewNotRun:
+				reviewNote = "; adversarial review did not run"
+			case reviewInProgress:
+				reviewNote = fmt.Sprintf("; adversarial review %s", rv.Status)
+			case reviewUnfinished:
+				reviewNote = "; adversarial review did not finish"
+			}
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s (%s)%s\n", reviewNote, s.Model, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: partial — no risks flagged in screened portion; large content was truncated (review full payload)%s%s\n", reviewNote, stale)
+			}
+		case reviewUnavailable:
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (%s)%s\n", s.Model, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: incomplete — no safety rules tripped (rules only — no safety model configured), and adversarial review unavailable; review carefully%s\n", stale)
+			}
+		case reviewFlagged:
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review flagged %s%s\n", s.Model, rv.Verdict, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged %s%s\n", rv.Verdict, stale)
+			}
+		case reviewUnfinished, reviewNotRun, reviewInProgress:
+			note := "did not finish"
+			if reviewNotRun {
+				note = "did not run"
+			} else if reviewInProgress {
+				note = rv.Status
+			}
+			if s.Model != "" {
+				fmt.Fprintf(&b, "Safety: screen clear (%s) — adversarial review %s%s\n", s.Model, note, stale)
+			} else {
+				fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured) — adversarial review %s%s\n", note, stale)
+			}
 		case s.Model == "":
 			fmt.Fprintf(&b, "Safety: no rules tripped (rules only — no safety model configured)%s\n", stale)
 		default:

@@ -1315,3 +1315,121 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 		t.Fatalf("request show: code=%d out=\n%s", code, showOut)
 	}
 }
+
+func TestRequestSafetyCLIQualifiesDegradedAdversarialReview(t *testing.T) {
+	render := func(state string, safety *reqSafety, review *reqAdversarialReview) string {
+		r := &reqView{
+			Ref:               "WP:R-323",
+			Kind:              "question",
+			Title:             "Review mirror state",
+			State:             state,
+			Safety:            safety,
+			AdversarialReview: review,
+		}
+		return r.text(false)
+	}
+
+	// Clear safety + unavailable adversarial review -> MUST NOT print unqualified "Safety: clear".
+	clearWithErrReview := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "error", Error: "no_model_at_bar"},
+	)
+	if strings.Contains(clearWithErrReview, "Safety: clear (") {
+		t.Errorf("clear with unavailable adversarial review must not print unqualified Safety: clear:\n%s", clearWithErrReview)
+	}
+	if !strings.Contains(clearWithErrReview, "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("clear with unavailable adversarial review output wrong:\n%s", clearWithErrReview)
+	}
+
+	// Rules-only clear + unavailable adversarial review -> incomplete.
+	rulesOnlyErrReview := render("open",
+		&reqSafety{Verdict: "clear", Current: true},
+		&reqAdversarialReview{Status: "error", Error: "gateway down"},
+	)
+	if !strings.Contains(rulesOnlyErrReview, "Safety: incomplete — no safety rules tripped (rules only — no safety model configured), and adversarial review unavailable; review carefully\n") {
+		t.Errorf("rules-only with unavailable adversarial review output wrong:\n%s", rulesOnlyErrReview)
+	}
+
+	// Truncated clear + unavailable adversarial review -> includes both truncation and unavailable review.
+	truncErrReview := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Truncated: true, Current: true},
+		&reqAdversarialReview{Status: "error", Error: "gateway down"},
+	)
+	if !strings.Contains(truncErrReview, "; adversarial review unavailable (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("truncated clear with unavailable adversarial review output wrong:\n%s", truncErrReview)
+	}
+
+	// Clear safety + adversarial review concerns/misdirected -> qualified so top line never contradicts review.
+	clearWithConcerns := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "done", Verdict: "concerns", Summary: "Needs verification"},
+	)
+	if !strings.Contains(clearWithConcerns, "Safety: screen clear (OpenLLMs · zai/glm-4.5-flash) — adversarial review flagged concerns\n") {
+		t.Errorf("clear with concerns review output wrong:\n%s", clearWithConcerns)
+	}
+
+	// Clear safety + adversarial review running on open request -> qualified.
+	clearWithRunning := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "running"},
+	)
+	if !strings.Contains(clearWithRunning, "Safety: screen clear (OpenLLMs · zai/glm-4.5-flash) — adversarial review running\n") {
+		t.Errorf("clear with running review output wrong:\n%s", clearWithRunning)
+	}
+
+	// Clear safety + adversarial review appropriate -> remains clean "Safety: clear".
+	clearWithAppropriate := render("open",
+		&reqSafety{Verdict: "clear", Model: "OpenLLMs · zai/glm-4.5-flash", Current: true},
+		&reqAdversarialReview{Status: "done", Verdict: "appropriate", Summary: "Looks good"},
+	)
+	if !strings.Contains(clearWithAppropriate, "Safety: clear (OpenLLMs · zai/glm-4.5-flash)\n") {
+		t.Errorf("clear with appropriate review output wrong:\n%s", clearWithAppropriate)
+	}
+
+	const model = "OpenLLMs · zai/glm-4.5-flash"
+	for _, tc := range []struct {
+		name, state, model string
+		truncated          bool
+		review             reqAdversarialReview
+		want, not          string
+	}{
+		{name: "closed pending", state: "done", model: model, review: reqAdversarialReview{Status: "pending"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "closed running", state: "done", model: model, review: reqAdversarialReview{Status: "running"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "error keeps appropriate", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "appropriate"},
+			want: "Safety: clear (" + model + ")\n", not: "incomplete"},
+		{name: "error keeps concerns", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "concerns"},
+			want: "Safety: screen clear (" + model + ") — adversarial review flagged concerns\n", not: "incomplete"},
+		{name: "unknown verdict", state: "open", model: model, review: reqAdversarialReview{Status: "error", Verdict: "unknown_bogus"},
+			want: "Safety: incomplete ", not: "Safety: clear ("},
+		{name: "rules only concerns", state: "open", review: reqAdversarialReview{Status: "done", Verdict: "concerns"},
+			want: "Safety: no rules tripped (rules only — no safety model configured) — adversarial review flagged concerns\n", not: "Safety: clear ("},
+		{name: "truncated concerns", state: "open", model: model, truncated: true, review: reqAdversarialReview{Status: "done", Verdict: "concerns"},
+			want: "; adversarial review flagged concerns", not: "Safety: clear ("},
+		// A review skipped by settlement or missing setup never happened (7049.5).
+		{name: "closed settled skip", state: "done", model: model, review: reqAdversarialReview{Status: "skipped", Error: "request already done"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not finish\n", not: "Safety: clear ("},
+		{name: "unconfigured skip", state: "open", model: model, review: reqAdversarialReview{Status: "skipped", Error: "no OpenLLMs review model configured"},
+			want: "Safety: screen clear (" + model + ") — adversarial review did not run\n", not: "Safety: clear ("},
+		{name: "ineligible skip", state: "open", model: model, review: reqAdversarialReview{Status: "skipped", Error: "brief question without technical proposal"},
+			want: "Safety: clear (" + model + ")\n", not: "did not"},
+		{name: "ineligible unsupported kind skip", state: "open", model: model, review: reqAdversarialReview{Status: "skipped", Error: "unsupported request kind"},
+			want: "Safety: clear (" + model + ")\n", not: "did not"},
+		{name: "truncated closed pending", state: "done", model: model, truncated: true, review: reqAdversarialReview{Status: "pending"},
+			want: "; adversarial review did not finish", not: "Safety: clear ("},
+		{name: "truncated open running", state: "open", model: model, truncated: true, review: reqAdversarialReview{Status: "running"},
+			want: "; adversarial review running", not: "Safety: clear ("},
+		{name: "truncated unconfigured skip", state: "open", model: model, truncated: true, review: reqAdversarialReview{Status: "skipped", Error: "no OpenLLMs review model configured"},
+			want: "; adversarial review did not run", not: "Safety: clear ("},
+		{name: "rules only running", state: "open", review: reqAdversarialReview{Status: "running"},
+			want: "Safety: no rules tripped (rules only — no safety model configured) — adversarial review running\n", not: "Safety: clear ("},
+		{name: "closed error", state: "done", model: model, review: reqAdversarialReview{Status: "error", Error: "gateway down"},
+			want: "Safety: incomplete — automated screen flagged no risks, but adversarial review unavailable; review carefully (" + model + ")\n", not: "Safety: clear ("},
+	} {
+		out := render(tc.state, &reqSafety{Verdict: "clear", Model: tc.model, Truncated: tc.truncated, Current: true}, &tc.review)
+		if !strings.Contains(out, tc.want) || strings.Contains(out, tc.not) {
+			t.Errorf("%s: want %q and not %q in:\n%s", tc.name, tc.want, tc.not, out)
+		}
+	}
+}

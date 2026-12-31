@@ -159,6 +159,27 @@ export interface RequestAdversarialReview {
   updated_at: string
 }
 
+/** Whether a review carries a verdict this client knows, whatever its status. */
+export function hasAdversarialReviewAssessment(
+  review?: RequestAdversarialReview,
+): review is RequestAdversarialReview & { verdict: AdversarialReviewVerdict } {
+  return (
+    review?.verdict === 'appropriate' ||
+    review?.verdict === 'concerns' ||
+    review?.verdict === 'misdirected'
+  )
+}
+
+/**
+ * Whether the review was skipped because the request never warranted one (a
+ * brief question, an unsupported kind), so its absence says nothing about it.
+ */
+export function isIneligibleAdversarialReviewSkip(review?: RequestAdversarialReview): boolean {
+  if (!review || review.status !== 'skipped' || hasAdversarialReviewAssessment(review)) return false
+  const err = review.error ?? ''
+  return err === 'brief question without technical proposal' || err === 'unsupported request kind'
+}
+
 export interface WRequest {
   id: number
   /** R-12 */

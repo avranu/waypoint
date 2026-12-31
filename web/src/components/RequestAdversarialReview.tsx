@@ -1,6 +1,8 @@
 import clsx from 'clsx'
 import { AlertTriangle, CheckCircle2, Lightbulb, OctagonAlert, RotateCw, Scale } from 'lucide-react'
 import {
+  hasAdversarialReviewAssessment,
+  isIneligibleAdversarialReviewSkip,
   useRetryRequestReview,
   type AdversarialReviewVerdict,
   type RequestAdversarialFinding,
@@ -60,18 +62,6 @@ const categoryLabel: Record<RequestAdversarialFinding['category'], string> = {
   completeness: 'Completeness',
 }
 
-function hasReviewAssessment(
-  review?: RequestAdversarialReview,
-): review is RequestAdversarialReview & { verdict: AdversarialReviewVerdict } {
-  return !!review?.verdict && review.verdict in verdictMeta
-}
-
-function isIneligibleSkip(review?: RequestAdversarialReview): boolean {
-  if (!review || review.status !== 'skipped' || hasReviewAssessment(review)) return false
-  const err = review.error ?? ''
-  return err === 'brief question without technical proposal' || err === 'unsupported request kind'
-}
-
 /**
  * Compact status/verdict pill shown inside request list rows (Inbox Waiting on
  * you, Project Agents). Renders purely visual spans so list row button counts
@@ -85,7 +75,7 @@ export function AdversarialReviewBadge({
   open: boolean
 }) {
   if (!review) return null
-  if (hasReviewAssessment(review)) {
+  if (hasAdversarialReviewAssessment(review)) {
     const meta = verdictMeta[review.verdict]
     const Icon = meta.icon
     const count = review.findings?.length ?? 0
@@ -140,13 +130,13 @@ export function RequestAdversarialReviewSection({ r }: { r: WRequest }) {
   const rv = r.adversarial_review
   const retry = useRetryRequestReview(r.ref)
   const open = r.state === 'open'
-  const hasAssessment = hasReviewAssessment(rv)
+  const hasAssessment = hasAdversarialReviewAssessment(rv)
 
   // When an open, eligible request has no review yet (e.g. filed before gateway
   // setup or reopened after a prior settlement skip), offer a compact trigger
   // for people who can decide. Ineligible skips (brief questions) stay quiet.
   if (!rv || (rv.status === 'skipped' && !hasAssessment)) {
-    if (!open || !r.can_decide || isIneligibleSkip(rv)) return null
+    if (!open || !r.can_decide || isIneligibleAdversarialReviewSkip(rv)) return null
     return (
       <section
         aria-label="Adversarial review"

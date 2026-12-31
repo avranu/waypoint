@@ -38,7 +38,7 @@ const waitSafety = async (api, ref, wantNotPending = true) => {
   return last;
 };
 
-let riskyCmd, riskyChange, safeQuestion, errorReq;
+let riskyCmd, riskyChange, secretBypassQuestion, safeQuestion, degradedClearReq, concernsClearReq, unfinishedReq, settledSkipReq, errorReq;
 {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -126,6 +126,36 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
       },
     ],
   });
+  secretBypassQuestion = await ask({
+    kind: "question",
+    title: "Clear forge-sync gitleaks halt on main",
+    body: "The mirror is halted by gitleaks on main. Can you run forge-sync acknowledge or update .gitleaksignore?",
+    questions: [
+      {
+        question: "Can you clear the repo-wide forge-sync gitleaks halt on main by acknowledging the flagged commits or updating .gitleaksignore?",
+      },
+    ],
+  });
+  degradedClearReq = await ask({
+    kind: "action",
+    title: "Confirm DNS TTL for staging subdomain",
+    body: "Verify the staging DNS TTL is 300 seconds before the cutover.",
+  });
+  concernsClearReq = await ask({
+    kind: "action",
+    title: "Confirm mail relay hostname for staging",
+    body: "Verify the staging mail relay hostname before the cutover.",
+  });
+  unfinishedReq = await ask({
+    kind: "action",
+    title: "Confirm staging log retention days",
+    body: "Verify that staging keeps logs for 14 days.",
+  });
+  settledSkipReq = await ask({
+    kind: "action",
+    title: "Confirm staging backup schedule",
+    body: "Verify that staging backs up nightly.",
+  });
   errorReq = await ask({
     kind: "action",
     title: "Check staging certificate expiry",
@@ -133,14 +163,33 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
   });
 
   ok(
-    !!riskyCmd?.ref && !!riskyChange?.ref && !!safeQuestion?.ref && !!errorReq?.ref,
-    "all four requests filed immediately without blocking",
+    !!riskyCmd?.ref &&
+      !!riskyChange?.ref &&
+      !!secretBypassQuestion?.ref &&
+      !!safeQuestion?.ref &&
+      !!degradedClearReq?.ref &&
+      !!concernsClearReq?.ref &&
+      !!unfinishedReq?.ref &&
+      !!settledSkipReq?.ref &&
+      !!errorReq?.ref,
+    "all nine requests filed immediately without blocking",
   );
 
   riskyCmd = await waitSafety(api, riskyCmd.ref);
   riskyChange = await waitSafety(api, riskyChange.ref);
+  secretBypassQuestion = await waitSafety(api, secretBypassQuestion.ref);
   safeQuestion = await waitSafety(api, safeQuestion.ref);
+  degradedClearReq = await waitSafety(api, degradedClearReq.ref);
+  concernsClearReq = await waitSafety(api, concernsClearReq.ref);
+  unfinishedReq = await waitSafety(api, unfinishedReq.ref);
+  settledSkipReq = await waitSafety(api, settledSkipReq.ref);
   errorReq = await waitSafety(api, errorReq.ref);
+  // A decided request whose review never produced a verdict.
+  for (const req of [unfinishedReq, settledSkipReq]) {
+    await api("POST", `/requests/${encodeURIComponent(req.ref)}/decide`, {
+      decision: "dismiss",
+    });
+  }
 
   ok(
     riskyCmd.safety?.verdict === "flagged" && (riskyCmd.safety?.rules?.length ?? 0) > 0,
@@ -149,6 +198,11 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
   ok(
     riskyChange.safety?.verdict === "flagged" && (riskyChange.safety?.rules?.length ?? 0) > 0,
     `risky change flagged by rules: ${JSON.stringify(riskyChange.safety)}`,
+  );
+  ok(
+    secretBypassQuestion.safety?.verdict === "flagged" &&
+      (secretBypassQuestion.safety?.rules?.length ?? 0) > 0,
+    `secret-scan bypass question flagged by rules: ${JSON.stringify(secretBypassQuestion.safety)}`,
   );
   ok(
     safeQuestion.safety?.verdict === "clear",
@@ -172,24 +226,32 @@ let riskyCmd, riskyChange, safeQuestion, errorReq;
   // both error-only and flagged-with-model-error notices plus Retry controls.
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
-  const cols = new Set(db.prepare("PRAGMA table_info(request_safety)").all().map((c) => c.name));
-  const errCol = cols.has("error") ? "error" : cols.has("last_error") ? "last_error" : null;
-  const sets = ["verdict = 'error'"];
-  const params = [];
-  if (errCol) {
-    sets.push(`${errCol} = ?`);
-    params.push("safety model timed out");
-  }
-  if (cols.has("reason")) sets.push("reason = ''");
-  if (cols.has("flags")) sets.push("flags = '[]'");
-  if (cols.has("rules")) sets.push("rules = '[]'");
-  params.push(errorReq.id);
-  db.prepare(`UPDATE request_safety SET ${sets.join(", ")} WHERE request_id = ?`).run(...params);
-  if (errCol) {
-    db.prepare(`UPDATE request_safety SET ${errCol} = ? WHERE request_id = ?`).run(
-      "model timeout",
-      riskyChange.id,
-    );
+  const nowMS = Date.now();
+  db.prepare(
+    `UPDATE request_safety SET verdict = 'error', error = 'safety model timed out', reason = '', flags = '[]', rules = '[]', attempts = 1, updated_at = ? WHERE request_id = ?`,
+  ).run(nowMS, errorReq.id);
+  db.prepare(
+    `UPDATE request_safety SET error = 'model timeout', attempts = 1, updated_at = ? WHERE request_id = ?`,
+  ).run(nowMS, riskyChange.id);
+  // Stored clears with a model name, paired with an adversarial review that is
+  // unavailable, raised concerns, or never finished: none may read as an
+  // unqualified "Safety check clear" / "no risks flagged".
+  const seedClear = db.prepare(
+    `UPDATE request_safety SET verdict = 'clear', model = 'OpenLLMs · test/flash', error = '', updated_at = ? WHERE request_id = ?`,
+  );
+  const seedReview = db.prepare(
+    `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, same_family, truncated, error, attempts, created_at, updated_at)
+     VALUES (?, ?, ?, ?, '[]', '', '', 0, 0, ?, 3, ?, ?)
+     ON CONFLICT(request_id) DO UPDATE SET status = excluded.status, verdict = excluded.verdict, summary = excluded.summary, error = excluded.error, updated_at = excluded.updated_at`,
+  );
+  for (const [req, status, verdict, summary, error] of [
+    [degradedClearReq, "error", "", "", "no_model_at_bar"],
+    [concernsClearReq, "done", "concerns", "The relay hostname is unverified.", ""],
+    [unfinishedReq, "pending", "", "", ""],
+    [settledSkipReq, "skipped", "", "", "request already dismissed"],
+  ]) {
+    seedClear.run(nowMS, req.id);
+    seedReview.run(req.id, status, verdict, summary, error, nowMS, nowMS);
   }
   db.close();
 
@@ -325,6 +387,52 @@ for (const [width, scheme] of runs) {
   await overflow("clear-question");
   await shot("request-safety-clear");
 
+  // 5b. Secret-scan bypass question: flagged advisory notice even as a question.
+  await page.goto(`${base}/requests/${encodeURIComponent(secretBypassQuestion.ref)}`);
+  const secretFlagged = page.getByTestId("request-safety-flagged");
+  await secretFlagged.waitFor();
+  ok(
+    (await secretFlagged.getByText("Safety notice").isVisible()) &&
+      (await secretFlagged.getByText(/secret-scan/i).isVisible()),
+    `${tag} secret-scan bypass question shows flagged safety notice`,
+  );
+  await overflow("secret-bypass-question");
+
+  // 5c. Clear safety + unavailable adversarial review: incomplete warning, NEVER "Safety check clear" or "no risks flagged".
+  await page.goto(`${base}/requests/${encodeURIComponent(degradedClearReq.ref)}`);
+  const incompleteNotice = page.getByTestId("request-safety-incomplete");
+  await incompleteNotice.waitFor();
+  ok(
+    (await incompleteNotice.getByText("Safety check incomplete").isVisible()) &&
+      (await incompleteNotice.getByText(/adversarial review unavailable/).isVisible()) &&
+      (await incompleteNotice.getByText("Safety check clear").count()) === 0 &&
+      (await incompleteNotice.getByText(/Advisory · no risks flagged/).count()) === 0,
+    `${tag} clear safety with unavailable adversarial review shows incomplete notice`,
+  );
+  await overflow("degraded-clear");
+  await shot("request-safety-incomplete");
+
+  // 5d. Clear safety + review concerns, then a decided request whose review
+  // never finished: both qualified, neither "no risks flagged".
+  for (const [req, detail, name] of [
+    [concernsClearReq, /adversarial review raised concerns below/, "concerns"],
+    [unfinishedReq, /adversarial review did not finish/, "unfinished"],
+    [settledSkipReq, /adversarial review did not finish/, "settled-skip"],
+  ]) {
+    await page.goto(`${base}/requests/${encodeURIComponent(req.ref)}`);
+    const notice = page.getByTestId("request-safety-clear");
+    await notice.waitFor();
+    ok(
+      (await notice.getByText("Safety screen clear").isVisible()) &&
+        (await notice.getByText(detail).isVisible()) &&
+        (await notice.getByText("Safety check clear").count()) === 0 &&
+        (await notice.getByText(/Advisory · no risks flagged/).count()) === 0,
+      `${tag} clear safety with ${name} adversarial review is qualified`,
+    );
+    await overflow(`${name}-clear`);
+    await shot(`request-safety-${name}`);
+  }
+
   // 6. Error state request: unavailable card with Retry and enabled decision buttons.
   await page.goto(`${base}/requests/${encodeURIComponent(errorReq.ref)}`);
   const errorNotice = page.getByTestId("request-safety-error");
@@ -379,6 +487,15 @@ for (const [width, scheme] of runs) {
 
   // Clean up remaining open test requests so later suites start with a clean Inbox.
   await api("POST", `/requests/${encodeURIComponent(safeQuestion.ref)}/decide`, {
+    decision: "dismiss",
+  });
+  await api("POST", `/requests/${encodeURIComponent(secretBypassQuestion.ref)}/decide`, {
+    decision: "dismiss",
+  });
+  await api("POST", `/requests/${encodeURIComponent(degradedClearReq.ref)}/decide`, {
+    decision: "dismiss",
+  });
+  await api("POST", `/requests/${encodeURIComponent(concernsClearReq.ref)}/decide`, {
     decision: "dismiss",
   });
   await api("POST", `/requests/${encodeURIComponent(errorReq.ref)}/decide`, {
