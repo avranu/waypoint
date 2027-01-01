@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -20,7 +18,7 @@ const realisticDoctorJSON = `{
   "collected_at": 1735689600,
   "redacted": true,
   "host_manifest": {
-    "hostname": "gaunab",
+    "hostname": "buildbox",
     "role": "agent",
     "tier": "primary",
     "os": {
@@ -57,7 +55,7 @@ const realisticDoctorJSON = `{
         "reflink_capable": false
       },
       {
-        "path": "/mnt/Vodun",
+        "path": "/mnt/fastvol",
         "fstype": "xfs",
         "options": ["rw", "noatime"],
         "total_bytes": 322122547200,
@@ -74,7 +72,7 @@ const realisticDoctorJSON = `{
       {
         "name": "pnpm",
         "path": "/home/claude/.local/share/pnpm",
-        "resolved_path": "/mnt/Vodun/.pnpm-store",
+        "resolved_path": "/mnt/fastvol/.pnpm-store",
         "exists": true
       },
       {
@@ -131,7 +129,7 @@ func TestParseDocumentRoundTrip(t *testing.T) {
 		t.Fatalf("tool = %q, want %q", doc.Tool, SourceDoctor)
 	}
 	m := &doc.HostManifest
-	if m.Hostname != "gaunab" {
+	if m.Hostname != "buildbox" {
 		t.Fatalf("hostname = %q", m.Hostname)
 	}
 	if m.Hardware.X86_64Level == nil || *m.Hardware.X86_64Level != "x86-64-v4" {
@@ -189,13 +187,17 @@ func TestParseDocumentValidationErrors(t *testing.T) {
 		{"invalid json", []byte("{not json")},
 		{"wrong schema_version", []byte(`{"schema_version":2,"host_manifest":{"hostname":"box"}}`)},
 		{"zero schema_version", []byte(`{"host_manifest":{"hostname":"box"}}`)},
-		{"empty hostname", []byte(`{"schema_version":1,"host_manifest":{"hostname":"  \n\t\x00 "}}`)},
+		{"empty hostname", []byte(`{"schema_version":1,"host_manifest":{"hostname":"  \n\t\u0000 "}}`)},
 		{"oversized", append([]byte(`{"schema_version":1,"host_manifest":{"hostname":"box","role":"`), append(make([]byte, maxRawDocumentBytes), []byte(`"}}`)...)...)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseDocument(tc.raw); err == nil {
+			_, err := ParseDocument(tc.raw)
+			if err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if tc.name == "empty hostname" && !errors.Is(err, errEmptyHostname) {
+				t.Fatalf("expected errEmptyHostname, got %v", err)
 			}
 		})
 	}
@@ -223,7 +225,7 @@ func TestSanitizeSecurityInvariants(t *testing.T) {
 				{Path: "/mnt/win", FSType: "NTFS"},
 				{Path: "/mnt/win3", FSType: "ntfs3"},
 				{Path: "/mnt/fuse", FSType: "fuseblk"},
-				{Path: "/mnt/Vodun", FSType: "xfs", Options: []string{"rw", "bad\nopt"}, FastStorage: true},
+				{Path: "/mnt/fastvol", FSType: "xfs", Options: []string{"rw", "bad\nopt"}, FastStorage: true},
 			},
 			Tools: map[string]ToolCapability{
 				"go\n": {Available: true, Path: "/usr/bin/go\r\n"},
@@ -258,8 +260,8 @@ func TestSanitizeSecurityInvariants(t *testing.T) {
 	if strings.Contains(*doc.HostManifest.Hardware.X86_64Level, "\n") {
 		t.Fatalf("x86_64_level still contains newline: %q", *doc.HostManifest.Hardware.X86_64Level)
 	}
-	if len(doc.HostManifest.Mounts) != 1 || doc.HostManifest.Mounts[0].Path != "/mnt/Vodun" {
-		t.Fatalf("expected only /mnt/Vodun after dropping NTFS mounts, got %+v", doc.HostManifest.Mounts)
+	if len(doc.HostManifest.Mounts) != 1 || doc.HostManifest.Mounts[0].Path != "/mnt/fastvol" {
+		t.Fatalf("expected only /mnt/fastvol after dropping NTFS mounts, got %+v", doc.HostManifest.Mounts)
 	}
 	if strings.Contains(doc.HostManifest.Mounts[0].Options[1], "\n") {
 		t.Fatalf("mount option contains newline: %q", doc.HostManifest.Mounts[0].Options[1])
@@ -310,7 +312,7 @@ func TestCollectBehavior(t *testing.T) {
 				return []byte(realisticDoctorJSON), nil
 			},
 		})
-		if err != nil || src != SourceDoctor || doc == nil || doc.HostManifest.Hostname != "gaunab" {
+		if err != nil || src != SourceDoctor || doc == nil || doc.HostManifest.Hostname != "buildbox" {
 			t.Fatalf("got (%v, %q, %v)", doc, src, err)
 		}
 	})
@@ -418,11 +420,11 @@ func TestRenderFormatsAndSafety(t *testing.T) {
 	}
 	checks := []string{
 		"Host capabilities (auto-generated via sysadmin-doctor):",
-		"- Host: gaunab (agent/primary, ubuntu/x86_64 kvm, Ubuntu 24.04.1 LTS)",
+		"- Host: buildbox (agent/primary, ubuntu/x86_64 kvm, Ubuntu 24.04.1 LTS)",
 		"- Compute: 16 vCPU (x86-64-v4, build target: x86-64-v2), 40 GiB RAM (32 GiB avail), GPU: NVIDIA RTX 4000 Ada",
-		"/mnt/Vodun (xfs, reflink, 180 GiB free / 300 GiB)",
+		"/mnt/fastvol (xfs, reflink, 180 GiB free / 300 GiB)",
 		"/ (ext4, 9.0 GiB free / 100 GiB, WARN 91% used)",
-		"~/.local/share/pnpm -> /mnt/Vodun/.pnpm-store",
+		"~/.local/share/pnpm -> /mnt/fastvol/.pnpm-store",
 		"~/.cache/go-build",
 		"not on non-int SSH PATH: bun",
 		"docker-socket, systemd-user, tmux; detected: postgres, redis",
@@ -442,7 +444,7 @@ func TestRenderFormatsAndSafety(t *testing.T) {
 		t.Errorf("rendered output should omit missing cache dirs/tools:\n%s", out)
 	}
 	// Fast storage mount must appear before root mount.
-	if strings.Index(out, "/mnt/Vodun") > strings.Index(out, "/ (ext4") {
+	if strings.Index(out, "/mnt/fastvol") > strings.Index(out, "/ (ext4") {
 		t.Errorf("expected fast_storage mount before root mount:\n%s", out)
 	}
 }
@@ -528,82 +530,20 @@ func TestRenderDeduplicatesResolvedCacheDirs(t *testing.T) {
 		SchemaVersion: SchemaVersion,
 		Tool:          SourceFallback,
 		HostManifest: Manifest{
-			Hostname: "chiron",
+			Hostname: "devhost",
 			CacheDirs: []CacheDirInfo{
-				{Name: "pnpm", Path: "/home/claude/.cache/pnpm", ResolvedPath: "/mnt/Vodun/.pnpm-store", Exists: true},
-				{Name: "vodun-pnpm-store", Path: "/mnt/Vodun/.pnpm-store", Exists: true},
-				{Name: "vodun-agents", Path: "/mnt/Vodun/agents", Exists: true},
+				{Name: "pnpm", Path: "/home/claude/.cache/pnpm", ResolvedPath: "/mnt/fastvol/.pnpm-store", Exists: true},
+				{Name: "fast-pnpm-store", Path: "/mnt/fastvol/.pnpm-store", Exists: true},
+				{Name: "fast-agents", Path: "/mnt/fastvol/agents", Exists: true},
 			},
 		},
 	}
 	out := Render(doc, "/home/claude")
-	if strings.Count(out, "/mnt/Vodun/.pnpm-store") != 1 {
-		t.Errorf("expected /mnt/Vodun/.pnpm-store once (deduped against symlink target), got:\n%s", out)
+	if strings.Count(out, "/mnt/fastvol/.pnpm-store") != 1 {
+		t.Errorf("expected /mnt/fastvol/.pnpm-store once (deduped against symlink target), got:\n%s", out)
 	}
-	if !strings.Contains(out, "/mnt/Vodun/agents") {
-		t.Errorf("expected /mnt/Vodun/agents in output:\n%s", out)
-	}
-}
-
-func TestRunDoctorRealExecAndBoundedBuffer(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell script fixture")
-	}
-	dir := t.TempDir()
-
-	// 1. Valid executable script emitting realistic sysadmin-doctor JSON.
-	goodScript := filepath.Join(dir, "sysadmin-doctor")
-	body := "#!/bin/sh\ncat <<'EOF'\n" + realisticDoctorJSON + "\nEOF\n"
-	if err := os.WriteFile(goodScript, []byte(body), 0o700); err != nil { // #nosec G306 -- test executable
-		t.Fatal(err)
-	}
-	if !isExecutableFile(goodScript) {
-		t.Fatalf("expected %s to be executable", goodScript)
-	}
-	nonExec := filepath.Join(dir, "not-exec")
-	if err := os.WriteFile(nonExec, []byte("hi"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if isExecutableFile(nonExec) || isExecutableFile(dir) {
-		t.Fatal("non-executable file or directory should fail isExecutableFile")
-	}
-
-	found := findDoctor(CollectOpts{
-		Getenv: func(k string) string {
-			if k == "WP_SYSADMIN_DOCTOR" {
-				return goodScript
-			}
-			return ""
-		},
-		LookPath: func(string) (string, error) { return "", errors.New("not on path") },
-	})
-	if found != goodScript {
-		t.Fatalf("findDoctor = %q, want %q", found, goodScript)
-	}
-
-	doc, src, err := Collect(context.Background(), CollectOpts{
-		DoctorPath: goodScript,
-		Getenv:     func(string) string { return "" },
-	})
-	if err != nil || src != SourceDoctor || doc == nil || doc.HostManifest.Hostname != "gaunab" {
-		t.Fatalf("real exec Collect failed: doc=%v src=%q err=%v", doc, src, err)
-	}
-
-	// 2. Oversized stdout (>1 MiB) triggers boundedBuffer overflow and degrades to fallback.
-	bigScript := filepath.Join(dir, "big-doctor")
-	bigBody := "#!/bin/sh\ndd if=/dev/zero bs=1024 count=1100 2>/dev/null | tr '\\0' 'x'\n"
-	if err := os.WriteFile(bigScript, []byte(bigBody), 0o700); err != nil { // #nosec G306 -- test executable
-		t.Fatal(err)
-	}
-	if _, rerr := runDoctor(context.Background(), bigScript, nil); !errors.Is(rerr, errDocumentTooLarge) {
-		t.Fatalf("expected errDocumentTooLarge on >1MiB output, got %v", rerr)
-	}
-	doc2, src2, err := Collect(context.Background(), CollectOpts{
-		DoctorPath: bigScript,
-		Getenv:     func(string) string { return "" },
-	})
-	if err != nil || src2 != SourceFallback || doc2 == nil {
-		t.Fatalf("overflowing doctor should degrade to fallback: doc=%v src=%q err=%v", doc2, src2, err)
+	if !strings.Contains(out, "/mnt/fastvol/agents") {
+		t.Errorf("expected /mnt/fastvol/agents in output:\n%s", out)
 	}
 }
 

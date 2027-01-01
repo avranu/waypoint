@@ -1053,7 +1053,7 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,
-			Context:  c.sessionStartContextWithHost(c.withTidyHint("", in), c.hostManifestForHook(), kit),
+			Context:  c.sessionStartContextWithHost(c.withTidyHint("", in), c.hostManifestForHook(in), kit),
 		}
 	}
 	text := c.withTidyHint(res.Text, in)
@@ -1074,7 +1074,7 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 	return harness.Reply{
 		Event:    harness.EventSessionStart,
 		RawEvent: in.RawEvent,
-		Context:  c.sessionStartContextWithHost(joinParts(res.Instructions, text), c.hostManifestForHook(), kit),
+		Context:  c.sessionStartContextWithHost(joinParts(res.Instructions, text), c.hostManifestForHook(in), kit),
 	}
 }
 
@@ -1082,10 +1082,6 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 func buildSessionStartContext(text, kit string) string {
 	ctx, _ := buildSessionStartContextTracked(text, kit)
 	return ctx
-}
-
-func (c *cli) sessionStartContext(text, kit string) string {
-	return c.sessionStartContextWithHost(text, "", kit)
 }
 
 func (c *cli) sessionStartContextWithHost(text, hostCap, kit string) string {

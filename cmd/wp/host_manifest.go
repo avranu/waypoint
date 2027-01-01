@@ -146,9 +146,18 @@ func (c *cli) readHostManifestCache() *cachedHostManifest {
 	}
 	if entry.Version != hostManifestCacheVersion ||
 		entry.Document.SchemaVersion != hostmanifest.SchemaVersion ||
-		entry.Document.HostManifest.Hostname == "" ||
-		strings.TrimSpace(entry.Rendered) == "" ||
 		entry.RefreshedAt.IsZero() {
+		return nil
+	}
+	// Reject future timestamps so a tampered or skewed cache cannot stay fresh
+	// indefinitely and suppress refreshes (Audit #7571.1).
+	if hostManifestNow().Sub(entry.RefreshedAt) < 0 {
+		return nil
+	}
+	// Always re-sanitize Document and re-render from sanitized fields rather
+	// than trusting cached Rendered text from disk (Audit #7571.1 / #7571.5).
+	entry.Document.Sanitize()
+	if entry.Document.HostManifest.Hostname == "" {
 		return nil
 	}
 	if host := currentHostManifestHostname(); host != "" {
@@ -159,6 +168,11 @@ func (c *cli) readHostManifestCache() *cachedHostManifest {
 		} else if !sameShortHostname(entry.Document.HostManifest.Hostname, host) {
 			return nil
 		}
+	}
+	home, _ := os.UserHomeDir()
+	entry.Rendered = hostmanifest.Render(&entry.Document, home)
+	if strings.TrimSpace(entry.Rendered) == "" {
+		return nil
 	}
 	return &entry
 }
@@ -180,6 +194,9 @@ func (c *cli) hostManifestCacheState() (entry *cachedHostManifest, fresh, usable
 		return nil, false, false
 	}
 	age := hostManifestNow().Sub(entry.RefreshedAt)
+	if age < 0 {
+		return nil, false, false
+	}
 	if age < hostManifestTTL {
 		return entry, true, true
 	}
@@ -261,11 +278,13 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 	stamp := c.hostManifestRefreshStampPath()
 	if raw, err := os.ReadFile(stamp); err == nil { // #nosec G304 -- fixed filename inside Waypoint's own config dir
 		if ts, perr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw))); perr == nil {
-			if now.Sub(ts) < hostManifestRefreshCooldown {
+			if age := now.Sub(ts); age >= 0 && age < hostManifestRefreshCooldown {
 				return
 			}
-		} else if fi, serr := os.Stat(stamp); serr == nil && now.Sub(fi.ModTime()) < hostManifestRefreshCooldown {
-			return
+		} else if fi, serr := os.Stat(stamp); serr == nil {
+			if age := now.Sub(fi.ModTime()); age >= 0 && age < hostManifestRefreshCooldown {
+				return
+			}
 		}
 	}
 	exe, err := selfExe()
@@ -279,6 +298,30 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 	_ = os.WriteFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
 }
 
+// hostManifestSessionUnattended reports whether the SessionStart belongs to an
+// unattended session where Waypoint's PreToolUse guard blocks systemd-run
+// (Audit #7571.2).
+func (c *cli) hostManifestSessionUnattended(in hookEventInput) bool {
+	if strings.TrimSpace(os.Getenv("WAYPOINT_UNATTENDED")) != "" ||
+		strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP")) != "" ||
+		strings.TrimSpace(os.Getenv("WP_TASK")) != "" {
+		return true
+	}
+	return in.SessionID != "" && !c.state.Unattended[in.SessionID].IsZero()
+}
+
+func renderHostManifestForSession(doc *hostmanifest.Document, home string, unattended bool) string {
+	if doc == nil {
+		return ""
+	}
+	if !unattended {
+		return hostmanifest.Render(doc, home)
+	}
+	cp := *doc
+	cp.HostManifest.Conventions.BackgroundDevServer = ""
+	return hostmanifest.Render(&cp, home)
+}
+
 // hostManifestForHook returns the rendered host-capability block for
 // SessionStart hooks without blocking on external probes:
 //   - Fresh cache (<15m): served directly from disk without spawning probes.
@@ -287,7 +330,7 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 //   - Cold/expired cache: triggers a detached background refresh and runs a
 //     bounded pure-Go fallback (150ms ceiling) so a hung mount never stalls
 //     SessionStart.
-func (c *cli) hostManifestForHook() (out string) {
+func (c *cli) hostManifestForHook(in hookEventInput) (out string) {
 	defer func() {
 		if r := recover(); r != nil {
 			out = ""
@@ -298,17 +341,22 @@ func (c *cli) hostManifestForHook() (out string) {
 	if hostmanifest.Disabled(os.Getenv) {
 		return ""
 	}
+	unattended := c.hostManifestSessionUnattended(in)
+	home, _ := os.UserHomeDir()
 	if cached, fresh, usable := c.hostManifestCacheState(); usable {
 		if !fresh {
 			c.maybeRefreshHostManifestInBackground()
 		}
+		if unattended {
+			return renderHostManifestForSession(&cached.Document, home, true)
+		}
 		return cached.Rendered
 	}
 	c.maybeRefreshHostManifestInBackground()
-	return runBoundedColdHookFallback(hostManifestColdHookBudget)
+	return runBoundedColdHookFallback(hostManifestColdHookBudget, unattended)
 }
 
-func runBoundedColdHookFallback(budget time.Duration) string {
+func runBoundedColdHookFallback(budget time.Duration, unattended bool) string {
 	home, _ := os.UserHomeDir()
 	collectFn := hostManifestCollectFn
 	ver := version
@@ -332,7 +380,7 @@ func runBoundedColdHookFallback(budget time.Duration) string {
 			ch <- ""
 			return
 		}
-		ch <- hostmanifest.Render(doc, home)
+		ch <- renderHostManifestForSession(doc, home, unattended)
 	}()
 	select {
 	case rendered := <-ch:

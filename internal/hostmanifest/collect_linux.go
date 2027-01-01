@@ -13,26 +13,24 @@ import (
 	"syscall"
 )
 
-// knownDataMounts lists well-known fast agent data volumes in priority order
-// (single source of truth for mount discovery and extra cache probing).
-var knownDataMounts = []string{
-	"/mnt/Vodun",
-	"/mnt/gaunab-data",
+// localMountFSTypes are local block/filesystem types safe for fallback Statfs
+// probing (explicitly excluding network filesystems like NFS/CIFS/SSHFS and
+// NTFS/FUSE so a hung network mount never blocks hook fallback).
+var localMountFSTypes = map[string]bool{
+	"ext4":  true,
+	"xfs":   true,
+	"btrfs": true,
+	"zfs":   true,
+	"f2fs":  true,
 }
 
-var knownDataMountSet = map[string]bool{
-	"/mnt/Vodun":       true,
-	"/mnt/gaunab-data": true,
-}
-
-var knownExtraCaches = []struct {
-	name string
-	path string
-}{
-	{"vodun-pnpm-store", "/mnt/Vodun/.pnpm-store"},
-	{"vodun-agents", "/mnt/Vodun/agents"},
-	{"vodun-claude", "/mnt/Vodun/claude"},
-	{"gaunab-data", "/mnt/gaunab-data"},
+func isDiscoverableDataMount(mp string) bool {
+	for _, prefix := range []string{"/mnt/", "/srv/", "/data/"} {
+		if rest, ok := strings.CutPrefix(mp, prefix); ok && rest != "" && !strings.Contains(rest, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 func collectPlatform(doc *Document, opts CollectOpts) {
@@ -50,10 +48,15 @@ func collectPlatform(doc *Document, opts CollectOpts) {
 	m.Mounts = readLinuxMounts()
 
 	caches := homeCacheDirs(opts.HomeDir)
-	for _, extra := range knownExtraCaches {
-		cd := inspectCacheDir(extra.name, extra.path)
-		if cd.Exists {
-			caches = append(caches, cd)
+	for _, mt := range m.Mounts {
+		if mt.Path == "/" || !mt.FastStorage {
+			continue
+		}
+		for _, sub := range []string{".pnpm-store", "agents"} {
+			cd := inspectCacheDir(filepath.Base(mt.Path)+"-"+strings.TrimPrefix(sub, "."), filepath.Join(mt.Path, sub))
+			if cd.Exists {
+				caches = append(caches, cd)
+			}
 		}
 	}
 	m.CacheDirs = caches
@@ -274,8 +277,8 @@ func readLinuxMounts() []MountCapability {
 		options []string
 	}
 	// Keep the last entry per path so a real filesystem shadows rootfs on "/".
-	byPath := make(map[string]rawMount, len(knownDataMounts)+1)
-	order := append(append([]string(nil), knownDataMounts...), "/")
+	byPath := make(map[string]rawMount, 4)
+	var order []string
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -284,27 +287,27 @@ func readLinuxMounts() []MountCapability {
 			continue
 		}
 		mp := unescapeMountPath(fields[1])
-		if mp != "/" && !knownDataMountSet[mp] {
+		if mp != "/" && !isDiscoverableDataMount(mp) {
 			continue
 		}
-		fstype := fields[2]
-		if isExcludedFSType(fstype) || fstype == "rootfs" {
+		fstype := strings.ToLower(fields[2])
+		if !localMountFSTypes[fstype] || isExcludedFSType(fstype) {
 			continue
+		}
+		if _, seen := byPath[mp]; !seen {
+			order = append(order, mp)
 		}
 		byPath[mp] = rawMount{
 			source:  fields[0],
 			path:    mp,
-			fstype:  fstype,
+			fstype:  fields[2],
 			options: strings.Split(fields[3], ","),
 		}
 	}
 
 	out := make([]MountCapability, 0, len(byPath))
 	for _, p := range order {
-		rm, ok := byPath[p]
-		if !ok {
-			continue
-		}
+		rm := byPath[p]
 		var st syscall.Statfs_t
 		if err := syscall.Statfs(rm.path, &st); err != nil || st.Bsize <= 0 {
 			continue
@@ -344,7 +347,7 @@ func readLinuxMounts() []MountCapability {
 			InodesTotal:       files,
 			InodesAvail:       ffree,
 			InodesUsedPercent: inodesUsedPct,
-			FastStorage:       knownDataMountSet[rm.path] || isNonRotationalDevice(rm.source),
+			FastStorage:       isNonRotationalDevice(rm.source) || (isDiscoverableDataMount(rm.path) && (lowerFS == "xfs" || lowerFS == "btrfs")),
 			ReflinkCapable:    lowerFS == "xfs" || lowerFS == "btrfs",
 		})
 	}

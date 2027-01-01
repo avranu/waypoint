@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -578,12 +579,12 @@ func (s *Service) GetAgentFile(ctx context.Context, actor *Actor, forgeID int64,
 
 // MachineReport is what `wp` reports about the machine it runs on.
 type MachineReport struct {
-	Machine      string                 `json:"machine"`
-	OS           string                 `json:"os"`
-	WPVersion    string                 `json:"wp_version"`
-	Files        []MachineFile          `json:"files"`
-	Checks       []SetupCheck           `json:"checks"`
-	HostManifest *hostmanifest.Document `json:"host_manifest,omitempty"`
+	Machine      string          `json:"machine"`
+	OS           string          `json:"os"`
+	WPVersion    string          `json:"wp_version"`
+	Files        []MachineFile   `json:"files"`
+	Checks       []SetupCheck    `json:"checks"`
+	HostManifest json.RawMessage `json:"host_manifest,omitempty"`
 }
 
 // MachineFile is one of a machine's agent files, its path relative to the
@@ -668,21 +669,22 @@ func (s *Service) ReportMachine(ctx context.Context, actor *Actor, in MachineRep
 	fj, _ := json.Marshal(files)
 	cj, _ := json.Marshal(checks)
 	hmJSON := ""
-	if in.HostManifest != nil {
-		if in.HostManifest.SchemaVersion != hostmanifest.SchemaVersion {
-			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "unsupported_schema", "schema_version", in.HostManifest.SchemaVersion)
+	if raw := bytes.TrimSpace(in.HostManifest); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		var hdr struct {
+			SchemaVersion uint32 `json:"schema_version"`
+		}
+		if err := json.Unmarshal(raw, &hdr); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "invalid_json", "err", err)
+		} else if hdr.SchemaVersion != hostmanifest.SchemaVersion {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "unsupported_schema", "schema_version", hdr.SchemaVersion)
+		} else if doc, err := hostmanifest.ParseDocument(raw); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "invalid_document", "err", err)
+		} else if encoded, err := json.Marshal(doc); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "marshal_error", "err", err)
+		} else if len(encoded) > hostmanifest.MaxDocumentBytes {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "oversized", "bytes", len(encoded))
 		} else {
-			doc := *in.HostManifest
-			doc.Sanitize()
-			if doc.HostManifest.Hostname == "" {
-				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "empty_hostname")
-			} else if raw, err := json.Marshal(&doc); err != nil {
-				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "marshal_error", "err", err)
-			} else if len(raw) > hostmanifest.MaxDocumentBytes {
-				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "oversized", "bytes", len(raw))
-			} else {
-				hmJSON = string(raw)
-			}
+			hmJSON = string(encoded)
 		}
 	}
 	return s.write(ctx, actor, func(t *tx) error {
