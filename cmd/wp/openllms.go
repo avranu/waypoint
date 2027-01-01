@@ -351,13 +351,18 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 
 	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
 	smallModel := false
-	if inference && len(bodyBytes) > 0 {
+	if inference {
 		if p.passThroughBody {
 			// Server-proxied jobs apply routing policy authoritatively on
 			// Waypoint server (prepareOpenLLMsProxyBody); avoid double-applying
 			// routing here and only inspect "model" to track primary vs small_model
-			// (audit #7549.3).
-			smallModel = isOpenLLMsSmallModelRequest(bodyBytes, p.routing.PrimaryModel)
+			// (audit #7549.3, c13167).
+			isSmall, err := isOpenLLMsSmallModelRequest(bodyBytes, p.routing.PrimaryModel)
+			if err != nil {
+				writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			smallModel = isSmall
 		} else {
 			injected, isSmall, err := injectOpenLLMsRouting(bodyBytes, p.routing)
 			if err != nil {
@@ -569,15 +574,19 @@ func isOpenLLMsAllowedRequest(method, subPath string) bool {
 	}
 }
 
-func isOpenLLMsSmallModelRequest(body []byte, primaryModel string) bool {
-	var doc struct {
-		Model string `json:"model"`
+func isOpenLLMsSmallModelRequest(body []byte, primaryModel string) (bool, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
+		return false, fmt.Errorf("invalid JSON request body")
 	}
-	if json.Unmarshal(body, &doc) != nil {
-		return false
+	var reqModel string
+	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
+		if err := json.Unmarshal(rawModel, &reqModel); err != nil {
+			return false, fmt.Errorf("invalid JSON request body")
+		}
 	}
 	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-	return opencode.IsOpenLLMsFreeModel(doc.Model) && !strings.EqualFold(strings.TrimSpace(primaryModel), freeID)
+	return opencode.IsOpenLLMsFreeModel(reqModel) && !strings.EqualFold(strings.TrimSpace(primaryModel), freeID), nil
 }
 
 func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error) {

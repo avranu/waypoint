@@ -1092,3 +1092,128 @@ func TestInjectOpenLLMsRoutingStripsClientPolicy(t *testing.T) {
 		t.Errorf("loopback routing merged untrusted client key routing.custom: %+v", rt)
 	}
 }
+
+// TestServerProxiedLoopbackRejectsMalformedInferenceBodies proves c13167:
+// the server-proxied (passThroughBody) loopback proxy rejects malformed,
+// empty, non-object, or non-string-model inference bodies with 400 locally
+// without forwarding them upstream or clobbering primary servedModel/lastError.
+func TestServerProxiedLoopbackRejectsMalformedInferenceBodies(t *testing.T) {
+	clearLocalOpenLLMsEnv(t)
+
+	var (
+		mu        sync.Mutex
+		callCount int
+	)
+	wpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		callCount++
+		mu.Unlock()
+		var doc map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&doc); err != nil || doc == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "bad/malformed")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"bad_body","message":"upstream saw malformed body"}}`))
+			return
+		}
+		if doc["model"] == "free" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "small/model")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"small_down","message":"small model unavailable"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-code")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer wpSrv.Close()
+
+	c := &cli{cfg: Config{Server: wpSrv.URL, Token: "runner-tok"}}
+	p := &runnerProc{c: c, serverOpenLLMsProxy: true}
+	drv, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Permission: "edit_run",
+		JobID:      88,
+	}, "Fix tests", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver: %v", err)
+	}
+	defer drv.close()
+
+	var cfg struct {
+		Provider struct {
+			OpenLLMs struct {
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+			} `json:"openllms"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(drv.env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+		t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT: %v", err)
+	}
+
+	post := func(body string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, cfg.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+cfg.Provider.OpenLLMs.Options.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /chat/completions %q: %v", body, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// 1. Seed primary servedModel with a valid primary call.
+	if resp := post(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("primary status = %d, want 200", resp.StatusCode)
+	}
+	if got := drv.servedModel(); got != "deepseek/deepseek-v4.1-code" {
+		t.Fatalf("servedModel = %q, want deepseek/deepseek-v4.1-code", got)
+	}
+
+	// 2. Malformed, empty, non-object, and non-string-model bodies must be
+	// rejected with 400 locally without calling upstream or polluting primary telemetry.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"malformed_json", `{not-json`},
+		{"null_json", `null`},
+		{"array_json", `[]`},
+		{"empty_body", ``},
+		{"non_string_model", `{"model":123,"messages":[]}`},
+	} {
+		resp := post(tc.body)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+		}
+		if got := drv.servedModel(); got != "deepseek/deepseek-v4.1-code" {
+			t.Errorf("%s: servedModel clobbered to %q", tc.name, got)
+		}
+		if _, _, _, ferr := drv.finish(nil); ferr != nil && strings.Contains(ferr.Error(), "bad_body") {
+			t.Errorf("%s: drv.finish recorded upstream error %v", tc.name, ferr)
+		}
+	}
+	mu.Lock()
+	if callCount != 1 {
+		t.Errorf("upstream callCount = %d after malformed bodies, want 1 (none forwarded)", callCount)
+	}
+	mu.Unlock()
+
+	// 3. Valid small-model call still forwards without overwriting primary telemetry.
+	if resp := post(`{"model":"free","messages":[{"role":"user","content":"title"}]}`); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("small_model status = %d, want 503", resp.StatusCode)
+	}
+	if got := drv.servedModel(); got != "deepseek/deepseek-v4.1-code" {
+		t.Errorf("servedModel clobbered by small_model to %q", got)
+	}
+	if _, _, _, ferr := drv.finish(nil); ferr != nil && strings.Contains(ferr.Error(), "small_down") {
+		t.Errorf("drv.finish recorded small_model error %v", ferr)
+	}
+}
