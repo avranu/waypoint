@@ -256,7 +256,12 @@ export async function runSingleAttempt({
   let workerExited = false;
   let activeProbeCancel = null;
 
-  const logStream = fs.createWriteStream(logPath, { flags: 'a' });
+  // The step directory is bind-mounted rw into the worker, so a compromised
+  // worker could replace the log with a symlink to a host path. O_NOFOLLOW
+  // makes the host-side open fail instead of writing through the link.
+  const logStream = fs.createWriteStream(logPath, {
+    flags: fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
+  });
   logStream.on('error', () => {});
   logStream.write(
     `\n=== VERIFY WORKER START title=${title} model=${model} sandbox=${sandboxTag} stepDir=${stepDir} at ${new Date(startedAt).toISOString()} ===\n`
@@ -539,7 +544,13 @@ export async function runValidatedStage({
     let lastTransient = false;
 
     for (const model of models) {
-      clearStaleOutput(outputFile);
+      if (!clearStaleOutput(outputFile)) {
+        // Never launch a worker (or validate any file) while a stale prior
+        // result may remain on disk.
+        lastError = `Refusing to run ${model}: could not remove stale output file ${outputFile}`;
+        lastTransient = false;
+        continue;
+      }
       const attempt = await attemptRunner({
         config,
         model,
@@ -596,7 +607,9 @@ export async function runValidatedStage({
       }
 
       // Only treat as rate-limited AFTER failing to produce valid final JSON!
-      if (attempt.rateLimited) {
+      // A worker that merely *discusses* a 429 and then timed out is NOT a
+      // confirmed quota exhaustion — never count timeouts toward the paid fallback.
+      if (attempt.rateLimited && !attempt.timedOut) {
         rateLimitedCount++;
         lastError = `Rate/quota limit on ${model}: ${attempt.rateLimitMatch}`;
         lastTransient = true;
@@ -608,7 +621,11 @@ export async function runValidatedStage({
 
       // One constrained JSON-only recovery turn (only if the worker exited cleanly with bad/missing JSON).
       if (attempt.ok && !attempt.timedOut) {
-        clearStaleOutput(outputFile);
+        if (!clearStaleOutput(outputFile)) {
+          lastError = `Refusing recovery turn on ${model}: could not remove stale output file ${outputFile}`;
+          lastTransient = false;
+          continue;
+        }
         const recoveryPrompt = [
           prompt,
           '',
@@ -650,7 +667,7 @@ export async function runValidatedStage({
             logPath,
           };
         }
-        if (recAttempt.rateLimited) {
+        if (recAttempt.rateLimited && !recAttempt.timedOut) {
           rateLimitedCount++;
           lastError = `Rate/quota limit on ${model} recovery: ${recAttempt.rateLimitMatch}`;
           lastTransient = true;

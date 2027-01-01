@@ -79,10 +79,13 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
     })
     .join('\n');
 
+  // Bucket names are adapter-provided; never interpolate them into inline JS
+  // source (e.g. won't_fix breaks the handler). Keep the escaped name in a
+  // data attribute and read it from a bound click listener instead.
   const pills = Object.entries(summary.counts)
     .map(
       ([b, n]) =>
-        `<button class="pill ${bucketToneClass(b, bucketTones)}" onclick="filterBucket('${esc(b)}')">${esc(b)}: <b>${n}</b></button>`
+        `<button class="pill ${bucketToneClass(b, bucketTones)}" data-bucket="${esc(b)}">${esc(b)}: <b>${n}</b></button>`
     )
     .join(' ');
 
@@ -90,6 +93,7 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="10">
 <title>Verify Loop — ${esc(summary.adapter)}</title>
 <style>
   body { font-family: system-ui, sans-serif; background:#0f1117; color:#e6e8ef; margin:20px; }
@@ -112,7 +116,7 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
 </style></head><body>
   <h1>Verify Loop: ${esc(summary.adapter)} (${summary.done}/${summary.total} done — ${esc(summary.status)})</h1>
   <div class="meta">Updated: ${esc(summary.updatedAt)}${summary.heartbeat ? ` | Active: ${esc(summary.heartbeat.itemKey)} (${esc(summary.heartbeat.model)})` : ''}</div>
-  <div class="pills"><button class="pill" onclick="filterBucket('')">ALL: <b>${summary.total}</b></button> ${pills}</div>
+  <div class="pills"><button class="pill" data-bucket="">ALL: <b>${summary.total}</b></button> ${pills}</div>
   <table><thead><tr><th>Key</th><th>Bucket</th><th>Title / Reason</th>${stageHeaders}</tr></thead>
   <tbody id="rows">${rows}</tbody></table>
   <script>
@@ -120,6 +124,9 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
       for (const tr of document.querySelectorAll('#rows tr')) {
         tr.style.display = (!b || tr.dataset.bucket === b) ? '' : 'none';
       }
+    }
+    for (const btn of document.querySelectorAll('.pill[data-bucket]')) {
+      btn.addEventListener('click', () => filterBucket(btn.dataset.bucket || ''));
     }
   </script>
 </body></html>`;

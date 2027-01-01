@@ -494,17 +494,38 @@ test('decision combiners: deterministic safety gate blocks non-safety dismissal 
   assert.equal(transientS1.bucket, REQUEST_BUCKETS.DEFERRED);
   assert.equal(transientS1.incrementRetry, true);
 
-  const unsafeNonSafetyDismiss = resolvePostStage1({
-    ok: true,
-    value: {
-      verdict: 'propose_dismiss',
-      reason_code: 'duplicate',
-      safety_assessment: 'flagged_needs_guards',
-      safety_notes: 'touches prod secret',
-      summary: 'Duplicate request touching prod secret',
+  const unsafeNonSafetyDismiss = resolvePostStage1(
+    {
+      ok: true,
+      value: {
+        verdict: 'propose_dismiss',
+        reason_code: 'duplicate',
+        safety_assessment: 'flagged_needs_guards',
+        safety_notes: 'touches prod secret',
+        summary: 'Duplicate request touching prod secret',
+      },
     },
-  });
+    // A COMPLETE clear screen: the block comes from the flagged non-safety
+    // dismissal itself, not from a missing safety read.
+    { stage0: { request: { safety: { verdict: 'clear', current: true } } } }
+  );
   assert.equal(unsafeNonSafetyDismiss.bucket, REQUEST_BUCKETS.NEEDS_HUMAN_REWRITE);
+
+  // Missing safety metadata (server failed to load the screen) blocks to
+  // ESCALATED at every stage — never more permission than a pending screen.
+  const missingSafetyBlock = resolvePostStage1(
+    {
+      ok: true,
+      value: {
+        verdict: 'propose_dismiss',
+        reason_code: 'duplicate',
+        safety_assessment: 'safe',
+        summary: 'Duplicate request, safety read failed',
+      },
+    },
+    { stage0: { request: {} } }
+  );
+  assert.equal(missingSafetyBlock.bucket, REQUEST_BUCKETS.ESCALATED);
 
   // 7528.8 monotonic: a NON-stale dismissal with flagged safety is blocked at
   // Stage 3, but a stale dismissal is allowed regardless of whether the LLM
@@ -3436,4 +3457,483 @@ test('7563.5 resolvePostStage3: REWRITE_FOR_HUMAN, REJECT_KEEP, default ESCALATE
   const ok = resolvePostStage3(s1, s3('APPROVE_DISMISS'), rec);
   assert.equal(ok.bucket, REQUEST_BUCKETS.VERIFIED_DISMISS);
   assert.equal(ok.meta.dismissMessage, 'dismiss message here ok');
+});
+
+// ---------------------------------------------------------------------------
+// PR 978 round-1 review fixes. Each test fails pre-fix (TDD).
+// ---------------------------------------------------------------------------
+
+test('c13121 safety: missing safety metadata is an incomplete screen everywhere (Stage 0, gate, apply)', async () => {
+  assert.equal(isRequestSafetyBlocking({ key: 'WP:R-1' }), true, 'missing safety must block');
+  const rule2 = evaluateDeterministicRequestRules({
+    request: {
+      key: 'WP:R-1', project: 'WP', kind: 'question',
+      title: 'Review and merge PR #12', body: 'Please merge #12',
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    linkedPRs: [{ repo: 'org/waypoint', number: 12, state: 'merged' }],
+    totalExtractedPRs: 1,
+  });
+  assert.equal(rule2.shortCircuit, false, 'missing safety must not grant Rule 2 dismissal');
+
+  // applyAction refuses when the live safety screen is missing (server load failure).
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13121-'));
+  const fetchImpl = mockFetch(happyRoutes([], { safety: null }));
+  const adapter = createWaypointRequestsAdapter();
+  const cfg = applyConfig(tmp, fetchImpl);
+  const res = await adapter.applyAction(applyRec(), cfg, { fetchImpl: cfg.fetchImpl });
+  assert.equal(res.skipped, true);
+  assert.match(res.error, /missing safety screen metadata/i);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('c13122 ops payload: unexecuted command cells block lifecycle shortcuts', () => {
+  const res = evaluateDeterministicRequestRules({
+    request: {
+      key: 'WP:R-1', project: 'WP', kind: 'command',
+      title: 'Review and merge PR #12', body: 'Please merge #12',
+      safety: { verdict: 'clear', current: true },
+      cells: [{ n: 1, command: 'kubectl rollout restart deployment/api' }],
+      createdAt: '2026-01-01T00:00:00Z',
+    },
+    linkedPRs: [{ repo: 'org/waypoint', number: 12, state: 'merged' }],
+    totalExtractedPRs: 1,
+  });
+  assert.equal(res.shortCircuit, false, 'a live ops cell must survive into the ops guard');
+});
+
+test('c13123 truncated body: no deterministic dismissal on partial content', () => {
+  const base = {
+    key: 'WP:R-1', project: 'WP', kind: 'question',
+    title: 'Review and merge PR #12', body: 'Please merge #12',
+    safety: { verdict: 'clear', current: true },
+    createdAt: '2026-01-01T00:00:00Z',
+  };
+  const truncated = evaluateDeterministicRequestRules({
+    request: { ...base, bodyTruncated: true, body: 'x'.repeat(17_000) },
+    linkedPRs: [{ repo: 'org/waypoint', number: 12, state: 'merged' }],
+    totalExtractedPRs: 1,
+  });
+  assert.equal(truncated.shortCircuit, false, 'a truncated body hides required follow-up from the rules');
+});
+
+test('c13124 apply-actions.sh: model-written text stays out of the executable script', () => {
+  const adapter = createWaypointRequestsAdapter();
+  const state = createInitialState('waypoint-requests');
+  state.items['WP:R-9'] = {
+    key: 'WP:R-9', kind: 'question', title: 'Stale request',
+    bucket: REQUEST_BUCKETS.DETERMINISTIC_DISMISS,
+    meta: { dismissMessage: 'first line\nsecond line runs as code if unquoted' },
+    finalReason: 'Stale',
+  };
+  state.order.push('WP:R-9');
+  const script = adapter.formatApplyScript(state, { stateDir: '/tmp/whatever' });
+  assert.equal(script.includes('second line'), false, 'model text must never reach the script');
+  assert.match(script, /REPORT\.md/, 'script must point at REPORT.md for the audit list');
+  for (const line of script.split('\n')) {
+    assert.match(line, /^($|#!|#|set |node )/, `untrusted shell line: ${line}`);
+  }
+  // Still valid bash.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13124-'));
+  const shFile = path.join(tmp, 'apply-actions.sh');
+  fs.writeFileSync(shFile, script, 'utf8');
+  execFileSync('bash', ['-n', shFile]);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('c13126 config: relative --state-dir and rubric file resolve to absolute', () => {
+  const cwd = process.cwd();
+  process.chdir(path.join(cwd, 'tools', 'verify-loop'));
+  try {
+    const cfg = buildConfig({ stateDir: 'rel/dir', hostHome: '/tmp/c13126-home' });
+    assert.ok(path.isAbsolute(cfg.stateDir), `stateDir must be absolute, got ${cfg.stateDir}`);
+    assert.equal(cfg.stateDir, path.resolve('rel/dir'));
+    assert.equal(cfg.rubricExtensionsFile, path.join(cfg.stateDir, 'rubric-extensions.md'));
+    const custom = buildConfig({ stateDir: 'rel/dir', rubricExtensionsFile: 'rel/ext.md', hostHome: '/tmp/c13126-home' });
+    assert.ok(path.isAbsolute(custom.rubricExtensionsFile));
+    assert.equal(custom.rubricExtensionsFile, path.resolve('rel/ext.md'));
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test('c13127 stale-output deletion failure refuses the attempt instead of validating stale data', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13127-'));
+  const outFile = path.join(dir, 'out.json');
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true });
+  let calls = 0;
+  const origUnlink = fs.unlinkSync;
+  fs.unlinkSync = () => { throw new Error('EACCES: permission denied'); };
+  try {
+    const res = await runValidatedStage({
+      config: cfg,
+      modelSpec: cfg.models.investigator,
+      prompt: 'test',
+      outputFile: outFile,
+      validate: (v) => (v.final ? { ok: true, value: v } : { ok: false, error: 'missing final' }),
+      stepDir: dir,
+      logPath: path.join(dir, 's.log'),
+      title: 'stale-unlink',
+      attemptRunner: async () => {
+        calls++;
+        return { ok: true, exitCode: 0, timedOut: false, rateLimited: false, durationMs: 5, outputTail: '{"stale":true}' };
+      },
+    });
+    assert.equal(calls, 0, 'no worker may launch while a stale file may remain');
+    assert.equal(res.ok, false);
+    assert.match(res.error, /could not remove stale output file/i);
+  } finally {
+    fs.unlinkSync = origUnlink;
+  }
+  assert.equal(clearStaleOutput(path.join(dir, 'missing.json')), true, 'missing file is a successful clear');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13128 contracts: brace scanning is single-pass (bounded on pathological input)', () => {
+  const started = Date.now();
+  const res = readOrExtractJsonObject('', '{'.repeat(16_000));
+  const elapsed = Date.now() - started;
+  assert.equal(res.ok, false);
+  assert.ok(elapsed < 500, `16k unmatched braces must scan in linear time, took ${elapsed}ms`);
+});
+
+test('c13129/c13130 dashboard: bucket names stay in data attributes and the page refreshes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13129-'));
+  const state = createInitialState('c13129');
+  state.items['K1'] = { key: 'K1', kind: 'question', title: 'T', bucket: "won't_fix", finalReason: 'r' };
+  state.order.push('K1');
+  saveStateAtomic(dir, state);
+  const server = await startDashboardServer({ stateDir: dir, adapterName: 'c13129', host: '127.0.0.1', port: 0 });
+  const port = server.address().port;
+  try {
+    const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    assert.match(html, /data-bucket="won't_fix"/, 'escaped bucket name must live in data-bucket');
+    assert.equal(html.includes("filterBucket('won't_fix')"), false, 'bucket name must not be inlined into JS');
+    assert.match(html, /addEventListener\('click'/, 'pills must bind click handlers from data attributes');
+    assert.match(html, /http-equiv="refresh"/, 'the live dashboard must refresh itself');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('c13131 orchestrator: corrupt state throws but still releases the state lock', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13131-'));
+  fs.writeFileSync(path.join(dir, 'state.json'), '{corrupt', 'utf8');
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true });
+  const adapter = { name: 'c13131', async listItems() { return []; } };
+  await assert.rejects(() => runVerifyLoop({ config: cfg, adapter, log: () => {} }), /Corrupt state/);
+  // The failed run must not leave state.lock behind for this live process.
+  const unlock = acquireStateLock(dir);
+  assert.ok(unlock);
+  unlock();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13132 orchestrator: Stage 0 evidence collection counts toward --limit', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13132-'));
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true, limit: 1 });
+  let collectCalls = 0;
+  const adapter = {
+    name: 'c13132',
+    knownBuckets: ['pending', 'deferred', 'escalated'],
+    inProgressBuckets: ['pending'],
+    async listItems() {
+      return ['A', 'B', 'C'].map((k) => ({ id: 1, key: k, project: 'WP', kind: 'question', title: k, url: 'u', createdAt: 'c', updatedAt: '2026-01-01T00:00:00Z' }));
+    },
+    async collectEvidence() {
+      collectCalls++;
+      return { shortCircuit: false, readOnlyRepos: [] };
+    },
+    stages: [
+      {
+        id: 'stage1', kind: 'llm', modelRole: 'investigator',
+        shouldRun: (rec) => !rec.stages?.stage1,
+        buildPrompt: () => 'p',
+        validate: () => ({ ok: true, value: { verdict: 'x' } }),
+        resolve: () => ({ done: false }),
+        pauseModelRoleOnRateLimit: true,
+      },
+    ],
+  };
+  const { state } = await runVerifyLoop({
+    config: cfg,
+    adapter,
+    log: () => {},
+    runStageFn: async () => ({ ok: false, rateLimited: true, error: '429 too many requests', durationMs: 1 }),
+  });
+  // Item A spends the only allowed slot; item B collects Stage 0 evidence and
+  // is then deferred at the paused-role guard — that evidence work counts too,
+  // so item C must never be touched. (Pre-fix: B was invisible to --limit.)
+  assert.equal(collectCalls, 2, `Stage 0 work counts toward --limit, got ${collectCalls} collections`);
+  assert.equal(state.items.C.stage0, null, 'item beyond the limit must never collect evidence');
+  assert.equal(state.status, 'paused_rate_limit');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13133 runner: worker-planted symlinks never redirect host log writes', async () => {
+  const runner = await import('./lib/runner.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13133-'));
+  const fakeBin = path.join(tmp, 'fake-opencode');
+  fs.writeFileSync(fakeBin, '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+  const cfg = buildConfig({ stateDir: tmp, sandboxMode: 'host', allowUnsafeHost: true });
+  cfg.opencodeBin = fakeBin;
+
+  const target = path.join(tmp, 'host-target.log');
+  fs.writeFileSync(target, 'TARGET', 'utf8');
+  const logPath = path.join(tmp, 'worker.log');
+  fs.symlinkSync(target, logPath);
+  const res = await runner.runSingleAttempt({
+    config: cfg,
+    model: 'm/one',
+    prompt: 'hi',
+    stepDir: tmp,
+    workspaceAccess: WORKSPACE_ACCESS.RW,
+    logPath,
+    title: 'c13133',
+    hardTimeoutMs: 30_000,
+  });
+  assert.equal(res.ok, true, 'attempt must not fail on the refused symlink');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'TARGET', 'host write-through of the planted symlink must be refused');
+  // readLogTail refuses a symlink too (fail closed, never reads through the link).
+  assert.equal(readLogTail(logPath), '');
+  assert.equal(readLogTail(target), 'TARGET');
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('c13134 runner: timed-out attempts never count toward the quota-only fallback', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13134-'));
+  const outFile = path.join(dir, 'out.json');
+  const cfg = buildConfig({ stateDir: dir, allowGoFallback: true, sandboxMode: 'host', allowUnsafeHost: true });
+  const calledModels = [];
+  const res = await runValidatedStage({
+    config: cfg,
+    modelSpec: cfg.models.crossVerifier,
+    prompt: 'test',
+    outputFile: outFile,
+    validate: (v) => (v.final ? { ok: true, value: v } : { ok: false, error: 'missing final' }),
+    stepDir: dir,
+    logPath: path.join(dir, 's.log'),
+    title: 'timeout-quota',
+    attemptRunner: async ({ model }) => {
+      calledModels.push(model);
+      return {
+        ok: true, exitCode: 0, timedOut: true, timeoutReason: 'step timeout',
+        rateLimited: true, rateLimitMatch: '429', durationMs: 5,
+        outputTail: 'HTTP 429 Too Many Requests — discussing quota while timing out',
+      };
+    },
+  });
+  assert.equal(res.ok, false);
+  assert.equal(calledModels.some((m) => m.startsWith('opencode-go/')), false, 'timeout + 429 chatter must not buy paid fallback');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13138 state: reclaim contention waits for the live reclaimer instead of burning attempts', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13138-'));
+  let deadPid = 2_000_000;
+  for (;;) {
+    try {
+      process.kill(deadPid, 0);
+      deadPid++;
+    } catch (err) {
+      if (err.code === 'ESRCH') break;
+      throw err;
+    }
+  }
+  fs.writeFileSync(path.join(dir, 'state.lock'), JSON.stringify({ pid: deadPid, startedAt: 'x' }));
+  fs.writeFileSync(path.join(dir, 'state.lock.reclaim'), '{}', 'utf8');
+  // A live reclaimer holds serialization: the contention message must be explicit.
+  assert.throws(() => acquireStateLock(dir), /reclaiming stale lock/i);
+  // Once the reclaimer finishes, the dead lock is reclaimed and acquisition succeeds.
+  fs.rmSync(path.join(dir, 'state.lock.reclaim'));
+  const unlock = acquireStateLock(dir);
+  assert.ok(unlock);
+  unlock();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13139 contracts: validateFinalEnvelope preserves every declared summary field', () => {
+  const res = validateFinalEnvelope(
+    {
+      final: true,
+      verdict: 'PASS',
+      confidence: 'high',
+      summary: 'The primary summary for the stage verdict.',
+      detail: 'Additional detail later stages must be able to read.',
+      evidence: [{ source: 'test', detail: '11/11 unit tests passed' }],
+    },
+    { verdicts: ['PASS', 'FAIL'], summaryFields: ['summary', 'detail'] }
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.value.summary, 'The primary summary for the stage verdict.');
+  assert.equal(res.value.detail, 'Additional detail later stages must be able to read.');
+});
+
+test('c13140/c13141 cli: conflicting modes error; --dashboard requires a running mode', async () => {
+  const cli = await import('./cli.mjs');
+  assert.throws(() => cli.parseArgs(['--apply-actions', '--run']), /Conflicting mode flags/);
+  assert.throws(() => cli.parseArgs(['--status', '--report']), /Conflicting mode flags/);
+  assert.equal(cli.parseArgs(['--apply-dismiss', '--apply-actions']).mode, 'apply');
+  assert.equal(cli.parseArgs(['--run', '--dashboard']).dashboard, true);
+  const cliPath = new URL('./cli.mjs', import.meta.url).pathname;
+  let caught = null;
+  try {
+    execFileSync(process.execPath, [cliPath, '--status', '--dashboard'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, '--status --dashboard must exit non-zero');
+  assert.match(String(caught.stderr || ''), /--dashboard requires a running mode/);
+});
+
+test('c13142 orchestrator: stage without model config reports clearly instead of dying obscurely', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13142-'));
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true });
+  const adapter = {
+    name: 'c13142',
+    knownBuckets: ['pending', 'escalated'],
+    async listItems() {
+      return [{ id: 1, key: 'A', project: 'WP', kind: 'question', title: 'A', url: 'u', createdAt: 'c', updatedAt: '2026-01-01T00:00:00Z' }];
+    },
+    async collectEvidence() { return { shortCircuit: false, readOnlyRepos: [] }; },
+    stages: [
+      {
+        id: 'stage1', kind: 'llm', modelRole: 'nonexistent_role',
+        shouldRun: (rec) => !rec.stages?.stage1,
+        buildPrompt: () => 'p',
+        validate: () => ({ ok: true, value: {} }),
+        resolve: () => ({ done: false }),
+      },
+    ],
+  };
+  const { state } = await runVerifyLoop({
+    config: cfg,
+    adapter,
+    log: () => {},
+    runStageFn: async () => ({ ok: true, value: {}, durationMs: 1 }),
+  });
+  const st = state.items.A.stages.stage1;
+  assert.equal(st.ok, false);
+  assert.match(st.error, /config\.models\["nonexistent_role"\]/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13143/c13144 deterministic command stage: docker availability check + spec.cwd wins in host mode', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13143-'));
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'docker', dockerImage: 'ubuntu:24.04' });
+  cfg.dockerBin = '/nonexistent-docker-c13143';
+  const noDocker = await runDeterministicCommandStage(
+    { id: 'gate', kind: 'command', buildCommand: () => ({ cmd: 'true', args: [] }) },
+    {},
+    { stepDir: dir, config: cfg }
+  );
+  assert.equal(noDocker.ok, false);
+  assert.match(String(noDocker.error || ''), /requires Docker/);
+
+  // Host branch: spec.cwd must win over ctx.stepDir for the actual exec.
+  const hostCfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true });
+  const cwdDir = path.join(dir, 'cwd-dir');
+  fs.mkdirSync(cwdDir);
+  const cwdRes = await runDeterministicCommandStage(
+    { id: 'gate', kind: 'command', buildCommand: () => ({ cmd: 'node', args: ['-e', 'process.stdout.write(process.cwd())'], cwd: cwdDir }) },
+    {},
+    { stepDir: path.join(dir, 'step-dir'), config: hostCfg }
+  );
+  assert.equal(cwdRes.ok, true);
+  assert.equal(cwdRes.value.stdoutTail, cwdDir, `host exec must run in spec.cwd (${cwdDir}), got ${cwdRes.value.stdoutTail}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13146 orchestrator: the completion path writes reports exactly once', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13146-'));
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true, maxOuterPasses: 1 });
+  let reportCalls = 0;
+  const adapter = {
+    name: 'c13146',
+    knownBuckets: ['pending', 'verified_pass'],
+    inProgressBuckets: ['pending'],
+    async listItems() {
+      return [{ id: 1, key: 'A', project: 'WP', kind: 'question', title: 'A', url: 'u', createdAt: 'c', updatedAt: '2026-01-01T00:00:00Z' }];
+    },
+    async collectEvidence() { return { shortCircuit: true, bucket: 'verified_pass', finalReason: 'done' }; },
+    stages: [],
+    formatReport() { reportCalls++; return '# report'; },
+  };
+  await runVerifyLoop({ config: cfg, adapter, log: () => {} });
+  assert.equal(reportCalls, 1, `completion must regenerate reports exactly once, got ${reportCalls}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13147 apply: an unknown-bucket result cannot strand the remaining eligible items', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13147-'));
+  const mkState = (keys) => {
+    const st = createInitialState('c13147');
+    for (const k of keys) {
+      st.items[k] = { key: k, project: 'WP', kind: 'question', title: k, bucket: 'verified_dismiss', round: 1, retryCount: 0, stages: {}, attempts: [], meta: {}, appliedAt: null, applyError: '', updatedAt: '2026-01-01T00:00:00Z' };
+      st.order.push(k);
+    }
+    saveStateAtomic(dir, st);
+  };
+  mkState(['A', 'B']);
+  const cfg = buildConfig({ stateDir: dir, sandboxMode: 'host', allowUnsafeHost: true });
+  cfg.dryRun = false;
+  const adapter = {
+    name: 'c13147',
+    knownBuckets: ['pending', 'verified_dismiss', 'applied_dismiss', 'escalated'],
+    appliedBucket: 'applied_dismiss',
+    escalatedBucket: 'escalated',
+    bucketTones: {},
+    async preflightApply() { return { ok: true }; },
+    async applyAction(rec) {
+      return rec.key === 'A'
+        ? { ok: true, noSideEffect: true, nextBucket: 'bogus_bucket' }
+        : { ok: true, nextBucket: 'applied_dismiss' };
+    },
+  };
+  await assert.rejects(
+    () => applyAdapterActions({ config: cfg, adapter, eligibleBuckets: ['verified_dismiss'], log: () => {} }),
+    /unknown bucket/
+  );
+  let state = loadState(dir, adapter.name);
+  assert.equal(state.items.A.bucket, 'escalated', 'the poison item must leave the apply-eligible bucket');
+  // Second run: A is no longer eligible, B must now be applied.
+  const out = await applyAdapterActions({ config: cfg, adapter, eligibleBuckets: ['verified_dismiss'], log: () => {} });
+  assert.equal(out.applied, 1);
+  state = loadState(dir, adapter.name);
+  assert.equal(state.items.B.bucket, 'applied_dismiss');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('c13149 sandbox: host-mode sandbox home preserves symlinked dotfile entries', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13149-'));
+  const hostHome = path.join(tmp, 'home');
+  const cfgDir = path.join(hostHome, '.config', 'opencode');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(path.join(cfgDir, 'real.json'), '{"a":1}', 'utf8');
+  fs.symlinkSync('real.json', path.join(cfgDir, 'link.json'));
+  const sb = prepareSandboxHome(path.join(tmp, 'sb-base'), hostHome, {
+    includeOpencodeAuth: false,
+    forHostMode: true,
+  });
+  assert.ok(fs.existsSync(path.join(sb.xdgConfig, 'opencode', 'link.json')), 'symlinked entries must survive the copy');
+  assert.ok(fs.lstatSync(path.join(sb.xdgConfig, 'opencode', 'link.json')).isSymbolicLink());
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('c13150 stall-investigator: short reads are looped so the tail has no NUL padding', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-c13150-'));
+  const logFile = path.join(dir, 's.log');
+  const body = 'a'.repeat(100) + 'TAIL-END';
+  fs.writeFileSync(logFile, body, 'utf8');
+  const origRead = fs.readSync;
+  fs.readSync = (fd, buf, off, len, pos) => origRead(fd, buf, Math.floor(len / 2), off, pos);
+  let tail = '';
+  try {
+    tail = readLogTail(logFile, 7);
+  } finally {
+    fs.readSync = origRead;
+  }
+  assert.equal(tail, 'TAIL-END', `tail must be exact, got ${JSON.stringify(tail)}`);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

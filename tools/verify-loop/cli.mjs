@@ -48,15 +48,28 @@ export function parseArgs(argv) {
     includeDeterministic: true,
     includeVerified: true,
   };
+  const MODE_FLAGS = {
+    '--run': 'run',
+    '--stage0-only': 'stage0-only',
+    '--cross-verify-only': 'cross-verify-only',
+    '--status': 'status',
+    '--report': 'report',
+    '--dashboard-only': 'dashboard',
+    '--apply-dismiss': 'apply',
+    '--apply-actions': 'apply',
+  };
+  let modeFlag = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--run') opts.mode = 'run';
-    else if (a === '--stage0-only') opts.mode = 'stage0-only';
-    else if (a === '--cross-verify-only') opts.mode = 'cross-verify-only';
-    else if (a === '--status') opts.mode = 'status';
-    else if (a === '--report') opts.mode = 'report';
-    else if (a === '--dashboard-only') opts.mode = 'dashboard';
-    else if (a === '--apply-dismiss' || a === '--apply-actions') opts.mode = 'apply';
+    if (Object.prototype.hasOwnProperty.call(MODE_FLAGS, a)) {
+      // Conflicting mode flags must error instead of silently last-flag-wins
+      // (e.g. `--apply-actions --run` would skip the apply with exit 0).
+      if (modeFlag && opts.mode !== MODE_FLAGS[a]) {
+        throw new Error(`Conflicting mode flags: ${modeFlag} and ${a}; choose exactly one mode`);
+      }
+      opts.mode = MODE_FLAGS[a];
+      modeFlag = a;
+    }
     else if (a === '--dashboard') opts.dashboard = true;
     else if (a === '--allow-go-fallback') opts.allowGoFallback = true;
     else if (a === '--allow-unsafe-host') opts.allowUnsafeHost = true;
@@ -103,6 +116,12 @@ Options:
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const RUN_MODES = new Set(['run', 'stage0-only', 'cross-verify-only']);
+  if (opts.dashboard && !RUN_MODES.has(opts.mode)) {
+    throw new Error(
+      `--dashboard requires a running mode (--run, --stage0-only, or --cross-verify-only); use --dashboard-only to serve the dashboard without running`
+    );
+  }
   const factory = ADAPTERS[opts.adapter];
   if (!factory) {
     console.error(`Unknown adapter "${opts.adapter}". Available: ${Object.keys(ADAPTERS).join(', ')}`);

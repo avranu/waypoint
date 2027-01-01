@@ -336,9 +336,13 @@ function mentionsPrNumber(text, prNumber) {
  */
 export function isRequestSafetyBlocking(request) {
   const safety = request?.safety || null;
-  if (safety) {
+  // The server omits `safety` when loading safety notices fails
+  // (internal/core/request_safety.go). A missing screen is an INCOMPLETE
+  // screen: it must not grant more permission than an explicit pending one.
+  if (!safety) return true;
+  {
     const v = String(safety.verdict || '').toLowerCase();
-    if (v && v !== 'clear') return true;
+    if (v !== 'clear') return true;
     if (safety.current === false) return true;
   }
   const adv = request?.adversarialReview || request?.adversarial_review || null;
@@ -357,8 +361,11 @@ export function isRequestSafetyBlocking(request) {
  */
 export function isServerSafetyIncomplete(recOrRequest) {
   const safety = recOrRequest?.stage0?.request?.safety || recOrRequest?.safety || null;
-  if (!safety) return false;
+  // Missing safety metadata means the server failed to load the screen —
+  // treat it exactly like a pending screen (fail closed).
+  if (!safety) return true;
   const v = String(safety.verdict || '').toLowerCase();
+  if (!v) return true;
   return v === 'pending' || v === 'error' || safety.current === false;
 }
 
@@ -441,13 +448,46 @@ export function evaluateDeterministicRequestRules({
   const title = String(request.title || '');
   const body = String(request.body || '');
   const fullText = `${title}\n${body}`;
-  const isOpsOrPostMergeTask = NON_PR_BLOCKER_OPS_RE.test(fullText);
+  // Operation payloads (command cells, patch diffs, tool input, questions,
+  // notes) are executable/operational content too: a command request titled
+  // "Review and merge PR #12" whose cell runs `kubectl rollout restart` must
+  // hit the ops guard, not a lifecycle shortcut. Bounded to stay cheap.
+  const payloadText = [
+    fullText,
+    ...(request.cells || []).flatMap((c) => [c?.command || '', c?.label || '', c?.dir || '']),
+    ...(request.files || []).flatMap((f) => [f?.path || '', f?.diff || '']),
+    request.tool ? `${request.tool.name || ''} ${request.tool.input || ''}` : '',
+    ...(request.questions || []).flatMap((q) => [
+      q?.question || '',
+      ...(q?.choices || []).map((c) => `${c?.label || ''} ${c?.description || ''}`),
+    ]),
+    request.note || '',
+    request.followup ? JSON.stringify(request.followup) : '',
+  ]
+    .join('\n')
+    .slice(0, 256 * 1024);
+  const isOpsOrPostMergeTask = NON_PR_BLOCKER_OPS_RE.test(payloadText);
   const safetyBlocked = isRequestSafetyBlocking(request);
 
   // A failed detail fetch means the payload is a stripped list row: NEVER
   // short-circuit on partial data (missing issue/cells/questions could
   // otherwise manufacture a false Rule 3/5 proof).
   if (request.fetchError) {
+    return {
+      shortCircuit: false,
+      deterministicDismiss: false,
+      ruleId: null,
+      reasonCode: '',
+      finalReason: '',
+      deterministicReason: '',
+      dismissMessage: '',
+    };
+  }
+
+  // A truncated body means the full request text is NOT visible to the rules
+  // (maxBodyChars < server max), so no deterministic proof can be complete.
+  // Block every Stage 0 shortcut rather than dismissing on partial content.
+  if (request.bodyTruncated === true) {
     return {
       shortCircuit: false,
       deterministicDismiss: false,
@@ -2092,17 +2132,11 @@ export function createWaypointRequestsAdapter() {
         '',
         `node ${shQuote(cliPath)} --adapter waypoint-requests --state-dir ${shQuote(config.stateDir || '')} --apply-actions "$@"`,
         '',
-        '# --- Reference list of currently queued dismissals (for human audit only) ---',
+        '# The queued dismissal list (keys + human audit notes) lives in REPORT.md —',
+        '# never embed model-written text here: a line break in a comment would',
+        '# terminate the comment and execute as shell code.',
+        '',
       ];
-      for (const bucket of [REQUEST_BUCKETS.DETERMINISTIC_DISMISS, REQUEST_BUCKETS.VERIFIED_DISMISS]) {
-        const items = state.order.map((k) => state.items[k]).filter((it) => it && it.bucket === bucket);
-        lines.push(`# === ${bucket} (${items.length}) ===`);
-        for (const it of items) {
-          const msg = (it.meta?.dismissMessage || it.finalReason || 'Triaged stale/obsolete').slice(0, 240);
-          lines.push(`# wp request dismiss ${shQuote(it.key)} -m ${shQuote(`[${bucket}] ${msg}`)}`);
-        }
-      }
-      lines.push('');
       return lines.join('\n');
     },
 
@@ -2201,9 +2235,15 @@ export function createWaypointRequestsAdapter() {
         }
         // Re-check safety screen (RescreenRequestSafety can update safety
         // without bumping updated_at): verdict change, stale current=false,
+        // missing metadata on either side (server failed to load the screen),
         // or an adversarial_review verdict change all fail closed.
         const prevSafety = String(rec.stage0?.request?.safety?.verdict || '').toLowerCase();
         const liveSafety = String(live.safety?.verdict || '').toLowerCase();
+        if (!rec.stage0?.request?.safety || !live.safety || !prevSafety || !liveSafety) {
+          return skipped(
+            `Request ${rec.key} is missing safety screen metadata (stage0=${prevSafety || 'missing'}, live=${liveSafety || 'missing'}); refusing dismissal without a complete screen`
+          );
+        }
         if (liveSafety !== prevSafety) {
           return skipped(
             `Request ${rec.key} safety verdict changed since Stage 0 (${prevSafety || 'none'} -> ${liveSafety}); re-triage before dismissing`

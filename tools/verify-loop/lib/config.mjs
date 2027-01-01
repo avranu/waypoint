@@ -52,7 +52,9 @@ export function buildConfig(overrides = {}) {
   const adapterName = overrides.adapter || 'waypoint-requests';
   const stateDir =
     overrides.stateDir ||
-    path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
+    path.resolve(
+      path.join(hostHome, '.cache', 'wp-verify-loop', adapterName)
+    );
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
 
@@ -71,7 +73,10 @@ export function buildConfig(overrides = {}) {
     adapter: adapterName,
     stateDir,
     rubricExtensionsFile:
-      overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md'),
+      overrides.rubricExtensionsFile ||
+      path.resolve(
+        path.join(stateDir, 'rubric-extensions.md')
+      ),
     workspaceAccess: overrides.workspaceAccess || 'ro',
     hostHome,
     projectsRoot: overrides.projectsRoot || '/projects',

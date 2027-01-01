@@ -159,6 +159,16 @@ function copyDirRecursive(src, dst) {
     const d = path.join(dst, entry.name);
     if (entry.isDirectory()) copyDirRecursive(s, d);
     else if (entry.isFile()) fs.copyFileSync(s, d);
+    else if (entry.isSymbolicLink()) {
+      // Dotfile managers (stow/chezmoi) commonly symlink config entries;
+      // recreate the link so the sandboxed home matches the host instead of
+      // silently dropping files the host actually has.
+      try {
+        fs.symlinkSync(fs.readlinkSync(s), d);
+      } catch {
+        // Best-effort: skip links that cannot be recreated.
+      }
+    }
   }
 }
 

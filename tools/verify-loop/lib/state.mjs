@@ -69,6 +69,20 @@ export function acquireStateLock(stateDir) {
     }
   };
 
+  // A failed reclaim usually means another live reclaimer holds serialization
+  // right now. Wait briefly (bounded) for it to finish and retry, so transient
+  // two-launcher contention doesn't surface as "could not acquire after 3
+  // attempts". Returns true when the dead lock was removed (caller retries
+  // the exclusive create), false when contention persists.
+  const blockingWait = new Int32Array(new SharedArrayBuffer(4));
+  const reclaimWithWait = () => {
+    for (let i = 0; i < 40; i++) {
+      if (reclaimStaleLock()) return true;
+      Atomics.wait(blockingWait, 0, 0, 50); // up to ~2s total
+    }
+    return reclaimStaleLock();
+  };
+
   /**
    * Serialized stale-lock reclaim: only the process that atomically creates
    * `${file}.reclaim` ('wx', >10s-stale reclaim files cleaned up) may unlink
@@ -152,12 +166,20 @@ export function acquireStateLock(stateDir) {
       if (!inc.corrupt && inc.pid) {
         if (liveness(inc.pid) === 'live') throw holdsLock(inc.pid, inc.startedAt);
         // Dead PID: reclaim under the sibling reclaim lock, then retry.
-        reclaimStaleLock();
+        if (!reclaimWithWait()) {
+          throw new Error(
+            `Another verify-loop process is reclaiming stale lock ${file} right now (pid=${process.pid}); retry shortly`
+          );
+        }
         continue;
       }
       const ageMs = inc.stat ? Date.now() - inc.stat.mtimeMs : Infinity;
       if (ageMs < 5000) throw freshEmptyLock(ageMs);
-      reclaimStaleLock();
+      if (!reclaimWithWait()) {
+        throw new Error(
+          `Another verify-loop process is reclaiming stale lock ${file} right now (pid=${process.pid}); retry shortly`
+        );
+      }
       continue;
     }
     try {

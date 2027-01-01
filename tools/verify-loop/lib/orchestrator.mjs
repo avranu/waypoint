@@ -9,6 +9,7 @@ import {
   buildSanitizedWaypointEnv,
   buildSandboxInvocation,
   cleanupSandboxHome,
+  isDockerAvailable,
   prepareSandboxHome,
   sanitizeContainerName,
   selectDockerImage,
@@ -130,16 +131,25 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
   if (validateSandboxMode(mode) === SANDBOX_MODES.DOCKER) {
     // Zero-egress Docker sandbox for deterministic gates — never fall back to
     // a direct host exec in docker mode (fail closed instead).
+    if (!isDockerAvailable(dockerBinFor(ctx, config))) {
+      return failResult(
+        new Error(
+          `Fail-closed sandbox error: deterministic command stage requires Docker but "${dockerBinFor(ctx, config)}" is not available (or the daemon is unreachable). Pass sandboxMode=host explicitly to override.`
+        )
+      );
+    }
     let built;
     let specTimeoutMs = 10 * 60_000;
     try {
       built = buildDeterministicCommandInvocation(stage, rec, ctx);
       specTimeoutMs = built.spec.timeoutMs || specTimeoutMs;
+      // 32 MiB buffer: git diff --stat / go test -v on large trees exceed the 1 MiB Node default.
       const out = execFileSync(built.cmd, built.args, {
-        cwd: ctx.stepDir,
+        cwd: built.spec.cwd || ctx.stepDir,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: specTimeoutMs,
+        maxBuffer: 32 * 1024 * 1024,
       });
       return {
         ok: true,
@@ -186,6 +196,7 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: spec.timeoutMs || 10 * 60_000,
+      maxBuffer: 32 * 1024 * 1024,
       env: { ...process.env, ...buildSanitizedWaypointEnv(ephemeralSb) },
     });
     return {
@@ -230,10 +241,12 @@ export async function runVerifyLoop({
   log = (msg) => process.stdout.write(`${msg}\n`),
 }) {
   const unlock = acquireStateLock(config.stateDir);
-  const state = loadState(config.stateDir, adapter.name);
   let pausedModelRoles = new Set();
+  let state = null;
 
   try {
+    // Load inside the try so a corrupt-state throw still releases the lock.
+    state = loadState(config.stateDir, adapter.name);
     state.status = 'running';
     if (!state.startedAt) state.startedAt = new Date().toISOString();
 
@@ -295,6 +308,7 @@ export async function runVerifyLoop({
         const stepDir = itemStepDir(config.stateDir, rec.key);
         fs.mkdirSync(stepDir, { recursive: true });
         const evidenceFile = path.join(stepDir, 'evidence.json');
+        let stage0Worked = false;
 
         // --- STAGE 0: Deterministic evidence collection (0 LLM tokens) ---
         if (!rec.stage0 && needsStage0) {
@@ -349,6 +363,7 @@ export async function runVerifyLoop({
             continue;
           }
           rec.stage0 = stage0;
+          stage0Worked = true;
           fs.writeFileSync(evidenceFile, JSON.stringify(stage0, null, 2) + '\n', 'utf8');
 
           if (stage0.shortCircuit) {
@@ -440,28 +455,46 @@ export async function runVerifyLoop({
             log(`[${st.id}:command] Running deterministic gate on ${rec.key}...`);
             result = await runCommandStageFn(st, rec, stageCtx);
           } else {
-            const modelSpec = config.models[st.modelRole];
-            const prompt = st.buildPrompt(rec, stageCtx);
-            const validateGrounding =
-              typeof st.validateGrounding === 'function' ? (val) => st.validateGrounding(val, rec) : null;
-            log(`[${st.id}:${st.modelRole}] Running on ${rec.key}...`);
-            result = await runStageFn({
-              config,
-              modelSpec,
-              prompt,
-              outputFile: outFile,
-              validate: st.validate,
-              validateGrounding,
-              stepDir,
-              writableRepos,
-              readOnlyRepos,
-              workspaceAccess: st.workspaceAccess || config.workspaceAccess || WORKSPACE_ACCESS.RO,
-              rubricExtensionsFile: config.rubricExtensionsFile,
-              rubricWritable: Boolean(st.rubricWritable),
-              logPath: logFile,
-              title: `${st.id}-${rec.key}`,
-              onHeartbeat,
-            });
+            const modelSpec = st.modelRole ? config.models?.[st.modelRole] : undefined;
+            if (!modelSpec) {
+              // Fail clearly instead of running a model-less attempt loop:
+              // surface the misconfigured stage through the normal resolve
+              // failure path so the item defers instead of dying obscurely.
+              result = {
+                ok: false,
+                error: `Stage "${st.id}" requires config.models["${st.modelRole ?? '(missing modelRole)'}"] but none is defined (stage kind=${st.kind || 'llm'}); fix the adapter stage or CLI config`,
+                durationMs: 0,
+                model: st.modelRole || null,
+                value: {
+                  final: true,
+                  verdict: 'ERROR',
+                  stdoutTail: '',
+                  stderrTail: 'missing model config',
+                },
+              };
+            } else {
+              const prompt = st.buildPrompt(rec, stageCtx);
+              const validateGrounding =
+                typeof st.validateGrounding === 'function' ? (val) => st.validateGrounding(val, rec) : null;
+              log(`[${st.id}:${st.modelRole}] Running on ${rec.key}...`);
+              result = await runStageFn({
+                config,
+                modelSpec,
+                prompt,
+                outputFile: outFile,
+                validate: st.validate,
+                validateGrounding,
+                stepDir,
+                writableRepos,
+                readOnlyRepos,
+                workspaceAccess: st.workspaceAccess || config.workspaceAccess || WORKSPACE_ACCESS.RO,
+                rubricExtensionsFile: config.rubricExtensionsFile,
+                rubricWritable: Boolean(st.rubricWritable),
+                logPath: logFile,
+                title: `${st.id}-${rec.key}`,
+                onHeartbeat,
+              });
+            }
           }
 
           ranAnyStage = true;
@@ -520,7 +553,9 @@ export async function runVerifyLoop({
           }
         }
 
-        if (ranAnyStage) {
+        if (ranAnyStage || stage0Worked) {
+          // Count an item once when Stage 0 performed work, even if no later
+          // stage runs (e.g. its model role was paused by a rate limit) — see --limit.
           totalProcessed++;
           passProcessed++;
           if (passProcessed % 5 === 0) writeReports(config, adapter, state);
@@ -555,9 +590,12 @@ export async function runVerifyLoop({
 
     state.heartbeat = null;
     saveHeartbeatAtomic(config.stateDir, null);
-    const summary = writeReports(config, adapter, state);
     const inProgress = adapter.inProgressBuckets || [CORE_BUCKETS.PENDING, CORE_BUCKETS.DEFERRED];
-    const remaining = inProgress.reduce((acc, b) => acc + (summary.counts[b] || 0), 0);
+    const preSummary = summarizeState(state, {
+      knownBuckets: adapter.knownBuckets || [],
+      inProgressBuckets: inProgress,
+    });
+    const remaining = inProgress.reduce((acc, b) => acc + (preSummary.counts[b] || 0), 0);
     if (remaining === 0) {
       state.status = 'completed';
       state.completedAt = new Date().toISOString();
@@ -570,14 +608,16 @@ export async function runVerifyLoop({
     const finalSummary = writeReports(config, adapter, state);
     return { state, summary: finalSummary };
   } catch (err) {
-    state.status = 'error';
-    state.heartbeat = null;
-    saveHeartbeatAtomic(config.stateDir, null);
-    try {
-      saveStateAtomic(config.stateDir, state);
-    } catch {
-      // Ignore secondary save failure.
+    if (state) {
+      state.status = 'error';
+      state.heartbeat = null;
+      try {
+        saveStateAtomic(config.stateDir, state);
+      } catch {
+        // Ignore secondary save failure.
+      }
     }
+    saveHeartbeatAtomic(config.stateDir, null);
     throw err;
   } finally {
     unlock();
@@ -645,6 +685,16 @@ export async function applyAdapterActions({
           const applyError = `applyAction for ${rec.key} returned unknown bucket "${nextBucket}" not in adapter.knownBuckets (${adapter.knownBuckets.join(', ')})`;
           // 7580.2: only a real remote side effect stamps appliedAt.
           if (!res.noSideEffect) rec.appliedAt = new Date().toISOString();
+          // Move the poison item out of the apply-eligible bucket so the next
+          // run doesn't hit this same result again and strand every later item.
+          const escalatedBucket = adapter.escalatedBucket || 'escalated';
+          if (
+            !Array.isArray(adapter.knownBuckets) ||
+            adapter.knownBuckets.length === 0 ||
+            adapter.knownBuckets.includes(escalatedBucket)
+          ) {
+            rec.bucket = escalatedBucket;
+          }
           rec.applyError = applyError;
           rec.updatedAt = new Date().toISOString();
           saveStateAtomic(config.stateDir, state);

@@ -4,14 +4,17 @@ export const CONFIDENCE_LEVELS = Object.freeze(['high', 'medium', 'low']);
 
 /**
  * Removes any stale output file before launching a worker attempt so a prior
- * run's JSON can never satisfy a retried or crashed step.
+ * run's JSON can never satisfy a retried or crashed step. Returns false when
+ * the file exists but cannot be removed — callers MUST NOT launch the worker
+ * (and therefore never validate) while a stale file may remain.
  */
 export function clearStaleOutput(filePath) {
-  if (!filePath) return;
+  if (!filePath) return true;
   try {
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    return true;
   } catch {
-    // Best-effort cleanup; validation still fails closed if unreadable.
+    return false;
   }
 }
 
@@ -48,50 +51,43 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
     }
   }
 
-  // Forward scanner: walk left-to-right, tracking inStr/esc/brace depth for
-  // each top-level '{' candidate. Returns the LAST valid plain JSON object.
-  // (A backward scan hangs when text starts with '}' and breaks on escaped \".)
+  // Single-pass scanner: one left-to-right walk tracks a stack of open '{'
+  // positions and inStr/esc state; every time a '}' closes an object we try
+  // that matched span exactly once. No span is ever re-scanned, so malformed
+  // input costs O(n) instead of O(n^2). Candidates nested inside an outer
+  // object are tried before it (both close in order), and the LAST valid
+  // plain JSON object wins — matching the former forward scanner's semantics.
+  const stack = [];
   let lastValid = null;
-  for (let start = 0; start < text.length; start++) {
-    if (text[start] !== '{') continue;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    let end = -1;
-    for (let i = start; i < text.length; i++) {
-      const ch = text[i];
-      if (inStr) {
-        if (esc) {
-          esc = false;
-        } else if (ch === '\\') {
-          esc = true;
-        } else if (ch === '"') {
-          inStr = false;
-        }
-        continue;
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (ch === '\\') {
+        esc = true;
+      } else if (ch === '"') {
+        inStr = false;
       }
-      if (ch === '"') {
-        inStr = true;
-      } else if (ch === '{') {
-        depth++;
-      } else if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-        if (depth < 0) break;
-      }
+      continue;
     }
-    if (end === -1) continue;
-    try {
-      const parsed = JSON.parse(text.slice(start, end + 1));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        lastValid = parsed;
-        start = end; // skip past this top-level object (nested '{' are not separate candidates)
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      stack.push(i);
+    } else if (ch === '}') {
+      const start = stack.pop();
+      if (start === undefined) continue;
+      try {
+        const parsed = JSON.parse(text.slice(start, i + 1));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          lastValid = parsed;
+        }
+      } catch {
+        // Invalid candidate: keep scanning; other spans may still parse.
       }
-    } catch {
-      // Invalid candidate: keep scanning from the next character.
     }
   }
   if (lastValid) return { ok: true, source: 'stdout_scan', value: lastValid };
@@ -163,11 +159,12 @@ export function validateFinalEnvelope(
   }
 
   let explanation = '';
+  const summaryValues = {};
   for (const field of summaryFields) {
     const val = String(obj[field] || '').trim();
-    if (val) {
+    if (val) summaryValues[field] = val;
+    if (!explanation && val) {
       explanation = val;
-      break;
     }
   }
   if (explanation.length < minSummaryLength) {
@@ -200,6 +197,9 @@ export function validateFinalEnvelope(
       original_verdict: verdict,
       downgraded_from_low_confidence: Boolean(downgraded),
       confidence,
+      // Preserve every caller-declared summary field that was provided —
+      // later stages read them, so silently dropping all but the first is data loss.
+      ...summaryValues,
       [summaryFields[0]]: downgraded ? `[Auto-downgraded from low-confidence ${verdict}] ${explanation}` : explanation,
       evidence: ev.value,
       ...extra,
