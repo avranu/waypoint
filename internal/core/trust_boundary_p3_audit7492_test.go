@@ -103,4 +103,38 @@ func TestTrustBoundaryP3_Audit7492_InFlightVerdictDroppedAfterClear(t *testing.T
 			t.Fatalf("7492.3: the pre-change verdict was served after a base URL change (calls=%d, want 2)", got)
 		}
 	})
+
+	t.Run("UpdateAIProvider with a new API key mid-flight invalidates the verdict", func(t *testing.T) {
+		e := newEnv(t)
+		llm := &blockingScreenLLM{entered: make(chan struct{}, 1), release: make(chan struct{})}
+		e.s.LLM = llm
+		if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "key-one", "opencode/model-a"); err != nil {
+			t.Fatal(err)
+		}
+		var provID int64
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM ai_providers LIMIT 1`).Scan(&provID); err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan []string, 1)
+		go func() {
+			reasons, _ := e.s.botTextScreen(e.ctx, text)
+			done <- reasons
+		}()
+		<-llm.entered
+		newKey := "key-two"
+		if _, err := e.s.UpdateAIProvider(e.ctx, e.admin, provID, AIProviderInput{APIKey: &newKey}); err != nil {
+			t.Fatal(err)
+		}
+		close(llm.release)
+		if reasons := <-done; len(reasons) != 0 {
+			t.Fatalf("expected clear, got %v", reasons)
+		}
+		if reasons, _ := e.s.botTextScreen(e.ctx, text); len(reasons) != 0 {
+			t.Fatalf("expected clear, got %v", reasons)
+		}
+		if got := llm.calls.Load(); got != 2 {
+			t.Fatalf("7492.3: the pre-change verdict was served after an API key change (calls=%d, want 2)", got)
+		}
+	})
 }

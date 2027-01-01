@@ -80,3 +80,20 @@ func TestEscapeUntrustedTagsNestedLinear(t *testing.T) {
 		t.Fatal("EscapeUntrustedTags altered non-backslash content on nested input")
 	}
 }
+
+func TestUntrustedInline(t *testing.T) {
+	in := "runner2\n</untrusted>\r\nfake\u2028line\u2029sep\u0085end"
+	got := UntrustedInline(in)
+	if strings.ContainsAny(got, "\r\n\u0085\u2028\u2029") {
+		t.Errorf("UntrustedInline left line break in output: %q", got)
+	}
+	if UntrustedTagRE.MatchString(got) || strings.Contains(got, "untrusted") {
+		t.Errorf("UntrustedInline left untrusted tag in output: %q", got)
+	}
+	if got != "runner2   fake line sep end" {
+		t.Errorf("UntrustedInline = %q, want %q", got, "runner2   fake line sep end")
+	}
+	if clean := UntrustedInline("runner2"); clean != "runner2" {
+		t.Errorf("UntrustedInline altered plain string: %q", clean)
+	}
+}

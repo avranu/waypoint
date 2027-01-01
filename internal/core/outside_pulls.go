@@ -361,23 +361,23 @@ const (
 // c12917, c12920). It makes a model call on a miss: call it outside a
 // transaction.
 // botScreenConfigKey returns a fingerprint of the active task_safety model
-// configuration — the provider, its base URL and API key, the model and the
-// fallback chain — so cached bot-text verdicts never survive a backend or
-// credential change behind the same provider id (c12208, audit 7492.3).
+// configuration — the provider id, kind, base URL, model and fallback chain.
+// Credential changes invalidate cached and in-flight verdicts via
+// UpdateAIProvider's s.botScreens.Clear() generation bump without hashing
+// secrets into cache keys (c12208, audit 7492.3).
 func (s *Service) botScreenConfigKey(ctx context.Context) (cfgKey string, configured bool, err error) {
 	var providerID int64
-	var model, fallbacks string
-	var base, apiKey string
-	err = s.db.R.QueryRowContext(ctx, `SELECT t.provider_id, t.model, t.fallbacks, coalesce(p.base_url, ''), coalesce(p.api_key, '')
+	var model, fallbacks, kind, base string
+	err = s.db.R.QueryRowContext(ctx, `SELECT t.provider_id, t.model, t.fallbacks, coalesce(p.kind, ''), coalesce(p.base_url, '')
 		FROM ai_tasks t LEFT JOIN ai_providers p ON p.id = t.provider_id
-		WHERE t.task = 'task_safety'`).Scan(&providerID, &model, &fallbacks, &base, &apiKey)
+		WHERE t.task = 'task_safety'`).Scan(&providerID, &model, &fallbacks, &kind, &base)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	return fmt.Sprintf("%d|%s|%s|%s|%s", providerID, model, fallbacks, textHash(base), textHash(apiKey)), true, nil
+	return fmt.Sprintf("%d|%s|%s|%s|%s", providerID, kind, model, fallbacks, textHash(base)), true, nil
 }
 
 func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, bool) {
@@ -387,6 +387,7 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 	if rules := screenBotTextRules(text); len(rules) > 0 {
 		return rules, false
 	}
+	gen := s.botScreens.generation()
 	cfgKey, configured, err := s.botScreenConfigKey(ctx)
 	switch {
 	case err != nil:
@@ -406,7 +407,6 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 		}
 		return nil, false
 	}
-	gen := s.botScreens.generation()
 	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: textKey}, false)
 	now = s.now()
 	entry := botScreenCacheEntry{expiresAt: now.Add(botScreenVerdictTTL)}

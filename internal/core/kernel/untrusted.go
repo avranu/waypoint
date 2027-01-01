@@ -44,6 +44,22 @@ func Untrusted(s string) string {
 	}
 }
 
+// UntrustedInline flattens line breaks (\r, \n, U+0085, U+2028, U+2029) to
+// spaces and neutralizes all <untrusted ...> tag variants so s can safely sit
+// inside a single-line CLI or prompt field without breaking out of its line or
+// closing its fence.
+func UntrustedInline(s string) string {
+	flat := strings.Map(func(r rune) rune {
+		switch r {
+		case '\r', '\n', '\u0085', '\u2028', '\u2029':
+			return ' '
+		default:
+			return r
+		}
+	}, s)
+	return Untrusted(flat)
+}
+
 // EscapeUntrustedTags breaks every <untrusted ...> mark in s by inserting
 // backslashes inside the angle brackets ("<\... \>"), preserving visible text
 // for reviewers while ensuring UntrustedTagRE can no longer match any variant
