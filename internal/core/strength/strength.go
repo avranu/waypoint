@@ -504,6 +504,12 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
 }
 
+// bareModelWithEffort resolves an effort-bearing model to a concrete
+// gateway-safe id that keeps the effort. When the effort-suffixed candidate is
+// rejected by bareModel (e.g. by IsValidWeakestModel) the effort-less bare name
+// would silently drop the observed effort, so report failure instead and let
+// the caller fall through to the flagship-with-effort path. An effort-less
+// model still returns the bare name as before.
 func bareModelWithEffort(m Model, bareModel func(string) string) string {
 	if bareModel == nil {
 		return ""
@@ -521,6 +527,7 @@ func bareModelWithEffort(m Model, bareModel func(string) string) string {
 			if withEff := bareModel(base + "-" + m.Effort); withEff != "" {
 				return withEff
 			}
+			return ""
 		}
 	}
 	return bare

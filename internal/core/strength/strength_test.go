@@ -335,6 +335,26 @@ func TestVerifierBar(t *testing.T) {
 	}
 }
 
+// WP-3014: when the gateway cannot serve the effort-suffixed candidate
+// (bareModel rejects it), an effort-bearing model must not silently route to
+// the effort-less bare name; VerifierBar falls through to the flagship bar.
+func TestVerifierBarFallsThroughToFlagshipBarWhenEffortSuffixRejected(t *testing.T) {
+	stub := func(s string) string {
+		if s == "claude-sonnet-5-6-high" {
+			return "" // the gateway has no such id, only the effort-less one
+		}
+		return StripProviderPrefixes(s)
+	}
+	if got := VerifierBar(Parse("claude-sonnet-5-6", "high"), Model{},
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", stub); got != "gemini-4-neon" {
+		t.Errorf("finder path: VerifierBar = %q, want gemini-4-neon (effort-less bare name must not be returned)", got)
+	}
+	if got := VerifierBar(Parse("opencode/muse-spark", ""), Parse("claude-sonnet-5-6", "high"),
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", stub); got != "gemini-4-neon" {
+		t.Errorf("bar path: VerifierBar = %q, want gemini-4-neon (effort-less bar must not be returned)", got)
+	}
+}
+
 func TestParseBarModels(t *testing.T) {
 	// Per-entry parsing prevents effort suffixes from leaking across commas in
 	// either direction (7428.3) and delegates list validation to
