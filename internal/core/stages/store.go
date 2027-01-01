@@ -1061,14 +1061,29 @@ func (s *Store) CarryOverSessionTx(ctx context.Context, t *kernel.Tx, fromSessio
 		return nil
 	}
 	now := s.k.NowMS()
-	if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?
+	if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
 		WHERE session_id = ? AND state IN (?, ?, ?, ?)`,
-		toSessionID, fromSessionID, StateWorking, StateReviewing, StateRevising, StateFailed); err != nil {
+		toSessionID, now, fromSessionID, StateWorking, StateReviewing, StateRevising, StateFailed); err != nil {
 		return err
 	}
+	// Candidate rows are only stages the carryover can affect: rows the
+	// session_id migration just moved to toSessionID, and reviewing/failed
+	// rows whose LAST author was fromSessionID (possibly already unbound).
+	// Matching the last author in SQL keeps unrelated history — including
+	// corrupt reflexion_json — out of the unmarshal loop.
 	rows, err := t.QueryContext(ctx, `SELECT id, review_round, session_id, reflexion_json FROM structured_stage_runs
-		WHERE state IN (?, ?) AND (session_id = ? OR reflexion_json LIKE '%"author_session":%')`,
-		StateReviewing, StateFailed, toSessionID)
+		WHERE state IN (?, ?) AND (
+			session_id = ?
+			OR (json_valid(reflexion_json) AND json_type(reflexion_json) = 'array' AND EXISTS (
+				SELECT 1 FROM json_each(structured_stage_runs.reflexion_json) je
+				WHERE CASE WHEN json_type(je.value) = 'object' THEN CAST(json_extract(je.value, '$.author_session') AS INTEGER) ELSE 0 END = ?
+				AND CAST(je.key AS INTEGER) = (
+					SELECT MAX(CAST(j2.key AS INTEGER)) FROM json_each(structured_stage_runs.reflexion_json) j2
+					WHERE CASE WHEN json_type(j2.value) = 'object' THEN CAST(coalesce(json_extract(j2.value, '$.author_session'), 0) AS INTEGER) ELSE 0 END > 0
+				)
+			))
+		)`,
+		StateReviewing, StateFailed, toSessionID, fromSessionID)
 	if err != nil {
 		return err
 	}
@@ -1105,18 +1120,13 @@ func (s *Store) CarryOverSessionTx(ctx context.Context, t *kernel.Tx, fromSessio
 		if lastAuthor == toSessionID {
 			continue
 		}
-		ref = append(ref, ReflexionEntry{
-			Round:         r.round,
-			Kind:          ReflexionKindSessionOwner,
-			AuthorSession: toSessionID,
-			At:            now,
-		})
+		ref = appendAuthorSession(ref, toSessionID, r.round, now)
 		out, err := json.Marshal(ref)
 		if err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET reflexion_json = ? WHERE id = ?`,
-			string(out), r.id); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET reflexion_json = ?, updated_at = ? WHERE id = ?`,
+			string(out), now, r.id); err != nil {
 			return err
 		}
 	}

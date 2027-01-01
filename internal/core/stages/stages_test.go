@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1546,5 +1547,129 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	}
 	if got7[0].SessionID == nil || *got7[0].SessionID != sessWaiting {
 		t.Fatalf("FailStage on revising stage must preserve rebound DB session %d, got %v", sessWaiting, got7[0].SessionID)
+	}
+}
+
+// WP-2679 audit 7592.2/7592.3: CarryOverSessionTx must stamp updated_at when
+// it migrates ownership (both the session_id move and the reflexion_json
+// author attribution), and its candidate query must not scan, unmarshal, or
+// fail on unrelated reviewing/failed history — including corrupt
+// reflexion_json — that the old LIKE '%author_session%' match returned.
+func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
+	st, k, projID, issueID := openTestStore(t)
+	ctx := context.Background()
+	actor := kernel.SystemActor()
+	base := k.Now()
+
+	var userID, sessFrom, sessTo int64
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM users LIMIT 1`).Scan(&userID); err != nil {
+			return err
+		}
+		var err error
+		if err = tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
+			VALUES (?, 'cli-from-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessFrom); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
+			VALUES (?, 'cli-to-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessTo)
+	}); err != nil {
+		t.Fatalf("insert sessions: %v", err)
+	}
+
+	decID, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision: %v", err)
+	}
+	runs, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "acme/app", DefaultConfig().Stages, "feat/x", "/tmp/wt-x", &sessFrom, 0)
+	if err != nil || len(runs) < 1 {
+		t.Fatalf("InitStages: len=%d err=%v", len(runs), err)
+	}
+	// Fail the stage, then unbind it: author attribution now lives only in
+	// reflexion_json, so carry-over must migrate that attribution too.
+	if ok, err := st.FailStage(ctx, actor, runs[0], "max rounds", 1, 1, StateWorking); err != nil || !ok {
+		t.Fatalf("FailStage: ok=%v err=%v", ok, err)
+	}
+	if err := st.UnbindSession(ctx, actor, issueID, sessFrom); err != nil {
+		t.Fatalf("UnbindSession: %v", err)
+	}
+
+	// Unrelated history: a failed stage whose last author is a third session
+	// and a corrupt row whose reflexion_json merely contains the author_session
+	// substring. The old candidate query returned both for every /clear.
+	const otherSess = 424242
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO structured_stage_runs
+			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id)
+			VALUES (?, ?, ?, 98, 'unrelated', 'Unrelated', ?, ?, ?, NULL)`,
+			projID, issueID, decID, StateFailed, base.UnixMilli(),
+			`[{"round":1,"findings":0,"at":1,"author_session":`+strconv.FormatInt(otherSess, 10)+`}]`)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO structured_stage_runs
+			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id)
+			VALUES (?, ?, ?, 99, 'corrupt', 'Corrupt', ?, ?, '[{"round":1,"author_session":9999', NULL)`,
+			projID, issueID, decID, StateFailed, base.UnixMilli())
+		return err
+	}); err != nil {
+		t.Fatalf("insert unrelated rows: %v", err)
+	}
+
+	before, err := st.ListStages(ctx, issueID)
+	if err != nil || len(before) < 3 {
+		t.Fatalf("ListStages before: len=%d err=%v", len(before), err)
+	}
+	unrelatedBefore, corruptBefore := before[len(before)-2], before[len(before)-1]
+
+	future := base.Add(time.Hour)
+	k.SetClock(func() time.Time { return future })
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.CarryOverSessionTx(ctx, tx, sessFrom, sessTo)
+	}); err != nil {
+		t.Fatalf("CarryOverSessionTx with unrelated corrupt row: %v", err)
+	}
+
+	got, err := st.ListStages(ctx, issueID)
+	if err != nil || len(got) < 3 {
+		t.Fatalf("ListStages after: len=%d err=%v", len(got), err)
+	}
+	unrelatedAfter, corruptAfter := got[len(got)-2], got[len(got)-1]
+	if LastAuthorSession(unrelatedAfter.Reflexion) != otherSess {
+		t.Fatalf("unrelated row author %d changed to %d", otherSess, LastAuthorSession(unrelatedAfter.Reflexion))
+	}
+	if !unrelatedAfter.UpdatedAt.Equal(unrelatedBefore.UpdatedAt) {
+		t.Fatalf("unrelated row updated_at changed: %v -> %v", unrelatedBefore.UpdatedAt, unrelatedAfter.UpdatedAt)
+	}
+	if !corruptAfter.UpdatedAt.Equal(corruptBefore.UpdatedAt) {
+		t.Fatalf("corrupt row updated_at changed: %v -> %v", corruptBefore.UpdatedAt, corruptAfter.UpdatedAt)
+	}
+	if len(got[0].Reflexion) == 0 || LastAuthorSession(got[0].Reflexion) != sessTo {
+		t.Fatalf("failed row author must migrate to %d, got %+v", sessTo, got[0].Reflexion)
+	}
+	if got[0].UpdatedAt.IsZero() || !got[0].UpdatedAt.Equal(future) {
+		t.Fatalf("reflexion author carry-over must stamp updated_at %v, got %v", future, got[0].UpdatedAt)
+	}
+
+	// The session_id migration path must stamp updated_at as well.
+	if err := st.BindSession(ctx, actor, got[0], sessFrom, StateFailed); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	boundAt := k.NowMS()
+	later := future.Add(time.Minute)
+	k.SetClock(func() time.Time { return later })
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.CarryOverSessionTx(ctx, tx, sessFrom, sessTo)
+	}); err != nil {
+		t.Fatalf("CarryOverSessionTx session migration: %v", err)
+	}
+	rebound, err := st.ListStages(ctx, issueID)
+	if err != nil || rebound[0].SessionID == nil || *rebound[0].SessionID != sessTo {
+		t.Fatalf("session_id must migrate to %d, got %v err=%v", sessTo, rebound[0].SessionID, err)
+	}
+	if rebound[0].UpdatedAt.IsZero() || rebound[0].UpdatedAt.UnixMilli() <= boundAt {
+		t.Fatalf("session_id carry-over must stamp updated_at > %d, got %v", boundAt, rebound[0].UpdatedAt)
 	}
 }
