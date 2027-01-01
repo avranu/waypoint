@@ -1427,11 +1427,11 @@ func TestPruneWeakChainSpan(t *testing.T) {
 // stageArbiterBarWith handles context-window suffixes like [1m].
 func TestArbiterWeakestModelNameBrackets(t *testing.T) {
 	for in, want := range map[string]string{
-		"claude-sonnet-5-6[1m]":        "claude-sonnet-5-6",
-		"claude-sonnet-5-6[1m]-high":   "claude-sonnet-5-6-high",
-		"[1m]claude-sonnet-5-6":        "claude-sonnet-5-6",
+		"claude-sonnet-5-6[1m]":          "claude-sonnet-5-6",
+		"claude-sonnet-5-6[1m]-high":     "claude-sonnet-5-6-high",
+		"[1m]claude-sonnet-5-6":          "claude-sonnet-5-6",
 		"claude-sonnet-5-6[1m]-high[2m]": "claude-sonnet-5-6-high",
-		"claude-sonnet-5-6[1m-high":    "", // unmatched bracket: rejected, never healed
+		"claude-sonnet-5-6[1m-high":      "", // unmatched bracket: rejected, never healed
 	} {
 		if got := arbiterWeakestModelName(in); got != want {
 			t.Errorf("arbiterWeakestModelName(%q) = %q, want %q", in, got, want)

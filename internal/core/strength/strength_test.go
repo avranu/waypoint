@@ -359,7 +359,10 @@ func TestVerifierBarFallsThroughToFlagshipBarWhenEffortSuffixRejected(t *testing
 // same family, same provider group (gemini/openai/claude-apex), with
 // grok and grok-mini kept apart — and unknown families never share one.
 func TestSameLineage(t *testing.T) {
-	for _, c := range []struct{ a, b string; want bool }{
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
 		{"sonnet", "sonnet", true},
 		{"gemini-carbon", "gemini-pro", true},
 		{"gemini-neon", "gemini-hydrogen", true},
