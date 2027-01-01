@@ -36,7 +36,7 @@ No model. --repo narrows findings and numbers (not the verdict).`,
 		{name: "investigate", args: "[--run | --stage0-only | --cross-verify-only | --status | --report | --dashboard] [--repo OWNER/NAME | -A | -p PROJECT] [--limit N] [--fresh] [--detach]",
 			summary: "local-first PR fleet & merge-line investigation (0 Claude/Gemini quota)",
 			about: `Runs the evidence-grounded PR fleet, merge-line, stacking, overlap, churn,
-nudge and manual-merge investigation loop (tools/verify-loop pr-fleet).
+nudge and manual-merge investigation loop (native Go internal/verifyloop/prfleet).
 With no mode flag, runs --stage0-only (~15s, 0 LLM tokens): deterministic
 fleet snapshot, merge-line state, git merge-tree conflict checks, stacking
 DAG and fail-closed manual-merge hard gates.

@@ -82,6 +82,21 @@ files of one directory, not repo files too.`,
 		{name: "wait", args: "CODE [--timeout 10m]", summary: "wait until a person decides a request",
 			about:    "Prints the request once decided (an approved change, once applied); exits 1 if still open after the timeout.",
 			examples: []string{"wp request wait R-12 --timeout 10m"}, run: requestWait},
+		{name: "triage", args: "[--run | --stage0-only | --cross-verify-only | --status | --report | --dashboard | --apply-actions] [--limit N] [--fresh] [--detach]",
+			summary: "local-first request inbox triage loop (0 Claude/Gemini quota)",
+			about: `Runs the evidence-grounded Waypoint request-inbox triage loop
+(native Go internal/verifyloop/requests). With no mode flag, runs --stage0-only
+(0 LLM tokens). With --run, executes Stage 1 local Qwen4 -> Stage 2 Adversarial
+Qwen4 -> Stage 3 free cross-family verifier in :ro Docker sandboxes (dry-run;
+never auto-dismisses). Pass --apply-actions explicitly to run live TOCTOU and
+safety checks before dismissing verified items.`,
+			examples: []string{
+				"wp request triage",
+				"wp request triage --run --limit 10",
+				"wp request triage --status",
+				"wp request triage --apply-actions --deterministic-only",
+			},
+			run: cmdRequestTriage},
 		{name: "watch", args: "CODE KIND=TARGET... [--check-every 10m]", summary: "close an open request by itself when a condition holds",
 			about: `Waypoint checks the conditions without a model and closes the request when
 one holds (wp ask, run, todo and change take them as --closes-when):
