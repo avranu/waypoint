@@ -432,32 +432,28 @@ type qualifyChainOpts struct {
 }
 
 // runQualifyingChain runs chain through runChainAt up to
-// maxCrossFamilyQualifyAttempts times under an overall wall-clock budget
-// (perCall * 3), excluding under-bar or wrong-family gateway models and
-// pruning ineligible chain spans until an eligible model answers or all
-// attempts/entries are exhausted (WP-3014). schema is a direct parameter so
+// maxCrossFamilyQualifyAttempts times, excluding under-bar or wrong-family
+// gateway models and pruning ineligible chain spans until an eligible model
+// answers or all attempts/entries are exhausted (WP-3014). Every attempt
+// carries its own perCall budget (possibly extended inside runChainAt for
+// multi-turn tool verification), so there is deliberately no overall
+// wall-clock cap that could starve later attempts; attempts are bounded by
+// the loop and by the caller's context. schema is a direct parameter so
 // wplint's schemachain rule traces every caller's package-level schema.
 func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]any, opts qualifyChainOpts) (ChainModel, string, error) {
-	loopCtx := baseCtx
-	var cancel context.CancelFunc
-	if opts.perCall > 0 {
-		loopCtx, cancel = context.WithTimeout(baseCtx, opts.perCall*maxCrossFamilyQualifyAttempts)
-		defer cancel()
-	}
-
 	subTierExcludes := subTierGatewayExcludes(opts.minTier, opts.familyExcludes)
-	exID := s.gatewayWith(loopCtx, GatewayExclude)
+	exID := s.gatewayWith(baseCtx, GatewayExclude)
 	activeChain := slices.Clone(opts.chain)
 	var retryExcludes []string
 	var seenRejectedModels []string
 	var lastRejectWhy string
 
 	for attempt := 0; attempt < maxCrossFamilyQualifyAttempts && len(activeChain) > 0; attempt++ {
-		if err := loopCtx.Err(); err != nil {
+		if err := baseCtx.Err(); err != nil {
 			return ChainModel{}, lastRejectWhy, err
 		}
 		currentExcludes := orderedGatewayExcludes(opts.familyExcludes, retryExcludes, subTierExcludes)
-		callCtx := withGatewayExclude(loopCtx, currentExcludes)
+		callCtx := withGatewayExclude(baseCtx, currentExcludes)
 		out := opts.resetOut()
 		used, end, attempts, err := s.runChainAt(callCtx, activeChain, opts.system, opts.prompt, schema, out, opts.perCall)
 		if err != nil {
@@ -480,7 +476,7 @@ func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]
 					retryExcludes = append(retryExcludes, ex)
 				}
 			}
-			s.log.InfoContext(loopCtx, opts.logMsg, opts.logKey, opts.logVal, "model", used.Model, "why", rejectWhy)
+			s.log.InfoContext(baseCtx, opts.logMsg, opts.logKey, opts.logVal, "model", used.Model, "why", rejectWhy)
 			continue
 		}
 		from := end - 1
