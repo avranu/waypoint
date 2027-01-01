@@ -47,12 +47,32 @@ export function resolveBin(name, fallbacks = []) {
   return name;
 }
 
+export function defaultStateDirForAdapter(hostHome, adapterName, adapterOpts = {}) {
+  const base = path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
+  if (adapterName === 'pr-fleet') {
+    const repos = Array.isArray(adapterOpts?.repos)
+      ? adapterOpts.repos.map((r) => String(r).trim()).filter(Boolean)
+      : [];
+    let scopeSlug = 'all';
+    if (repos.length > 0) {
+      scopeSlug = repos.join('__').replace(/[^a-zA-Z0-9_.-]+/g, '_');
+    } else if (adapterOpts?.project && !adapterOpts?.allRepos) {
+      scopeSlug = `project_${String(adapterOpts.project).replace(/[^a-zA-Z0-9_.-]+/g, '_')}`;
+    }
+    return path.join(base, scopeSlug);
+  }
+  return base;
+}
+
 export function buildConfig(overrides = {}) {
   const hostHome = overrides.hostHome || os.homedir();
   const adapterName = overrides.adapter || 'waypoint-requests';
+  const adapterOpts =
+    overrides.adapterOpts && typeof overrides.adapterOpts === 'object'
+      ? { ...overrides.adapterOpts }
+      : {};
   const stateDir =
-    overrides.stateDir ||
-    path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
+    overrides.stateDir || defaultStateDirForAdapter(hostHome, adapterName, adapterOpts);
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
 
@@ -69,6 +89,7 @@ export function buildConfig(overrides = {}) {
 
   return {
     adapter: adapterName,
+    adapterOpts,
     stateDir,
     rubricExtensionsFile:
       overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md'),
