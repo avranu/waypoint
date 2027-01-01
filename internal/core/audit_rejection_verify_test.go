@@ -1226,6 +1226,67 @@ func TestCrossFamilyVerificationUnderBarRetryAndEffortWP3014(t *testing.T) {
 	}
 }
 
+// WP-3014: when the audit's recorded bar differs from the finder, the
+// same-lineage retry exclusion must apply against the bar as well as the
+// finder — an older same-lineage model of the bar would otherwise keep being
+// served on retries. Here the finder is unranked, so the recorded bar is the
+// only usable reference.
+func TestCrossFamilyVerificationUnderBarRetryAgainstAuditBarWP3014(t *testing.T) {
+	re := newRejectionEnv(t, "opencode/muse-spark-9-ultra")
+	re.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, "claude-sonnet-5-6-high", re.audit)
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "antigravity-claude/claude-sonnet-5-5-medium"
+		if attempt >= 2 {
+			mod = "gpt-5.2-codex"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wp3014-rejbar",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed after under-bar first reply: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v, want verified by gpt-5.2-codex", f)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2", len(bodies))
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "antigravity-claude/claude-sonnet-5-5-medium") || !slices.Contains(ex2, "*sonnet-5-5*") {
+		t.Fatalf("attempt 2 excludes = %v, want rejected sonnet-5-5-medium and *sonnet-5-5* (older same-lineage bar model)", ex2)
+	}
+}
+
 // Audit #7331.4, #7331.7, #7331.8, #7331.10: verify subTierFamilyGlobs and
 // subTierGatewayExcludes stay synchronized with strength.RankedFamilyModels,
 // match versioned Tier-1 models (grok-3-mini), never emit overly broad *flash*

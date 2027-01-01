@@ -316,6 +316,15 @@ func wordIndex(low, word string) int {
 
 func hasWord(low, word string) bool { return wordIndex(low, word) >= 0 }
 
+// SameLineage reports whether two families share a version lineage (for
+// example gemini-carbon and gemini-pro both belong to gemini), which is what
+// Compare uses to decide whether versions are comparable. Unranked families
+// never share a lineage.
+func SameLineage(a, b string) bool {
+	la, lb := lineage[a], lineage[b]
+	return la != "" && la == lb
+}
+
 // Known says whether the family is one of the ordered ones.
 func (m Model) Known() bool { return m.Family != "" }
 

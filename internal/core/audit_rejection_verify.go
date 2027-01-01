@@ -285,7 +285,10 @@ func subTierGatewayExcludes(minTier int, existing []string) []string {
 // underBarRetryExcludes returns gateway exclude patterns for a model that
 // answered a cross-family verification or withdrawal assessment call but failed
 // either the family-independence check or the required strength bar (WP-3014).
-func underBarRetryExcludes(served string, servedStrength, barFiler strength.Model, minTier int, familyViolation bool) []string {
+// The same-lineage version exclusion applies against every known strength
+// reference the caller passes (the finder and the audit bar), so an older
+// same-lineage model of either is excluded on retry.
+func underBarRetryExcludes(served string, servedStrength strength.Model, references []strength.Model, minTier int, familyViolation bool) []string {
 	served = strings.TrimSpace(served)
 	if served == "" {
 		return nil
@@ -326,21 +329,28 @@ func underBarRetryExcludes(served string, servedStrength, barFiler strength.Mode
 		}
 		return out
 	}
-	// Same tier: if served failed on same-lineage version (e.g. sonnet 5.5
-	// against sonnet 5.6), exclude all effort/provider spellings of that older
-	// version without excluding newer versions in the same family.
-	if barFiler.Known() && servedStrength.Tier() == barFiler.Tier() &&
-		servedStrength.Major > 0 && barFiler.Major > 0 {
-		sNoEff, bNoEff := servedStrength, barFiler
+	// Same tier: if served is an older same-lineage version than a reference
+	// (the finder or the audit bar), exclude all effort/provider spellings of
+	// that older version. The lineage gate keeps cross-lineage comparisons
+	// out too, so same-tier families whose qualifying models share no
+	// lineage are never over-excluded.
+	for _, ref := range references {
+		if !ref.Known() || servedStrength.Tier() != ref.Tier() ||
+			servedStrength.Major <= 0 || ref.Major <= 0 ||
+			!strength.SameLineage(servedStrength.Family, ref.Family) {
+			continue
+		}
+		sNoEff, bNoEff := servedStrength, ref
 		sNoEff.Effort, bNoEff.Effort = "", ""
-		if v, _ := strength.Compare(sNoEff, bNoEff); v == strength.Weaker {
-			dashGlob := fmt.Sprintf("*%s-%d-%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
-			dotGlob := fmt.Sprintf("*%s-%d.%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
-			if (gatewayGlobMatch(dashGlob, served) || gatewayGlobMatch(dotGlob, served)) &&
-				!gatewayGlobMatch(dashGlob, barFiler.Name) && !gatewayGlobMatch(dotGlob, barFiler.Name) {
-				add(dashGlob)
-				add(dotGlob)
-			}
+		if v, _ := strength.Compare(sNoEff, bNoEff); v != strength.Weaker {
+			continue
+		}
+		dashGlob := fmt.Sprintf("*%s-%d-%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+		dotGlob := fmt.Sprintf("*%s-%d.%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+		if (gatewayGlobMatch(dashGlob, served) || gatewayGlobMatch(dotGlob, served)) &&
+			!gatewayGlobMatch(dashGlob, ref.Name) && !gatewayGlobMatch(dotGlob, ref.Name) {
+			add(dashGlob)
+			add(dotGlob)
 		}
 	}
 	return out
@@ -402,13 +412,17 @@ func pruneWeakChainSpan(chain []ChainModel, from, end int, used ChainModel) []Ch
 	return out
 }
 
+// qualifyChainOpts carries the state runQualifyingChain needs. references
+// are the strength references the caller holds the served model to (the
+// finder and the audit bar for rejection verification; the filer for a
+// withdrawal assessment), used for the same-lineage retry exclusion.
 type qualifyChainOpts struct {
 	chain          []ChainModel
 	system         string
 	prompt         string
 	perCall        time.Duration
 	familyExcludes []string
-	barFiler       strength.Model
+	references     []strength.Model
 	minTier        int
 	logMsg         string
 	logKey         string
@@ -461,7 +475,7 @@ func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]
 		})
 		if exID != 0 && used.ProviderID == exID && normUsed != "" && !alreadyExcluded && !slices.Contains(seenRejectedModels, normUsed) {
 			seenRejectedModels = append(seenRejectedModels, normUsed)
-			for _, ex := range underBarRetryExcludes(used.Model, servedStrength, opts.barFiler, opts.minTier, familyViolation) {
+			for _, ex := range underBarRetryExcludes(used.Model, servedStrength, opts.references, opts.minTier, familyViolation) {
 				if !slices.Contains(retryExcludes, ex) {
 					retryExcludes = append(retryExcludes, ex)
 				}
@@ -864,7 +878,7 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 		prompt:         prompt,
 		perCall:        rejectionVerifyPerCallTime,
 		familyExcludes: familyExcludes,
-		barFiler:       item.finder,
+		references:     []strength.Model{item.finder, item.bar},
 		minTier:        minTier,
 		logMsg:         "cross-family rejection verifier failed eligibility check; excluding and retrying",
 		logKey:         "finding",

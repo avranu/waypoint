@@ -355,6 +355,30 @@ func TestVerifierBarFallsThroughToFlagshipBarWhenEffortSuffixRejected(t *testing
 	}
 }
 
+// SameLineage mirrors the lineage map Compare uses for version comparisons:
+// same family, same provider group (gemini/openai/claude-apex), with
+// grok and grok-mini kept apart — and unknown families never share one.
+func TestSameLineage(t *testing.T) {
+	for _, c := range []struct{ a, b string; want bool }{
+		{"sonnet", "sonnet", true},
+		{"gemini-carbon", "gemini-pro", true},
+		{"gemini-neon", "gemini-hydrogen", true},
+		{"gpt", "o-series", true},
+		{"gpt-4", "gpt-mini", true},
+		{"fable", "mythos", true},
+		{"sonnet", "opus", false},
+		{"grok", "grok-mini", false},
+		{"grok-mini", "grok-mini", true},
+		{"deepseek-flash", "sonnet", false},
+		{"", "sonnet", false},
+		{"sonnet", "", false},
+	} {
+		if got := SameLineage(c.a, c.b); got != c.want {
+			t.Errorf("SameLineage(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 func TestParseBarModels(t *testing.T) {
 	// Per-entry parsing prevents effort suffixes from leaking across commas in
 	// either direction (7428.3) and delegates list validation to

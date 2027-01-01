@@ -362,7 +362,7 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 		prompt:         prompt,
 		perCall:        withdrawAssessTimeout,
 		familyExcludes: familyExcludes,
-		barFiler:       barFiler,
+		references:     []strength.Model{barFiler},
 		minTier:        minTier,
 		logMsg:         "cross-agent withdrawal assessor failed eligibility check; excluding and retrying",
 		logKey:         "request",
