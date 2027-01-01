@@ -230,6 +230,450 @@ func (s *Service) lineOrderMode(ctx context.Context, prs []*PullRequest, tip str
 	return fixer, failing, nil
 }
 
+// liveCandPin is a live candidate's ordered heads used to pin active
+// candidates against ArmedAt preemption and protect their members from
+// background audit-queue flapping (WP-ADR179).
+type liveCandPin struct {
+	ID           int64
+	State        string
+	Urgent       bool
+	Heads        []stackHead
+	MergedPrefix int // count of leading heads already in state='merged'
+}
+
+// loadLiveStacks reads all open (ended_at IS NULL) queue_stacks rows for ref
+// once per lineGather so both candidate pinning and lineCands share a single
+// DB query (7271.1 / 7262.33).
+func (s *Service) loadLiveStacks(ctx context.Context, f *Forge, ref lineRef) ([]*queueStack, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stackCols+` FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL ORDER BY id`,
+		ref.forge, ref.repo, ref.base)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var live []*queueStack
+	for rows.Next() {
+		st, err := scanStack(rows)
+		if err != nil {
+			s.log.WarnContext(ctx, "read a live candidate", "err", err)
+			if st == nil || st.ID == 0 {
+				return nil, fmt.Errorf("read a live candidate: %w", err)
+			}
+			if err := s.candEnd(ctx, f, st, stackCancelled, endUnreadable, "its row could not be read"); err != nil {
+				return nil, fmt.Errorf("end an unreadable candidate: %w", err)
+			}
+			continue
+		}
+		live = append(live, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return live, nil
+}
+
+// tentativeRunningHeads extracts running-candidate HeadSHAs from live
+// queue_stacks rows for the initial member standing check before lineCands
+// validates base tips and runs, skipping duplicate-commit old batches and
+// ceiling-expired rows (7319.1). Any member kept solely by this shield is
+// re-checked once lineCands validates which running candidates are actually
+// still alive.
+func tentativeRunningHeads(live []*queueStack, now time.Time) map[int64]string {
+	byCommit := map[string]int{}
+	for _, st := range live {
+		byCommit[st.CommitSHA]++
+	}
+	runningHeads := map[int64]string{}
+	for _, st := range live {
+		if st.State != stackRunning || byCommit[st.CommitSHA] > 1 || now.Sub(st.CreatedAt) >= stackMergeCeiling {
+			continue
+		}
+		for _, h := range st.Heads {
+			if h.PRID != 0 && h.SHA != "" {
+				runningHeads[h.PRID] = h.SHA
+			}
+		}
+	}
+	return runningHeads
+}
+
+// validatedPinsFromCands builds candidate pins and running-only HeadSHAs from
+// lineCands-validated candidates (base tip checked via candMerged, ceiling and
+// poll state already applied; 7319.1). Dead, base-moved, expired, failed, or
+// conflicted candidates are excluded so they can never pin order, suppress
+// overrides, or shield audit holds.
+func validatedPinsFromCands(cands []lineCand, tipStale bool) ([]liveCandPin, map[int64]string) {
+	var pins []liveCandPin
+	runningHeads := map[int64]string{}
+	for _, c := range cands {
+		if c.Merged < 0 || c.Merged >= len(c.Heads) {
+			continue
+		}
+		if c.State != candRunning && c.State != candPassed {
+			continue
+		}
+		if c.State == candRunning {
+			for _, h := range c.Heads[c.Merged:] {
+				if h.PRID != 0 && h.SHA != "" {
+					runningHeads[h.PRID] = h.SHA
+				}
+			}
+		}
+		if tipStale {
+			continue
+		}
+		st := stackRunning
+		if c.State == candPassed {
+			st = stackPassed
+		}
+		pins = append(pins, liveCandPin{
+			ID:           c.ID,
+			State:        st,
+			Urgent:       c.Urgent,
+			Heads:        c.Heads,
+			MergedPrefix: c.Merged,
+		})
+	}
+	return pins, runningHeads
+}
+
+// activeCandidatePinsFrom derives live running/passed/ready pins and
+// running-only HeadSHA map from already-loaded queue_stacks rows (zero extra
+// queue_stacks queries), using at most one batched pull_requests query to
+// resolve MergedPrefix (7262.1, 7262.8, 7271.1).
+func (s *Service) activeCandidatePinsFrom(ctx context.Context, live []*queueStack) ([]liveCandPin, map[int64]string) {
+	var pins []liveCandPin
+	runningHeads := map[int64]string{}
+	headIDs := map[int64]bool{}
+	for _, st := range live {
+		if st.State != stackRunning && st.State != stackPassed && st.State != stackReady {
+			continue
+		}
+		if len(st.Heads) == 0 {
+			continue
+		}
+		pins = append(pins, liveCandPin{
+			ID:     st.ID,
+			State:  st.State,
+			Urgent: st.urgent(),
+			Heads:  st.Heads,
+		})
+		for _, h := range st.Heads {
+			if h.PRID != 0 {
+				headIDs[h.PRID] = true
+				if st.State == stackRunning && h.SHA != "" {
+					runningHeads[h.PRID] = h.SHA
+				}
+			}
+		}
+	}
+	if len(headIDs) > 0 {
+		ids := make([]any, 0, len(headIDs))
+		ph := make([]string, 0, len(headIDs))
+		for id := range headIDs {
+			ids = append(ids, id)
+			ph = append(ph, "?")
+		}
+		merged := map[int64]bool{}
+		// #nosec G202 -- placeholders are fixed "?" tokens, values are bound
+		if mrows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'merged' AND id IN (`+strings.Join(ph, ",")+`)`, ids...); err == nil {
+			for mrows.Next() {
+				var id int64
+				if mrows.Scan(&id) == nil {
+					merged[id] = true
+				}
+			}
+			mrows.Close()
+		}
+		for i := range pins {
+			m := 0
+			for m < len(pins[i].Heads) && merged[pins[i].Heads[m].PRID] {
+				m++
+			}
+			pins[i].MergedPrefix = m
+		}
+	}
+	return pins, runningHeads
+}
+
+// inLiveCandidate reports whether pr at its head is currently part of any live
+// (running, passed, or ready) merge-line candidate on base, which for a stacked
+// pull request is the root line's rather than its own base (used by
+// moveStackChild and babysitStepHeld).
+func (s *Service) inLiveCandidate(ctx context.Context, pr *PullRequest, base string) bool {
+	if pr.ID == 0 || base == "" {
+		return false
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT heads FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL AND state IN (?, ?, ?)`,
+		pr.ForgeID, pr.Repo, base, stackRunning, stackPassed, stackReady)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			continue
+		}
+		var heads []stackHead
+		if json.Unmarshal([]byte(raw), &heads) != nil {
+			continue
+		}
+		for _, h := range heads {
+			if h.PRID == pr.ID && h.SHA != "" && (pr.HeadSHA == "" || sameSHA(h.SHA, pr.HeadSHA)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pinActiveCandidates orders order so that PRs already being tested by live
+// candidates stay pinned in candidate order ahead of newly-settled arrivals
+// with earlier armed_at (preventing head_added_ahead / reordered churn,
+// WP-ADR179). Priority rules:
+//   - If any valid live candidate has already passed/is ready to merge
+//     (hasPassed), it is NEVER preempted by queueHolder/ci-urgent/fixer so
+//     completed full CI finishes landing immediately instead of cancelling.
+//   - For running (non-passed) candidates, queueHolder, red-base fixer, and
+//     ci-urgent on non-urgent pins still take priority ahead of the pin.
+//   - When multiple live candidates exist (e.g. [A,B] passed + [A,B,C,D]
+//     running), the union of all valid pins is preserved in priority order
+//     (passed first, then longest running superset) so lookahead trains aren't
+//     invalidated between burst merges.
+func pinActiveCandidates(order []*PullRequest, pins []liveCandPin, fixer int64, baseRed bool, parentOf map[int64]int64) []*PullRequest {
+	if len(order) <= 1 || len(pins) == 0 {
+		return order
+	}
+	byID := make(map[int64]*PullRequest, len(order))
+	for _, p := range order {
+		byID[p.ID] = p
+	}
+	type validPin struct {
+		pin    liveCandPin
+		rem    []*PullRequest
+		passed bool
+	}
+	var valid []validPin
+	for _, pin := range pins {
+		if pin.MergedPrefix < 0 || pin.MergedPrefix >= len(pin.Heads) {
+			continue
+		}
+		// Every head after the merged prefix must still be present in order at
+		// its exact tested SHA; any missing/moved leading, interior, or
+		// trailing head invalidates the candidate so we never pin fragments of
+		// a dead candidate or suppress overrides for it (7262.8).
+		rest := pin.Heads[pin.MergedPrefix:]
+		rem := make([]*PullRequest, 0, len(rest))
+		intact := true
+		for _, h := range rest {
+			p := byID[h.PRID]
+			if p == nil || !sameSHA(p.HeadSHA, h.SHA) {
+				intact = false
+				break
+			}
+			rem = append(rem, p)
+		}
+		if !intact || len(rem) == 0 {
+			continue
+		}
+		// Ensure topological soundness: every stacked PR in rem must have its
+		// parent already in rem (ahead of it).
+		topoOK := true
+		seen := map[int64]bool{}
+		for _, p := range rem {
+			if pid := parentOf[p.ID]; pid != 0 && !seen[pid] {
+				topoOK = false
+				break
+			}
+			seen[p.ID] = true
+		}
+		if !topoOK {
+			continue
+		}
+		passed := pin.State == stackPassed || pin.State == stackReady
+		valid = append(valid, validPin{pin: pin, rem: rem, passed: passed})
+	}
+	if len(valid) == 0 {
+		return order
+	}
+	// Sort valid pins: passed/ready first, then longest remaining prefix.
+	slices.SortStableFunc(valid, func(a, b validPin) int {
+		if a.passed != b.passed {
+			if a.passed {
+				return -1
+			}
+			return 1
+		}
+		return len(b.rem) - len(a.rem)
+	})
+	primary := valid[0]
+	// Collect priority overrides that must stay ahead of running pins (never
+	// preempting an already-passed candidate that is ready to merge).
+	overrideSet := map[int64]bool{}
+	markOverride := func(p *PullRequest) {
+		for cur := p; cur != nil && !overrideSet[cur.ID]; cur = byID[parentOf[cur.ID]] {
+			overrideSet[cur.ID] = true
+		}
+	}
+	if !primary.passed {
+		for _, p := range order {
+			if queueHolder(p) || (baseRed && fixer != 0 && p.ID == fixer) {
+				markOverride(p)
+				continue
+			}
+			if !primary.pin.Urgent && p.urgent() {
+				markOverride(p)
+			}
+		}
+	}
+	out := make([]*PullRequest, 0, len(order))
+	placed := make(map[int64]bool, len(order))
+	for _, p := range order {
+		if overrideSet[p.ID] && !placed[p.ID] {
+			out = append(out, p)
+			placed[p.ID] = true
+		}
+	}
+	for _, vp := range valid {
+		for _, p := range vp.rem {
+			if !placed[p.ID] {
+				out = append(out, p)
+				placed[p.ID] = true
+			}
+		}
+	}
+	for _, p := range order {
+		if !placed[p.ID] {
+			out = append(out, p)
+			placed[p.ID] = true
+		}
+	}
+	return out
+}
+
+// lineTopoExpand expands root-level PRs by inserting settled stacked
+// descendants immediately after their parent in topological order (WP-ADR153 pt 3).
+func lineTopoExpand(roots []*PullRequest, childrenOf map[int64][]*PullRequest) []*PullRequest {
+	if len(childrenOf) == 0 {
+		return roots
+	}
+	out := make([]*PullRequest, 0, len(roots)+len(childrenOf))
+	seen := make(map[int64]bool, len(roots)+len(childrenOf))
+	var visit func(p *PullRequest)
+	visit = func(p *PullRequest) {
+		if seen[p.ID] {
+			return
+		}
+		seen[p.ID] = true
+		out = append(out, p)
+		kids := childrenOf[p.ID]
+		if len(kids) > 1 {
+			lineSort(kids, 0)
+		}
+		for _, c := range kids {
+			visit(c)
+		}
+	}
+	for _, r := range roots {
+		visit(r)
+	}
+	return out
+}
+
+// admitStackedChildren discovers armed stacked pull requests in ref's repo
+// whose ancestor chain resolves to ref and whose parent is already settled in
+// settledIDs, admitting settled stackable children onto the root merge line
+// behind their parent (WP-ADR153 pt 3, WP-ADR179).
+func (s *Service) admitStackedChildren(ctx context.Context, ref lineRef, ls *lineState, pinnedHeads map[int64]string, settledIDs map[int64]bool) (childrenOf map[int64][]*PullRequest, parentOf map[int64]int64) {
+	childrenOf = map[int64][]*PullRequest{}
+	parentOf = map[int64]int64{}
+	if !ls.candOK || len(ls.order) == 0 {
+		return childrenOf, parentOf
+	}
+	// #nosec G202 -- a fixed column list; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref != ? AND p.state IN ('open','draft')
+		  AND p.armed_at IS NOT NULL AND p.outside = 0
+		  AND (p.head_repo = '' OR p.head_repo = p.repo COLLATE NOCASE)
+		  AND (EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL AND b.state IN (?, ?, ?, ?))
+		       OR NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL))`,
+		ref.forge, ref.repo, ref.base, queueStates[0], queueStates[1], queueStates[2], queueStates[3])
+	if err != nil {
+		return childrenOf, parentOf
+	}
+	var candidates []*PullRequest
+	for rows.Next() {
+		p, err := scanPR(rows)
+		if err != nil {
+			rows.Close()
+			return childrenOf, parentOf
+		}
+		candidates = append(candidates, p)
+	}
+	rows.Close()
+	if len(candidates) == 0 {
+		return childrenOf, parentOf
+	}
+	byHead := make(map[string]*PullRequest, len(ls.order)+len(candidates))
+	for _, p := range ls.order {
+		if p.HeadRef != "" && (p.headRepo == "" || strings.EqualFold(p.headRepo, p.Repo)) {
+			byHead[p.HeadRef] = p
+		}
+	}
+	// Fixed-point admission up to 16 hops so multi-level stacks (P1 <- P2 <- P3)
+	// all enter the root train together when every ancestor is settled.
+	admitted := map[int64]bool{}
+	for range 16 {
+		progress := false
+		for _, c := range candidates {
+			if admitted[c.ID] || settledIDs[c.ID] {
+				continue
+			}
+			parent := byHead[c.BaseRef]
+			if parent == nil || !settledIDs[parent.ID] {
+				continue
+			}
+			if kept, err := s.branchKept(ctx, s.db.R, c.ForgeID, c.Repo, c.BaseRef); err != nil || kept {
+				continue
+			}
+			if !s.stackable(ctx, c, ls.style) {
+				continue
+			}
+			inLive := pinnedHeads[c.ID] != "" && sameSHA(pinnedHeads[c.ID], c.HeadSHA)
+			why, unread := s.lineStandingFor(ctx, c, inLive, settledIDs)
+			if unread && inLive {
+				why = ""
+			}
+			if why != "" {
+				continue
+			}
+			if why := s.lineConflictAhead(ctx, c); why != "" {
+				ls.held[c.ID] = why
+				continue
+			}
+			// Keep admission pure read-only (do NOT mutate queued_at while
+			// c.BaseRef is still the parent branch, or sweepLines on the parent
+			// branch will ping-pong and drop queued_at; moveStackChild sets
+			// queued_at atomically when retargeting onto the root base).
+			ls.prs[c.ID] = c
+			settledIDs[c.ID] = true
+			admitted[c.ID] = true
+			childrenOf[parent.ID] = append(childrenOf[parent.ID], c)
+			parentOf[c.ID] = parent.ID
+			if c.HeadRef != "" {
+				byHead[c.HeadRef] = c
+			}
+			progress = true
+		}
+		if !progress {
+			break
+		}
+	}
+	return childrenOf, parentOf
+}
+
 // lineGather reads the line once: its entries in order, the live
 // candidates with where the base's tip stands in each, and what ended
 // recently. It polls the running candidates, ends the ones that merged, and
@@ -241,14 +685,22 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 		return nil, err
 	}
 	ls.f = f
+	liveStacks, err := s.loadLiveStacks(ctx, f, ref)
+	if err != nil {
+		return nil, err
+	}
+	tentativeRunning := tentativeRunningHeads(liveStacks, s.now())
 	members, err := s.lineMembers(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	var keep []*PullRequest
+	settledIDs := map[int64]bool{}
+	shieldedByRunning := map[int64]bool{}
 	for _, p := range members {
 		ls.prs[p.ID] = p
-		why, unread := s.lineStanding(ctx, p)
+		inLive := tentativeRunning[p.ID] != "" && sameSHA(tentativeRunning[p.ID], p.HeadSHA)
+		why, unread := s.lineStandingFor(ctx, p, inLive, nil)
 		if unread {
 			s.log.WarnContext(ctx, "read whether a line member is settled; it keeps its place", "pr", p.ID, "why", why)
 			why = ""
@@ -267,7 +719,11 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 			delete(ls.prs, p.ID)
 			continue
 		}
+		if inLive {
+			shieldedByRunning[p.ID] = true
+		}
 		keep = append(keep, p)
+		settledIDs[p.ID] = true
 	}
 	lineSort(keep, 0)
 	var asked *PullRequest
@@ -284,6 +740,7 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	for i, p := range keep {
 		if why := s.lineConflictAhead(ctx, p); why != "" && i > 0 {
 			ls.held[p.ID] = why
+			delete(settledIDs, p.ID)
 			continue
 		}
 		ls.order = append(ls.order, p)
@@ -306,12 +763,64 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 				if err != nil {
 					return nil, err
 				}
+				fixer = nf
 				ls.failing = failing
 				ls.snap.BaseRed = len(failing) > 0
-				ls.snap.FrontFixes = nf != 0 && order[0].ID == nf
+				ls.snap.FrontFixes = fixer != 0 && order[0].ID == fixer
 				if order[0] != front {
 					ls.snap.TipStale = true
 				}
+			}
+		}
+	}
+	// Validate live candidates against ls.tip, stackMergeCeiling, and pollCand
+	// BEFORE admitting stacked children or pinning order so dead, base-moved,
+	// expired, or failed candidates never pin order, suppress overrides, or
+	// shield running audits (7319.1).
+	if err := s.lineCands(ctx, ls, liveStacks); err != nil {
+		return nil, err
+	}
+	livePins, pinnedHeads := validatedPinsFromCands(ls.snap.Cands, ls.snap.TipStale)
+	// Re-check any member that was only shielded from auditGoingErr by a
+	// tentative running candidate that lineCands just proved dead (7319.1).
+	if len(shieldedByRunning) > 0 && len(ls.order) > 0 {
+		var survivors []*PullRequest
+		orderChanged := false
+		for _, p := range ls.order {
+			if shieldedByRunning[p.ID] && (pinnedHeads[p.ID] == "" || !sameSHA(pinnedHeads[p.ID], p.HeadSHA)) {
+				why, unread := s.lineStandingFor(ctx, p, false, nil)
+				if unread {
+					s.log.WarnContext(ctx, "read whether a line member is settled; it keeps its place", "pr", p.ID, "why", why)
+					why = ""
+				}
+				if why != "" {
+					orderChanged = true
+					if queueHolder(p) && !s.frontGivesWay(ctx, p, why) {
+						ls.held[p.ID] = "it can't merge yet (" + why + ") and couldn't be put back to draft; trying again"
+						delete(settledIDs, p.ID)
+						continue
+					}
+					s.lineDrop(ctx, ref, p, why)
+					ls.dropped = append(ls.dropped, p)
+					delete(ls.prs, p.ID)
+					delete(settledIDs, p.ID)
+					continue
+				}
+			}
+			survivors = append(survivors, p)
+		}
+		if orderChanged {
+			prevFront := ls.order[0]
+			ls.order = survivors
+			if len(ls.order) > 0 && ls.order[0] != prevFront {
+				front := ls.order[0]
+				ls.snap.FrontFixes = fixer != 0 && front.ID == fixer
+				tip, behind, stale := s.behindBase(ctx, front)
+				if tip != "" && ls.tip != "" && tip != ls.tip {
+					stale = true
+				}
+				ls.tip, ls.frontBehind = tip, behind
+				ls.snap.TipStale = ls.snap.TipStale || stale
 			}
 		}
 	}
@@ -319,6 +828,35 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 		ls.style, ls.candOK = s.stacksOn(ctx, f, ls.order[0])
 	}
 	ls.candOK = ls.candOK && s.lineCandidatesOn(ctx, ref) && !s.lineFallback(ctx, ref)
+	prePinFront := (*PullRequest)(nil)
+	if len(ls.order) > 0 {
+		prePinFront = ls.order[0]
+	}
+	childrenOf, parentOf := s.admitStackedChildren(ctx, ref, ls, pinnedHeads, settledIDs)
+	if len(childrenOf) > 0 {
+		ls.order = lineTopoExpand(ls.order, childrenOf)
+	}
+	if len(livePins) > 0 && len(ls.order) > 1 {
+		before := slices.Clone(ls.order)
+		ls.order = pinActiveCandidates(ls.order, livePins, fixer, ls.snap.BaseRed, parentOf)
+		if !slices.Equal(before, ls.order) {
+			s.log.InfoContext(ctx, "candidate pin preserved merge-line order",
+				"repo", ref.repo, "base", ref.base, "pins", len(livePins), "front_before", before[0].Number, "front_after", ls.order[0].Number)
+		}
+	}
+	// If pinning changed order[0], recompute front tip/fixer facts so
+	// FrontFixes, frontBehind, and entry[0].Urgent/OnTip match the actual front
+	// without clearing TipStale set earlier (7319.7).
+	if len(ls.order) > 0 && ls.order[0] != prePinFront {
+		front := ls.order[0]
+		ls.snap.FrontFixes = fixer != 0 && front.ID == fixer
+		tip, behind, stale := s.behindBase(ctx, front)
+		if tip != "" && ls.tip != "" && tip != ls.tip {
+			stale = true
+		}
+		ls.tip, ls.frontBehind = tip, behind
+		ls.snap.TipStale = ls.snap.TipStale || stale
+	}
 	for i, p := range ls.order {
 		e := lineEntry{
 			PRID:   p.ID,
@@ -334,10 +872,8 @@ func (s *Service) lineGather(ctx context.Context, ref lineRef) (*lineState, erro
 	}
 	ls.snap.Saturated = s.poolSaturated(ctx, ref.forge)
 	ls.snap.BatchDepth = s.lineBatchDepth(ctx, ref)
+	ls.snap.CleanStreak = s.lineCleanStreak(ctx, ref)
 	if ls.snap.Tried, err = s.lineTried(ctx, ref, ls.tip, ls.snap.BaseRed); err != nil {
-		return nil, err
-	}
-	if err := s.lineCands(ctx, ls); err != nil {
 		return nil, err
 	}
 	if ls.snap.BaseRed && len(ls.snap.Entries) > 0 {
@@ -416,6 +952,10 @@ func (s *Service) lineLeft(ctx context.Context, p *PullRequest) string {
 // the base and the forge still reading mergeability are the line's own
 // business and never count.
 func (s *Service) lineStanding(ctx context.Context, p *PullRequest) (why string, unread bool) {
+	return s.lineStandingFor(ctx, p, false, nil)
+}
+
+func (s *Service) lineStandingFor(ctx context.Context, p *PullRequest, inLiveCand bool, inLine map[int64]bool) (why string, unread bool) {
 	if p.HeadSHA == "" {
 		return "its head isn't known", false
 	}
@@ -437,7 +977,7 @@ func (s *Service) lineStanding(ctx context.Context, p *PullRequest) (why string,
 		if failed {
 			return "its checks failed", false
 		}
-		return s.unsettled(ctx, p)
+		return s.unsettledForLine(ctx, p, inLiveCand, inLine)
 	}
 	if failedOn(p, p.HeadSHA) {
 		return "its checks failed", false
@@ -445,7 +985,7 @@ func (s *Service) lineStanding(ctx context.Context, p *PullRequest) (why string,
 	if p.ciSHA != p.HeadSHA || p.CIState != CIPassed {
 		return "its checks haven't passed on its head", false
 	}
-	return s.unsettled(ctx, p)
+	return s.unsettledForLine(ctx, p, inLiveCand, inLine)
 }
 
 // frontGivesWay takes a marked-ready front that lineLeft says has left back
@@ -554,27 +1094,52 @@ func (s *Service) lineFallback(ctx context.Context, ref lineRef) bool {
 	return on
 }
 
-// lineBatchDepth is how many places a batch covers (WP-1992): twice the last
-// batch's size after one that merged whole, the same after one that ended on
-// a conflict (it removes one pull request and says nothing about the others'
-// tests), two after one that failed or when there is none; never above
+// lineBatchDepth is how many places a batch covers (WP-1992, WP-ADR179):
+// starts at batchDefaultDepth when there is no history, doubles after a batch
+// that merged whole, stays the same after one that ended on a conflict, and
+// halves (binary bisection floor 2) after one that failed; never above
 // batchMaxDepth.
 func (s *Service) lineBatchDepth(ctx context.Context, ref lineRef) int {
 	var state, raw string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT state, heads FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ?
 		AND ended_at IS NOT NULL AND heads LIKE '%},{%' AND state IN (?, ?, ?) ORDER BY ended_at DESC, id DESC LIMIT 1`,
 		ref.forge, ref.repo, ref.base, stackMerged, stackFailed, stackConflict).Scan(&state, &raw); err != nil {
-		return 2
+		return batchDefaultDepth
 	}
 	var heads []stackHead
 	_ = json.Unmarshal([]byte(raw), &heads)
 	switch state {
 	case stackMerged:
-		return min(2*len(heads), batchMaxDepth)
+		return min(max(2*len(heads), batchDefaultDepth), batchMaxDepth)
 	case stackConflict:
 		return min(max(len(heads), 2), batchMaxDepth)
+	case stackFailed:
+		return min(max(len(heads)/2, 2), batchMaxDepth)
 	}
-	return 2
+	return batchDefaultDepth
+}
+
+// lineCleanStreak counts consecutive recent non-conflict merged candidates
+// (up to cleanStreakForBatchFirst) since the last failed candidate on ref.
+func (s *Service) lineCleanStreak(ctx context.Context, ref lineRef) int {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT state FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ?
+		  AND ended_at IS NOT NULL AND state IN (?, ?)
+		ORDER BY ended_at DESC, id DESC LIMIT ?`,
+		ref.forge, ref.repo, ref.base, stackMerged, stackFailed, cleanStreakForBatchFirst)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	streak := 0
+	for rows.Next() {
+		var st string
+		if rows.Scan(&st) != nil || st != stackMerged {
+			break
+		}
+		streak++
+	}
+	return streak
 }
 
 // lineTried: the head sets whose candidate ended on the heads' account, and,
@@ -611,34 +1176,9 @@ func (s *Service) lineTried(ctx context.Context, ref lineRef, tip string, baseRe
 	return tried, nil
 }
 
-// lineCands reads the live candidates of the line, ends the old batches and
-// the ones that merged, and polls the running ones.
-func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stackCols+` FROM queue_stacks WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ended_at IS NULL ORDER BY id`,
-		ls.ref.forge, ls.ref.repo, ls.ref.base)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var live []*queueStack
-	for rows.Next() {
-		st, err := scanStack(rows)
-		if err != nil {
-			s.log.WarnContext(ctx, "read a live candidate", "err", err)
-			if st == nil || st.ID == 0 {
-				return fmt.Errorf("read a live candidate: %w", err)
-			}
-			if err := s.candEnd(ctx, ls.f, st, stackCancelled, endUnreadable, "its row could not be read"); err != nil {
-				return fmt.Errorf("end an unreadable candidate: %w", err)
-			}
-			continue
-		}
-		live = append(live, st)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
+// lineCands processes the live candidates already loaded by lineGather, ends
+// the old batches and the ones that merged, and polls the running ones.
+func (s *Service) lineCands(ctx context.Context, ls *lineState, live []*queueStack) error {
 	byCommit := map[string]int{}
 	for _, st := range live {
 		byCommit[st.CommitSHA]++
@@ -1101,6 +1641,8 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 	// the urgent lane waits too: its replacement would not start.
 	moved := !ls.snap.TipStale && s.renumberPass(ctx, ls.ref, ls.tip, ls.order)
 	acts := planLine(ls.snap)
+	var burstCand int64
+	var burstPR int64
 	for _, a := range acts {
 		if ctx.Err() != nil {
 			return
@@ -1110,6 +1652,53 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 		}
 		if err := s.lineAct(ctx, ls, a); err != nil {
 			break
+		}
+		if a.Kind == lineMerge && a.Cand != 0 {
+			burstCand = a.Cand
+			burstPR = a.PR
+		}
+	}
+	// Burst-land remaining heads of a passed multi-PR candidate in the same
+	// locked step when the forge tip updates immediately, avoiding inter-PR
+	// wait gaps and re-exposure to sweeps or flaps (WP-ADR179).
+	if burstCand != 0 && burstPR != 0 {
+		burstMerged := 1
+		for range batchMaxDepth - 1 {
+			if ctx.Err() != nil {
+				break
+			}
+			var st string
+			if err := s.db.R.QueryRowContext(ctx, `SELECT state FROM pull_requests WHERE id = ?`, burstPR).Scan(&st); err != nil || st != "merged" {
+				break
+			}
+			again, err := s.lineGather(ctx, ref)
+			if err != nil {
+				break
+			}
+			ls = again
+			if ls.snap.TipStale {
+				break
+			}
+			nextActs := planLine(ls.snap)
+			var nextMerge *lineAction
+			for i := range nextActs {
+				if nextActs[i].Kind == lineMerge && nextActs[i].Cand == burstCand {
+					nextMerge = &nextActs[i]
+					break
+				}
+			}
+			if nextMerge == nil {
+				break
+			}
+			if err := s.lineAct(ctx, ls, *nextMerge); err != nil {
+				break
+			}
+			burstPR = nextMerge.PR
+			burstMerged++
+		}
+		if burstMerged > 1 {
+			s.log.InfoContext(ctx, "burst-merged batch heads in one step",
+				"repo", ref.repo, "base", ref.base, "candidate", burstCand, "merged", burstMerged)
 		}
 	}
 	if len(acts) > 0 || len(ls.dropped) > 0 {
@@ -1424,7 +2013,14 @@ func (s *Service) candStart(ctx context.Context, ls *lineState, heads []stackHea
 		lane = "urgent"
 	}
 	ciUrgentCandidatesTotal.WithLabelValues(lane).Inc()
-	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent)
+	mode := "hedged"
+	if ls.snap.Saturated {
+		mode = "saturated"
+	} else if ls.snap.CleanStreak >= cleanStreakForBatchFirst {
+		mode = "batch_first"
+	}
+	s.log.InfoContext(ctx, "candidate started", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(heads), "tip", short(tip), "urgent", urgent,
+		"mode", mode, "batch_depth", ls.snap.BatchDepth, "clean_streak", ls.snap.CleanStreak, "saturated", ls.snap.Saturated)
 }
 
 // candRerun runs a failed candidate's failed jobs again, once; a forge that
@@ -1811,22 +2407,47 @@ func (s *Service) lineChangedAsync(ref lineRef) {
 // sweepLines has every line with a member or a live candidate look again,
 // which follows the candidates' runs and takes up what no event announced.
 func (s *Service) sweepLines(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM pull_requests WHERE state IN ('open','draft') AND armed_at IS NOT NULL AND queued_at IS NOT NULL
-		UNION SELECT DISTINCT forge_id, repo, base_ref FROM queue_stacks WHERE ended_at IS NULL`)
+	hasLive := map[string]bool{}
+	var refs []lineRef
+	seen := map[string]bool{}
+	addRef := func(r lineRef, live bool) {
+		k := r.key()
+		if live {
+			hasLive[k] = true
+		}
+		if !seen[k] {
+			seen[k] = true
+			refs = append(refs, r)
+		}
+	}
+	if lrows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM queue_stacks WHERE ended_at IS NULL`); err == nil {
+		for lrows.Next() {
+			var r lineRef
+			if lrows.Scan(&r.forge, &r.repo, &r.base) == nil {
+				addRef(r, true)
+			}
+		}
+		lrows.Close()
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, base_ref FROM pull_requests WHERE state IN ('open','draft') AND armed_at IS NOT NULL AND queued_at IS NOT NULL`)
 	if err != nil {
 		return
 	}
-	var refs []lineRef
 	for rows.Next() {
 		var r lineRef
 		if rows.Scan(&r.forge, &r.repo, &r.base) == nil {
-			refs = append(refs, r)
+			addRef(r, false)
 		}
 	}
 	rows.Close()
 	for _, r := range refs {
 		if ctx.Err() != nil {
 			return
+		}
+		// Skip ephemeral stacked parent branches unless they still own a live
+		// queue_stacks row (children ride the root base's line, WP-ADR153 pt 3).
+		if !hasLive[r.key()] && s.isEphemeralStackBranch(ctx, r) {
+			continue
 		}
 		s.lineChanged(ctx, r)
 	}

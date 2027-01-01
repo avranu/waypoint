@@ -328,7 +328,11 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 		if a.waitSince > 0 {
 			e.WaitSince = tptr(msTime(a.waitSince))
 		}
-		l := acc(p.ForgeID, p.Repo, p.BaseRef).line
+		base := p.BaseRef
+		if root := s.rootLineOf(ctx, p); root.base != "" {
+			base = root.base
+		}
+		l := acc(p.ForgeID, p.Repo, base).line
 		l.Armed = append(l.Armed, e)
 		prIDs = append(prIDs, [2]any{p, l})
 	}

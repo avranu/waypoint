@@ -345,9 +345,28 @@ func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string 
 	return s.limitWaitAt(ctx, b, cli, s.now())
 }
 
+// quotaPoolForLimitKey maps a babysits.cli_limits key to its metered quota
+// pool, or "" for CLIs/pools without a tracked quota meter (e.g. opencode-go).
+func quotaPoolForLimitKey(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case claudeCLI:
+		return QuotaPoolClaude
+	case assessorCLI, QuotaPoolAntigravityGemini:
+		return QuotaPoolAntigravityGemini
+	case QuotaPoolAntigravity3P:
+		return QuotaPoolAntigravity3P
+	case "cursor":
+		return QuotaPoolCursor
+	}
+	return ""
+}
+
 func (s *Service) limitWaitAt(ctx context.Context, b *Babysit, cli string, now time.Time) string {
 	l := b.limits[cli]
-	if l.Until <= now.UnixMilli() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
+	if l.Until <= now.UnixMilli() {
+		return ""
+	}
+	if pool := quotaPoolForLimitKey(cli); pool != "" && s.limitWasResetForPool(ctx, s.db.R, b.ownerID, pool, l, now) {
 		return ""
 	}
 	when := formatQuotaWait(msTime(l.Until), now)
@@ -402,28 +421,56 @@ func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model 
 	return "", 0
 }
 
-// limitWasReset: the Claude quota window of uid's that limit l waits for was
-// reset since the round stopped, and has room again.
-func (s *Service) limitWasReset(ctx context.Context, uid int64, l cliLimit) bool {
+// limitWasResetForPool reports whether uid's quota in pool was reset mid-window
+// after limit l was recorded (l.At) and now has room again (WP-2998).
+//
+// When l.Until matches an active window's Reset (within 1h), that window itself
+// must have a confirmed mid-window reset after l.At and currently be below 99%.
+// When l.Until does not match any active window's Reset (e.g. a fallback
+// cooldown like limitRetry or auditCLISpentCooldown where no reset time was
+// parsed from the error text), a confirmed mid-window reset after l.At in any
+// active window of pool clears the limit provided no active window in pool is
+// still >= 99%.
+func (s *Service) limitWasResetForPool(ctx context.Context, q queryer, uid int64, pool string, l cliLimit, now time.Time) bool {
 	// A round stopped before its time was kept (migration 0190) waits out.
-	if l.At == 0 {
+	if uid == 0 || pool == "" || l.At == 0 {
 		return false
 	}
+	nowMS := now.UnixMilli()
+	hourMS := time.Hour.Milliseconds()
+	var matchedWindow, anyResetAfter, anyStillFull bool
 	for _, sp := range quotaSpans {
-		q, err := s.currentQuota(ctx, uid, sp.span, s.now())
+		line, err := currentQuotaForPoolQ(ctx, q, uid, pool, sp.span, now)
 		if err != nil {
-			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
-		}
-		if q == nil || q.Last().Pct >= 99 || max(q.Reset-l.Until, l.Until-q.Reset) > time.Hour.Milliseconds() {
+			s.log.WarnContext(ctx, "read the quota", "user", uid, "pool", pool, "span", sp.span, "err", err)
+			anyStillFull = true
 			continue
 		}
-		for i := 1; i < len(q.Knots)-1; i++ {
-			if q.Knots[i].Zeroed && q.Knots[i+1].At > l.At {
+		if line == nil || line.Reset <= nowMS {
+			continue
+		}
+		full := line.Last().Pct >= 99
+		if full {
+			anyStillFull = true
+		}
+		resetAfter := false
+		for i := 1; i < len(line.Knots)-1; i++ {
+			if line.Knots[i].Zeroed && line.Knots[i].From > l.At {
+				resetAfter = true
+				break
+			}
+		}
+		if max(line.Reset-l.Until, l.Until-line.Reset) <= hourMS {
+			matchedWindow = true
+			if !full && resetAfter {
 				return true
 			}
 		}
+		if resetAfter {
+			anyResetAfter = true
+		}
 	}
-	return false
+	return !matchedWindow && anyResetAfter && !anyStillFull
 }
 
 // takeBackRound removes round i from b as if it was never handed out: the

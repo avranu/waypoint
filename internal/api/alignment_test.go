@@ -105,13 +105,11 @@ func TestAlignmentEndpointsAuthAndBehavior(t *testing.T) {
 	defer unlock()
 
 	started := make(chan struct{})
+	// The drill calls the decider from several goroutines at once.
+	var startOnce sync.Once
 	svc.SetAlignmentDeps(alignment.Deps{
 		Decider: apiFuncDecider(func(_ context.Context, _ string, preds []alignment.PredicateQuestion, _ alignment.DecideOpts) (*alignment.DecideResult, error) {
-			select {
-			case <-started:
-			default:
-				close(started)
-			}
+			startOnce.Do(func() { close(started) })
 			<-release
 			ans := make(map[string]alignment.DecideAnswer, len(preds))
 			for _, p := range preds {

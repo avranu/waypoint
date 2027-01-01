@@ -653,6 +653,9 @@ func (s *Service) releaseOutsideIssue(ctx context.Context, t *tx, issueID int64,
 			return err
 		}
 		t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: id, IssueKey: i.Key, Field: "draft", Old: "draft", New: "published", Quiet: true})
+		if err := s.activatePublishedIssueLinks(ctx, t, id); err != nil {
+			return err
+		}
 	}
 	return nil
 }
