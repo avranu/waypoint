@@ -44,14 +44,14 @@ func Untrusted(s string) string {
 	}
 }
 
-// UntrustedInline flattens line breaks (\r, \n, U+0085, U+2028, U+2029) to
-// spaces and neutralizes all <untrusted ...> tag variants so s can safely sit
-// inside a single-line CLI or prompt field without breaking out of its line or
-// closing its fence.
+// UntrustedInline flattens line breaks (\r, \n, \v, \f, U+0085, U+2028, U+2029)
+// to spaces and neutralizes all <untrusted ...> tag variants so s can safely
+// sit inside a single-line CLI or prompt field without breaking out of its line
+// or closing its fence.
 func UntrustedInline(s string) string {
 	flat := strings.Map(func(r rune) rune {
 		switch r {
-		case '\r', '\n', '\u0085', '\u2028', '\u2029':
+		case '\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029':
 			return ' '
 		default:
 			return r

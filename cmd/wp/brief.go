@@ -410,7 +410,7 @@ func nitpickRows(list []openNitpick) (header string, rows []string) {
 		if n.Line > 0 {
 			at += ":" + strconv.Itoa(n.Line)
 		}
-		title := kernel.Untrusted(truncRunes(strings.Join(strings.Fields(n.Title), " "), 120))
+		title := kernel.UntrustedInline(truncRunes(strings.Join(strings.Fields(n.Title), " "), 120))
 		rows = append(rows, fmt.Sprintf("- %s %s (%s, %s): bot wrote <untrusted>%q</untrusted>\n", n.Ref, at, n.Severity, n.PR, title))
 	}
 	return header, rows

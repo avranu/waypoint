@@ -2287,11 +2287,12 @@ func packetBody(s string) string {
 // untrustedTagRE aliases kernel.UntrustedTagRE (WP-2711).
 var untrustedTagRE = kernel.UntrustedTagRE
 
-// sanitizeInlineHeader collapses newlines/whitespace onto one line and strips
-// <untrusted> tags so untrusted metadata (file paths, CI check names, authors)
-// cannot break out of fences or inject fake markdown headings (WP-2707).
+// sanitizeInlineHeader collapses newlines/whitespace (including VT, FF, NEL,
+// LS, PS) onto one line and strips <untrusted> tags so untrusted metadata
+// (file paths, CI check names, authors) cannot break out of fences or inject
+// fake markdown headings (WP-2707, audit 7612.1).
 func sanitizeInlineHeader(s string) string {
-	return untrusted(oneLine(s))
+	return strings.Join(strings.Fields(kernel.UntrustedInline(s)), " ")
 }
 
 // codeFenceFor returns a backtick fence strictly longer than the longest
