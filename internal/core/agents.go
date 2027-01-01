@@ -171,6 +171,31 @@ func AgentMatches(spec, identity string) bool {
 	return true
 }
 
+// agentMatchSQL returns a SQL predicate and bound args on column col that
+// matches the same agent identities as AgentMatches(spec, identity).
+func agentMatchSQL(col, spec string) (string, []any) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || strings.EqualFold(spec, AgentHumans) {
+		return "1 = 0", nil
+	}
+	norm := "replace(replace(replace(replace(lower(trim(replace(" + col + ", '/', ''), ' ' || char(9) || char(10) || char(13))), '-', ''), '.', ''), '_', ''), ' ', '')"
+	if strings.EqualFold(spec, AgentAny) {
+		return norm + " != ''", nil
+	}
+	words := agentWords(spec)
+	if len(words) == 0 {
+		return "1 = 0", nil
+	}
+	parts := make([]string, 0, len(words)+1)
+	args := make([]any, 0, len(words))
+	parts = append(parts, norm+" != ''")
+	for _, w := range words {
+		parts = append(parts, "instr("+norm+", ?) > 0")
+		args = append(args, w)
+	}
+	return "(" + strings.Join(parts, " AND ") + ")", args
+}
+
 // checkAgentSpec normalizes an issue's agent field: empty or "anyone" is
 // Anyone, "none" or "humans" is Humans only, "any" is any agent, and
 // anything else is an agent spec.

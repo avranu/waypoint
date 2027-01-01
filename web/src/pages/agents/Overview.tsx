@@ -67,16 +67,21 @@ export function OverviewTab({ filters }: HubTabProps) {
   if (!ov) return <OverviewSkeleton />
   return (
     <div className={clsx('space-y-4 transition-opacity', isPlaceholderData && 'opacity-60')}>
-      {ov.waiting.total > 0 || (ov.waiting.closes ?? 0) > 0 ? (
+      {ov.waiting.total === 0 &&
+        (ov.waiting.closes ?? 0) === 0 &&
+        (ov.waiting.flagged_count ?? 0) === 0 && (
+          <p className="flex items-center gap-2 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
+            <MessageSquareText className="size-4 shrink-0 text-subtle" />
+            <span>
+              <b className="font-medium text-fg">Nothing waits on you.</b> Questions, blocked
+              changes and approvals from your agents show up here.
+            </span>
+          </p>
+        )}
+      {(ov.waiting.total > 0 ||
+        (ov.waiting.closes ?? 0) > 0 ||
+        (ov.waiting.flagged_count ?? 0) > 0) && (
         <WaitingOnYou w={ov.waiting} onOpen={setRequest} className="" />
-      ) : (
-        <p className="flex items-center gap-2 rounded-xl border border-line bg-panel px-4 py-3 text-[13px] text-muted">
-          <MessageSquareText className="size-4 shrink-0 text-subtle" />
-          <span>
-            <b className="font-medium text-fg">Nothing waits on you.</b> Questions, blocked changes
-            and approvals from your agents show up here.
-          </span>
-        </p>
       )}
       <SummaryCard ov={ov} onRequest={setRequest} />
       <SessionsNow ov={ov} />

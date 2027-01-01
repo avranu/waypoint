@@ -217,6 +217,13 @@ func (s *Store) Complete(ctx context.Context, requestID int64, rev *Review) (sav
 		}
 		n, _ := res.RowsAffected()
 		saved = n > 0
+		if saved {
+			var attempts int
+			if qerr := t.QueryRowContext(ctx, `SELECT attempts FROM request_reviews WHERE request_id = ?`, requestID).Scan(&attempts); qerr != nil {
+				return qerr
+			}
+			rev.Attempts = attempts
+		}
 		return nil
 	})
 	return saved, err

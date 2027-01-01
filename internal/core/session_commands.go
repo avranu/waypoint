@@ -70,6 +70,7 @@ func (s *Service) sessionCommand(ctx context.Context, t *tx, x *AgentSession, ev
 		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET left_alone_at = coalesce(left_alone_at, ?) WHERE id = ?`, at, x.ID); err != nil {
 			return "", err
 		}
+		ev.stopped = true
 		if err := s.stopStep(ctx, t, x.ID, "left", "you stopped Waypoint in the session"); err != nil {
 			return "", err
 		}
