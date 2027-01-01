@@ -27,10 +27,17 @@ import {
   validatePrStage2Output,
   validatePrStage3Output,
 } from './adapters/pr-fleet.mjs';
+import * as prFleetAdapter from './adapters/pr-fleet.mjs';
 import { parseArgs, resetStateDirForFreshRun } from './cli.mjs';
 import { buildConfig, defaultStateDirForAdapter } from './lib/config.mjs';
 import { runVerifyLoop } from './lib/orchestrator.mjs';
-import { WORKSPACE_ACCESS, buildSandboxInvocation, cleanupSandboxHome } from './lib/sandbox.mjs';
+import {
+  WORKSPACE_ACCESS,
+  buildSandboxInvocation,
+  cleanupSandboxHome,
+  isDockerAvailable,
+  selectDockerImage,
+} from './lib/sandbox.mjs';
 import { acquireStateLock } from './lib/state.mjs';
 import { buildPrFleetCliArgs } from './pr-fleet.mjs';
 
@@ -763,6 +770,7 @@ test('Stage 1/2/3 resolvers refuse hard-gate overrides, enforce adversarial & cr
     eligibleStage0
   );
   assert.equal(badS2.ok, false);
+  assert.match(badS2.error, /hard_gates_verified/i);
 
   const badS3 = validatePrStage3Output(
     {
@@ -776,6 +784,7 @@ test('Stage 1/2/3 resolvers refuse hard-gate overrides, enforce adversarial & cr
     eligibleStage0
   );
   assert.equal(badS3.ok, false);
+  assert.match(badS3.error, /ci_tier_confirmed mismatch/i);
 });
 
 test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs wrapper work cleanly', () => {
@@ -1192,6 +1201,915 @@ test('sandbox invocation passes --entrypoint "" so node:* images do not break wh
     const idx = inv.args.indexOf('--entrypoint');
     assert.ok(idx >= 0, 'expected --entrypoint flag in docker run args');
     assert.equal(inv.args[idx + 1], '');
+  } finally {
+    if (inv?.sandboxHome) cleanupSandboxHome(inv.sandboxHome);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7603.5 RECLASSIFY_NUDGE and DOWNGRADE_TO_NUDGE never retain raw wp pr merge commands', () => {
+  const eligibleStage0 = makeCleanEligibleEvidence();
+  eligibleStage0.manualMergeEligibility = evaluateManualMergeEligibility(eligibleStage0);
+  const stage1Manual = {
+    ok: true,
+    value: {
+      verdict: 'manual_merge_candidate',
+      recommended_action: 'Merge manually',
+      suggested_command: 'wp pr merge 868 --repo Jess/waypoint',
+    },
+  };
+  const recManual = {
+    key: 'Jess/waypoint#868',
+    stage0: eligibleStage0,
+    stages: { stage1: stage1Manual },
+    meta: {},
+  };
+
+  const reclassEmpty = resolvePrPostStage2(recManual, {
+    ok: true,
+    value: {
+      verdict: 'RECLASSIFY_NUDGE',
+      critique: 'Needs nudge instead of manual merge',
+      refined_action: 'Arm the PR',
+      refined_command: '',
+    },
+  });
+  assert.equal(reclassEmpty.done, false);
+  assert.equal(reclassEmpty.bucket, PR_FLEET_BUCKETS.PENDING_CROSS_VERIFY);
+  assert.equal(reclassEmpty.meta.suggestedCommand, '');
+
+  const reclassRawRefined = resolvePrPostStage2(recManual, {
+    ok: true,
+    value: {
+      verdict: 'RECLASSIFY_NUDGE',
+      critique: 'Needs nudge instead of manual merge',
+      refined_action: 'Merge manually anyway',
+      refined_command: 'wp pr merge 868 --repo Jess/waypoint',
+    },
+  });
+  assert.equal(reclassRawRefined.meta.suggestedCommand, '');
+
+  const reclassNudgeRefined = resolvePrPostStage2(recManual, {
+    ok: true,
+    value: {
+      verdict: 'RECLASSIFY_NUDGE',
+      critique: 'Needs nudge instead of manual merge',
+      refined_action: 'Arm the PR',
+      refined_command: 'wp pr arm 868 --repo Jess/waypoint',
+    },
+  });
+  assert.equal(reclassNudgeRefined.meta.suggestedCommand, 'wp pr arm 868 --repo Jess/waypoint');
+
+  const recNudge = {
+    key: 'Jess/waypoint#868',
+    stage0: eligibleStage0,
+    stages: {
+      stage1: {
+        ok: true,
+        value: {
+          verdict: 'nudge_actionable',
+          recommended_action: 'Arm PR',
+          suggested_command: 'wp pr arm 868 --repo Jess/waypoint',
+        },
+      },
+    },
+    meta: {},
+  };
+  const reclassInheritNudge = resolvePrPostStage2(recNudge, {
+    ok: true,
+    value: {
+      verdict: 'RECLASSIFY_NUDGE',
+      critique: 'Needs nudge instead of manual merge',
+      refined_action: '',
+      refined_command: '',
+    },
+  });
+  assert.equal(reclassInheritNudge.meta.suggestedCommand, 'wp pr arm 868 --repo Jess/waypoint');
+
+  const recForStage3 = {
+    key: 'Jess/waypoint#868',
+    stage0: eligibleStage0,
+    stages: { stage1: stage1Manual },
+    meta: {
+      effectiveVerdict: 'manual_merge_candidate',
+      suggestedCommand: 'wp pr merge 868 --repo Jess/waypoint',
+    },
+  };
+  const downgradeEmpty = resolvePrPostStage3(recForStage3, {
+    ok: true,
+    value: {
+      verdict: 'DOWNGRADE_TO_NUDGE',
+      ci_tier_confirmed: 'full_green',
+      rationale: 'Should nudge rather than manual merge',
+      final_action: 'Arm the PR',
+      final_command: '',
+    },
+  });
+  assert.equal(downgradeEmpty.bucket, PR_FLEET_BUCKETS.NUDGE_VERIFIED);
+  assert.equal(downgradeEmpty.meta.suggestedCommand, '');
+
+  const downgradeNudge = resolvePrPostStage3(recForStage3, {
+    ok: true,
+    value: {
+      verdict: 'DOWNGRADE_TO_NUDGE',
+      ci_tier_confirmed: 'full_green',
+      rationale: 'Should nudge rather than manual merge',
+      final_action: 'Arm the PR',
+      final_command: 'wp pr arm 868 --repo Jess/waypoint',
+    },
+  });
+  assert.equal(downgradeNudge.meta.suggestedCommand, 'wp pr arm 868 --repo Jess/waypoint');
+});
+
+test('7603.6 collectRepoGitPlumbing fetches available PR refs individually and tolerates fork-only refs', () => {
+  const tmp = makeTmpDir('pr-fleet-fetch-');
+  const bareDir = path.join(tmp, 'origin.git');
+  const seedDir = path.join(tmp, 'seed');
+  const cloneDir = path.join(tmp, 'clone');
+  const git = (cwd, args) =>
+    execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    }).trim();
+
+  try {
+    fs.mkdirSync(bareDir);
+    git(bareDir, ['init', '--bare', '-b', 'main']);
+    fs.mkdirSync(seedDir);
+    git(seedDir, ['init', '-b', 'main']);
+    git(seedDir, ['remote', 'add', 'origin', bareDir]);
+    fs.writeFileSync(path.join(seedDir, 'README.md'), 'init\n');
+    git(seedDir, ['add', '.']);
+    git(seedDir, ['commit', '-m', 'init']);
+    git(seedDir, ['push', '-u', 'origin', 'main']);
+
+    git(seedDir, ['checkout', '-b', 'feat/a']);
+    fs.writeFileSync(path.join(seedDir, 'a.txt'), 'a1\n');
+    git(seedDir, ['add', 'a.txt']);
+    git(seedDir, ['commit', '-m', 'a1']);
+    git(seedDir, ['push', 'origin', 'feat/a']);
+
+    git(seedDir, ['checkout', 'main']);
+    git(seedDir, ['checkout', '-b', 'feat/b']);
+    fs.writeFileSync(path.join(seedDir, 'b.txt'), 'b1\n');
+    git(seedDir, ['add', 'b.txt']);
+    git(seedDir, ['commit', '-m', 'b1']);
+    git(seedDir, ['push', 'origin', 'feat/b']);
+    const shaB = git(seedDir, ['rev-parse', 'HEAD']);
+
+    execFileSync('git', ['clone', bareDir, cloneDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    // Advance feat/a on origin after the clone was created so fetch must update origin/feat/a.
+    git(seedDir, ['checkout', 'feat/a']);
+    fs.writeFileSync(path.join(seedDir, 'a.txt'), 'a2\n');
+    git(seedDir, ['add', 'a.txt']);
+    git(seedDir, ['commit', '-m', 'a2']);
+    git(seedDir, ['push', 'origin', 'feat/a']);
+    const shaA2 = git(seedDir, ['rev-parse', 'HEAD']);
+
+    const pulls = [
+      { repo: 'Jess/test', number: 1, base_ref: 'main', head_ref: 'feat/a', head_sha: shaA2 },
+      { repo: 'Jess/test', number: 2, base_ref: 'main', head_ref: 'feat/b', head_sha: shaB },
+      {
+        repo: 'Jess/test',
+        number: 3,
+        base_ref: 'main',
+        head_ref: 'fork-only-branch',
+        head_sha: '1'.repeat(40),
+      },
+    ];
+
+    const plumbing = collectRepoGitPlumbing(cloneDir, pulls, { noFetch: false });
+    assert.equal(plumbing.available, true);
+    assert.equal(plumbing.gitFetched, true);
+    assert.equal(plumbing.gitFetchError, '');
+    assert.equal(plumbing.byPrNumber[1].refAvailable, true);
+    assert.equal(plumbing.byPrNumber[1].resolvedSha, shaA2);
+    assert.equal(plumbing.byPrNumber[1].refMatchesHeadSha, true);
+    assert.equal(plumbing.byPrNumber[2].refAvailable, true);
+    assert.equal(plumbing.byPrNumber[2].refMatchesHeadSha, true);
+    assert.equal(plumbing.byPrNumber[3].refAvailable, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7603.7 quotaGuard detects live hold object without .active boolean and preserves rule/reason', async () => {
+  const tmp = makeTmpDir('pr-fleet-quota-');
+  const stateDir = path.join(tmp, 'state');
+  try {
+    const respond = (body) => ({
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+    const mockFetch = async (url) => {
+      const u = new URL(url);
+      if (u.pathname === '/api/v1/pulls') return respond({ pulls: [] });
+      if (u.pathname === '/api/v1/usage/guard/live') {
+        return respond({
+          hold: {
+            rule: 'hour_usd',
+            reason: 'over pace',
+            since: '2026-12-31T10:00:00Z',
+            until: '2027-01-01T00:00:00Z',
+          },
+        });
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => 'not found' };
+    };
+    const adapter = createPrFleetAdapter();
+    const config = buildConfig({
+      adapter: 'pr-fleet',
+      adapterOpts: { repos: ['Jess/waypoint'], noFetch: true, includeCwdRepo: false },
+      stateDir,
+    });
+    config.env = { WAYPOINT_SERVER: 'http://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
+    config.fetchImpl = mockFetch;
+
+    await adapter.listItems(config);
+    const snapshot = JSON.parse(fs.readFileSync(path.join(stateDir, 'fleet-snapshot.json'), 'utf8'));
+    assert.equal(snapshot.quotaGuard.holdActive, true);
+    assert.equal(snapshot.quotaGuard.holdRule, 'hour_usd');
+    assert.equal(snapshot.quotaGuard.holdReason, 'over pace');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7603.9 subsystem-prefixed citations ground embedded file paths', () => {
+  const tmpRepo = makeTmpDir('pr-fleet-subsys-');
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'internal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'internal', 'real.go'), 'package internal\n');
+    const stage0 = makeCleanEligibleEvidence({ readOnlyRepos: [tmpRepo] });
+
+    const ok = validatePrFleetGrounding(
+      [
+        { source: 'evidence.json', detail: 'Root evidence citation remains valid' },
+        { source: 'evidence.json: checks.ciTier', detail: 'Evidence field citation remains valid' },
+        { source: 'ci_doctor: bottleneck', detail: 'Known subsystem descriptor remains valid' },
+        { source: 'git_diff: internal/real.go', detail: 'Existing repo file path is valid' },
+        { source: 'git_diff: Jess/waypoint#868', detail: 'Repo slug citation is not treated as a file path' },
+      ],
+      stage0
+    );
+    assert.equal(ok.ok, true, ok.error);
+
+    const badPath = validatePrFleetGrounding(
+      [{ source: 'git_diff: nonexistent/file.go', detail: 'Fabricated file path after subsystem prefix' }],
+      stage0
+    );
+    assert.equal(badPath.ok, false);
+
+    const badTraversal = validatePrFleetGrounding(
+      [{ source: 'git_diff: ../etc/passwd', detail: 'Traversal after subsystem prefix must be rejected' }],
+      stage0
+    );
+    assert.equal(badTraversal.ok, false);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('7603.10 buildStackingAndOverlapGraph reads pull merge_after and summary/report include reverse blocks + impact', async () => {
+  const graph = buildStackingAndOverlapGraph(
+    [
+      { repo: 'Jess/waypoint', number: 900, base_ref: 'main', head_ref: 'feat/parent' },
+      {
+        repo: 'Jess/waypoint',
+        number: 901,
+        base_ref: 'main',
+        head_ref: 'feat/child',
+        merge_after: [{ repo: 'Jess/waypoint', number: 900, state: 'open' }],
+      },
+    ],
+    {},
+    new Map(),
+    new Map()
+  );
+  assert.deepEqual(graph.stackByKey['Jess/waypoint#900'].blocksPRs, [901]);
+  assert.deepEqual(graph.stackByKey['Jess/waypoint#901'].allParents, [900]);
+
+  const tmp = makeTmpDir('pr-fleet-mergeafter-');
+  const stateDir = path.join(tmp, 'state');
+  const projectsDir = path.join(tmp, 'projects');
+  fs.mkdirSync(projectsDir, { recursive: true });
+  try {
+    const sha900 = '9'.repeat(40);
+    const sha901 = '8'.repeat(40);
+    const respond = (body) => ({
+      ok: true,
+      status: 200,
+      json: async () => body,
+      text: async () => JSON.stringify(body),
+    });
+    const pulls = [
+      {
+        id: 900,
+        repo: 'Jess/waypoint',
+        number: 900,
+        title: 'Parent PR',
+        url: 'https://git.jmann.me/Jess/waypoint/pulls/900',
+        state: 'open',
+        armed: true,
+        ci: 'passed',
+        base_ref: 'main',
+        head_ref: 'feat/parent',
+        head_sha: sha900,
+        opened_at: '2026-12-30T00:00:00Z',
+        last_activity: '2027-01-01T14:00:00Z',
+        pushes: 1,
+      },
+      {
+        id: 901,
+        repo: 'Jess/waypoint',
+        number: 901,
+        title: 'Child PR',
+        url: 'https://git.jmann.me/Jess/waypoint/pulls/901',
+        state: 'open',
+        armed: false,
+        ci: 'passed',
+        base_ref: 'main',
+        head_ref: 'feat/child',
+        head_sha: sha901,
+        opened_at: '2026-12-30T00:00:00Z',
+        last_activity: '2027-01-01T14:00:00Z',
+        pushes: 1,
+      },
+    ];
+    const detail = (p, extra = {}) => ({
+      id: p.id,
+      repo: p.repo,
+      number: p.number,
+      title: p.title,
+      url: p.url,
+      state: 'open',
+      armed: p.armed,
+      ci: 'passed',
+      base_ref: 'main',
+      head_ref: p.head_ref,
+      head_sha: p.head_sha,
+      shipping: {
+        mergeable: true,
+        checks: [{ name: 'ci / backend', state: 'success', description: 'Passed' }],
+        findings: [],
+        holds: [],
+        gate: { enabled: false, state: '', open: 0 },
+      },
+      issues: [],
+      ...extra,
+    });
+    const mockFetch = async (url) => {
+      const u = new URL(url);
+      if (u.pathname === '/api/v1/pulls') return respond({ pulls });
+      if (u.pathname === '/api/v1/pulls/900') return respond(detail(pulls[0]));
+      if (u.pathname === '/api/v1/pulls/901') {
+        return respond(
+          detail(pulls[1], {
+            merge_after: [{ repo: 'Jess/waypoint', number: 900, state: 'open' }],
+          })
+        );
+      }
+      if (/^\/api\/v1\/pulls\/90[01]\/readiness$/.test(u.pathname)) {
+        return respond({ ready: true, reasons: [], notes: [] });
+      }
+      if (/^\/api\/v1\/pulls\/90[01]\/todo$/.test(u.pathname)) {
+        return respond({ checks: [], conflict: false, comments: [], findings: [] });
+      }
+      if (/^\/api\/v1\/pulls\/90[01]\/babysit$/.test(u.pathname)) {
+        return respond({ babysit: { active: false, state: 'stopped', wait: '', round: 0, rounds: [] } });
+      }
+      if (/^\/api\/v1\/pulls\/90[01]\/overlaps$/.test(u.pathname)) return respond([]);
+      if (/^\/api\/v1\/pulls\/90[01]\/churn$/.test(u.pathname)) {
+        return respond({ hold_active: false, report: { tripped: false } });
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => 'not found' };
+    };
+
+    const adapter = createPrFleetAdapter();
+    const config = buildConfig({
+      adapter: 'pr-fleet',
+      adapterOpts: { repos: ['Jess/waypoint'], noFetch: true, includeCwdRepo: false },
+      stateDir,
+      projectsRoot: projectsDir,
+    });
+    config.env = { WAYPOINT_SERVER: 'http://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
+    config.fetchImpl = mockFetch;
+
+    const listed = await adapter.listItems(config);
+    const listed900 = listed.find((i) => i.number === 900);
+    const listed901 = listed.find((i) => i.number === 901);
+    assert.ok(listed900 && listed901);
+    const ev900 = await adapter.collectEvidence(listed900, config);
+    const ev901 = await adapter.collectEvidence(listed901, config);
+    assert.deepEqual(ev901.stack.allParents, [900]);
+
+    const ev900After = await adapter.collectEvidence(listed900, config);
+    assert.deepEqual(ev900After.stack.blocksPRs, [901]);
+
+    const baseImpact = ev900.manualMergeEligibility.impactScore;
+    const summary = {
+      status: 'completed',
+      done: 2,
+      total: 2,
+      counts: {},
+      updatedAt: new Date().toISOString(),
+    };
+    const state = {
+      order: ['Jess/waypoint#900', 'Jess/waypoint#901'],
+      items: {
+        'Jess/waypoint#900': {
+          id: 900,
+          key: 'Jess/waypoint#900',
+          title: 'Parent PR',
+          url: 'https://git.jmann.me/Jess/waypoint/pulls/900',
+          bucket: PR_FLEET_BUCKETS.VERIFIED_MANUAL_MERGE,
+          stage0: ev900,
+          meta: { ciTier: ev900.checks.ciTier },
+          finalReason: 'Parent PR is clean.',
+        },
+        'Jess/waypoint#901': {
+          id: 901,
+          key: 'Jess/waypoint#901',
+          title: 'Child PR',
+          url: 'https://git.jmann.me/Jess/waypoint/pulls/901',
+          bucket: PR_FLEET_BUCKETS.STACKED_WAITING_PARENT,
+          stage0: ev901,
+          meta: {},
+          finalReason: 'Child PR waits on #900.',
+        },
+      },
+    };
+    const snapshot = JSON.parse(fs.readFileSync(path.join(stateDir, 'fleet-snapshot.json'), 'utf8'));
+    const fleetSummary = buildFleetSummaryJson(state, snapshot, summary, config);
+    const summary900 = fleetSummary.verifiedManualMergeCandidates.find((e) => e.key === 'Jess/waypoint#900');
+    assert.ok(summary900);
+    assert.deepEqual(summary900.blocksPRs, [901]);
+    assert.equal(summary900.impactScore, baseImpact + 50);
+
+    const report = formatPrFleetReport(state, summary, config, snapshot);
+    assert.match(report, /Jess\/waypoint#900/);
+    assert.match(report, /Jess\/waypoint#901/);
+    assert.ok(report.includes('Unblocks 1 stacked/ordered child PR(s): #901'));
+    assert.ok(report.includes(`(score ${baseImpact + 50})`));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7603.11/7603.18 computeTriagePriority covers every branch and honors custom defaultBranch', () => {
+  const key = 'Jess/waypoint#868';
+  const basePr = { repo: 'Jess/waypoint', number: 868, base_ref: 'main' };
+  const cases = [
+    ['baseline', {}, {}, 0],
+    ['front of line', {}, { frontPrKeys: new Set([key]) }, 100],
+    ['urgent', { urgent: true }, {}, 95],
+    ['ci_urgent', { ci_urgent: true }, {}, 95],
+    ['ci doctor work', {}, { ciDoctorWorkKeys: new Set([key]) }, 50],
+    ['ci passed unarmed', { ci: 'passed', armed: false }, {}, 75],
+    ['ci passed armed', { ci: 'passed', armed: true }, {}, 60],
+    ['ci failed', { ci: 'failed' }, {}, 55],
+    ['babysit resting', {}, { lineInfo: { babysit: 'resting' } }, 45],
+    ['babysit stalled', {}, { lineInfo: { babysit: 'stalled' } }, 45],
+    ['babysit stopped', {}, { lineInfo: { babysit: 'stopped' } }, 45],
+    ['pushes >= 6', { pushes: 6 }, {}, 20],
+    ['hours_open >= 48', { hours_open: 48 }, {}, 15],
+    ['custom default branch matches', { base_ref: 'trunk' }, { defaultBranch: 'trunk' }, 0],
+    ['custom default branch mismatch', { base_ref: 'feat/x' }, { defaultBranch: 'trunk' }, -25],
+    ['legacy default main', { base_ref: 'main' }, {}, 0],
+    ['legacy non-default feat/x', { base_ref: 'feat/x' }, {}, -25],
+    ['legacy default master', { base_ref: 'master' }, {}, 0],
+  ];
+  for (const [label, prPatch, opts, expected] of cases) {
+    assert.equal(
+      computeTriagePriority({ ...basePr, ...prPatch }, opts),
+      expected,
+      `computeTriagePriority case failed: ${label}`
+    );
+  }
+});
+
+test('7603.12 classifyChecks ignores non-failing todo checks and still counts failed/empty todo checks', () => {
+  const baseDetail = {
+    state: 'open',
+    ci: 'passed',
+    shipping: { checks: [{ name: 'ci / backend', state: 'success', description: 'Passed' }] },
+  };
+  const withSuccessTodo = classifyChecks(baseDetail, {
+    checks: [
+      { name: 'ci', state: 'success' },
+      { name: 'lint', state: 'pending' },
+    ],
+  });
+  assert.notEqual(withSuccessTodo.ciTier, 'failed');
+  assert.equal(withSuccessTodo.ciTier, 'full_green');
+  assert.equal(withSuccessTodo.failedCount, 0);
+
+  const withFailedTodo = classifyChecks(baseDetail, {
+    checks: [{ name: 'e2e', state: 'failed' }],
+  });
+  assert.equal(withFailedTodo.ciTier, 'failed');
+  assert.equal(withFailedTodo.failedChecks[0].name, 'e2e');
+
+  const withEmptyStateTodo = classifyChecks(baseDetail, {
+    checks: [{ name: 'e2e' }],
+  });
+  assert.equal(withEmptyStateTodo.ciTier, 'failed');
+  assert.equal(withEmptyStateTodo.failedChecks[0].name, 'e2e');
+});
+
+test('7603.14 parseMergeTreeResult rejects usage/error text and only parses conflict output with tree OID header', () => {
+  const usage = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 129,
+    stdout: '',
+    stderr: 'usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>',
+  });
+  assert.equal(usage.status, 'unknown');
+  assert.deepEqual(usage.conflictFiles, []);
+
+  const usageInStdout = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 1,
+    stdout: 'usage: git merge-tree [--write-tree] <branch1> <branch2>\n',
+    stderr: '',
+  });
+  assert.equal(usageInStdout.status, 'unknown');
+  assert.deepEqual(usageInStdout.conflictFiles, []);
+
+  const real = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 1,
+    stdout: `${'a'.repeat(40)}\na.go\nCONFLICT (content): Merge conflict in a.go\n`,
+    stderr: '',
+  });
+  assert.equal(real.status, 'conflict');
+  assert.deepEqual(real.conflictFiles, ['a.go']);
+
+  const stderrOnly = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 1,
+    stdout: '',
+    stderr: 'some random error line\n',
+  });
+  assert.equal(stderrOnly.status, 'unknown');
+  assert.deepEqual(stderrOnly.conflictFiles, []);
+});
+
+test('7603.15/7603.19 Stage 0 Rule 3 requires clean siblings and Rule 2 guards ciUrgent, front-of-line, and own failures', () => {
+  const makeHealthyEv = () =>
+    makeCleanEligibleEvidence({
+      pr: { armed: true, ciUrgent: false },
+      checks: { ciTier: 'pending', pendingCount: 2, failedCount: 0 },
+      babysit: { active: true, state: 'watching', round: 1 },
+      mergeLine: { isFrontOfLine: false, position: 0, waitAgeHours: 0.2, lineStalled: false },
+    });
+
+  const healthy = evaluatePrStage0(makeHealthyEv());
+  assert.equal(healthy.shortCircuit, true);
+  assert.equal(healthy.ruleId, 'rule3_healthy_moving');
+
+  const unchecked = evaluatePrStage0({
+    ...makeHealthyEv(),
+    siblingOverlaps: [{ otherPr: 869, mergeStatus: 'unchecked', sharedFiles: ['a.go'] }],
+  });
+  assert.equal(unchecked.shortCircuit, false);
+
+  const unknown = evaluatePrStage0({
+    ...makeHealthyEv(),
+    siblingOverlaps: [{ otherPr: 869, mergeStatus: 'unknown', sharedFiles: ['a.go'] }],
+  });
+  assert.equal(unknown.shortCircuit, false);
+
+  const cleanSibling = evaluatePrStage0({
+    ...makeHealthyEv(),
+    siblingOverlaps: [{ otherPr: 869, mergeStatus: 'clean', sharedFiles: ['a.go'] }],
+  });
+  assert.equal(cleanSibling.shortCircuit, true);
+  assert.equal(cleanSibling.ruleId, 'rule3_healthy_moving');
+
+  const makeStackedEv = (over = {}) => {
+    const base = makeCleanEligibleEvidence({
+      pr: { state: 'draft', baseRef: 'feat/parent', ciUrgent: false },
+      checks: { ciTier: 'draft_green', failedCount: 0, pendingCount: 0 },
+      stack: { baseIsDefault: false, baseRef: 'feat/parent', baseParent: 868, allParents: [868], isStacked: true },
+      mergeLine: { isFrontOfLine: false, wait: 'merges after #868, which it is stacked on' },
+      readiness: { ready: false, reasons: ['merges after #868, which it is stacked on'] },
+    });
+    return {
+      ...base,
+      ...over,
+      pr: { ...base.pr, ...(over.pr || {}) },
+      checks: { ...base.checks, ...(over.checks || {}) },
+      mergeLine: { ...base.mergeLine, ...(over.mergeLine || {}) },
+      todo: { ...base.todo, ...(over.todo || {}) },
+      readiness: { ...base.readiness, ...(over.readiness || {}) },
+    };
+  };
+
+  assert.equal(evaluatePrStage0(makeStackedEv()).shortCircuit, true);
+  assert.equal(evaluatePrStage0(makeStackedEv({ pr: { ciUrgent: true } })).shortCircuit, false);
+  assert.equal(evaluatePrStage0(makeStackedEv({ mergeLine: { isFrontOfLine: true } })).shortCircuit, false);
+  assert.equal(evaluatePrStage0(makeStackedEv({ todo: { conflict: true } })).shortCircuit, false);
+  assert.equal(
+    evaluatePrStage0(
+      makeStackedEv({ checks: { ciTier: 'failed', failedCount: 1, failedChecks: [{ name: 'ci' }] } })
+    ).shortCircuit,
+    false
+  );
+});
+
+test('7603.16 Stage 1/2/3 resolver edge paths: critical non-high verdict, unsure, reclassify, reject/escalate, retries, hard-gate rejects', () => {
+  const nonHighValue = {
+    verdict: 'blocked_waiting_external',
+    summary: 'Waiting on external quota reset before proceeding.',
+    root_cause: 'Quota hold prevents progress',
+    recommended_action: 'Wait for reset',
+    suggested_command: 'wp pr show 868',
+  };
+
+  const frontCritical = resolvePrPostStage1(
+    {
+      key: 'Jess/waypoint#868',
+      stage0: makeCleanEligibleEvidence({ mergeLine: { isFrontOfLine: false } }),
+    },
+    { ok: true, value: nonHighValue }
+  );
+  assert.equal(frontCritical.done, true);
+  assert.equal(frontCritical.bucket, PR_FLEET_BUCKETS.BLOCKED_WAITING);
+
+  const s1FrontStage2 = resolvePrPostStage1(
+    {
+      key: 'Jess/waypoint#868',
+      stage0: makeCleanEligibleEvidence({ mergeLine: { isFrontOfLine: true } }),
+    },
+    { ok: true, value: nonHighValue }
+  );
+  assert.equal(s1FrontStage2.done, false);
+
+  const s1UrgentStage2 = resolvePrPostStage1(
+    {
+      key: 'Jess/waypoint#868',
+      stage0: makeCleanEligibleEvidence({ mergeLine: { isFrontOfLine: false }, pr: { ciUrgent: true } }),
+    },
+    { ok: true, value: nonHighValue }
+  );
+  assert.equal(s1UrgentStage2.done, false);
+
+  const s1Unsure = resolvePrPostStage1(
+    { key: 'Jess/waypoint#868', stage0: makeCleanEligibleEvidence() },
+    {
+      ok: true,
+      value: {
+        verdict: 'unsure_escalate',
+        summary: 'Evidence is ambiguous and needs human review.',
+        root_cause: 'Ambiguous state',
+        recommended_action: 'Escalate manually',
+        suggested_command: 'wp pr show 868',
+      },
+    }
+  );
+  assert.equal(s1Unsure.done, true);
+  assert.equal(s1Unsure.bucket, PR_FLEET_BUCKETS.ESCALATED);
+
+  const stage0 = makeCleanEligibleEvidence();
+  stage0.manualMergeEligibility = evaluateManualMergeEligibility(stage0);
+  const rec = {
+    key: 'Jess/waypoint#868',
+    stage0,
+    stages: {
+      stage1: {
+        ok: true,
+        value: {
+          verdict: 'manual_merge_candidate',
+          recommended_action: 'Merge manually',
+          suggested_command: 'wp pr merge 868 --repo Jess/waypoint',
+        },
+      },
+    },
+    meta: {},
+  };
+
+  const s2Reclass = resolvePrPostStage2(rec, {
+    ok: true,
+    value: {
+      verdict: 'RECLASSIFY_NUDGE',
+      critique: 'Reclassified to nudge after adversarial review.',
+      refined_action: 'Arm the PR',
+      refined_command: 'wp pr arm 868 --repo Jess/waypoint',
+    },
+  });
+  assert.equal(s2Reclass.bucket, PR_FLEET_BUCKETS.PENDING_CROSS_VERIFY);
+
+  const s2Reject = resolvePrPostStage2(rec, {
+    ok: true,
+    value: {
+      verdict: 'REJECT_DOWNGRADE',
+      critique: 'PR is not eligible for manual merge after review.',
+      counter_evidence: ['Draft-tier CI'],
+    },
+  });
+  assert.equal(s2Reject.bucket, PR_FLEET_BUCKETS.ESCALATED);
+
+  const s2Escalate = resolvePrPostStage2(rec, {
+    ok: true,
+    value: {
+      verdict: 'ESCALATE',
+      critique: 'Needs human decision due to reviewer disagreement.',
+      counter_evidence: [],
+    },
+  });
+  assert.equal(s2Escalate.bucket, PR_FLEET_BUCKETS.ESCALATED);
+
+  const s2Retry = resolvePrPostStage2(
+    { ...rec, stageRetries: {} },
+    { ok: false, transient: true, error: 'timed out' }
+  );
+  assert.equal(s2Retry.done, true);
+  assert.equal(s2Retry.bucket, PR_FLEET_BUCKETS.DEFERRED);
+  assert.equal(s2Retry.incrementStageRetry, 'stage2');
+  assert.equal(s2Retry.incrementRetry, true);
+
+  const s2Exhausted = resolvePrPostStage2(
+    { ...rec, stageRetries: { stage2: 2 } },
+    { ok: false, transient: true, error: 'timed out' }
+  );
+  assert.equal(s2Exhausted.bucket, PR_FLEET_BUCKETS.ESCALATED);
+
+  const recIneligible = {
+    key: 'Jess/waypoint#868',
+    stage0: makeCleanEligibleEvidence({
+      manualMergeEligibility: { eligible: false, hardBlockers: ['open comments'], cautions: [] },
+    }),
+    stages: { stage1: { value: { verdict: 'manual_merge_candidate' } } },
+    meta: { effectiveVerdict: 'manual_merge_candidate' },
+  };
+  const s3HardGate = resolvePrPostStage3(recIneligible, {
+    ok: true,
+    value: {
+      verdict: 'APPROVE_VERDICT',
+      ci_tier_confirmed: 'full_green',
+      rationale: 'Approving despite eligibility being false.',
+      final_action: 'Merge manually',
+      final_command: 'wp pr merge 868 --repo Jess/waypoint',
+    },
+  });
+  assert.equal(s3HardGate.bucket, PR_FLEET_BUCKETS.ESCALATED);
+  assert.equal(s3HardGate.meta.hardGateRejected, true);
+
+  const s3Reject = resolvePrPostStage3(rec, {
+    ok: true,
+    value: {
+      verdict: 'REJECT_ESCALATE',
+      ci_tier_confirmed: 'full_green',
+      rationale: 'Cross-family check could not confirm the verdict.',
+      final_action: '',
+      final_command: '',
+    },
+  });
+  assert.equal(s3Reject.bucket, PR_FLEET_BUCKETS.ESCALATED);
+});
+
+test('7603.27 selectDockerImage prefers pinned golang image ahead of floating tags and accepts execFn', () => {
+  const cached = new Set([
+    'node:24-bookworm-slim',
+    'node:24-slim',
+    'golang:1.27-bookworm',
+    'debian:bookworm-slim',
+  ]);
+  const inspected = [];
+  const execFn = (_bin, args) => {
+    const img = args[2];
+    inspected.push(img);
+    if (!cached.has(img)) throw new Error('no such image');
+    return '';
+  };
+  assert.equal(selectDockerImage({ execFn }), 'golang:1.27-bookworm');
+  assert.equal(inspected.includes('node:24-bookworm-slim'), false);
+  assert.equal(inspected.includes('node:24-slim'), false);
+
+  const onlyNodes = new Set(['node:24-bookworm-slim', 'node:24-slim']);
+  const selectedNode = selectDockerImage({
+    execFn: (_bin, args) => {
+      if (!onlyNodes.has(args[2])) throw new Error('no such image');
+      return '';
+    },
+  });
+  assert.equal(selectedNode, 'node:24-bookworm-slim');
+
+  assert.equal(selectDockerImage({ preferredImage: 'custom:1', execFn: () => '' }), 'custom:1');
+});
+
+test('7604.2 listItems surfaces response body read failure cause for non-OK API responses', async () => {
+  const tmp = makeTmpDir('pr-fleet-bodyerr-');
+  try {
+    const adapter = createPrFleetAdapter();
+    const config = buildConfig({
+      adapter: 'pr-fleet',
+      adapterOpts: { repos: ['Jess/waypoint'], noFetch: true, includeCwdRepo: false },
+      stateDir: path.join(tmp, 'state'),
+    });
+    config.env = { WAYPOINT_SERVER: 'http://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
+    config.fetchImpl = async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({}),
+      text: async () => {
+        throw new Error('stream exploded');
+      },
+    });
+    await assert.rejects(
+      () => adapter.listItems(config),
+      (err) => /stream exploded/.test(String(err?.message || err))
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7603.28/7604.1 collectEvidence catches ECONNRESET during parallel fetches without unhandled rejections', async () => {
+  const tmp = makeTmpDir('pr-fleet-net-');
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const adapter = createPrFleetAdapter();
+    const config = buildConfig({
+      adapter: 'pr-fleet',
+      adapterOpts: { repos: ['Jess/waypoint'], noFetch: true, includeCwdRepo: false },
+      stateDir: path.join(tmp, 'state'),
+    });
+    config.env = { WAYPOINT_SERVER: 'http://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
+    config.fetchImpl = async () => {
+      const err = new Error('socket hang up');
+      err.code = 'ECONNRESET';
+      throw err;
+    };
+    const listedItem = {
+      id: 500,
+      key: 'Jess/waypoint#500',
+      repo: 'Jess/waypoint',
+      project: 'Jess/waypoint',
+      number: 500,
+    };
+    await assert.rejects(
+      () => adapter.collectEvidence(listedItem, config),
+      /Failed to fetch PR detail for Jess\/waypoint#500/
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7604.3 sandbox real docker run with --entrypoint "" and ro /usr/local succeeds when image is cached', (t) => {
+  if (!isDockerAvailable('docker')) {
+    t.skip('docker unavailable');
+    return;
+  }
+  try {
+    execFileSync('docker', ['image', 'inspect', 'node:24-bookworm-slim'], {
+      stdio: 'ignore',
+      timeout: 5000,
+    });
+  } catch {
+    t.skip('node:24-bookworm-slim image unavailable');
+    return;
+  }
+  const tmp = makeTmpDir('pr-fleet-docker-');
+  const stepDir = path.join(tmp, 'step');
+  const stateDir = path.join(tmp, 'state');
+  fs.mkdirSync(stepDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  let inv = null;
+  try {
+    inv = buildSandboxInvocation({
+      image: 'node:24-bookworm-slim',
+      containerName: `wp-verify-test-docker-${process.pid}-${Date.now()}`,
+      innerCmd: '/bin/sh',
+      innerArgs: ['-c', 'echo entrypoint-ok'],
+      stepDir,
+      stateDir,
+      workspaceAccess: WORKSPACE_ACCESS.RO,
+      hostHome: tmp,
+    });
+    const out = execFileSync('docker', inv.args, {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60_000,
+    });
+    assert.match(out, /entrypoint-ok/);
   } finally {
     if (inv?.sandboxHome) cleanupSandboxHome(inv.sandboxHome);
     fs.rmSync(tmp, { recursive: true, force: true });

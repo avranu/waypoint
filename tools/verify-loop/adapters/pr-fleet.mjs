@@ -118,7 +118,7 @@ async function wpApiGet(wpCfg, apiPath, fetchImpl) {
     signal: AbortSignal.timeout(25_000),
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
+    const text = await res.text().catch((err) => `(body unreadable: ${err?.message || err})`);
     throw new Error(`GET ${apiPath} -> HTTP ${res.status}: ${String(text).slice(0, 200)}`);
   }
   return res.json();
@@ -233,19 +233,34 @@ function resolveDefaultBranch(repoPath, pulls = [], execFn = execFileSync) {
   return inferred || 'main';
 }
 
-function parseMergeTreeResult(res) {
-  if (res.ok) {
+export function isRawManualMergeCommand(cmd) {
+  const s = String(cmd || '');
+  return /\bwp\s+pr\s+merge\b/i.test(s) && !/--when-ready\b/i.test(s);
+}
+
+export function parseMergeTreeResult(res) {
+  if (res?.ok) {
     return { status: 'clean', conflictFiles: [] };
   }
-  const stdoutLines = String(res.stdout || '')
+  const stdoutLines = String(res?.stdout || '')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
-  const stderrLines = String(res.stderr || '')
+  const stderrLines = String(res?.stderr || '')
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => Boolean(l) && !/^Command failed:/i.test(l));
   const lines = [...stdoutLines, ...stderrLines];
+  const usageLine = lines.find(
+    (l) => /^usage:/i.test(l) || /^git:\s/i.test(l) || /^unknown option\b/i.test(l)
+  );
+  if (res?.status === 129 || usageLine) {
+    return {
+      status: 'unknown',
+      conflictFiles: [],
+      error: (usageLine || lines[0] || 'git merge-tree usage error').slice(0, 200),
+    };
+  }
   const files = new Set();
   for (const line of lines) {
     // `git merge-tree --write-tree --name-only` outputs:
@@ -255,18 +270,22 @@ function parseMergeTreeResult(res) {
     const m = line.match(/Merge conflict in\s+(.+)$/i) || line.match(/CONFLICT\s*\([^)]*\):\s*.*?\s+in\s+(.+)$/i);
     if (m) {
       files.add(m[1].trim());
-      continue;
     }
-    if (
-      !/^[0-9a-f]{40}$/i.test(line) &&
-      !line.startsWith('CONFLICT') &&
-      !line.startsWith('Auto-merging') &&
-      !line.startsWith('fatal:') &&
-      !line.startsWith('error:') &&
-      !line.startsWith('hint:') &&
-      !/^Command failed:/i.test(line)
-    ) {
-      files.add(line);
+  }
+  const hasTreeHeader = /^[0-9a-f]{40}$/i.test(stdoutLines[0] || '');
+  if (hasTreeHeader) {
+    for (const line of stdoutLines.slice(1)) {
+      if (
+        !/^[0-9a-f]{40}$/i.test(line) &&
+        !line.startsWith('CONFLICT') &&
+        !line.startsWith('Auto-merging') &&
+        !line.startsWith('fatal:') &&
+        !line.startsWith('error:') &&
+        !line.startsWith('hint:') &&
+        !/^Command failed:/i.test(line)
+      ) {
+        files.add(line);
+      }
     }
   }
   if (files.size > 0 || lines.some((l) => /CONFLICT/i.test(l))) {
@@ -339,18 +358,58 @@ export function collectRepoGitPlumbing(
       if (pr.base_ref) refsToFetch.add(pr.base_ref);
       if (pr.head_ref) refsToFetch.add(pr.head_ref);
     }
-    const fetchArgs = ['fetch', '-q', '--no-tags', 'origin', ...[...refsToFetch].slice(0, 120)];
-    const fr = runGit(repoPath, fetchArgs, { timeout: fetchTimeoutMs, execFn });
-    if (fr.ok) {
-      gitFetched = true;
+    const fallbackDefault = () =>
+      runGit(
+        repoPath,
+        [
+          'fetch',
+          '-q',
+          '--no-tags',
+          'origin',
+          `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`,
+        ],
+        { timeout: Math.min(fetchTimeoutMs, 12_000), execFn }
+      );
+    const lsRemote = runGit(repoPath, ['ls-remote', '--heads', 'origin'], {
+      timeout: fetchTimeoutMs,
+      execFn,
+    });
+    const remoteHeads = new Set();
+    if (lsRemote.ok) {
+      for (const line of lsRemote.stdout.split('\n')) {
+        const m = line.trim().match(/^[0-9a-f]+\trefs\/heads\/(.+)$/i);
+        if (m) remoteHeads.add(m[1]);
+      }
+    }
+    if (!lsRemote.ok) {
+      fallbackDefault();
+      gitFetched = false;
+      gitFetchError = (lsRemote.stderr || lsRemote.stdout || 'git ls-remote failed').trim().slice(0, 220);
     } else {
-      // Fallback: try fetching just the default branch so at least default is fresh.
-      const mainOnly = runGit(repoPath, ['fetch', '-q', '--no-tags', 'origin', defaultBranch], {
-        timeout: Math.min(fetchTimeoutMs, 12_000),
-        execFn,
-      });
-      gitFetched = mainOnly.ok;
-      gitFetchError = (fr.stderr || fr.stdout || 'git fetch failed').trim().slice(0, 220);
+      const refspecs = [...refsToFetch]
+        .filter((br) => remoteHeads.has(br))
+        .map((br) => `+refs/heads/${br}:refs/remotes/origin/${br}`);
+      let fetchFailed = false;
+      let batchError = '';
+      for (let i = 0; i < refspecs.length; i += 80) {
+        const chunk = refspecs.slice(i, i + 80);
+        const fr = runGit(repoPath, ['fetch', '-q', '--no-tags', 'origin', ...chunk], {
+          timeout: fetchTimeoutMs,
+          execFn,
+        });
+        if (!fr.ok) {
+          fetchFailed = true;
+          batchError = (fr.stderr || fr.stdout || 'git fetch failed').trim().slice(0, 220);
+          break;
+        }
+      }
+      if (!fetchFailed) {
+        gitFetched = true;
+      } else {
+        fallbackDefault();
+        gitFetched = false;
+        gitFetchError = batchError;
+      }
     }
     defaultBranch = resolveDefaultBranch(repoPath, pulls, execFn);
   }
@@ -679,8 +738,20 @@ export function classifyChecks(prDetail = {}, todo = {}) {
     }
   }
 
+  const NON_FAILING_TODO_STATES = new Set([
+    'success',
+    'passed',
+    'neutral',
+    'skipped',
+    'pending',
+    'running',
+    'queued',
+    'in_progress',
+  ]);
   for (const tc of todoChecks) {
     const name = String(tc.name || tc.check || '').trim();
+    const todoState = String(tc.state || '').trim().toLowerCase();
+    if (todoState && NON_FAILING_TODO_STATES.has(todoState)) continue;
     if (name && !failed.some((f) => f.name === name)) {
       failed.push({
         name,
@@ -847,9 +918,13 @@ export function buildStackingAndOverlapGraph(
 
       const lineInfo = lineInfoByKey.get(key) || null;
       const ovs = overlapsByKey.get(key) || [];
-      const mergesAfter = extractMergesAfter(lineInfo?.wait || '', lineInfo?.readinessReasons || [], ovs).filter(
-        (n) => n !== num && byNum.has(n)
-      );
+      const mergesAfter = extractMergesAfter(
+        lineInfo?.wait || '',
+        lineInfo?.readinessReasons || [],
+        ovs,
+        p.merge_after,
+        { repo }
+      ).filter((n) => n !== num && byNum.has(n));
       info.mergesAfterParents = mergesAfter;
 
       const gitEntry = plumbing?.byPrNumber?.[num] || null;
@@ -1276,7 +1351,7 @@ export function evaluatePrStage0(ev = {}, { deep = false } = {}) {
   const activeBabysit = babysit.active === true && (babysit.state === 'working' || babysit.state === 'watching');
   const waitAgeHours = Number.isFinite(line.waitAgeHours) ? line.waitAgeHours : null;
   const recentActivity = waitAgeHours === null ? (pr.hoursSinceActivity ?? 99) < 2 : waitAgeHours < 2;
-  const siblingConflicts = (ev.siblingOverlaps || []).filter((o) => o.mergeStatus === 'conflict');
+  const nonCleanSiblings = (ev.siblingOverlaps || []).filter((o) => o.mergeStatus !== 'clean');
   const nonPendingOwnFailure = hasOwnPrFailure(ev, { allowStackWait: false });
   const gitNotUnknownConflict =
     !git.available ||
@@ -1294,7 +1369,7 @@ export function evaluatePrStage0(ev = {}, { deep = false } = {}) {
     !nonPendingOwnFailure &&
     gitNotUnknownConflict &&
     (babysit.round || 0) < 4 &&
-    siblingConflicts.length === 0 &&
+    nonCleanSiblings.length === 0 &&
     recentActivity
   ) {
     return {
@@ -1311,7 +1386,15 @@ export function evaluatePrStage0(ev = {}, { deep = false } = {}) {
   return { shortCircuit: false, ruleId: null };
 }
 
-export function computeTriagePriority(pr, { frontPrKeys = new Set(), ciDoctorWorkKeys = new Set(), lineInfo = null } = {}) {
+export function computeTriagePriority(
+  pr,
+  {
+    frontPrKeys = new Set(),
+    ciDoctorWorkKeys = new Set(),
+    lineInfo = null,
+    defaultBranch = '',
+  } = {}
+) {
   const key = `${pr.repo}#${pr.number}`;
   let score = 0;
   if (frontPrKeys.has(key)) score += 100;
@@ -1325,7 +1408,13 @@ export function computeTriagePriority(pr, { frontPrKeys = new Set(), ciDoctorWor
   }
   if ((pr.pushes || 0) >= 6) score += 20;
   if ((pr.hours_open || 0) >= 48) score += 15;
-  if (pr.base_ref && pr.base_ref !== 'main' && pr.base_ref !== 'master') score -= 25;
+  if (pr.base_ref) {
+    if (defaultBranch) {
+      if (pr.base_ref !== defaultBranch) score -= 25;
+    } else if (pr.base_ref !== 'main' && pr.base_ref !== 'master') {
+      score -= 25;
+    }
+  }
   return score;
 }
 
@@ -1429,6 +1518,32 @@ export function validatePrFleetGrounding(evidenceList, stage0 = {}) {
   ].map((s) => String(s).toLowerCase()));
 
   const roRepos = Array.isArray(stage0?.readOnlyRepos) ? stage0.readOnlyRepos : [];
+  const repoSlugLower = String(stage0?.pr?.repo || '').trim().toLowerCase();
+
+  const fileExistsInKnownOrRepos = (rawPath) => {
+    const cleanPath = String(rawPath || '')
+      .trim()
+      .replace(/:L?\d+(?:-L?\d+)?$/i, '')
+      .replace(/^\.\//, '');
+    if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\0')) return false;
+    if (knownFiles.has(cleanPath)) return true;
+    for (const rp of roRepos) {
+      if (!rp) continue;
+      if (path.isAbsolute(cleanPath)) {
+        const rel = path.relative(rp, cleanPath);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(cleanPath)) {
+          return true;
+        }
+      } else {
+        const joined = path.resolve(rp, cleanPath);
+        const rel = path.relative(rp, joined);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(joined)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   const isKnownSource = (rawSource) => {
     const s = String(rawSource || '').trim();
@@ -1449,10 +1564,33 @@ export function validatePrFleetGrounding(evidenceList, stage0 = {}) {
       return true;
     };
 
+    const checkSubsystemFilePaths = (str, prefixLen) => {
+      const rest = str
+        .slice(prefixLen)
+        .replace(/\bhttps?:\/\/[^\s)"'`,;]+/gi, ' ')
+        .replace(/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/g, ' ');
+      const fileTokenRe = /(?:^|[\s(`'"])((?:\.\.?\/)?[A-Za-z0-9_.@-]+\/[A-Za-z0-9_./@-]+)/g;
+      for (const m of rest.matchAll(fileTokenRe)) {
+        const token = m[1].replace(/[.,;:)\]]+$/, '');
+        if (!token || token.includes('://')) continue;
+        const tokLower = token.toLowerCase();
+        if (tokLower === 'evidence.json') continue;
+        if (repoSlugLower && tokLower === repoSlugLower) continue;
+        if (!fileExistsInKnownOrRepos(token)) return false;
+      }
+      return true;
+    };
+
     if (KNOWN_SUBSYSTEM_SOURCES.has(lower)) return true;
     for (const k of KNOWN_SUBSYSTEM_SOURCES) {
-      if (lower.startsWith(`${k}:`) || lower.startsWith(`${k}.`) || lower.startsWith(`${k} `) || lower.endsWith(`/${k}`)) {
-        return checkEmbeddedRefs(s);
+      const isPrefixMatch =
+        lower.startsWith(`${k}:`) ||
+        lower.startsWith(`${k}.`) ||
+        lower.startsWith(`${k} `);
+      if (isPrefixMatch || lower.endsWith(`/${k}`)) {
+        if (!checkEmbeddedRefs(s)) return false;
+        if (isPrefixMatch && !checkSubsystemFilePaths(s, k.length)) return false;
+        return true;
       }
     }
 
@@ -1480,28 +1618,7 @@ export function validatePrFleetGrounding(evidenceList, stage0 = {}) {
     }
 
     // Strip optional :L123 or :123-456 line suffix for file path checks.
-    const cleanPath = s.replace(/:L?\d+(?:-L?\d+)?$/i, '').replace(/^\.\//, '');
-    if (cleanPath.includes('..') || cleanPath.includes('\0')) return false;
-    if (knownFiles.has(cleanPath)) return true;
-
-    // Verify against mounted :ro repos
-    for (const rp of roRepos) {
-      if (!rp) continue;
-      if (path.isAbsolute(cleanPath)) {
-        const rel = path.relative(rp, cleanPath);
-        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(cleanPath)) {
-          return true;
-        }
-      } else {
-        const joined = path.resolve(rp, cleanPath);
-        const rel = path.relative(rp, joined);
-        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(joined)) {
-          return true;
-        }
-      }
-    }
-
-    return false;
+    return fileExistsInKnownOrRepos(s);
   };
 
   const ungrounded = [];
@@ -1843,6 +1960,17 @@ export function resolvePrPostStage1(rec, s1, { maxStageRetries = 2 } = {}) {
   };
 }
 
+function resolveNudgeSuggestedCommand(refined, fallback, { fromManualMerge = false } = {}) {
+  const refinedCmd = String(refined || '').trim();
+  if (refinedCmd) {
+    return isRawManualMergeCommand(refinedCmd) ? '' : refinedCmd;
+  }
+  if (fromManualMerge) return '';
+  const fallbackCmd = String(fallback || '').trim();
+  if (isRawManualMergeCommand(fallbackCmd)) return '';
+  return fallbackCmd;
+}
+
 export function resolvePrPostStage2(rec, s2, { maxStageRetries = 2 } = {}) {
   const s1Val = rec?.stages?.stage1?.value || {};
   if (!s2.ok) {
@@ -1903,7 +2031,9 @@ export function resolvePrPostStage2(rec, s2, { maxStageRetries = 2 } = {}) {
       meta: {
         effectiveVerdict: 'nudge_actionable',
         recommendedAction: v2.refined_action || v2.critique,
-        suggestedCommand: v2.refined_command || s1Val.suggested_command,
+        suggestedCommand: resolveNudgeSuggestedCommand(v2.refined_command, s1Val.suggested_command, {
+          fromManualMerge: s1Val.verdict === 'manual_merge_candidate',
+        }),
       },
     };
   }
@@ -1992,7 +2122,9 @@ export function resolvePrPostStage3(rec, s3, { maxStageRetries = 2 } = {}) {
         ciTier: v3.ci_tier_confirmed,
         caveats: v3.caveats || rec?.meta?.caveats || [],
         recommendedAction: v3.final_action || v3.rationale,
-        suggestedCommand: v3.final_command || rec?.meta?.suggestedCommand || '',
+        suggestedCommand: resolveNudgeSuggestedCommand(v3.final_command, rec?.meta?.suggestedCommand, {
+          fromManualMerge: effectiveVerdict === 'manual_merge_candidate',
+        }),
       },
     };
   }
@@ -2041,28 +2173,89 @@ function loadFleetSnapshotFromDisk(stateDir) {
   }
 }
 
+function buildReverseBlocksIndex(items) {
+  const reverseBlocksByKey = new Map();
+  for (const it of items) {
+    const repo = it.stage0?.pr?.repo || '';
+    const num = Number(it.stage0?.pr?.number || it.id || 0);
+    if (!repo || !num) continue;
+    const parents = new Set([
+      ...(it.stage0?.stack?.allParents || []),
+      ...(it.stage0?.stack?.mergesAfterParents || []),
+    ]);
+    for (const par of parents) {
+      const pKey = `${repo}#${Number(par)}`;
+      if (!reverseBlocksByKey.has(pKey)) reverseBlocksByKey.set(pKey, new Set());
+      reverseBlocksByKey.get(pKey).add(num);
+    }
+  }
+  return reverseBlocksByKey;
+}
+
+function mergedStackBlocksFor(it, reverseBlocksByKey) {
+  const direct = [
+    ...new Set(
+      (it.stage0?.stack?.blocksPRs || [])
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0)
+    ),
+  ];
+  const reverse = [...(reverseBlocksByKey.get(it.key) || [])]
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n > 0);
+  const blocksPRs = [...new Set([...direct, ...reverse])].sort((a, b) => a - b);
+  const extraAdded = blocksPRs.filter((n) => !direct.includes(n)).length;
+  return { blocksPRs, extraAdded };
+}
+
+function adjustedImpactFor(it, reverseBlocksByKey) {
+  const { blocksPRs, extraAdded } = mergedStackBlocksFor(it, reverseBlocksByKey);
+  const elig = it.stage0?.manualMergeEligibility || {};
+  const baseSignals = Array.isArray(elig.impactSignals) ? elig.impactSignals : [];
+  let impactSignals = [...baseSignals];
+  if (extraAdded > 0) {
+    impactSignals = impactSignals.filter(
+      (s) => !/^Unblocks \d+ stacked\/ordered child PR/.test(String(s))
+    );
+    impactSignals.push(
+      `Unblocks ${blocksPRs.length} stacked/ordered child PR(s): #${blocksPRs.join(', #')}`
+    );
+  }
+  return {
+    impactScore: (elig.impactScore || 0) + 50 * extraAdded,
+    impactSignals,
+    blocksPRs,
+    extraAdded,
+  };
+}
+
 export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
   const items = state.order.map((k) => state.items[k]).filter(Boolean);
   const byBucket = (b) => items.filter((it) => it.bucket === b);
+  const reverseBlocksByKey = buildReverseBlocksIndex(items);
 
   const manualCandidates = byBucket(PR_FLEET_BUCKETS.VERIFIED_MANUAL_MERGE)
-    .map((it) => ({
-      key: it.key,
-      repo: it.stage0?.pr?.repo || '',
-      number: it.stage0?.pr?.number || it.id,
-      title: it.title,
-      url: it.url,
-      headSha: String(it.stage0?.pr?.headSha || '').slice(0, 7),
-      baseRef: it.stage0?.pr?.baseRef || 'main',
-      headRef: it.stage0?.pr?.headRef || '',
-      ciTier: it.meta?.ciTier || it.stage0?.checks?.ciTier || 'unknown',
-      impactScore: it.stage0?.manualMergeEligibility?.impactScore || 0,
-      impactSignals: it.stage0?.manualMergeEligibility?.impactSignals || [],
-      unblockImpact: it.meta?.unblockImpact || '',
-      caveats: it.meta?.caveats || it.stage0?.manualMergeEligibility?.cautions || [],
-      reason: it.finalReason,
-      suggestedCommand: it.meta?.suggestedCommand || `wp pr merge ${it.stage0?.pr?.number || it.id} --repo ${it.stage0?.pr?.repo || ''}`,
-    }))
+    .map((it) => {
+      const imp = adjustedImpactFor(it, reverseBlocksByKey);
+      return {
+        key: it.key,
+        repo: it.stage0?.pr?.repo || '',
+        number: it.stage0?.pr?.number || it.id,
+        title: it.title,
+        url: it.url,
+        headSha: String(it.stage0?.pr?.headSha || '').slice(0, 7),
+        baseRef: it.stage0?.pr?.baseRef || 'main',
+        headRef: it.stage0?.pr?.headRef || '',
+        ciTier: it.meta?.ciTier || it.stage0?.checks?.ciTier || 'unknown',
+        impactScore: imp.impactScore,
+        impactSignals: imp.impactSignals,
+        blocksPRs: imp.blocksPRs,
+        unblockImpact: it.meta?.unblockImpact || '',
+        caveats: it.meta?.caveats || it.stage0?.manualMergeEligibility?.cautions || [],
+        reason: it.finalReason,
+        suggestedCommand: it.meta?.suggestedCommand || `wp pr merge ${it.stage0?.pr?.number || it.id} --repo ${it.stage0?.pr?.repo || ''}`,
+      };
+    })
     .sort((a, b) => b.impactScore - a.impactScore);
 
   const ACTIVE_LEAD_BUCKETS = new Set([
@@ -2076,14 +2269,18 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
         ACTIVE_LEAD_BUCKETS.has(it.bucket) &&
         it.stage0?.manualMergeEligibility?.eligible === true
     )
-    .map((it) => ({
-      key: it.key,
-      bucket: it.bucket,
-      ciTier: it.stage0?.checks?.ciTier || 'unknown',
-      impactScore: it.stage0?.manualMergeEligibility?.impactScore || 0,
-      cautions: it.stage0?.manualMergeEligibility?.cautions || [],
-      reason: it.finalReason || 'Not yet triple-verified by LLM stages',
-    }))
+    .map((it) => {
+      const imp = adjustedImpactFor(it, reverseBlocksByKey);
+      return {
+        key: it.key,
+        bucket: it.bucket,
+        ciTier: it.stage0?.checks?.ciTier || 'unknown',
+        impactScore: imp.impactScore,
+        blocksPRs: imp.blocksPRs,
+        cautions: it.stage0?.manualMergeEligibility?.cautions || [],
+        reason: it.finalReason || 'Not yet triple-verified by LLM stages',
+      };
+    })
     .sort((a, b) => b.impactScore - a.impactScore);
 
   return {
@@ -2105,6 +2302,7 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
       key: it.key,
       title: it.title,
       url: it.url,
+      blocksPRs: mergedStackBlocksFor(it, reverseBlocksByKey).blocksPRs,
       nudgeKind: it.meta?.nudgeKind || 'other',
       action: it.meta?.recommendedAction || it.finalReason,
       suggestedCommand: it.meta?.suggestedCommand || '',
@@ -2114,6 +2312,7 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
       key: it.key,
       title: it.title,
       url: it.url,
+      blocksPRs: mergedStackBlocksFor(it, reverseBlocksByKey).blocksPRs,
       churnReasons: it.stage0?.churn?.reasons || [],
       action: it.meta?.recommendedAction || it.finalReason,
       reason: it.finalReason,
@@ -2122,6 +2321,7 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
       key: it.key,
       title: it.title,
       url: it.url,
+      blocksPRs: mergedStackBlocksFor(it, reverseBlocksByKey).blocksPRs,
       deterministic: Boolean(it.stage0?.shortCircuit),
       action: it.meta?.recommendedAction || it.finalReason,
       reason: it.finalReason,
@@ -2133,6 +2333,7 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
       key: it.key,
       bucket: it.bucket,
       title: it.title,
+      blocksPRs: mergedStackBlocksFor(it, reverseBlocksByKey).blocksPRs,
       reason: it.finalReason,
       hardGateRejected: Boolean(it.meta?.hardGateRejected),
     })),
@@ -2145,6 +2346,7 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
   const labels = modelLabels(config);
   const items = state.order.map((k) => state.items[k]).filter(Boolean);
   const byBucket = (b) => items.filter((it) => it.bucket === b);
+  const reverseBlocksByKey = buildReverseBlocksIndex(items);
 
   const lines = [
     '# PR Fleet & Merge-Line Assessment Report',
@@ -2239,8 +2441,8 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
   // Section 1: Verified Manual Merge Candidates
   const manual = byBucket(PR_FLEET_BUCKETS.VERIFIED_MANUAL_MERGE).sort(
     (a, b) =>
-      (b.stage0?.manualMergeEligibility?.impactScore || 0) -
-      (a.stage0?.manualMergeEligibility?.impactScore || 0)
+      adjustedImpactFor(b, reverseBlocksByKey).impactScore -
+      adjustedImpactFor(a, reverseBlocksByKey).impactScore
   );
   lines.push(`## 1. Verified Manual Merge Candidates (${manual.length})`, '');
   if (manual.length === 0) {
@@ -2251,12 +2453,13 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
       const git = it.stage0?.git || {};
       const ciTier = it.meta?.ciTier || it.stage0?.checks?.ciTier || 'unknown';
       const caveats = it.meta?.caveats || it.stage0?.manualMergeEligibility?.cautions || [];
-      const impact = (it.stage0?.manualMergeEligibility?.impactSignals || []).join('; ') || it.meta?.unblockImpact || 'Clean standalone PR';
+      const imp = adjustedImpactFor(it, reverseBlocksByKey);
+      const impact = imp.impactSignals.join('; ') || it.meta?.unblockImpact || 'Clean standalone PR';
       const cmd = it.meta?.suggestedCommand || `wp pr merge ${pr.number} --repo ${pr.repo}`;
       lines.push(
         `- **${it.key}** (\`${pr.baseRef || 'main'} ← ${pr.headRef || '?'}\`, \`${String(pr.headSha || '').slice(0, 7)}\`) — ${it.title}`,
         `  - **CI tier:** \`${ciTier}\` | **Git merge-tree:** \`${git.mergeDefault?.status || '?'}\` (+${git.aheadDefault ?? '?'}/-${git.behindDefault ?? '?'}) | **Open comments/findings:** 0/0`,
-        `  - **Unblock impact:** ${impact}`,
+        `  - **Unblock impact:** ${impact} (score ${imp.impactScore})`,
         `  - **Verification rationale:** ${it.finalReason}`,
         ...(caveats.length ? [`  - **Caveats:** ${caveats.join(' | ')}`] : []),
         `  - **Suggested command:** \`${cmd}\``
@@ -2279,16 +2482,17 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
     )
     .sort(
       (a, b) =>
-        (b.stage0?.manualMergeEligibility?.impactScore || 0) -
-        (a.stage0?.manualMergeEligibility?.impactScore || 0)
+        adjustedImpactFor(b, reverseBlocksByKey).impactScore -
+        adjustedImpactFor(a, reverseBlocksByKey).impactScore
     );
   if (stage0OnlyManual.length > 0) {
     lines.push(`### Stage-0 Eligible Manual Merge Leads (NOT Yet Triple-Verified — Run \`--run\` Before Merging) (${stage0OnlyManual.length})`, '');
     for (const it of stage0OnlyManual) {
       const elig = it.stage0?.manualMergeEligibility || {};
+      const imp = adjustedImpactFor(it, reverseBlocksByKey);
       lines.push(
-        `- **${it.key}** [bucket=\`${it.bucket}\`, ci=\`${elig.ciTier}\`, score=${elig.impactScore}] — ${it.title}`,
-        `  - Impact: ${(elig.impactSignals || []).join('; ') || 'standalone'}${elig.cautions?.length ? ` | Cautions: ${elig.cautions.join(' ; ')}` : ''}`
+        `- **${it.key}** [bucket=\`${it.bucket}\`, ci=\`${elig.ciTier}\`, score=${imp.impactScore}] — ${it.title}`,
+        `  - Impact: ${imp.impactSignals.join('; ') || 'standalone'}${elig.cautions?.length ? ` | Cautions: ${elig.cautions.join(' ; ')}` : ''}`
       );
     }
     lines.push('');
@@ -2296,24 +2500,7 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
 
   // Section 2: Stacking & Overlap Map (recompute reverse blocksPRs across all collected items too!)
   lines.push('## 2. Stacking & Overlap Map (Deterministic Git + Waypoint)', '');
-  const reverseBlocksByKey = new Map();
-  for (const it of items) {
-    const repo = it.stage0?.pr?.repo || '';
-    const num = Number(it.stage0?.pr?.number || it.id || 0);
-    if (!repo || !num) continue;
-    for (const par of it.stage0?.stack?.allParents || []) {
-      const pKey = `${repo}#${par}`;
-      if (!reverseBlocksByKey.has(pKey)) reverseBlocksByKey.set(pKey, new Set());
-      reverseBlocksByKey.get(pKey).add(num);
-    }
-  }
-  const blocksFor = (it) => {
-    const s = new Set([
-      ...(it.stage0?.stack?.blocksPRs || []),
-      ...(reverseBlocksByKey.get(it.key) || []),
-    ]);
-    return [...s].sort((a, b) => a - b);
-  };
+  const blocksFor = (it) => mergedStackBlocksFor(it, reverseBlocksByKey).blocksPRs;
   const stackedItems = items.filter(
     (it) => it.stage0?.stack?.isStacked || blocksFor(it).length > 0
   );
@@ -2900,7 +3087,16 @@ export function createPrFleetAdapter() {
         quotaGuard:
           guard || guardLive
             ? {
-                holdActive: Boolean(liveHold?.active || guardLive?.hold_active || guard?.hold_active),
+                holdActive: Boolean(
+                  (liveHold &&
+                    (liveHold.active === true ||
+                      liveHold.rule ||
+                      liveHold.reason ||
+                      liveHold.since)) ||
+                    guardLive?.hold_active ||
+                    guard?.hold_active
+                ),
+                holdRule: String(liveHold?.rule || ''),
                 holdReason: String(liveHold?.reason || liveHold?.why || ''),
                 weekPercent: latestCheck?.week_percent ?? null,
                 weekEven: latestCheck?.week_even ?? null,
@@ -2965,6 +3161,8 @@ export function createPrFleetAdapter() {
             frontPrKeys: cachedFrontKeys,
             ciDoctorWorkKeys: cachedCiDoctorWorkKeys,
             lineInfo,
+            defaultBranch:
+              cachedGitPlumbingByRepo[String(p.repo || '').toLowerCase()]?.defaultBranch || '',
           }),
           summaryPayload: p,
         };
@@ -3070,9 +3268,15 @@ export function createPrFleetAdapter() {
           mergeStatus: pair.mergeStatus,
           conflictFiles: (pair.conflictFiles || []).slice(0, 6),
         }));
-      const conflictSiblings = allSiblingOverlaps.filter((o) => o.mergeStatus === 'conflict');
-      const cleanSiblings = allSiblingOverlaps.filter((o) => o.mergeStatus !== 'conflict').slice(0, 5);
-      const siblingOverlaps = [...conflictSiblings, ...cleanSiblings];
+      const preservedSiblings = allSiblingOverlaps.filter(
+        (o) => o.mergeStatus === 'conflict' || o.mergeStatus === 'unchecked' || o.mergeStatus === 'unknown'
+      );
+      const cleanSiblings = allSiblingOverlaps
+        .filter(
+          (o) => o.mergeStatus !== 'conflict' && o.mergeStatus !== 'unchecked' && o.mergeStatus !== 'unknown'
+        )
+        .slice(0, 5);
+      const siblingOverlaps = [...preservedSiblings, ...cleanSiblings];
 
       // Enrich stacking info with freshly fetched readiness reasons & server overlaps.
       const baseStack = cachedStackByKey[key] || {
@@ -3113,6 +3317,16 @@ export function createPrFleetAdapter() {
         detail.merge_after,
         { repo }
       );
+      for (const parentNum of extraAfter) {
+        const parentKey = `${repo}#${parentNum}`;
+        const parentStack = cachedStackByKey[parentKey];
+        if (!parentStack) continue;
+        parentStack.blocksPRs = [
+          ...new Set([...(parentStack.blocksPRs || []).map(Number), number]),
+        ]
+          .filter((n) => Number.isInteger(n) && n > 0)
+          .sort((a, b) => a - b);
+      }
       const allParents = [...new Set([...(baseStack.allParents || []), ...extraAfter])].sort((a, b) => a - b);
       const stack = {
         ...baseStack,
