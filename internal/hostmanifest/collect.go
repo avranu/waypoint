@@ -69,6 +69,9 @@ func Collect(ctx context.Context, opts CollectOpts) (*Document, string, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, SourceFallback, err
+	}
 	return CollectFallback(opts), SourceFallback, nil
 }
 

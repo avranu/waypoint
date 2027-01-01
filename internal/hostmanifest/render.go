@@ -10,10 +10,12 @@ import (
 )
 
 const (
-	maxRenderedMounts = 4
-	maxRenderedCaches = 8
-	maxRenderedGPUs   = 2
-	diskWarnPercent   = 85.0
+	maxRenderedMounts      = 4
+	maxRenderedCaches      = 8
+	maxRenderedGPUs        = 2
+	maxRenderedServices    = 8
+	maxRenderedBrowserBins = 4
+	diskWarnPercent        = 85.0
 )
 
 // Render formats doc as a token-efficient Markdown bullet block hard-capped at
@@ -312,7 +314,11 @@ func renderServicesLine(m *Manifest) string {
 		parts = append(parts, strings.Join(flags, ", "))
 	}
 	if len(m.Services.Detected) > 0 {
-		parts = append(parts, "detected: "+strings.Join(m.Services.Detected, ", "))
+		if len(m.Services.Detected) > maxRenderedServices {
+			parts = append(parts, fmt.Sprintf("detected: %s (+%d more)", strings.Join(m.Services.Detected[:maxRenderedServices], ", "), len(m.Services.Detected)-maxRenderedServices))
+		} else {
+			parts = append(parts, "detected: "+strings.Join(m.Services.Detected, ", "))
+		}
 	}
 	if len(parts) == 0 {
 		return ""
@@ -346,7 +352,9 @@ func renderBrowserLine(toolSource string, m *Manifest) string {
 			names = append(names, name)
 		}
 		sort.Strings(names)
-		if len(names) > 0 {
+		if len(names) > maxRenderedBrowserBins {
+			details = append(details, fmt.Sprintf("%s (+%d more)", strings.Join(names[:maxRenderedBrowserBins], "/"), len(names)-maxRenderedBrowserBins))
+		} else if len(names) > 0 {
 			details = append(details, strings.Join(names, "/"))
 		}
 	}

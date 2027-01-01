@@ -14,6 +14,14 @@ import (
 const (
 	SchemaVersion uint32 = 1
 
+	// DefaultBackgroundDevServer is the fleet-standard Linux command template
+	// (SYSA-ADR1 Phase 1.1e) for launching detached background dev servers that
+	// survive shell/tool exit without leaking arbitrary environment variables:
+	//   --user                    run in the caller's systemd user manager
+	//   -d                        detach immediately once started
+	//   -E PATH                   pass only PATH (never secret env vars)
+	//   --expand-environment=no   avoid systemd %/$ specifier expansion on args
+	//   -- <cmd>                  command and arguments to execute
 	DefaultBackgroundDevServer = "systemd-run --user -d -E PATH --expand-environment=no -- <cmd>"
 	DefaultTargetCPUBaseline   = "x86-64-v2"
 

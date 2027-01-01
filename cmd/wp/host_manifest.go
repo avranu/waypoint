@@ -23,14 +23,15 @@ const (
 
 // cachedHostManifest is the local on-disk cache (~/.config/waypoint/host-manifest.json)
 // so SessionStart hooks serve fresh/stale manifests from disk without invoking
-// external probes.
+// external probes. Only the structured Document is persisted; Rendered is always
+// derived in memory from the sanitized Document on read.
 type cachedHostManifest struct {
 	Version     int                   `json:"version"`
 	CacheHost   string                `json:"cache_host,omitempty"`
 	RefreshedAt time.Time             `json:"refreshed_at"`
 	Source      string                `json:"source"`
 	Document    hostmanifest.Document `json:"document"`
-	Rendered    string                `json:"rendered"`
+	Rendered    string                `json:"-"`
 }
 
 // hostManifestCollectFn is swapped in tests to control live probing without
@@ -64,8 +65,12 @@ func hostManifestRun(c *cli, args []string) error {
 	fs := c.flags()
 	refresh := fs.Bool("refresh", false, "re-probe the host now instead of using the local cache")
 	quiet := fs.Bool("quiet", false, "refresh the local cache silently (used by background hooks)")
-	if _, err := c.parse(fs, args); err != nil {
+	pos, err := c.parse(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("host-manifest takes no positional arguments (got %q); use --refresh to re-probe", strings.Join(pos, " "))
 	}
 	if hostmanifest.Disabled(os.Getenv) {
 		if *quiet {
@@ -121,6 +126,10 @@ func (c *cli) hostManifestCachePath() string {
 
 func (c *cli) hostManifestRefreshStampPath() string {
 	return filepath.Join(c.dir, "host-manifest.refresh")
+}
+
+func (c *cli) hostManifestRefreshLockPath() string {
+	return filepath.Join(c.dir, "host-manifest.refresh.lock")
 }
 
 func currentHostManifestHostname() string {
@@ -206,6 +215,37 @@ func (c *cli) hostManifestCacheState() (entry *cachedHostManifest, fresh, usable
 	return nil, false, false
 }
 
+func writeAtomicFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-host-manifest-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 func (c *cli) writeHostManifestCache(entry *cachedHostManifest) {
 	if c.dir == "" || entry == nil {
 		return
@@ -214,31 +254,7 @@ func (c *cli) writeHostManifestCache(entry *cachedHostManifest) {
 	if err != nil || len(b) > 2*hostmanifest.MaxDocumentBytes {
 		return
 	}
-	if err := os.MkdirAll(c.dir, 0o700); err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(c.dir, ".host-manifest-*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, c.hostManifestCachePath()); err != nil {
-		_ = os.Remove(tmpPath)
-	}
+	_ = writeAtomicFile(c.hostManifestCachePath(), b)
 }
 
 func (c *cli) refreshHostManifest() *cachedHostManifest {
@@ -275,6 +291,12 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 		return
 	}
 	now := hostManifestNow()
+	unlock, ok := tryLockAt(c.hostManifestRefreshLockPath(), time.Now(), 30*time.Second)
+	if !ok {
+		return
+	}
+	defer unlock()
+
 	stamp := c.hostManifestRefreshStampPath()
 	if raw, err := os.ReadFile(stamp); err == nil { // #nosec G304 -- fixed filename inside Waypoint's own config dir
 		if ts, perr := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(raw))); perr == nil {
@@ -292,10 +314,12 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 		return
 	}
 	if !backgroundStart(exe, "host-manifest", "--refresh", "--quiet") {
+		c.countDrop("host_manifest_bg_spawn_failed", "SessionStart", 1)
 		return
 	}
-	_ = os.MkdirAll(c.dir, 0o700)
-	_ = os.WriteFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
+	if err := writeAtomicFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n")); err != nil {
+		c.countDrop("host_manifest_stamp_error", "SessionStart", 1)
+	}
 }
 
 // hostManifestSessionUnattended reports whether the SessionStart belongs to an
@@ -353,10 +377,14 @@ func (c *cli) hostManifestForHook(in hookEventInput) (out string) {
 		return cached.Rendered
 	}
 	c.maybeRefreshHostManifestInBackground()
-	return runBoundedColdHookFallback(hostManifestColdHookBudget, unattended)
+	out, timedOut := runBoundedColdHookFallback(hostManifestColdHookBudget, unattended)
+	if timedOut {
+		c.countDrop("host_manifest_cold_timeout", "SessionStart", 1)
+	}
+	return out
 }
 
-func runBoundedColdHookFallback(budget time.Duration, unattended bool) string {
+func runBoundedColdHookFallback(budget time.Duration, unattended bool) (string, bool) {
 	home, _ := os.UserHomeDir()
 	collectFn := hostManifestCollectFn
 	ver := version
@@ -384,9 +412,9 @@ func runBoundedColdHookFallback(budget time.Duration, unattended bool) string {
 	}()
 	select {
 	case rendered := <-ch:
-		return rendered
+		return rendered, false
 	case <-ctx.Done():
-		return ""
+		return "", true
 	}
 }
 

@@ -469,6 +469,7 @@ func TestRenderNonLinuxOmitsSystemdRun(t *testing.T) {
 }
 
 func TestRenderTruncationOnHugeManifest(t *testing.T) {
+	shm := uint64(512 << 20)
 	doc := &Document{
 		SchemaVersion: SchemaVersion,
 		Tool:          SourceDoctor,
@@ -488,6 +489,11 @@ func TestRenderTruncationOnHugeManifest(t *testing.T) {
 				DockerSocket: true,
 				SystemdUser:  false,
 			},
+			Browser: BrowserCapability{
+				Healthy:        true,
+				DevShmBytes:    &shm,
+				PortalOverride: true,
+			},
 			Conventions: HostConventions{
 				BackgroundDevServer: DefaultBackgroundDevServer,
 			},
@@ -506,7 +512,20 @@ func TestRenderTruncationOnHugeManifest(t *testing.T) {
 			Available:       true,
 			OnNonIntSSHPath: i%2 == 0,
 		}
+		doc.HostManifest.Services.Detected = append(doc.HostManifest.Services.Detected, fmt.Sprintf("service-daemon-%02d", i))
+		doc.HostManifest.Browser.Binaries = append(doc.HostManifest.Browser.Binaries, BrowserBinary{
+			Name: fmt.Sprintf("browser-%02d", i),
+			Path: fmt.Sprintf("/usr/bin/browser-%02d", i),
+		})
 	}
+	// Put fast storage last in input to verify priority sorting renders it first.
+	doc.HostManifest.Mounts = append(doc.HostManifest.Mounts, MountCapability{
+		Path:        "/mnt/fast-nvme",
+		FSType:      "xfs",
+		TotalBytes:  500 << 30,
+		AvailBytes:  400 << 30,
+		FastStorage: true,
+	})
 
 	out := Render(doc, "/home/claude")
 	if len(out) > MaxRenderedBytes {
@@ -515,13 +534,19 @@ func TestRenderTruncationOnHugeManifest(t *testing.T) {
 	if !utf8.ValidString(out) {
 		t.Fatalf("truncated output is not valid UTF-8")
 	}
-	// Huge manifest must still preserve Services, Browser, and Background dev servers
-	// within MaxRenderedBytes rather than tail-truncating them away (Audit #7565.1).
-	if !strings.Contains(out, "- Services:") {
-		t.Errorf("huge manifest truncated away Services line:\n%s", out)
-	}
-	if !strings.Contains(out, DefaultBackgroundDevServer) {
-		t.Errorf("huge manifest truncated away Background dev servers convention:\n%s", out)
+	// Huge manifest must still preserve header, hostname, fast-storage priority,
+	// Services, Browser, and Background dev servers within MaxRenderedBytes.
+	for _, want := range []string{
+		"Host capabilities (auto-generated via sysadmin-doctor):",
+		"- Host: mega-host",
+		"- Storage: /mnt/fast-nvme",
+		"- Services:",
+		"- Browser: healthy",
+		DefaultBackgroundDevServer,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("huge manifest missing %q:\n%s", want, out)
+		}
 	}
 }
 
