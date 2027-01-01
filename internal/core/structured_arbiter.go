@@ -585,7 +585,7 @@ func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *
 	if len(cur.Reflexion) > 0 {
 		var refBuf strings.Builder
 		for _, r := range cur.Reflexion {
-			if stages.IsInternalReflexionKind(r.Kind) {
+			if r.Kind == stages.ReflexionKindArbiterWait {
 				continue
 			}
 			kind := r.Kind

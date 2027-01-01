@@ -2083,15 +2083,16 @@ func TestStructuredAudit2562(t *testing.T) {
 // settings; ones that aren't blind keep them (2546.29).
 func TestSanitizeBlindStageAndStep(t *testing.T) {
 	audit := int64(7)
+	author := int64(9)
 	run := StructuredStageRun{
 		StageName: "Build", Blind: true, State: stages.StateFailed, StageIndex: 2,
 		ReviewEnabled: true, FirstReviewModel: "claude/sonnet", FollowupReviewModel: "claude/haiku",
-		MaxRounds: 3, ReviewRound: 2, AuditID: &audit, LastSummary: "failed review",
+		MaxRounds: 3, ReviewRound: 2, AuditID: &audit, AuthorSessionID: &author, LastSummary: "failed review",
 		Reflexion: []stages.ReflexionEntry{{Round: 1, Model: "claude/sonnet"}},
 	}
 	got := SanitizeBlindStage(run)
 	if got.StageIndex != 0 || got.ReviewEnabled || got.FirstReviewModel != "" || got.FollowupReviewModel != "" ||
-		got.MaxRounds != 0 || got.ReviewRound != 0 || got.AuditID != nil || got.Reflexion != nil || got.LastSummary != "" || got.StageName != "Build" {
+		got.MaxRounds != 0 || got.ReviewRound != 0 || got.AuditID != nil || got.AuthorSessionID != nil || got.Reflexion != nil || got.LastSummary != "" || got.StageName != "Build" {
 		t.Errorf("blind stage: %+v", got)
 	}
 	run.State = stages.StateWorking
@@ -5115,8 +5116,8 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 			if runs[0].SessionID != nil {
 				t.Fatalf("%s: stage must stay unbound, got session %d", when, *runs[0].SessionID)
 			}
-			if got := stages.LastAuthorSession(runs[0].Reflexion); got != actor1.Session {
-				t.Fatalf("%s: author session = %d, want %d", when, got, actor1.Session)
+			if runs[0].AuthorSessionID == nil || *runs[0].AuthorSessionID != actor1.Session {
+				t.Fatalf("%s: author_session_id = %v, want %d", when, runs[0].AuthorSessionID, actor1.Session)
 			}
 		}
 		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
@@ -5809,8 +5810,8 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		if ok, err := e.s.stages.FailStage(e.ctx, SystemActor(), runs[0], "max rounds", 1, 1, stages.StateRevising); err != nil || !ok {
 			t.Fatalf("FailStage: ok=%v err=%v", ok, err)
 		}
-		// Simulate a legacy failed row with no author_session in reflexion_json and a sessionless run.
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET reflexion_json = '[]' WHERE id = ?`, runs[0].ID); err != nil {
+		// Simulate a legacy failed row with no author_session_id and a sessionless run.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET author_session_id = NULL WHERE id = ?`, runs[0].ID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET session_id = NULL WHERE issue_id = ?`, iss.ID); err != nil {
@@ -5831,14 +5832,18 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 	})
 
 	t.Run("session_end_and_claim_lapse_roll_back_on_stage_unbind_error", func(t *testing.T) {
-		// 1. SessionEnd rolls back atomically if UnbindSessionTx fails on malformed reflexion_json.
+		// 1. SessionEnd rolls back atomically if UnbindSessionTx fails on a DB error.
 		a, iss, actor1, _, _ := setupRevisingIssue(t)
 		e := a.env
 		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if ok, err := e.s.stages.FailStage(e.ctx, SystemActor(), runs[0], "max rounds", 1, 1, stages.StateRevising); err != nil || !ok {
 			t.Fatalf("FailStage: ok=%v err=%v", ok, err)
 		}
-		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET reflexion_json = '{bad-json' WHERE id = ?`, runs[0].ID); err != nil {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER fail_stage_unbind_test
+			BEFORE UPDATE ON structured_stage_runs
+			BEGIN
+				SELECT RAISE(ABORT, 'injected stage unbind error');
+			END`); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-rev-1", "SessionEnd", func(h *HookEvent) {
@@ -5854,7 +5859,7 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 			t.Fatalf("expected SessionEnd tx rollback to leave ended_at NULL, got %d", *endedAt)
 		}
 
-		// 2. expireLapsedClaims rolls back atomically if UnbindLapsedIssueTx fails on malformed reflexion_json.
+		// 2. expireLapsedClaims rolls back atomically if UnbindLapsedIssueTx fails on a DB error.
 		e.setClock(e.clockNow().Add(ClaimLease + time.Minute))
 		if err := e.s.expireLapsedClaims(e.ctx, e.s.nowMS()); err == nil {
 			t.Fatalf("expected expireLapsedClaims to fail atomically when UnbindLapsedIssueTx fails")

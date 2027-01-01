@@ -399,6 +399,7 @@ func SanitizeBlindStage(r StructuredStageRun) StructuredStageRun {
 	r.FollowupReviewModel = ""
 	r.MaxRounds = 0
 	r.AuditID = nil
+	r.AuthorSessionID = nil
 	r.ReviewRound = 0
 	r.Reflexion = nil
 	// A failed or fallback stage's summary is Waypoint's own account of the review/arbiter.
@@ -1468,7 +1469,8 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 							if retryAt.IsZero() || !retryAt.After(now) {
 								retryAt = now.Add(defaultArbiterRetryBackoff)
 							}
-							waitEntry := stages.ReflexionEntry{
+							cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
+							cur.Reflexion = append(cur.Reflexion, stages.ReflexionEntry{
 								Round:      cur.ReviewRound,
 								Kind:       stages.ReflexionKindArbiterWait,
 								Model:      verdict.model,
@@ -1476,13 +1478,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 								Notes:      []string{verdict.why},
 								At:         now.UnixMilli(),
 								RetryAfter: retryAt.UnixMilli(),
-							}
-							origSID := cur.SessionID
-							cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
-							if cur.SessionID == nil && origSID != nil && *origSID > 0 {
-								waitEntry.AuthorSession = *origSID
-							}
-							cur.Reflexion = append(cur.Reflexion, waitEntry)
+							})
 							ok, err := s.stages.UpdateStage(ctx, actor, cur, "arbiter_wait", stages.StateReviewing)
 							if err != nil {
 								return nil, err
@@ -1871,7 +1867,7 @@ func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *P
 	if len(cur.Reflexion) > 0 {
 		var notes strings.Builder
 		for _, r := range cur.Reflexion {
-			if stages.IsInternalReflexionKind(r.Kind) {
+			if r.Kind == stages.ReflexionKindArbiterWait {
 				continue
 			}
 			fmt.Fprintf(&notes, "- Round %d (%s): %s\n", r.Round, kernel.FirstNonEmpty(r.Model, "reviewer"), strings.Join(r.Notes, "; "))
@@ -2729,7 +2725,10 @@ func (s *Service) actorFailedStageTx(ctx context.Context, q queryer, actor *Acto
 	if failed.SessionID != nil && *failed.SessionID > 0 {
 		boundSess = *failed.SessionID
 	}
-	authorSess := stages.LastAuthorSession(failed.Reflexion)
+	authorSess := int64(0)
+	if failed.AuthorSessionID != nil && *failed.AuthorSessionID > 0 {
+		authorSess = *failed.AuthorSessionID
+	}
 	knownSess := authorSess
 	if knownSess == 0 {
 		knownSess = boundSess

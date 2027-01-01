@@ -5,7 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1275,13 +1274,13 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got[0].SessionID == nil || *got[0].SessionID != sessIdle {
 		t.Fatalf("UnbindLapsedIssueTx(lapsedSessionID=0) must preserve session within strandedCutoff, got %v", got[0].SessionID)
 	}
-	// Clear prior reflexion_json to simulate a pre-WP-2679 failed row without author_session,
-	// then verify UnbindLapsedIssueTx preserves sessIdle as ReflexionKindSessionOwner before clearing session_id.
+	// Clear author_session_id to simulate a pre-WP-2679 failed row without author attribution,
+	// then verify UnbindLapsedIssueTx preserves sessIdle in author_session_id before clearing session_id.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE structured_stage_runs SET reflexion_json = '[]' WHERE id = ?`, got[0].ID)
+		_, err := tx.ExecContext(ctx, `UPDATE structured_stage_runs SET author_session_id = NULL WHERE id = ?`, got[0].ID)
 		return err
 	}); err != nil {
-		t.Fatalf("clear reflexion_json: %v", err)
+		t.Fatalf("clear author_session_id: %v", err)
 	}
 	// Passing matching lapsedSessionID once past idleCutoff clears it and preserves author attribution.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
@@ -1293,8 +1292,8 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got[0].SessionID != nil {
 		t.Fatalf("UnbindLapsedIssueTx must clear lapsed idle session binding on StateFailed, got %v", *got[0].SessionID)
 	}
-	if LastAuthorSession(got[0].Reflexion) != sessIdle {
-		t.Fatalf("UnbindLapsedIssueTx must preserve StateFailed author session %d in reflexion, got %+v", sessIdle, got[0].Reflexion)
+	if got[0].AuthorSessionID == nil || *got[0].AuthorSessionID != sessIdle {
+		t.Fatalf("UnbindLapsedIssueTx must preserve StateFailed author session %d in author_session_id, got %v", sessIdle, got[0].AuthorSessionID)
 	}
 
 	// 3. AdvanceStage from StateReviewing must replace a preset starter session_id on nextStage
@@ -1365,12 +1364,12 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got3[0].SessionID != nil {
 		t.Fatalf("FailStage must clear lapsed session_id to nil, got %v", *got3[0].SessionID)
 	}
-	if LastAuthorSession(got3[0].Reflexion) != sessIdle {
-		t.Fatalf("FailStage must preserve DB curSessID %d in reflexion_json, got %+v", sessIdle, got3[0].Reflexion)
+	if got3[0].AuthorSessionID == nil || *got3[0].AuthorSessionID != sessIdle {
+		t.Fatalf("FailStage must preserve DB curSessID %d in author_session_id, got %v", sessIdle, got3[0].AuthorSessionID)
 	}
 
-	// 5. Concurrent UnbindSessionTx during StateReviewing followed by FailStage with stale in-memory Reflexion
-	// must still preserve AuthorSession from DB reflexion_json (never overwrite it).
+	// 5. Concurrent UnbindSessionTx during StateReviewing followed by FailStage with stale in-memory StageRun
+	// must still preserve AuthorSessionID from DB (never overwrite it).
 	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for concurrent unbind fail test"); err != nil {
 		t.Fatalf("AbortStages 4: %v", err)
 	}
@@ -1404,12 +1403,12 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if err != nil || got4[0].State != StateFailed || got4[0].SessionID != nil {
 		t.Fatalf("expected failed unbound stage, got %+v err=%v", got4, err)
 	}
-	if LastAuthorSession(got4[0].Reflexion) != sessIdle {
-		t.Fatalf("FailStage must preserve concurrent UnbindSessionTx author %d from DB reflexion_json, got %+v", sessIdle, got4[0].Reflexion)
+	if got4[0].AuthorSessionID == nil || *got4[0].AuthorSessionID != sessIdle {
+		t.Fatalf("FailStage must preserve concurrent UnbindSessionTx author %d in author_session_id, got %v", sessIdle, got4[0].AuthorSessionID)
 	}
 
 	// 6. TransferStageSessionTx guards (id, state, expectedSessionID) optimistically
-	// and preserves author_session when unbinding StateReviewing.
+	// and preserves author_session_id when unbinding StateReviewing.
 	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for transfer test"); err != nil {
 		t.Fatalf("AbortStages 5: %v", err)
 	}
@@ -1444,7 +1443,7 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 		t.Fatalf("expected transfer to %d, got %v", sessWaiting, got5[0].SessionID)
 	}
 	// Transition to StateReviewing: bind must be ignored, while unbind clears session_id
-	// and preserves author_session in reflexion_json.
+	// and preserves author_session_id.
 	rev5 := got5[0]
 	rev5.State = StateReviewing
 	if ok, err := st.UpdateStage(ctx, actor, rev5, "reviewing", StateWorking); err != nil || !ok {
@@ -1468,8 +1467,8 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got5[0].SessionID != nil {
 		t.Fatalf("expected reviewing unbind to clear session_id, got %v", *got5[0].SessionID)
 	}
-	if LastAuthorSession(got5[0].Reflexion) != sessWaiting {
-		t.Fatalf("expected reviewing unbind to preserve author %d, got %+v", sessWaiting, got5[0].Reflexion)
+	if got5[0].AuthorSessionID == nil || *got5[0].AuthorSessionID != sessWaiting {
+		t.Fatalf("expected reviewing unbind to preserve author %d in author_session_id, got %v", sessWaiting, got5[0].AuthorSessionID)
 	}
 
 	// 7. FailStage on a non-reviewing stage (StateWorking / StateRevising) must never
@@ -1508,8 +1507,8 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	if got6[0].SessionID != nil {
 		t.Fatalf("FailStage on non-reviewing stage must not rebind unbound row to stale session %d, got %v", sessIdle, *got6[0].SessionID)
 	}
-	if LastAuthorSession(got6[0].Reflexion) != sessIdle {
-		t.Fatalf("FailStage must still preserve stale author %d in reflexion_json, got %+v", sessIdle, got6[0].Reflexion)
+	if got6[0].AuthorSessionID == nil || *got6[0].AuthorSessionID != sessIdle {
+		t.Fatalf("FailStage must still preserve stale author %d in author_session_id, got %v", sessIdle, got6[0].AuthorSessionID)
 	}
 
 	// Concurrent rebind on a StateRevising stage must also be preserved rather than
@@ -1550,18 +1549,17 @@ func TestUnbindSessionFailedAndLapsedWP2679(t *testing.T) {
 	}
 }
 
-// WP-2679 audit 7592.2/7592.3: CarryOverSessionTx must stamp updated_at when
-// it migrates ownership (both the session_id move and the reflexion_json
-// author attribution), and its candidate query must not scan, unmarshal, or
-// fail on unrelated reviewing/failed history — including corrupt
-// reflexion_json — that the old LIKE '%author_session%' match returned.
+// WP-2679 audit 7592.2/7592.3/7628.1: CarryOverSessionTx must migrate both
+// session_id and author_session_id across working, reviewing, revising, and
+// failed stages in a single indexed SQL UPDATE, stamping updated_at without
+// scanning or unmarshaling unrelated/corrupt reflexion_json.
 func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 	st, k, projID, issueID := openTestStore(t)
 	ctx := context.Background()
 	actor := kernel.SystemActor()
 	base := k.Now()
 
-	var userID, sessFrom, sessTo int64
+	var userID, sessFrom, sessTo, sessOther int64
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM users LIMIT 1`).Scan(&userID); err != nil {
 			return err
@@ -1571,8 +1569,12 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 			VALUES (?, 'cli-from-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessFrom); err != nil {
 			return err
 		}
+		if err = tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
+			VALUES (?, 'cli-to-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessTo); err != nil {
+			return err
+		}
 		return tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, state, started_at, last_seen_at)
-			VALUES (?, 'cli-to-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessTo)
+			VALUES (?, 'cli-other-2679', 'host1', 'idle', ?, ?) RETURNING id`, userID, base.UnixMilli(), base.UnixMilli()).Scan(&sessOther)
 	}); err != nil {
 		t.Fatalf("insert sessions: %v", err)
 	}
@@ -1588,7 +1590,7 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 		t.Fatalf("InitStages: len=%d err=%v", len(runs), err)
 	}
 	// Fail the stage, then unbind it: author attribution now lives only in
-	// reflexion_json, so carry-over must migrate that attribution too.
+	// author_session_id, so carry-over must migrate that column too.
 	if ok, err := st.FailStage(ctx, actor, runs[0], "max rounds", 1, 1, StateWorking); err != nil || !ok {
 		t.Fatalf("FailStage: ok=%v err=%v", ok, err)
 	}
@@ -1596,22 +1598,19 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 		t.Fatalf("UnbindSession: %v", err)
 	}
 
-	// Unrelated history: a failed stage whose last author is a third session
-	// and a corrupt row whose reflexion_json merely contains the author_session
-	// substring. The old candidate query returned both for every /clear.
-	const otherSess = 424242
+	// Unrelated history: a failed stage authored by a third session and a row
+	// with corrupt reflexion_json. CarryOverSessionTx must not touch or fail on either.
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO structured_stage_runs
-			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id)
-			VALUES (?, ?, ?, 98, 'unrelated', 'Unrelated', ?, ?, ?, NULL)`,
-			projID, issueID, decID, StateFailed, base.UnixMilli(),
-			`[{"round":1,"findings":0,"at":1,"author_session":`+strconv.FormatInt(otherSess, 10)+`}]`)
+			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id, author_session_id)
+			VALUES (?, ?, ?, 98, 'unrelated', 'Unrelated', ?, ?, '[]', NULL, ?)`,
+			projID, issueID, decID, StateFailed, base.UnixMilli(), sessOther)
 		if err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO structured_stage_runs
-			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id)
-			VALUES (?, ?, ?, 99, 'corrupt', 'Corrupt', ?, ?, '[{"round":1,"author_session":9999', NULL)`,
+			(project_id, issue_id, decision_id, stage_index, stage_id, stage_name, state, updated_at, reflexion_json, session_id, author_session_id)
+			VALUES (?, ?, ?, 99, 'corrupt', 'Corrupt', ?, ?, '[{"round":1,"broken":', NULL, NULL)`,
 			projID, issueID, decID, StateFailed, base.UnixMilli())
 		return err
 	}); err != nil {
@@ -1637,8 +1636,8 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 		t.Fatalf("ListStages after: len=%d err=%v", len(got), err)
 	}
 	unrelatedAfter, corruptAfter := got[len(got)-2], got[len(got)-1]
-	if LastAuthorSession(unrelatedAfter.Reflexion) != otherSess {
-		t.Fatalf("unrelated row author %d changed to %d", otherSess, LastAuthorSession(unrelatedAfter.Reflexion))
+	if unrelatedAfter.AuthorSessionID == nil || *unrelatedAfter.AuthorSessionID != sessOther {
+		t.Fatalf("unrelated row author %d changed to %v", sessOther, unrelatedAfter.AuthorSessionID)
 	}
 	if !unrelatedAfter.UpdatedAt.Equal(unrelatedBefore.UpdatedAt) {
 		t.Fatalf("unrelated row updated_at changed: %v -> %v", unrelatedBefore.UpdatedAt, unrelatedAfter.UpdatedAt)
@@ -1646,16 +1645,25 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 	if !corruptAfter.UpdatedAt.Equal(corruptBefore.UpdatedAt) {
 		t.Fatalf("corrupt row updated_at changed: %v -> %v", corruptBefore.UpdatedAt, corruptAfter.UpdatedAt)
 	}
-	if len(got[0].Reflexion) == 0 || LastAuthorSession(got[0].Reflexion) != sessTo {
-		t.Fatalf("failed row author must migrate to %d, got %+v", sessTo, got[0].Reflexion)
+	if got[0].AuthorSessionID == nil || *got[0].AuthorSessionID != sessTo {
+		t.Fatalf("failed row author_session_id must migrate to %d, got %v", sessTo, got[0].AuthorSessionID)
+	}
+	if len(got[0].Reflexion) != 0 {
+		t.Fatalf("CarryOverSessionTx must not pollute reflexion_json with synthetic entries, got %+v", got[0].Reflexion)
 	}
 	if got[0].UpdatedAt.IsZero() || !got[0].UpdatedAt.Equal(future) {
-		t.Fatalf("reflexion author carry-over must stamp updated_at %v, got %v", future, got[0].UpdatedAt)
+		t.Fatalf("author carry-over must stamp updated_at %v, got %v", future, got[0].UpdatedAt)
 	}
 
-	// The session_id migration path must stamp updated_at as well.
+	// The session_id migration path must stamp updated_at and backfill author_session_id.
 	if err := st.BindSession(ctx, actor, got[0], sessFrom, StateFailed); err != nil {
 		t.Fatalf("BindSession: %v", err)
+	}
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE structured_stage_runs SET author_session_id = NULL WHERE id = ?`, got[0].ID)
+		return err
+	}); err != nil {
+		t.Fatalf("clear author_session_id: %v", err)
 	}
 	boundAt := k.NowMS()
 	later := future.Add(time.Minute)
@@ -1669,7 +1677,72 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 	if err != nil || rebound[0].SessionID == nil || *rebound[0].SessionID != sessTo {
 		t.Fatalf("session_id must migrate to %d, got %v err=%v", sessTo, rebound[0].SessionID, err)
 	}
+	if rebound[0].AuthorSessionID == nil || *rebound[0].AuthorSessionID != sessTo {
+		t.Fatalf("author_session_id must migrate to %d, got %v", sessTo, rebound[0].AuthorSessionID)
+	}
 	if rebound[0].UpdatedAt.IsZero() || rebound[0].UpdatedAt.UnixMilli() <= boundAt {
 		t.Fatalf("session_id carry-over must stamp updated_at > %d, got %v", boundAt, rebound[0].UpdatedAt)
+	}
+
+	// Audit 7628.1: StateRevising row with author_session_id = sessFrom (from an
+	// earlier review round) must migrate both session_id and author_session_id
+	// to sessTo on /clear, and a subsequent FailStage must keep author_session_id
+	// = sessTo without adding synthetic entries to reflexion_json.
+	if _, _, err := st.AbortStages(ctx, actor, projID, issueID, "reset for revising carry-over"); err != nil {
+		t.Fatalf("AbortStages revising: %v", err)
+	}
+	decRev, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("RecordDecision revising: %v", err)
+	}
+	revRuns, _, err := st.InitStages(ctx, actor, projID, issueID, &decRev, "acme/app", DefaultConfig().Stages, "feat/rev", "/tmp/wt-rev", &sessFrom, 0)
+	if err != nil || len(revRuns) < 1 {
+		t.Fatalf("InitStages revising: len=%d err=%v", len(revRuns), err)
+	}
+	stRev := revRuns[0]
+	stRev.State = StateReviewing
+	if ok, err := st.UpdateStage(ctx, actor, stRev, "reviewing", StateWorking); err != nil || !ok {
+		t.Fatalf("UpdateStage reviewing: ok=%v err=%v", ok, err)
+	}
+	stRev.State = StateRevising
+	stRev.Reflexion = []ReflexionEntry{{Round: 1, Model: "reviewer", Findings: 1, Notes: []string{"fix test"}, At: later.UnixMilli()}}
+	if ok, err := st.UpdateStage(ctx, actor, stRev, "revising", StateReviewing); err != nil || !ok {
+		t.Fatalf("UpdateStage revising: ok=%v err=%v", ok, err)
+	}
+	revisingBefore, err := st.ListStages(ctx, issueID)
+	if err != nil || revisingBefore[0].AuthorSessionID == nil || *revisingBefore[0].AuthorSessionID != sessFrom {
+		t.Fatalf("expected revising stage author_session_id=%d before carry-over, got %v err=%v", sessFrom, revisingBefore[0].AuthorSessionID, err)
+	}
+	evenLater := later.Add(time.Minute)
+	k.SetClock(func() time.Time { return evenLater })
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return st.CarryOverSessionTx(ctx, tx, sessFrom, sessTo)
+	}); err != nil {
+		t.Fatalf("CarryOverSessionTx revising: %v", err)
+	}
+	revisingAfter, err := st.ListStages(ctx, issueID)
+	if err != nil {
+		t.Fatalf("ListStages revising after: %v", err)
+	}
+	if revisingAfter[0].SessionID == nil || *revisingAfter[0].SessionID != sessTo {
+		t.Fatalf("revising session_id must migrate to %d, got %v", sessTo, revisingAfter[0].SessionID)
+	}
+	if revisingAfter[0].AuthorSessionID == nil || *revisingAfter[0].AuthorSessionID != sessTo {
+		t.Fatalf("revising author_session_id must migrate to %d, got %v", sessTo, revisingAfter[0].AuthorSessionID)
+	}
+	if !revisingAfter[0].UpdatedAt.Equal(evenLater) {
+		t.Fatalf("revising carry-over must stamp updated_at %v, got %v", evenLater, revisingAfter[0].UpdatedAt)
+	}
+	if ok, err := st.FailStage(ctx, actor, revisingAfter[0], "max rounds", 1, 1, StateRevising); err != nil || !ok {
+		t.Fatalf("FailStage revising: ok=%v err=%v", ok, err)
+	}
+	failedAfter, err := st.ListStages(ctx, issueID)
+	if err != nil || failedAfter[0].AuthorSessionID == nil || *failedAfter[0].AuthorSessionID != sessTo {
+		t.Fatalf("failed stage author_session_id must stay %d, got %v err=%v", sessTo, failedAfter[0].AuthorSessionID, err)
+	}
+	if len(failedAfter[0].Reflexion) != 1 || failedAfter[0].Reflexion[0].Model != "reviewer" {
+		t.Fatalf("reflexion_json must keep only genuine review entries, got %+v", failedAfter[0].Reflexion)
 	}
 }
