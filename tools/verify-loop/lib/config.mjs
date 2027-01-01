@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,13 +52,18 @@ export function defaultStateDirForAdapter(hostHome, adapterName, adapterOpts = {
   const base = path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
   if (adapterName === 'pr-fleet') {
     const repos = Array.isArray(adapterOpts?.repos)
-      ? adapterOpts.repos.map((r) => String(r).trim()).filter(Boolean)
+      ? [...new Set(adapterOpts.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))].sort()
       : [];
     let scopeSlug = 'all';
-    if (repos.length > 0) {
-      scopeSlug = repos.join('__').replace(/[^a-zA-Z0-9_.-]+/g, '_');
+    if (repos.length === 1 && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repos[0])) {
+      scopeSlug = repos[0].replace('/', '_');
+    } else if (repos.length > 0) {
+      const h = crypto.createHash('sha256').update(JSON.stringify(repos)).digest('hex').slice(0, 8);
+      const lead = repos[0].replace(/[^a-z0-9_.-]+/g, '_').slice(0, 32);
+      scopeSlug = `${lead}_n${repos.length}_${h}`;
     } else if (adapterOpts?.project && !adapterOpts?.allRepos) {
-      scopeSlug = `project_${String(adapterOpts.project).replace(/[^a-zA-Z0-9_.-]+/g, '_')}`;
+      const proj = String(adapterOpts.project).trim().toLowerCase();
+      scopeSlug = `project_${proj.replace(/[^a-z0-9_.-]+/g, '_')}`;
     }
     return path.join(base, scopeSlug);
   }

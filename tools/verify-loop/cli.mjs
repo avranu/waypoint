@@ -9,7 +9,7 @@ import { buildConfig } from './lib/config.mjs';
 import { startDashboardServer } from './lib/dashboard.mjs';
 import { applyAdapterActions, runVerifyLoop, writeReports } from './lib/orchestrator.mjs';
 import { SANDBOX_MODES, validateSandboxMode } from './lib/sandbox.mjs';
-import { loadHeartbeat, loadState, summarizeState } from './lib/state.mjs';
+import { acquireStateLock, loadHeartbeat, loadState, summarizeState } from './lib/state.mjs';
 
 const ADAPTERS = {
   'waypoint-requests': createWaypointRequestsAdapter,
@@ -133,12 +133,24 @@ Options:
 
 export function resetStateDirForFreshRun(stateDir) {
   if (!stateDir) return;
-  for (const name of ['state.json', 'heartbeat.json', 'verify-summary.json', 'fleet-summary.json']) {
-    const p = path.join(stateDir, name);
-    if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+  const unlock = acquireStateLock(stateDir);
+  try {
+    for (const name of [
+      'state.json',
+      'heartbeat.json',
+      'verify-summary.json',
+      'fleet-summary.json',
+      'fleet-snapshot.json',
+      'REPORT.md',
+    ]) {
+      const p = path.join(stateDir, name);
+      if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+    }
+    const itemsDir = path.join(stateDir, 'items');
+    if (fs.existsSync(itemsDir)) fs.rmSync(itemsDir, { recursive: true, force: true });
+  } finally {
+    unlock();
   }
-  const itemsDir = path.join(stateDir, 'items');
-  if (fs.existsSync(itemsDir)) fs.rmSync(itemsDir, { recursive: true, force: true });
 }
 
 async function main() {
@@ -169,8 +181,18 @@ async function main() {
     dashboardHost: opts.dashboardHost,
   });
 
+  if (opts.fresh && opts.mode === 'cross-verify-only') {
+    console.error('Error: --fresh cannot be combined with --cross-verify-only (would wipe deferred Stage 3 items).');
+    process.exit(2);
+  }
+
   if (opts.detach && ['run', 'stage0-only', 'cross-verify-only', 'dashboard'].includes(opts.mode)) {
     fs.mkdirSync(config.stateDir, { recursive: true });
+    // Fail fast if another worker already holds the state lock (never report detached:true for an immediate lock crash).
+    if (opts.mode !== 'dashboard') {
+      const probeUnlock = acquireStateLock(config.stateDir);
+      probeUnlock();
+    }
     const logFile = path.join(config.stateDir, 'worker.log');
     const pidFile = path.join(config.stateDir, 'worker.pid');
     const cliPath = fileURLToPath(import.meta.url);

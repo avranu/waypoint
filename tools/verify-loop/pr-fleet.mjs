@@ -20,7 +20,10 @@ export function buildPrFleetCliArgs(rawArgs = [], { cwd = process.cwd(), detectR
   const hasHelp = args.includes('-h') || args.includes('--help');
   const hasAdapter = args.includes('--adapter');
   const hasScope =
-    args.includes('--repo') || args.includes('--project') || args.includes('--all');
+    args.includes('--repo') ||
+    args.includes('--project') ||
+    args.includes('--all') ||
+    args.includes('--state-dir');
   const hasMode = args.some((a) =>
     ['--run', '--stage0-only', '--cross-verify-only', '--status', '--report', '--dashboard-only'].includes(a)
   );

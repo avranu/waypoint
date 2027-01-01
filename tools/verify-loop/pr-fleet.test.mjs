@@ -15,8 +15,10 @@ import {
   createPrFleetAdapter,
   evaluateManualMergeEligibility,
   evaluatePrStage0,
+  extractExternalMergesAfter,
   extractMergesAfter,
   formatPrFleetReport,
+  hasOwnPrFailure,
   resolvePrPostStage1,
   resolvePrPostStage2,
   resolvePrPostStage3,
@@ -29,6 +31,7 @@ import { parseArgs, resetStateDirForFreshRun } from './cli.mjs';
 import { buildConfig, defaultStateDirForAdapter } from './lib/config.mjs';
 import { runVerifyLoop } from './lib/orchestrator.mjs';
 import { WORKSPACE_ACCESS, buildSandboxInvocation, cleanupSandboxHome } from './lib/sandbox.mjs';
+import { acquireStateLock } from './lib/state.mjs';
 import { buildPrFleetCliArgs } from './pr-fleet.mjs';
 
 function makeTmpDir(prefix = 'pr-fleet-test-') {
@@ -188,6 +191,23 @@ test('classifyChecks distinguishes full_green, draft_green (skipped e2e), pendin
 
   const none = classifyChecks({ state: 'open', ci: '', shipping: { checks: [] } });
   assert.equal(none.ciTier, 'none');
+
+  // 0 checks with cached summaryCi='passed' must fail closed to 'none' (never full_green).
+  const zeroChecks = classifyChecks({ state: 'open', ci: 'passed', shipping: { checks: [] } });
+  assert.equal(zeroChecks.ciTier, 'none');
+
+  // Non-deploy/release skipped check on an open PR demotes to draft_green.
+  const skippedTest = classifyChecks({
+    state: 'open',
+    ci: 'passed',
+    shipping: {
+      checks: [
+        { name: 'ci / lint', state: 'success', description: 'Passed' },
+        { name: 'test (pull_request)', state: 'success', description: 'Has been skipped' },
+      ],
+    },
+  });
+  assert.equal(skippedTest.ciTier, 'draft_green');
 });
 
 test('classifyOpenFindings separates current-head blocking findings from stale pre-head rows', () => {
@@ -249,22 +269,47 @@ test('evaluateManualMergeEligibility enforces EVERY deterministic hard blocker f
   assert.equal(draftGreen.eligible, true);
   assert.ok(draftGreen.cautions.some((c) => /Draft-tier CI only/i.test(c)));
 
+  // Allowlisted overlap reconciliation hold stays eligible with explicit caution when merge-tree is clean.
+  const overlapHold = evaluateManualMergeEligibility(
+    makeCleanEligibleEvidence({
+      readiness: { ready: false, reasons: ['waiting for PR overlap reconciliation with #869'] },
+    })
+  );
+  assert.equal(overlapHold.eligible, true);
+  assert.ok(overlapHold.cautions.some((c) => /overlap reconciliation/i.test(c)));
+
+  // Historical cumulative changesRequested count does NOT falsely block if readiness has no active change request.
+  const historicalCr = evaluateManualMergeEligibility(
+    makeCleanEligibleEvidence({
+      pr: { changesRequested: 2 },
+      readiness: { ready: true, reasons: [] },
+    })
+  );
+  assert.equal(historicalCr.eligible, true);
+
   const ineligibleCases = [
     ['stacked base', { stack: { baseIsDefault: false, baseRef: 'feat/parent', allParents: [860] } }],
+    ['cross-repo merge_after', { stack: { externalParents: ['Jess/openllms#573'] } }],
     ['git conflict', { git: { mergeDefault: { status: 'conflict', conflictFiles: ['a.go'] } } }],
+    ['no local git checkout', { git: { available: false, refAvailable: false, mergeDefault: { status: 'unknown', conflictFiles: [] } } }],
     ['empty diff already on main', { git: { emptyDiffVsDefault: true } }],
     ['failed CI', { checks: { ciTier: 'failed', failedChecks: [{ name: 'ci / lint' }] } }],
     ['pending CI', { checks: { ciTier: 'pending', pendingChecks: [{ name: 'ci / backend' }] } }],
     ['no CI checks', { checks: { ciTier: 'none' } }],
     ['open todo comment', { openItems: { todoCommentsCount: 1 } }],
     ['open blocking finding', { openItems: { blockingOpenFindingsCount: 1 } }],
-    ['changes requested', { pr: { changesRequested: 1 } }],
+    ['active change request in readiness', { readiness: { ready: false, reasons: ['Jess asked for changes'] } }],
+    ['superseded_at set', { pr: { supersededAt: '2027-01-01T10:00:00Z', supersededBy: [999] } }],
     ['active churn hold', { churn: { holdActive: true } }],
     ['failing review gate', { reviewGate: { enabled: true, state: 'failure', open: 2 } }],
-    [
-      'readiness audit blocker',
-      { readiness: { ready: false, reasons: ['audit #7585 has 1 critical or high finding still to do (7585.1)'] } },
-    ],
+    ['pending review gate', { reviewGate: { enabled: true, state: 'pending', open: 0 } }],
+    ['stale-SHA review gate', { reviewGate: { enabled: true, state: 'success', sha: '0000000111111111111111111111111111111111', open: 0 } }],
+    ['incomplete fetch (/todo failed)', { fetchErrors: { todo: 'HTTP 500' } }],
+    ['readiness audit blocker', { readiness: { ready: false, reasons: ['audit #7585 has 1 critical or high finding still to do (7585.1)'] } }],
+    ['readiness unverified-fix audit hold', { readiness: { ready: false, reasons: ['audit #7 has 2 findings marked fixed by an agent without a verifying follow-up audit'] } }],
+    ['readiness running babysit', { readiness: { ready: false, reasons: ['a babysitting round is still working on it'] } }],
+    ['readiness required check missing', { readiness: { ready: false, reasons: ['required check e2e has not reported on 72e1f67'] } }],
+    ['active non-allowlisted hold', { holds: [{ from: '2027-01-01T10:00:00Z', what: 'waiting for audit #7601 to finish' }] }],
     ['stale local git ref', { git: { available: true, refAvailable: true, refMatchesHeadSha: false } }],
   ];
 
@@ -275,19 +320,30 @@ test('evaluateManualMergeEligibility enforces EVERY deterministic hard blocker f
   }
 });
 
-test('extractMergesAfter ignores already-merged merge_after entries and keeps open ones', () => {
+test('extractMergesAfter ignores already-merged/cross-repo entries; extractExternalMergesAfter captures cross-repo waits', () => {
+  const ma = [
+    { repo: 'Jess/waypoint', number: 938, state: 'merged' },
+    { repo: 'Jess/waypoint', number: 913, state: 'closed' },
+    { repo: 'Jess/waypoint', number: 953, state: 'draft', stacked: true },
+    { repo: 'Jess/waypoint', number: 950, state: 'open', set: true },
+    { repo: 'Jess/openllms', number: 573, state: 'open', set: true },
+  ];
   const parents = extractMergesAfter(
     'merges after #953, which it is stacked on',
-    ['merges after #953'],
+    ['merges after #953', 'merges after Jess/openllms#573, which is still open'],
     [],
-    [
-      { number: 938, state: 'merged' },
-      { number: 913, state: 'closed' },
-      { number: 953, state: 'draft', stacked: true },
-      { number: 950, state: 'open', set: true },
-    ]
+    ma,
+    { repo: 'Jess/waypoint' }
   );
   assert.deepEqual(parents, [950, 953]);
+
+  const ext = extractExternalMergesAfter(
+    '',
+    ['merges after Jess/openllms#573, which is still open', 'merges after a pull request in another project, which is still open'],
+    ma,
+    { repo: 'Jess/waypoint' }
+  );
+  assert.deepEqual(ext, ['Jess/openllms#573', 'a pull request in another project']);
 });
 
 test('collectRepoGitPlumbing computes exact ahead/behind, merge-tree conflicts, empty diff, ancestry, and pairwise sibling conflicts on a real git repo', () => {
@@ -423,6 +479,14 @@ test('evaluatePrStage0 short-circuits empty-diff already-on-main, clean stacked 
   assert.equal(alreadyLanded.shortCircuit, true);
   assert.equal(alreadyLanded.ruleId, 'rule1_already_on_main');
   assert.equal(alreadyLanded.bucket, PR_FLEET_BUCKETS.OVERLAP_SUPERSEDED);
+  // --deep bypasses ALL short-circuits including Rule 1!
+  assert.equal(
+    evaluatePrStage0(
+      makeCleanEligibleEvidence({ git: { emptyDiffVsDefault: true, refMatchesHeadSha: true } }),
+      { deep: true }
+    ).shortCircuit,
+    false
+  );
 
   const stackedEv = makeCleanEligibleEvidence({
     pr: { state: 'draft', baseRef: 'feat/parent', ciUrgent: false },
@@ -436,6 +500,24 @@ test('evaluatePrStage0 short-circuits empty-diff already-on-main, clean stacked 
   assert.equal(stackedRes.bucket, PR_FLEET_BUCKETS.STACKED_WAITING_PARENT);
   assert.equal(evaluatePrStage0(stackedEv, { deep: true }).shortCircuit, false);
 
+  // Rule 2 MUST NOT short-circuit when stacked child has its own conflict or review gate failure!
+  const brokenStacked = evaluatePrStage0({
+    ...stackedEv,
+    todo: { ...stackedEv.todo, conflict: true },
+  });
+  assert.equal(brokenStacked.shortCircuit, false);
+  assert.equal(hasOwnPrFailure({ ...stackedEv, reviewGate: { enabled: true, state: 'failure', open: 1 } }), true);
+
+  // Rule 3 MUST NOT short-circuit to healthy_moving when open comments or blocking findings exist!
+  const pendingBroken = evaluatePrStage0(
+    makeCleanEligibleEvidence({
+      checks: { ciTier: 'pending', pendingCount: 2, failedCount: 0 },
+      mergeLine: { isFrontOfLine: false, waitAgeHours: 0.2 },
+      openItems: { todoCommentsCount: 4, blockingOpenFindingsCount: 2 },
+    })
+  );
+  assert.equal(pendingBroken.shortCircuit, false);
+
   // Eligible manual merge candidate MUST NEVER short-circuit at Stage 0!
   const eligibleManual = evaluatePrStage0(makeCleanEligibleEvidence());
   assert.equal(eligibleManual.shortCircuit, false);
@@ -446,12 +528,16 @@ test('validatePrFleetGrounding rejects fabricated PR numbers, fake paths, and tr
   try {
     fs.mkdirSync(path.join(tmpRepo, 'internal'), { recursive: true });
     fs.writeFileSync(path.join(tmpRepo, 'internal', 'real.go'), 'package internal\n');
-    const stage0 = makeCleanEligibleEvidence({ readOnlyRepos: [tmpRepo] });
+    const stage0 = makeCleanEligibleEvidence({
+      readOnlyRepos: [tmpRepo],
+      readiness: { ready: false, reasons: ['waiting for audit #7601 to finish'] },
+    });
 
     const ok = validatePrFleetGrounding(
       [
         { source: 'evidence.json', detail: 'Stage 0 confirms 0 open comments and clean merge-tree' },
         { source: '#868', detail: 'PR #868 is front of merge line blocking 8 armed PRs' },
+        { source: 'audit #7601', detail: 'Audit #7601 is cited in readiness.reasons' },
         { source: 'WP-2669', detail: 'Linked issue WP-2669 is In Review' },
         { source: 'internal/real.go:L1-L2', detail: 'Verified file exists in mounted ro repo' },
         { source: '72e1f67', detail: 'Verified current head SHA matches git ref' },
@@ -459,6 +545,18 @@ test('validatePrFleetGrounding rejects fabricated PR numbers, fake paths, and tr
       stage0
     );
     assert.equal(ok.ok, true);
+
+    const badAudit = validatePrFleetGrounding(
+      [{ source: 'audit #999999', detail: 'Fabricated audit number must be rejected' }],
+      stage0
+    );
+    assert.equal(badAudit.ok, false);
+
+    const badSubsystemRef = validatePrFleetGrounding(
+      [{ source: 'ci_doctor: PR #99999 already merged', detail: 'Fabricated PR inside subsystem source' }],
+      stage0
+    );
+    assert.equal(badSubsystemRef.ok, false);
 
     const badPr = validatePrFleetGrounding(
       [{ source: '#99999', detail: 'Invented PR number not present in evidence' }],
@@ -564,6 +662,30 @@ test('Stage 1/2/3 resolvers refuse hard-gate overrides, enforce adversarial & cr
   assert.equal(s1OverrideAttempt.done, true);
   assert.equal(s1OverrideAttempt.bucket, PR_FLEET_BUCKETS.ESCALATED);
   assert.equal(s1OverrideAttempt.meta.hardGateRejected, true);
+
+  // 1b. Missing manualMergeEligibility MUST fail closed across Stage 1, Stage 2, and Stage 3!
+  const missingEligS1 = resolvePrPostStage1(
+    { key: 'Jess/waypoint#868', stage0: {} },
+    { ok: true, value: { verdict: 'manual_merge_candidate', summary: 'Looks ready.' } }
+  );
+  assert.equal(missingEligS1.bucket, PR_FLEET_BUCKETS.ESCALATED);
+  const missingEligS3 = resolvePrPostStage3(
+    { key: 'Jess/waypoint#868', stage0: {}, meta: { effectiveVerdict: 'manual_merge_candidate' } },
+    { ok: true, value: { verdict: 'APPROVE_VERDICT', ci_tier_confirmed: 'full_green', rationale: 'Approved.' } }
+  );
+  assert.equal(missingEligS3.bucket, PR_FLEET_BUCKETS.ESCALATED);
+
+  // 1c. Stage 1 claiming healthy_moving on a failing PR or stacked_waiting_parent with no parents MUST escalate!
+  const badHealthy = resolvePrPostStage1(
+    { key: 'Jess/waypoint#868', stage0: makeCleanEligibleEvidence({ checks: { ciTier: 'failed' } }) },
+    { ok: true, value: { verdict: 'healthy_moving', summary: 'Everything looks fine.' } }
+  );
+  assert.equal(badHealthy.bucket, PR_FLEET_BUCKETS.ESCALATED);
+  const badStacked = resolvePrPostStage1(
+    { key: 'Jess/waypoint#868', stage0: makeCleanEligibleEvidence() },
+    { ok: true, value: { verdict: 'stacked_waiting_parent', summary: 'Waiting on parent.' } }
+  );
+  assert.equal(badStacked.bucket, PR_FLEET_BUCKETS.ESCALATED);
 
   // 2. Stage 2 APPROVE advances to pending_cross_verify (NEVER directly to verified_manual_merge!)
   const eligibleStage0 = makeCleanEligibleEvidence();
@@ -680,13 +802,24 @@ test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs
   assert.equal(parsed.detach, true);
 
   const dirRepo = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['Jess/waypoint'] });
+  const dirRepoLower = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['jess/waypoint'] });
   const dirAll = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { allRepos: true });
+  assert.equal(dirRepo, dirRepoLower, 'case variants must share one stateDir');
   assert.notEqual(dirRepo, dirAll);
-  assert.ok(dirRepo.endsWith(path.join('pr-fleet', 'Jess_waypoint')));
+  assert.ok(dirRepo.endsWith(path.join('pr-fleet', 'jess_waypoint')));
   assert.ok(dirAll.endsWith(path.join('pr-fleet', 'all')));
+
+  const dirComboA = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['grp/proj', 'x__y/z'] });
+  const dirComboB = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['grp/proj__x', 'y/z'] });
+  assert.notEqual(dirComboA, dirComboB, 'distinct multi-repo scopes must never collide');
 
   const wrappedDefault = buildPrFleetCliArgs([], { detectRepo: () => 'Jess/waypoint' });
   assert.deepEqual(wrappedDefault, ['--adapter', 'pr-fleet', '--stage0-only', '--repo', 'Jess/waypoint']);
+
+  const wrappedStateDir = buildPrFleetCliArgs(['--status', '--state-dir', '/tmp/custom'], {
+    detectRepo: () => 'Jess/waypoint',
+  });
+  assert.deepEqual(wrappedStateDir, ['--adapter', 'pr-fleet', '--status', '--state-dir', '/tmp/custom']);
 
   const wrappedAll = buildPrFleetCliArgs(['--run', '--all', '--limit', '4'], { detectRepo: () => 'Jess/waypoint' });
   assert.deepEqual(wrappedAll, ['--adapter', 'pr-fleet', '--run', '--all', '--limit', '4']);
@@ -694,10 +827,18 @@ test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs
   const tmpState = makeTmpDir('pr-fleet-fresh-');
   try {
     fs.writeFileSync(path.join(tmpState, 'state.json'), '{}');
+    fs.writeFileSync(path.join(tmpState, 'REPORT.md'), '# stale');
+    fs.writeFileSync(path.join(tmpState, 'fleet-snapshot.json'), '{}');
     fs.mkdirSync(path.join(tmpState, 'items', 'a'), { recursive: true });
     fs.writeFileSync(path.join(tmpState, 'items', 'a', 'evidence.json'), '{}');
+    // Must refuse to wipe while another worker holds the state lock!
+    const unlock = acquireStateLock(tmpState);
+    assert.throws(() => resetStateDirForFreshRun(tmpState), /lock/i);
+    unlock();
     resetStateDirForFreshRun(tmpState);
     assert.equal(fs.existsSync(path.join(tmpState, 'state.json')), false);
+    assert.equal(fs.existsSync(path.join(tmpState, 'REPORT.md')), false);
+    assert.equal(fs.existsSync(path.join(tmpState, 'fleet-snapshot.json')), false);
     assert.equal(fs.existsSync(path.join(tmpState, 'items')), false);
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
@@ -707,6 +848,44 @@ test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs
 test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.json, fleet-summary.json, and grounded REPORT.md', async () => {
   const tmp = makeTmpDir('pr-fleet-e2e-');
   const stateDir = path.join(tmp, 'state');
+  const bareDir = path.join(tmp, 'origin.git');
+  const projectsDir = path.join(tmp, 'projects');
+  const repoDir = path.join(projectsDir, 'Jess', 'waypoint');
+  const git = (cwd, args) =>
+    execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      },
+    }).trim();
+
+  fs.mkdirSync(bareDir, { recursive: true });
+  git(bareDir, ['init', '--bare', '-b', 'main']);
+  fs.mkdirSync(repoDir, { recursive: true });
+  git(repoDir, ['init', '-b', 'main']);
+  git(repoDir, ['remote', 'add', 'origin', bareDir]);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'init\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'init']);
+  git(repoDir, ['push', '-u', 'origin', 'main']);
+  git(repoDir, ['checkout', '-b', 'feat/unblock']);
+  fs.writeFileSync(path.join(repoDir, 'fix.txt'), 'unblock\n');
+  git(repoDir, ['add', 'fix.txt']);
+  git(repoDir, ['commit', '-m', 'unblock']);
+  const sha868 = git(repoDir, ['rev-parse', 'HEAD']);
+  git(repoDir, ['push', 'origin', 'feat/unblock']);
+  git(repoDir, ['checkout', '-b', 'feat/child']);
+  fs.writeFileSync(path.join(repoDir, 'child.txt'), 'child\n');
+  git(repoDir, ['add', 'child.txt']);
+  git(repoDir, ['commit', '-m', 'child']);
+  const sha869 = git(repoDir, ['rev-parse', 'HEAD']);
+  git(repoDir, ['push', 'origin', 'feat/child']);
+  git(repoDir, ['remote', 'set-url', 'origin', 'git@git.jmann.me:Jess/waypoint.git']);
 
   const mockFetch = async (url) => {
     const u = new URL(url);
@@ -732,7 +911,7 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
             ci: 'passed',
             base_ref: 'main',
             head_ref: 'feat/unblock',
-            head_sha: '72e1f67000000000000000000000000000000000',
+            head_sha: sha868,
             opened_at: '2026-12-30T00:00:00Z',
             last_activity: '2027-01-01T14:00:00Z',
             pushes: 2,
@@ -748,7 +927,7 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
             ci: 'passed',
             base_ref: 'feat/unblock',
             head_ref: 'feat/child',
-            head_sha: '8888888000000000000000000000000000000000',
+            head_sha: sha869,
             opened_at: '2026-12-31T00:00:00Z',
             last_activity: '2027-01-01T14:00:00Z',
             pushes: 1,
@@ -810,7 +989,7 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
         ci: 'passed',
         base_ref: 'main',
         head_ref: 'feat/unblock',
-        head_sha: '72e1f67000000000000000000000000000000000',
+        head_sha: sha868,
         shipping: {
           mergeable: true,
           checks: [
@@ -848,8 +1027,8 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
         ci: 'passed',
         base_ref: 'feat/unblock',
         head_ref: 'feat/child',
-        head_sha: '8888888000000000000000000000000000000000',
-        merge_after: [{ number: 868, state: 'open', stacked: true }],
+        head_sha: sha869,
+        merge_after: [{ repo: 'Jess/waypoint', number: 868, state: 'open', stacked: true }],
         shipping: {
           mergeable: true,
           checks: [{ name: 'ci / backend', state: 'success', description: 'Passed' }],
@@ -877,7 +1056,7 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
       adapter: 'pr-fleet',
       adapterOpts: { repos: ['Jess/waypoint'], noFetch: true, includeCwdRepo: false },
       stateDir,
-      projectsRoot: path.join(tmp, 'empty-projects'),
+      projectsRoot: projectsDir,
     });
     config.env = { WAYPOINT_SERVER: 'http://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
     config.fetchImpl = mockFetch;
@@ -966,9 +1145,27 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
     assert.match(report, /Jess\/waypoint#868/);
     assert.match(report, /Jess\/waypoint#869/);
 
-    // Verify formatPrFleetReport & buildFleetSummaryJson directly too.
-    const directSummary = buildFleetSummaryJson(state, null, summary, config);
+    // Verify escalated and closed_external PRs are NEVER listed as Stage-0 manual merge leads.
+    const fakeState = {
+      ...state,
+      order: [...state.order, 'Jess/waypoint#990', 'Jess/waypoint#991'],
+      items: {
+        ...state.items,
+        'Jess/waypoint#990': {
+          ...state.items['Jess/waypoint#868'],
+          key: 'Jess/waypoint#990',
+          bucket: PR_FLEET_BUCKETS.ESCALATED,
+        },
+        'Jess/waypoint#991': {
+          ...state.items['Jess/waypoint#868'],
+          key: 'Jess/waypoint#991',
+          bucket: PR_FLEET_BUCKETS.CLOSED_EXTERNAL,
+        },
+      },
+    };
+    const directSummary = buildFleetSummaryJson(fakeState, null, summary, config);
     assert.equal(directSummary.verifiedManualMergeCandidates.length, 1);
+    assert.equal(directSummary.stage0EligibleNotYetVerified.length, 0);
     assert.ok(formatPrFleetReport(state, summary, config).includes('Jess/waypoint#868'));
     assert.ok(computeTriagePriority({ repo: 'Jess/waypoint', number: 868, urgent: true }) >= 95);
   } finally {
