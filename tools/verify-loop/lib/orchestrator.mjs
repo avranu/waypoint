@@ -98,6 +98,7 @@ export function buildDeterministicCommandInvocation(stage, rec, ctx = {}) {
       workspaceAccess,
       writableRepos,
       readOnlyRepos,
+      readOnlyFiles: ctx.readOnlyFiles || [],
       repos: ctx.repos || spec.repos || [],
       workdir: spec.cwd || stepDir,
       networkMode: 'none',
@@ -115,18 +116,31 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
   const config = ctx.config || {};
   const startedAt = Date.now();
   const mode = ctx.sandboxMode || config.sandboxMode || SANDBOX_MODES.DOCKER;
-  const failResult = (err) => ({
-    ok: false,
-    exitCode: typeof err?.status === 'number' ? err.status : 1,
-    durationMs: Date.now() - startedAt,
-    error: String(err?.stderr || err?.message || err || '').slice(-4000),
-    value: {
-      final: true,
-      verdict: 'FAIL',
-      stdoutTail: String(err?.stdout || '').slice(-2000),
-      stderrTail: String(err?.stderr || err?.message || '').slice(-2000),
-    },
-  });
+  const failResult = (err, { infraError = false, transient = false, dockerMode = false } = {}) => {
+    const timedOut = Boolean(err?.code === 'ETIMEDOUT' || err?.killed === true);
+    const hasExitStatus = typeof err?.status === 'number';
+    // Docker CLI itself returns 125 for daemon/image/CLI failures (distinct
+    // from the container command's own exit code). Missing status (spawn error
+    // like ENOENT), explicit infraError, or timeout are NOT genuine gate FAILs.
+    const isDockerCliInfra = dockerMode && err?.status === 125;
+    const isInfra = infraError || timedOut || !hasExitStatus || isDockerCliInfra;
+    const isTransient = transient || timedOut || isDockerCliInfra;
+    return {
+      ok: false,
+      exitCode: hasExitStatus ? err.status : timedOut ? 124 : 1,
+      timedOut,
+      infraError: isInfra,
+      transient: isTransient,
+      durationMs: Date.now() - startedAt,
+      error: String(err?.stderr || err?.message || err || '').slice(-4000),
+      value: {
+        final: true,
+        verdict: isInfra ? 'ERROR' : 'FAIL',
+        stdoutTail: String(err?.stdout || '').slice(-2000),
+        stderrTail: String(err?.stderr || err?.message || '').slice(-2000),
+      },
+    };
+  };
 
   if (validateSandboxMode(mode) === SANDBOX_MODES.DOCKER) {
     // Zero-egress Docker sandbox for deterministic gates — never fall back to
@@ -135,13 +149,18 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
       return failResult(
         new Error(
           `Fail-closed sandbox error: deterministic command stage requires Docker but "${dockerBinFor(ctx, config)}" is not available (or the daemon is unreachable). Pass sandboxMode=host explicitly to override.`
-        )
+        ),
+        { infraError: true, transient: true, dockerMode: true }
       );
     }
     let built;
     let specTimeoutMs = 10 * 60_000;
     try {
       built = buildDeterministicCommandInvocation(stage, rec, ctx);
+    } catch (err) {
+      return failResult(err, { infraError: true, transient: false, dockerMode: true });
+    }
+    try {
       specTimeoutMs = built.spec.timeoutMs || specTimeoutMs;
       // 32 MiB buffer: git diff --stat / go test -v on large trees exceed the 1 MiB Node default.
       const out = execFileSync(built.cmd, built.args, {
@@ -154,6 +173,9 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
       return {
         ok: true,
         exitCode: 0,
+        timedOut: false,
+        infraError: false,
+        transient: false,
         durationMs: Date.now() - startedAt,
         value: {
           final: true,
@@ -164,7 +186,7 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
     } catch (err) {
       // Timed-out/failed containers must never leak: stop BEFORE cleanup.
       if (built?.containerName) stopDockerContainerSafe(built.containerName, dockerBinFor(ctx, config));
-      return failResult(err);
+      return failResult(err, { dockerMode: true });
     } finally {
       if (built) cleanupSandboxHome(built.sandboxHome);
     }
@@ -179,7 +201,8 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
     return failResult(
       new Error(
         `Fail-closed sandbox error: deterministic command stage in host mode cannot enforce workspaceAccess=${hostAccess}. Use sandboxMode=docker or pass allowUnsafeHost explicitly (--allow-unsafe-host).`
-      )
+      ),
+      { infraError: true, transient: false }
     );
   }
   const spec = stage.buildCommand(rec, ctx);
@@ -202,6 +225,9 @@ export function runDeterministicCommandStage(stage, rec, ctx = {}) {
     return {
       ok: true,
       exitCode: 0,
+      timedOut: false,
+      infraError: false,
+      transient: false,
       durationMs: Date.now() - startedAt,
       value: {
         final: true,
@@ -436,12 +462,22 @@ export async function runVerifyLoop({
             break;
           }
 
-          const outFile = path.join(stepDir, `${st.id}-output.json`);
+          // Host-controlled parent (`stepDir`) holds authoritative `evidence.json`
+          // and host logs (`${st.id}.log`) — NEVER mounted writable into workers.
+          // Each stage gets its own isolated writable work directory (`work/${st.id}`)
+          // for its output JSON, while `evidence.json` is bind-mounted strictly `:ro`.
+          const safeStageId = String(st.id || 'stage').replace(/[^a-zA-Z0-9_.-]+/g, '_');
+          const stageWorkDir = path.join(stepDir, 'work', safeStageId);
+          fs.mkdirSync(stageWorkDir, { recursive: true });
+          const outFile = path.join(stageWorkDir, `${st.id}-output.json`);
           const logFile = path.join(stepDir, `${st.id}.log`);
+          const readOnlyFiles = fs.existsSync(evidenceFile) ? [evidenceFile] : [];
           const stageCtx = {
             evidenceFile,
             outputFile: outFile,
-            stepDir,
+            stepDir: stageWorkDir,
+            itemDir: stepDir,
+            readOnlyFiles,
             rubricExtensionsFile: config.rubricExtensionsFile,
             rubricText,
             config,
@@ -484,9 +520,10 @@ export async function runVerifyLoop({
                 outputFile: outFile,
                 validate: st.validate,
                 validateGrounding,
-                stepDir,
+                stepDir: stageWorkDir,
                 writableRepos,
                 readOnlyRepos,
+                readOnlyFiles,
                 workspaceAccess: st.workspaceAccess || config.workspaceAccess || WORKSPACE_ACCESS.RO,
                 rubricExtensionsFile: config.rubricExtensionsFile,
                 rubricWritable: Boolean(st.rubricWritable),

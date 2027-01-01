@@ -295,6 +295,7 @@ export function buildSandboxInvocation({
   workspaceAccess = WORKSPACE_ACCESS.RO,
   writableRepos = [],
   readOnlyRepos = [],
+  readOnlyFiles = [],
   repos = [], // legacy alias: mounted rw iff workspaceAccess==='rw', else ro
   rubricExtensionsFile = '',
   rubricWritable = false,
@@ -316,10 +317,15 @@ export function buildSandboxInvocation({
     throw new Error(`Invalid workspaceAccess "${workspaceAccess}" (expected none|ro|rw)`);
   }
   const validatedNetworkMode = validateNetworkMode(networkMode);
-  fs.mkdirSync(stepDir, { recursive: true });
+  const resolvedStepDir = path.resolve(stepDir);
+  const resolvedStateDir = stateDir ? path.resolve(stateDir) : '';
+  const resolvedHostHome = path.resolve(hostHome);
+  const resolvedWorkdir = workdir ? path.resolve(workdir) : resolvedStepDir;
+  const resolvedRubricFile = rubricExtensionsFile ? path.resolve(rubricExtensionsFile) : '';
+  fs.mkdirSync(resolvedStepDir, { recursive: true });
   const sb =
     sandboxHome ||
-    prepareSandboxHome(path.join(stateDir, '.sandbox-homes'), hostHome, { includeOpencodeAuth });
+    prepareSandboxHome(path.join(resolvedStateDir, '.sandbox-homes'), resolvedHostHome, { includeOpencodeAuth });
 
   const args = [
     'run',
@@ -338,29 +344,32 @@ export function buildSandboxInvocation({
     String(cpuLimit),
     `--network=${validatedNetworkMode}`,
     '-w',
-    workdir || stepDir,
+    resolvedWorkdir,
   ];
 
   const addedDst = new Set();
   const addMount = (src, dst = src, readonly = true) => {
-    if (!src || !fs.existsSync(src)) return;
-    if (addedDst.has(dst)) return;
-    addedDst.add(dst);
-    args.push('--mount', `type=bind,src=${src},dst=${dst}${readonly ? ',readonly' : ''}`);
+    if (!src) return;
+    const absSrc = path.resolve(src);
+    const absDst = path.resolve(dst);
+    if (!fs.existsSync(absSrc)) return;
+    if (addedDst.has(absDst)) return;
+    addedDst.add(absDst);
+    args.push('--mount', `type=bind,src=${absSrc},dst=${absDst}${readonly ? ',readonly' : ''}`);
   };
 
   // 1. Read-only host toolchains & TLS certs (NEVER ~/.config/waypoint or ~/.ssh).
-  addMount(path.join(hostHome, '.bun'), path.join(hostHome, '.bun'), true);
-  addMount(path.join(hostHome, '.local', 'bin'), path.join(hostHome, '.local', 'bin'), true);
+  addMount(path.join(resolvedHostHome, '.bun'), path.join(resolvedHostHome, '.bun'), true);
+  addMount(path.join(resolvedHostHome, '.local', 'bin'), path.join(resolvedHostHome, '.local', 'bin'), true);
   addMount('/usr/local', '/usr/local', true);
   addMount('/etc/ssl/certs', '/etc/ssl/certs', true);
 
   // 2. Isolated ephemeral writable sandbox HOME + XDG dirs with opencode config & .gitconfig overlaid :ro.
   //    $HOME itself is mounted :rw FIRST so child overlays (.gitconfig, xdg*) land cleanly inside it.
   addMount(sb.sbHome, sb.sbHome, false);
-  addMount(path.join(hostHome, '.gitconfig'), path.join(sb.sbHome, '.gitconfig'), true);
+  addMount(path.join(resolvedHostHome, '.gitconfig'), path.join(sb.sbHome, '.gitconfig'), true);
   addMount(sb.xdgConfig, sb.xdgConfig, false);
-  addMount(path.join(hostHome, '.config', 'opencode'), path.join(sb.xdgConfig, 'opencode'), true);
+  addMount(path.join(resolvedHostHome, '.config', 'opencode'), path.join(sb.xdgConfig, 'opencode'), true);
   addMount(sb.xdgData, sb.xdgData, false);
   // Strictly read-only auth.json overlay (sibling file outside the rw xdgData mount).
   if (includeOpencodeAuth && sb.authFile && fs.existsSync(sb.authFile)) {
@@ -369,22 +378,30 @@ export function buildSandboxInvocation({
   addMount(sb.xdgCache, sb.xdgCache, false);
   addMount(sb.xdgState, sb.xdgState, false);
   const usesHostTmp =
-    stepDir.startsWith('/tmp/') || stateDir.startsWith('/tmp/') || sb.sbHome.startsWith('/tmp/');
+    resolvedStepDir.startsWith('/tmp/') ||
+    resolvedStateDir.startsWith('/tmp/') ||
+    sb.sbHome.startsWith('/tmp/');
   if (!usesHostTmp) {
     addMount(sb.tmpDir, '/tmp', false);
   }
 
-  // 3. Step artifacts directory (writable workspace for evidence.json + output.json).
-  addMount(stepDir, stepDir, false);
+  // 3. Stage writable output directory (authoritative inputs like evidence.json
+  //    and host logs live outside this directory in a host-controlled parent).
+  addMount(resolvedStepDir, resolvedStepDir, false);
+
+  // 3b. Authoritative host-controlled inputs (e.g. evidence.json) mounted strictly :ro.
+  for (const rf of readOnlyFiles || []) {
+    if (rf) addMount(rf, rf, true);
+  }
 
   // 4. Optional persistent rubric-extensions.md (:ro for inner/verifiers, :rw for outer senior pass).
-  if (rubricExtensionsFile) {
-    if (rubricWritable && !fs.existsSync(rubricExtensionsFile)) {
-      fs.mkdirSync(path.dirname(rubricExtensionsFile), { recursive: true });
-      fs.writeFileSync(rubricExtensionsFile, '# Rubric Extensions\n', 'utf8');
+  if (resolvedRubricFile) {
+    if (rubricWritable && !fs.existsSync(resolvedRubricFile)) {
+      fs.mkdirSync(path.dirname(resolvedRubricFile), { recursive: true });
+      fs.writeFileSync(resolvedRubricFile, '# Rubric Extensions\n', 'utf8');
     }
-    if (fs.existsSync(rubricExtensionsFile)) {
-      addMount(rubricExtensionsFile, rubricExtensionsFile, !rubricWritable);
+    if (fs.existsSync(resolvedRubricFile)) {
+      addMount(resolvedRubricFile, resolvedRubricFile, !rubricWritable);
     }
   }
 
@@ -403,41 +420,44 @@ export function buildSandboxInvocation({
   const mountedWritable = [];
   const mountedReadOnly = [];
   const mountRepo = (rp, readonly) => {
-    addMount(rp, rp, readonly);
+    const absRp = path.resolve(rp);
+    addMount(absRp, absRp, readonly);
     // 7563.1: in rw mode ALWAYS overlay `<rp>/.git` itself `:ro` — whether it
     // is the pointer FILE of a linked worktree (otherwise a worker could
     // unlink/overwrite it with a malicious gitdir pointer) or the DIRECTORY
     // of a plain clone (hooks/config/objects/refs stay immutable).
-    const dotGit = path.join(rp, '.git');
+    const dotGit = path.join(absRp, '.git');
     if (!readonly && fs.existsSync(dotGit)) {
       addMount(dotGit, dotGit, true);
     }
-    const { gitdir, commondir } = resolveGitWorktreeDirs(rp);
+    const { gitdir, commondir } = resolveGitWorktreeDirs(absRp);
     if (gitdir) {
       // Linked worktree: gitdir + commondir strictly :ro (never :rw).
       addMount(gitdir, gitdir, true);
       if (commondir) addMount(commondir, commondir, true);
     }
+    return absRp;
   };
   if (workspaceAccess !== WORKSPACE_ACCESS.NONE) {
     if (workspaceAccess === WORKSPACE_ACCESS.RW) {
       for (const rp of [...writableRepos, ...repos]) {
-        if (rp && fs.existsSync(rp)) {
-          mountRepo(rp, false);
-          if (!mountedWritable.includes(rp)) mountedWritable.push(rp);
+        if (rp && fs.existsSync(path.resolve(rp))) {
+          const absRp = mountRepo(rp, false);
+          if (!mountedWritable.includes(absRp)) mountedWritable.push(absRp);
         }
       }
       for (const rp of readOnlyRepos) {
-        if (rp && fs.existsSync(rp) && !mountedWritable.includes(rp)) {
-          mountRepo(rp, true);
-          if (!mountedReadOnly.includes(rp)) mountedReadOnly.push(rp);
+        const absRp = rp ? path.resolve(rp) : '';
+        if (absRp && fs.existsSync(absRp) && !mountedWritable.includes(absRp)) {
+          mountRepo(absRp, true);
+          if (!mountedReadOnly.includes(absRp)) mountedReadOnly.push(absRp);
         }
       }
     } else {
       for (const rp of [...repos, ...writableRepos, ...readOnlyRepos]) {
-        if (rp && fs.existsSync(rp)) {
-          mountRepo(rp, true);
-          if (!mountedReadOnly.includes(rp)) mountedReadOnly.push(rp);
+        if (rp && fs.existsSync(path.resolve(rp))) {
+          const absRp = mountRepo(rp, true);
+          if (!mountedReadOnly.includes(absRp)) mountedReadOnly.push(absRp);
         }
       }
     }
@@ -447,7 +467,7 @@ export function buildSandboxInvocation({
     ...buildSanitizedWaypointEnv(sb),
     TMPDIR: '/tmp',
     SSL_CERT_FILE: '/etc/ssl/certs/ca-certificates.crt',
-    PATH: `${path.join(hostHome, '.bun', 'bin')}:${path.join(hostHome, '.local', 'bin')}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+    PATH: `${path.join(resolvedHostHome, '.bun', 'bin')}:${path.join(resolvedHostHome, '.local', 'bin')}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
     ...envOverrides,
   };
 

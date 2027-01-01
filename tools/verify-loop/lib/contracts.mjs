@@ -2,66 +2,77 @@ import fs from 'node:fs';
 
 export const CONFIDENCE_LEVELS = Object.freeze(['high', 'medium', 'low']);
 
+const MAX_OUTPUT_FILE_BYTES = 16 * 1024 * 1024;
+
 /**
- * Removes any stale output file before launching a worker attempt so a prior
- * run's JSON can never satisfy a retried or crashed step. Returns false when
- * the file exists but cannot be removed — callers MUST NOT launch the worker
- * (and therefore never validate) while a stale file may remain.
+ * Removes any stale output file (including dangling symlinks) before launching
+ * a worker attempt so a prior run's JSON can never satisfy a retried or crashed
+ * step. Returns false when the file exists but cannot be removed — callers MUST
+ * NOT launch the worker while a stale file may remain.
  */
 export function clearStaleOutput(filePath) {
   if (!filePath) return true;
   try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    fs.unlinkSync(filePath);
     return true;
-  } catch {
+  } catch (err) {
+    if (err?.code === 'ENOENT') return true;
     return false;
   }
 }
 
-/**
- * Extracts a plain JSON object from a file (preferred) or trailing stdout text.
- * Rejects arrays, primitives, and malformed JSON.
- */
-export function readOrExtractJsonObject(filePath, stdoutTail = '') {
-  if (filePath && fs.existsSync(filePath)) {
-    try {
-      const raw = fs.readFileSync(filePath, 'utf8').trim();
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { ok: true, source: 'file', value: parsed };
-      }
-      return { ok: false, error: 'Output file is not a plain JSON object' };
-    } catch (err) {
-      return { ok: false, error: `Output file JSON parse error: ${err.message}` };
-    }
+function readRegularFileNoFollow(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false };
+    return {
+      exists: true,
+      error:
+        err?.code === 'ELOOP'
+          ? 'Refusing to read symlinked output file'
+          : `Output file open error: ${err.message}`,
+    };
   }
-
-  const text = String(stdoutTail || '').trim();
-  if (!text) return { ok: false, error: 'No output file written and stdout empty' };
-
-  const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
-  for (const m of fenced) {
-    try {
-      const parsed = JSON.parse(m[1].trim());
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { ok: true, source: 'stdout_fence', value: parsed };
-      }
-    } catch {
-      // keep searching
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return { exists: true, error: 'Output path is not a regular file' };
     }
+    if (stat.size > MAX_OUTPUT_FILE_BYTES) {
+      return {
+        exists: true,
+        error: `Output file exceeds maximum size (${stat.size} > ${MAX_OUTPUT_FILE_BYTES} bytes)`,
+      };
+    }
+    const buf = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const n = fs.readSync(fd, buf, offset, stat.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { exists: true, raw: buf.subarray(0, offset).toString('utf8') };
+  } finally {
+    fs.closeSync(fd);
   }
+}
 
-  // Single-pass scanner: one left-to-right walk tracks a stack of open '{'
-  // positions and inStr/esc state; every time a '}' closes an object we try
-  // that matched span exactly once. No span is ever re-scanned, so malformed
-  // input costs O(n) instead of O(n^2). Candidates nested inside an outer
-  // object are tried before it (both close in order), and the LAST valid
-  // plain JSON object wins — matching the former forward scanner's semantics.
+function nextNonWsChar(text, idx) {
+  for (let i = idx; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return text[i];
+  }
+  return '';
+}
+
+function scanJsonCandidates(text, startIndex, parseBudgetRef) {
   const stack = [];
-  let lastValid = null;
+  const candidates = [];
   let inStr = false;
   let esc = false;
-  for (let i = 0; i < text.length; i++) {
+  for (let i = startIndex; i < text.length; i++) {
     const ch = text[i];
     if (inStr) {
       if (esc) {
@@ -74,23 +85,109 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
       continue;
     }
     if (ch === '"') {
-      inStr = true;
+      // Ignore stray prose quotes outside any open '{...}' object so prose
+      // like `I said "hi\n{"final":true}` never blinds the JSON scanner.
+      if (stack.length > 0) inStr = true;
     } else if (ch === '{') {
       stack.push(i);
     } else if (ch === '}') {
       const start = stack.pop();
-      if (start === undefined) continue;
+      if (start !== undefined) candidates.push([start, i + 1]);
+    }
+  }
+
+  // Candidates close in left-to-right order (inner before outer, earlier
+  // before later). Walking in reverse tests the LAST (and outermost) span
+  // first, matching "last valid plain JSON object wins" while returning on
+  // the very first parse hit.
+  for (let idx = candidates.length - 1; idx >= 0; idx--) {
+    const [start, end] = candidates[idx];
+    // O(1) structural pre-filter: every valid JSON object starts with `{"` or `{}`.
+    const firstInner = nextNonWsChar(text, start + 1);
+    if (firstInner !== '"' && firstInner !== '}') continue;
+    const len = end - start;
+    if (parseBudgetRef.remaining < len) break;
+    parseBudgetRef.remaining -= len;
+    try {
+      const parsed = JSON.parse(text.slice(start, end));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { found: parsed, endedInStr: false, firstUnclosed: -1 };
+      }
+    } catch {
+      // Invalid candidate: continue checking earlier spans within budget.
+    }
+  }
+  return {
+    found: null,
+    endedInStr: inStr,
+    firstUnclosed: stack.length > 0 ? stack[0] : -1,
+  };
+}
+
+/**
+ * Extracts a plain JSON object from a file (preferred) or trailing stdout text.
+ * Rejects symlinks, arrays, primitives, and malformed JSON.
+ * Strictly bounded to O(n) time even on adversarial/malformed brace input.
+ */
+export function readOrExtractJsonObject(filePath, stdoutTail = '') {
+  if (filePath) {
+    const fileRes = readRegularFileNoFollow(filePath);
+    if (fileRes.exists) {
+      if (fileRes.error) return { ok: false, error: fileRes.error };
       try {
-        const parsed = JSON.parse(text.slice(start, i + 1));
+        const parsed = JSON.parse(fileRes.raw.trim());
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          lastValid = parsed;
+          return { ok: true, source: 'file', value: parsed };
         }
-      } catch {
-        // Invalid candidate: keep scanning; other spans may still parse.
+        return { ok: false, error: 'Output file is not a plain JSON object' };
+      } catch (err) {
+        return { ok: false, error: `Output file JSON parse error: ${err.message}` };
       }
     }
   }
-  if (lastValid) return { ok: true, source: 'stdout_scan', value: lastValid };
+
+  const text = String(stdoutTail || '').trim();
+  if (!text) return { ok: false, error: 'No output file written and stdout empty' };
+
+  const parseBudgetRef = { remaining: Math.max(256 * 1024, text.length * 4) };
+
+  const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
+  for (const m of fenced) {
+    const block = m[1].trim();
+    if (!block) continue;
+    if (parseBudgetRef.remaining < block.length) break;
+    parseBudgetRef.remaining -= block.length;
+    try {
+      const parsed = JSON.parse(block);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, source: 'stdout_fence', value: parsed };
+      }
+    } catch {
+      // keep searching
+    }
+  }
+
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, source: 'stdout_scan', value: parsed };
+      }
+    } catch {
+      // Fall through to bounded span scan.
+    }
+  }
+
+  const firstPass = scanJsonCandidates(text, 0, parseBudgetRef);
+  if (firstPass.found) return { ok: true, source: 'stdout_scan', value: firstPass.found };
+
+  // If an unclosed `{` followed by a stray prose `"` poisoned `inStr` in the
+  // first pass, retry once starting after that unclosed `{` (still bounded by
+  // the same total parse budget).
+  if (firstPass.endedInStr && firstPass.firstUnclosed >= 0 && firstPass.firstUnclosed + 1 < text.length) {
+    const secondPass = scanJsonCandidates(text, firstPass.firstUnclosed + 1, parseBudgetRef);
+    if (secondPass.found) return { ok: true, source: 'stdout_scan', value: secondPass.found };
+  }
 
   return { ok: false, error: 'Could not extract a plain JSON object from output' };
 }

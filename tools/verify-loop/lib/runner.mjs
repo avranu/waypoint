@@ -152,6 +152,7 @@ export async function runSingleAttempt({
   stepDir,
   writableRepos = [],
   readOnlyRepos = [],
+  readOnlyFiles = [],
   workspaceAccess = WORKSPACE_ACCESS.RO,
   rubricExtensionsFile = '',
   rubricWritable = false,
@@ -212,6 +213,7 @@ export async function runSingleAttempt({
       workspaceAccess,
       writableRepos,
       readOnlyRepos,
+      readOnlyFiles,
       rubricExtensionsFile: rubricExtensionsFile || config.rubricExtensionsFile || '',
       rubricWritable,
       memoryLimit: config.dockerMemory || '4g',
@@ -412,7 +414,7 @@ export async function runSingleAttempt({
           config,
           model: invModel,
           prompt: stallPrompt,
-          stepDir: path.join(stepDir, 'stall-probe'),
+          stepDir: path.join(path.dirname(logPath), 'work', `${path.basename(logPath, '.log')}-stall-probe`),
           workspaceAccess: WORKSPACE_ACCESS.NONE,
           logPath: logPath.replace(/\.log$/, '.stall-probe.log'),
           title: `probe-${title}`,
@@ -486,7 +488,7 @@ export async function runSingleAttempt({
 
   const outputTail = Buffer.concat(tailChunks).toString('utf8');
   const stderrTail = Buffer.concat(stderrChunks).toString('utf8');
-  const limitCheck = detectRateOrQuotaLimit(stderrTail) .limited
+  const limitCheck = detectRateOrQuotaLimit(stderrTail).limited
     ? detectRateOrQuotaLimit(stderrTail)
     : detectRateOrQuotaLimit(outputTail);
 
@@ -495,8 +497,10 @@ export async function runSingleAttempt({
     exitCode,
     timedOut,
     timeoutReason,
-    rateLimited: limitCheck.limited,
-    rateLimitMatch: limitCheck.match,
+    // Timed-out attempts never count as confirmed quota exhaustion (even if
+    // stdout/stderr mentioned HTTP 429 before timing out).
+    rateLimited: !timedOut && limitCheck.limited,
+    rateLimitMatch: timedOut ? null : limitCheck.match,
     durationMs: Date.now() - startedAt,
     model,
     logPath,
@@ -522,6 +526,7 @@ export async function runValidatedStage({
   stepDir,
   writableRepos = [],
   readOnlyRepos = [],
+  readOnlyFiles = [],
   workspaceAccess = WORKSPACE_ACCESS.RO,
   rubricExtensionsFile = '',
   rubricWritable = false,
@@ -558,6 +563,7 @@ export async function runValidatedStage({
         stepDir,
         writableRepos,
         readOnlyRepos,
+        readOnlyFiles,
         workspaceAccess,
         rubricExtensionsFile,
         rubricWritable,
@@ -641,6 +647,7 @@ export async function runValidatedStage({
           stepDir,
           writableRepos,
           readOnlyRepos,
+          readOnlyFiles,
           workspaceAccess,
           rubricExtensionsFile,
           rubricWritable,

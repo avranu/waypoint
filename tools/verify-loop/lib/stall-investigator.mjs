@@ -3,29 +3,34 @@ import fs from 'node:fs';
 import { inspectDockerContainer } from './sandbox.mjs';
 
 export function readLogTail(logPath, maxBytes = 6000) {
+  if (!logPath) return '';
+  let fd;
   try {
-    if (!logPath || !fs.existsSync(logPath)) return '';
-    const stat = fs.statSync(logPath);
+    // Open with O_NOFOLLOW BEFORE fstat so there is no symlink TOCTOU window.
+    fd = fs.openSync(logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch {
+    return '';
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return '';
     const start = Math.max(0, stat.size - maxBytes);
     const len = stat.size - start;
     if (len <= 0) return '';
-    const fd = fs.openSync(logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    try {
-      const buf = Buffer.alloc(len);
-      let bytesRead = 0;
-      // POSIX read(2) may return fewer bytes than requested; loop until the
-      // buffer is full (or EOF) so the tail never carries NUL padding.
-      while (bytesRead < len) {
-        const n = fs.readSync(fd, buf, bytesRead, len - bytesRead, start + bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
-      }
-      return buf.subarray(0, bytesRead).toString('utf8');
-    } finally {
-      fs.closeSync(fd);
+    const buf = Buffer.alloc(len);
+    let bytesRead = 0;
+    // POSIX read(2) may return fewer bytes than requested; loop until the
+    // buffer is full (or EOF) so the tail never carries NUL padding.
+    while (bytesRead < len) {
+      const n = fs.readSync(fd, buf, bytesRead, len - bytesRead, start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
     }
+    return buf.subarray(0, bytesRead).toString('utf8');
   } catch {
     return '';
+  } finally {
+    fs.closeSync(fd);
   }
 }
 

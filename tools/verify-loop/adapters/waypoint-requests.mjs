@@ -340,11 +340,9 @@ export function isRequestSafetyBlocking(request) {
   // (internal/core/request_safety.go). A missing screen is an INCOMPLETE
   // screen: it must not grant more permission than an explicit pending one.
   if (!safety) return true;
-  {
-    const v = String(safety.verdict || '').toLowerCase();
-    if (v !== 'clear') return true;
-    if (safety.current === false) return true;
-  }
+  const v = String(safety.verdict || '').toLowerCase();
+  if (v !== 'clear') return true;
+  if (safety.current === false) return true;
   const adv = request?.adversarialReview || request?.adversarial_review || null;
   if (adv) {
     const av = String(adv.verdict || '').toLowerCase();
@@ -355,9 +353,9 @@ export function isRequestSafetyBlocking(request) {
 
 /**
  * Deterministic server-side `request.safety` gating helpers for the LLM
- * combiners: an incomplete screen (pending/error/stale) must never yield a
- * dismissal, and a server-flagged request must not be waved through by an
- * LLM self-assessing "safe" on a non-stale rationale.
+ * combiners: an incomplete screen (missing/pending/error/unknown/stale) must
+ * never yield a dismissal, and a server-flagged request must not be waved
+ * through by an LLM self-assessing "safe" on a non-stale rationale.
  */
 export function isServerSafetyIncomplete(recOrRequest) {
   const safety = recOrRequest?.stage0?.request?.safety || recOrRequest?.safety || null;
@@ -365,8 +363,8 @@ export function isServerSafetyIncomplete(recOrRequest) {
   // treat it exactly like a pending screen (fail closed).
   if (!safety) return true;
   const v = String(safety.verdict || '').toLowerCase();
-  if (!v) return true;
-  return v === 'pending' || v === 'error' || safety.current === false;
+  if (v !== 'clear' && v !== 'flagged') return true;
+  return safety.current === false;
 }
 
 export function isServerSafetyFlagged(recOrRequest) {
@@ -1222,7 +1220,9 @@ export function normalizeRequestDetail(full = {}, item = {}) {
     watches: full.watches || [],
     answers: full.answers || null,
     issue: full.issue || null,
-    safety: full.safety || item.safety,
+    // Never fall back to stale list-row safety metadata when the live detail
+    // fetch omitted `safety` (e.g. fillRequestSafety load failure).
+    safety: full.safety ?? null,
     adversarialReview: full.adversarial_review || item.adversarialReview,
     agent: full.agent || item.agent,
     session: full.session || null,
@@ -2234,9 +2234,9 @@ export function createWaypointRequestsAdapter() {
           );
         }
         // Re-check safety screen (RescreenRequestSafety can update safety
-        // without bumping updated_at): verdict change, stale current=false,
-        // missing metadata on either side (server failed to load the screen),
-        // or an adversarial_review verdict change all fail closed.
+        // without bumping updated_at): missing/incomplete/pending/error/stale
+        // metadata on either side, verdict change, or an adversarial_review
+        // verdict change all fail closed.
         const prevSafety = String(rec.stage0?.request?.safety?.verdict || '').toLowerCase();
         const liveSafety = String(live.safety?.verdict || '').toLowerCase();
         if (!rec.stage0?.request?.safety || !live.safety || !prevSafety || !liveSafety) {
@@ -2244,14 +2244,14 @@ export function createWaypointRequestsAdapter() {
             `Request ${rec.key} is missing safety screen metadata (stage0=${prevSafety || 'missing'}, live=${liveSafety || 'missing'}); refusing dismissal without a complete screen`
           );
         }
+        if (isServerSafetyIncomplete(rec) || isServerSafetyIncomplete(live)) {
+          return skipped(
+            `Request ${rec.key} has an incomplete safety screen (stage0=${prevSafety}, live=${liveSafety}, current=${live.safety?.current}); refusing dismissal without a complete screen`
+          );
+        }
         if (liveSafety !== prevSafety) {
           return skipped(
             `Request ${rec.key} safety verdict changed since Stage 0 (${prevSafety || 'none'} -> ${liveSafety}); re-triage before dismissing`
-          );
-        }
-        if (live.safety?.current === false) {
-          return skipped(
-            `Request ${rec.key} safety screen is stale (safety.current=false); re-triage before dismissing`
           );
         }
         const prevAdv = String(

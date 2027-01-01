@@ -48,13 +48,11 @@ export function resolveBin(name, fallbacks = []) {
 }
 
 export function buildConfig(overrides = {}) {
-  const hostHome = overrides.hostHome || os.homedir();
+  const hostHome = path.resolve(overrides.hostHome || os.homedir());
   const adapterName = overrides.adapter || 'waypoint-requests';
-  const stateDir =
-    overrides.stateDir ||
-    path.resolve(
-      path.join(hostHome, '.cache', 'wp-verify-loop', adapterName)
-    );
+  const stateDir = path.resolve(
+    overrides.stateDir || path.join(hostHome, '.cache', 'wp-verify-loop', adapterName)
+  );
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
 
@@ -72,14 +70,12 @@ export function buildConfig(overrides = {}) {
   return {
     adapter: adapterName,
     stateDir,
-    rubricExtensionsFile:
-      overrides.rubricExtensionsFile ||
-      path.resolve(
-        path.join(stateDir, 'rubric-extensions.md')
-      ),
+    rubricExtensionsFile: path.resolve(
+      overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md')
+    ),
     workspaceAccess: overrides.workspaceAccess || 'ro',
     hostHome,
-    projectsRoot: overrides.projectsRoot || '/projects',
+    projectsRoot: path.resolve(overrides.projectsRoot || '/projects'),
     opencodeBin:
       overrides.opencodeBin ||
       resolveBin('opencode', [
