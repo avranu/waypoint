@@ -943,14 +943,15 @@ func (s *Service) screenWithID(ctx context.Context, kind, key string, in *screen
 		return ans, "", "", errScreenOversize
 	}
 	var allFlags []string
-	var reason, lastModel, lastRequestID string
+	var reason, chatModel, deciderModel, lastRequestID string
+	var chatUsed bool
 	for _, chunk := range chunks {
 		if len(chunk) > screenTextMax {
 			return screenAnswer{}, "", "", errScreenOversize
 		}
 		if useDecider {
 			if m := s.decideClearPrompt(ctx, key, in, chunk); m != "" {
-				lastModel = m
+				deciderModel = m
 				continue
 			}
 		}
@@ -959,10 +960,11 @@ func (s *Service) screenWithID(ctx context.Context, kind, key string, in *screen
 		if err != nil {
 			return screenAnswer{}, m, reqID, err
 		}
-		lastModel = m
-		if reqID != "" {
-			lastRequestID = reqID
+		chatUsed = true
+		if m != "" {
+			chatModel = m
 		}
+		lastRequestID = reqID
 		allFlags = append(allFlags, chunkAns.Flags...)
 		if r := strings.TrimSpace(chunkAns.Reason); r != "" && reason == "" {
 			reason = r
@@ -971,10 +973,18 @@ func (s *Service) screenWithID(ctx context.Context, kind, key string, in *screen
 			if r := strings.TrimSpace(chunkAns.Reason); r != "" {
 				reason = r
 			}
-			return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, lastRequestID, nil
+			return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, m, reqID, nil
 		}
 	}
-	return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, lastModel, lastRequestID, nil
+	// When any chunk ran through the chat model, attribute the combined screen
+	// to the chat model (preserving an empty chatModel so runScreen applies the
+	// "screen model" fallback rather than misattributing a mixed screen to the
+	// decision model, c12919).
+	model := deciderModel
+	if chatUsed {
+		model = chatModel
+	}
+	return screenAnswer{Flags: cleanFlags(allFlags), Reason: reason}, model, lastRequestID, nil
 }
 
 // screenVerdict turns rule hits and the model's flags into a verdict.
@@ -1013,37 +1023,29 @@ func (s *Service) screenConfigured(ctx context.Context) (bool, error) {
 }
 
 // screenConfiguredOn checks whether task_safety is configured using q so
-// callers holding a read-only snapshot transaction stay on that snapshot (c12210).
+// callers holding a transaction stay on that snapshot, sharing the exact
+// aiTaskSetUp check used everywhere else (c12210, c12916).
 func (s *Service) screenConfiguredOn(ctx context.Context, q queryer) (bool, error) {
-	var n int
-	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = 'task_safety'`).Scan(&n); err != nil {
-		return false, err
-	}
-	return n > 0, nil
+	return s.aiTaskSetUpOn(ctx, q, "task_safety")
 }
 
 // rescheduleUnconfiguredScreens resets and queues safety screens that were held
 // solely because no safety screen model was configured yet, leaving rule holds,
-// model holds, and human releases untouched (WP-2710, c12211).
+// model holds, human releases, and draft/done/canceled issues untouched
+// (WP-2710, c12211, c12918).
 func (s *Service) rescheduleUnconfiguredScreens(ctx context.Context) {
 	now := s.nowMS()
-	ids, err := queryIDs(ctx, s.db.R, `SELECT ts.issue_id FROM task_safety ts
-		JOIN issues i ON i.id = ts.issue_id
-		JOIN statuses st ON st.id = i.status_id
-		WHERE ts.verdict = ? AND ts.model = '' AND ts.rules IN ('[]', 'null', '') AND ts.reason = ?
-			AND i.draft = 0 AND st.category NOT IN (?, ?)`,
-		SafetyHold, screenUnconfiguredReason, CatDone, CatCanceled)
+	ids, err := queryIDs(ctx, s.db.W, `UPDATE task_safety
+		SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
+		WHERE verdict = ? AND model = '' AND rules IN ('[]', 'null', '') AND reason = ?
+			AND issue_id IN (
+				SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id
+				WHERE i.draft = 0 AND st.category NOT IN (?, ?)
+			)
+		RETURNING issue_id`,
+		SafetyPending, now, SafetyHold, screenUnconfiguredReason, CatDone, CatCanceled)
 	if err != nil {
-		s.log.WarnContext(ctx, "reschedule unconfigured safety screens: list", "err", err)
-		return
-	}
-	if len(ids) == 0 {
-		return
-	}
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = '[]', rules = '[]', reason = '', attempts = 0, updated_at = ?
-		WHERE verdict = ? AND model = '' AND rules IN ('[]', 'null', '') AND reason = ?`,
-		SafetyPending, now, SafetyHold, screenUnconfiguredReason); err != nil {
-		s.log.WarnContext(ctx, "reschedule unconfigured safety screens: reset", "err", err)
+		s.log.WarnContext(ctx, "reschedule unconfigured safety screens", "err", err)
 		return
 	}
 	for _, id := range ids {
@@ -1410,7 +1412,7 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 			}
 		} else {
 			rules := in.rules()
-			configured, cfgErr := s.screenConfigured(ctx)
+			configured, cfgErr := s.screenConfiguredOn(ctx, t)
 			if cfgErr == nil && !configured && len(rules) == 0 && s.AllowUnconfiguredSafetyClear {
 				return nil
 			}

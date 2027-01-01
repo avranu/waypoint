@@ -266,6 +266,18 @@ function PoolCard({
                   Pauses at {pct(pauseAt)}
                 </div>
               )}
+              {pool.week_reset_at && (
+                <div
+                  title={`Allowance reset early from ${pool.week_reset_was !== undefined ? pct(pool.week_reset_was) : 'a higher level'} at ${new Date(pool.week_reset_at).toLocaleString()}; even pace measures from then`}
+                  className="mt-0.5 cursor-help text-xs text-subtle"
+                >
+                  Reset early
+                  {pool.week_reset_was !== undefined
+                    ? ` from ${pct(pool.week_reset_was)}`
+                    : ''}{' '}
+                  {relativeTime(pool.week_reset_at)}
+                </div>
+              )}
             </>
           ) : (
             <div title={poolSourceHint(pool.pool)} className="mt-1 cursor-help">
