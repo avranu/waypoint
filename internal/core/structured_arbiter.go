@@ -16,6 +16,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -208,15 +209,19 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 	return authorModel
 }
 
+// bracketGroups matches any bracketed context-window/size annotation, wherever
+// it appears in a recorded model id ("[1m]claude-sonnet-5-6",
+// "claude-sonnet-5-6[1m]-high"). Unmatched brackets are left in place so
+// IsValidWeakestModel rejects them instead of healing them.
+var bracketGroups = lazyre.New(`\[[^\]]*\]`)
+
 // arbiterWeakestModelName strips leading provider/CLI prefixes from a recorded
 // reviewer model and returns a concrete model identifier safe to pass as
 // gateway routing.weakest (never a gateway route or provider name).
 func arbiterWeakestModelName(reviewerModel string) string {
 	s := strength.StripProviderPrefixes(reviewerModel)
 	s = strength.NormalizeClaudeDots(strength.StripBedrockClaude(s))
-	if i := strings.IndexByte(s, '['); i > 0 && strings.HasSuffix(s, "]") {
-		s = strings.TrimSpace(s[:i])
-	}
+	s = strings.TrimSpace(bracketGroups.ReplaceAllString(s, ""))
 	if !opencode.IsValidWeakestModel(s) {
 		return ""
 	}
