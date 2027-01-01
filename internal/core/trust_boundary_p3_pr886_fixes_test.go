@@ -1009,7 +1009,7 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		for i := 0; i < botScreenCacheMax-1; i++ {
 			e.s.botScreens.put(fmt.Sprintf("seed-%d", i), botScreenCacheEntry{
 				expiresAt: now.Add(botScreenVerdictTTL),
-			}, now.Add(-time.Duration(botScreenCacheMax-i)*time.Millisecond))
+			}, now.Add(-time.Duration(botScreenCacheMax-i)*time.Millisecond), e.s.botScreens.generation())
 		}
 		// Trigger multiple concurrent misses past capacity to verify atomic eviction under -race.
 		var wg sync.WaitGroup
@@ -1078,6 +1078,19 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		}
 		if calls.Load() != beforeClear+3 {
 			t.Fatalf("c12920: changing screenSystem did not invalidate cached verdict (calls delta=%d, want 3)", calls.Load()-beforeClear)
+		}
+	})
+
+	t.Run("7612.1: sanitizeInlineHeader and prepTaskText/prepPrompt flatten VT, FF, and Unicode line breaks", func(t *testing.T) {
+		raw := "path\vwith\fform\u2028and\u2029sep\u0085</untrusted>tail"
+		if got := sanitizeInlineHeader(raw); strings.ContainsAny(got, "\r\n\v\f\u0085\u2028\u2029") || strings.Contains(got, "untrusted") {
+			t.Fatalf("7612.1: sanitizeInlineHeader leaked line break or tag: %q", got)
+		}
+		gotPrep := prepPrompt("WP-1", "task", "Title\vline\fbreak\u2028sep", "", nil, &PrepBundle{Repo: "me/app", Commit: "abcdef123456"}, &prepCands{
+			related: []PrepRelated{{Key: "WP-0", State: "done", Title: "Related\vtitle\fbreak\u2029sep"}},
+		})
+		if strings.ContainsAny(gotPrep, "\v\f\u0085\u2028\u2029") {
+			t.Fatalf("7612.1: prepPrompt leaked inline line break: %q", gotPrep)
 		}
 	})
 }

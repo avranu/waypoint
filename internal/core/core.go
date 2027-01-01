@@ -270,7 +270,7 @@ type Service struct {
 	verifiedCarries      sync.Map     // "prID:headSHA:fromSHA:storedHash" -> positively verified legitimate carry (invalidateFalseCarry)
 	verifiedCarriesCount atomic.Int64 // bounded cap for verifiedCarries
 
-	bg sync.WaitGroup
+	bg bgGroup
 
 	assistants assistantClients
 
@@ -618,11 +618,12 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 // SetClock replaces the clock; for tests.
 func (s *Service) SetClock(f func() time.Time) { s.k.SetClock(f) }
 
-// Close stops queued background work (AI estimates); in-flight deliveries
-// still finish, so call Wait after it.
+// Close stops queued background work (AI estimates) and pending ship-wait
+// timers; in-flight deliveries still finish, so call Wait after it.
 func (s *Service) Close() {
 	s.jobs.stop()
 	s.bgCancel()
+	s.shipWaits.close()
 }
 
 // Wait blocks until background deliveries finish.
@@ -641,6 +642,51 @@ func (s *Service) BaseURL() string { return strings.TrimRight(s.cfg.BaseURL, "/"
 func (s *Service) now() time.Time { return s.k.Now() }
 
 func (s *Service) nowMS() int64 { return s.k.NowMS() }
+
+// bgGroup tracks background goroutines for Service. Unlike sync.WaitGroup,
+// Add(1) from zero is safe concurrently with Wait so timer callbacks and
+// concurrent request handlers can start background work while Wait runs
+// without triggering a WaitGroup Add/Wait data race (WP-2639).
+type bgGroup struct {
+	mu     sync.Mutex
+	n      int
+	ch     chan struct{} // non-nil while n > 0; closed when n returns to 0
+	onWait func()        // test seam: called just before blocking in Wait
+}
+
+func (g *bgGroup) Add(delta int) {
+	g.mu.Lock()
+	if g.n == 0 && delta > 0 {
+		g.ch = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		g.mu.Unlock()
+		panic("core: negative bgGroup counter")
+	}
+	if g.n == 0 && g.ch != nil {
+		close(g.ch)
+		g.ch = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *bgGroup) Done() { g.Add(-1) }
+
+func (g *bgGroup) Wait() {
+	for {
+		g.mu.Lock()
+		ch, onWait := g.ch, g.onWait
+		g.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		if onWait != nil {
+			onWait()
+		}
+		<-ch
+	}
+}
 
 func (s *Service) goBG(f func()) {
 	s.bg.Add(1)
@@ -777,10 +823,13 @@ type botScreenCacheEntry struct {
 // Eviction is atomic and prunes expired entries before evicting the oldest
 // non-transient entry so active transient-error rate-limit backoffs survive
 // bursts of distinct texts, and every cached verdict (including clears) has a
-// bounded TTL (WP-2710, c12917, c12920).
+// bounded TTL (WP-2710, c12917, c12920). Each Clear bumps a generation so a
+// screen that was already waiting on a model when the provider or screen
+// configuration changed cannot re-store its verdict afterwards (audit 7492.3).
 type botScreenCache struct {
 	mu      sync.Mutex
 	entries map[string]botScreenCacheEntry
+	gen     uint64
 }
 
 func (c *botScreenCache) get(key string, now time.Time) (botScreenCacheEntry, bool) {
@@ -797,9 +846,24 @@ func (c *botScreenCache) get(key string, now time.Time) (botScreenCacheEntry, bo
 	return e, true
 }
 
-func (c *botScreenCache) put(key string, e botScreenCacheEntry, now time.Time) {
+// generation returns the cache's current generation. Read it before the
+// model call; a Clear between then and put drops the verdict instead of
+// resurrecting one made against a stale backend.
+func (c *botScreenCache) generation() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.gen
+}
+
+func (c *botScreenCache) put(key string, e botScreenCacheEntry, now time.Time, gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.gen {
+		// The cache was cleared (provider, model or screen configuration
+		// changed) after this verdict was computed; storing it would serve
+		// a stale answer for the full TTL (audit 7492.3).
+		return
+	}
 	if c.entries == nil {
 		c.entries = make(map[string]botScreenCacheEntry)
 	}
@@ -830,9 +894,12 @@ func (c *botScreenCache) put(key string, e botScreenCacheEntry, now time.Time) {
 }
 
 // Clear drops all cached bot-text screening verdicts (for example when the
-// safety-screen model or provider configuration changes).
+// safety-screen model or provider configuration changes). In-flight verdicts
+// computed against the old configuration are dropped on put by the generation
+// bump, not re-stored.
 func (c *botScreenCache) Clear() {
 	c.mu.Lock()
 	c.entries = nil
+	c.gen++
 	c.mu.Unlock()
 }
