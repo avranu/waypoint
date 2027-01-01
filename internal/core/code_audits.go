@@ -979,9 +979,13 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if slices.ContainsFunc(chain, isGatewayRouteModel) || chainHasOpenLLMsBar(chain) {
 		if a.Weakest == "" || isReviewFloorBar(a.Weakest) {
 			a.Weakest = reviewFloorBar
+		} else if isTrustedAuditBar(a.Weakest) {
+			a.Weakest = trustedAuditBar
 		}
 	} else if isReviewFloorBar(a.Weakest) {
 		a.Weakest = ""
+	} else if isTrustedAuditBar(a.Weakest) {
+		a.Weakest = trustedAuditBar
 	}
 	a.reviewText, a.roundContext, a.claims = in.reviewText, in.roundContext, in.claims
 	if a.Purpose == AuditObjective {
@@ -1446,7 +1450,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 						exclude = append(exclude, g)
 					}
 				}
-				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
+				if a.Purpose == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel {
 					peer := s.prAuditPeerState(ctx, a)
 					if peer.deferWait {
 						// Persist any slots skipped before reaching gateway/audit so the
@@ -1482,7 +1486,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 						}
 					}
 				}
-				if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
+				if a.Purpose == AuditReview && !isTrustedAuditBar(a.Weakest) {
 					// If a primary round audit falls back from Cursor to untargeted
 					// gateway/audit below the trusted bar, exclude families already
 					// launched as council siblings so primary never duplicates a
@@ -1517,7 +1521,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 			s.applyAuditJobRouting(ctx, a, m, &in, &exclude)
-			if len(in.GatewayPriorFamilies) > 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
+			if len(in.GatewayPriorFamilies) > 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel && a.Retries == 0 && !hasGatewayAttemptInRound(a) {
 				if priorGlobs := gatewayExcludeForFamilies(in.GatewayPriorFamilies[:1]); len(priorGlobs) > 0 && slices.Contains(exclude, priorGlobs[0]) {
 					addExcludeFam(in.GatewayPriorFamilies[0])
 				}
@@ -2109,7 +2113,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		// (and without parking the gateway bar or granting waiverNoModelAtBar;
 		// Audit #5295.3).
 		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && (kind == gatewayNoModelAtBar || kind == gatewayNoMatchingFamily || kind == gatewayExcludedModel) &&
-			a.Retries == 0 && a.targetFamily == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel &&
+			a.Retries == 0 && a.targetFamily == "" && !isTrustedAuditBar(a.Weakest) && m.Model == gatewayAuditModel &&
 			!hasGatewayAttemptInRound(a) && s.jobHadSoftPriorFamilyExclude(ctx, jobID, a) {
 			att.Outcome = "skipped"
 			att.GatewayError = ""
@@ -2334,16 +2338,16 @@ func chainHasOpenLLMsBar(chain []AgentModel) bool {
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
 // bar: all built-in bars (empty, reviewFloorBar, legacyReviewFloorBar,
-// elevatedAuditBar, trustedAuditBar), any individual model listed in
-// reviewFloorBar, and any weakest list containing a model satisfied by Sonnet,
-// but NOT custom bars explicitly demanding a stronger model (e.g. Opus or o3).
+// elevatedAuditBar, trustedAuditBar, legacyTrustedAuditBar), any individual
+// model listed in reviewFloorBar or trustedAuditBar, and any weakest list
+// containing a model satisfied by Sonnet, but NOT custom bars explicitly
+// demanding a stronger model (e.g. Opus or o3).
 func sonnetMeetsBar(weakest string) bool {
-	if isReviewFloorBar(weakest) {
+	if isReviewFloorBar(weakest) || isTrustedAuditBar(weakest) {
 		return true
 	}
 	w := strings.ToLower(strings.TrimSpace(weakest))
-	switch w {
-	case "", strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+	if w == "" || w == strings.ToLower(elevatedAuditBar) {
 		return true
 	}
 	models, ok := opencode.ParseWeakest(weakest)
@@ -2358,10 +2362,12 @@ func sonnetMeetsBar(weakest string) bool {
 		}
 		return false
 	}
-	if floorModels, ok := opencode.ParseWeakest(reviewFloorBar); ok {
-		for _, fm := range floorModels {
-			if strings.EqualFold(w, fm) {
-				return true
+	for _, builtIn := range []string{reviewFloorBar, trustedAuditBar} {
+		if barModels, ok := opencode.ParseWeakest(builtIn); ok {
+			for _, bm := range barModels {
+				if strings.EqualFold(w, bm) {
+					return true
+				}
 			}
 		}
 	}
@@ -2441,16 +2447,27 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
+// auditSpentPoolUntil returns when owner's active auditSpent cooldown on pool
+// ends, clearing and returning zero if a mid-window quota reset happened after
+// the cooldown was recorded (WP-2998).
+func (s *Service) auditSpentPoolUntil(ctx context.Context, owner int64, pool string, now time.Time) time.Time {
+	for range 2 {
+		until, at, ok := s.auditSpent.activeEntryPool(now, owner, pool)
+		if !ok {
+			return time.Time{}
+		}
+		if owner == 0 || !knownQuotaPool(pool) || !s.limitWasResetForPool(ctx, s.db.R, owner, pool, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}, now) {
+			return until
+		}
+		if s.auditSpent.clearPoolIfMatch(owner, pool, until, at) {
+			return time.Time{}
+		}
+	}
+	return s.auditSpent.poolUntil(now, owner, pool)
+}
+
 func (s *Service) auditSpentClaudeActive(ctx context.Context, owner int64, now time.Time) bool {
-	until, at, ok := s.auditSpent.activeEntryCLI(now, owner, claudeCLI)
-	if !ok {
-		return false
-	}
-	if owner != 0 && s.limitWasReset(ctx, owner, cliLimit{At: at.UnixMilli(), Until: until.UnixMilli()}) {
-		s.auditSpent.clearCLI(owner, claudeCLI)
-		return false
-	}
-	return true
+	return !s.auditSpentPoolUntil(ctx, owner, QuotaPoolClaude, now).IsZero()
 }
 
 // auditModelSpent reports whether m is known to be usage-limited right now for
@@ -2467,7 +2484,7 @@ func (s *Service) auditModelSpent(ctx context.Context, owner int64, m AgentModel
 		if owner != 0 && s.claudeQuotaLimitsOffQ(ctx, s.db.R, owner, now) {
 			return false
 		}
-	} else if s.auditSpent.active(now, owner, m.CLI, m.Model) {
+	} else if s.auditSpentPoolUntil(ctx, owner, auditSpentPoolKey(m.CLI, m.Model), now).After(now) {
 		return true
 	}
 	if pool := quotaPoolForCLI(m.CLI, m.Model); pool != "" && owner != 0 && s.quotaFullUntilPool(ctx, owner, pool, now).After(now) {
@@ -5751,13 +5768,38 @@ func (t *auditSpentTracker) noteUntil(now, until time.Time, ownerID int64, cli, 
 // poolUntil is when the owner's cooldown on a quota pool (by its key, as
 // auditSpentPoolKey names it) ends, or the zero time when none is running.
 func (t *auditSpentTracker) poolUntil(now time.Time, ownerID int64, pool string) time.Time {
+	u, _, _ := t.activeEntryPool(now, ownerID, pool)
+	return u
+}
+
+func (t *auditSpentTracker) activeEntryPool(now time.Time, ownerID int64, pool string) (until, at time.Time, ok bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e, ok := t.until[auditSpentPoolMapKey{ownerID: ownerID, pool: pool}]
-	if !ok || !now.Before(e.until) {
-		return time.Time{}
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return time.Time{}, time.Time{}, false
 	}
-	return e.until
+	if !now.Before(e.until) {
+		delete(t.until, k)
+		return time.Time{}, time.Time{}, false
+	}
+	return e.until, e.at, true
+}
+
+func (t *auditSpentTracker) clearPoolIfMatch(ownerID int64, pool string, until, at time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := auditSpentPoolMapKey{ownerID: ownerID, pool: pool}
+	e, ok := t.until[k]
+	if !ok {
+		return true
+	}
+	if e.until.Equal(until) && e.at.Equal(at) {
+		delete(t.until, k)
+		return true
+	}
+	return false
 }
 
 func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {

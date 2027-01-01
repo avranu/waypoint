@@ -864,6 +864,53 @@ func TestCIFindingCanonicalKeys(t *testing.T) {
 	if !npKeys["host_no_progress:1:runner1"] || !npKeys["host_no_progress:2:runner1"] {
 		t.Errorf("host_no_progress keys = %v, want distinct per-forge keys", npKeys)
 	}
+
+	// stacks_churning (PR #963 + PR #913 reconciliation): canonical Key stays
+	// stable across changing pass/churn counts while preserving ForgeID and
+	// case-sensitive Base so wp report digest does not emit delta churn.
+	churnDoc := func(forgeID int64, repo, base string, passed, lineChanged, batchSplit int) CIFinding {
+		t.Helper()
+		ended := passed + lineChanged + batchSplit + 1
+		doc := &CIDoctor{
+			Lines: []CILine{{
+				ForgeID: forgeID, Repo: repo, Base: base, Project: "APP",
+				Stacks: CIStackStats{
+					Tried:     ended,
+					Passed:    passed,
+					Failed:    1,
+					Cancelled: lineChanged + batchSplit,
+					Reasons: map[string]int{
+						endLineChanged: lineChanged,
+						endBatchSplit:  batchSplit,
+					},
+				},
+			}},
+		}
+		doctorFindings(doc, &CIBoard{}, now)
+		for _, f := range doc.Findings {
+			if f.Kind == "stacks_churning" {
+				return f
+			}
+		}
+		t.Fatalf("expected stacks_churning finding for %s %s, got %+v", repo, base, doc.Findings)
+		return CIFinding{}
+	}
+	ch1 := churnDoc(1, "Acme/App", "Release", 2, 5, 2)
+	ch2 := churnDoc(1, "acme/app", "Release", 3, 7, 1)
+	if ch1.Key != "stacks_churning:1:acme/app:Release" {
+		t.Errorf("stacks_churning key = %q, want %q", ch1.Key, "stacks_churning:1:acme/app:Release")
+	}
+	if ch1.Key != ch2.Key {
+		t.Errorf("stacks_churning key drifted across count changes: %q vs %q", ch1.Key, ch2.Key)
+	}
+	if ch1.Title == ch2.Title {
+		t.Errorf("test setup should vary stacks_churning Title across counts: both %q", ch1.Title)
+	}
+	chLower := churnDoc(1, "Acme/App", "release", 2, 5, 2)
+	chForge2 := churnDoc(2, "Acme/App", "Release", 2, 5, 2)
+	if chLower.Key != "stacks_churning:1:acme/app:release" || chForge2.Key != "stacks_churning:2:acme/app:Release" {
+		t.Errorf("stacks_churning base/forge scoping failed: lower=%q forge2=%q", chLower.Key, chForge2.Key)
+	}
 }
 
 func TestAutopilotOverviewStepsTruncatedAndPausedReason(t *testing.T) {

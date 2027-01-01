@@ -724,18 +724,23 @@ func truncateSectionBytes(s string, maxBytes int) string {
 // runner already has the repository checked out at the PR head with native
 // file-reading tools) and supports an optional PR file manifest pointing to
 // `.waypoint-review/` when the full PR diff exceeds the inline prompt cap
-// (WP-2862).
+// (WP-2862). Its sections follow reviewPrompt's order — trusted instructions
+// (limit, evidence, focus) first, then the repo's rules, then untrusted PR
+// data (WP-2404), so consecutive reviews of a repo's PRs share a cache prefix
+// — with the runner's bounded truncations.
 func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, history, churn, manifest string, ch reviewChunk, part, parts int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, promptTitle, untrusted(kernel.TruncateBytes(oneLine(pr.Title), 600)))
-	if d := strings.TrimSpace(pr.Body); d != "" {
-		fmt.Fprintf(&b, promptBody, untrusted(truncateSectionBytes(d, 4000)))
+	b.WriteString(promptLimit)
+	b.WriteString(promptEvidence)
+	if focus != "" {
+		fmt.Fprintf(&b, promptFocus, truncateSectionBytes(focus, 4000))
 	}
 	if rules != "" {
 		fmt.Fprintf(&b, promptRules, untrusted(truncateSectionBytes(rules, 6000)))
 	}
-	if focus != "" {
-		fmt.Fprintf(&b, promptFocus, truncateSectionBytes(focus, 4000))
+	fmt.Fprintf(&b, promptTitle, untrusted(kernel.TruncateBytes(oneLine(pr.Title), 600)))
+	if d := strings.TrimSpace(pr.Body); d != "" {
+		fmt.Fprintf(&b, promptBody, untrusted(truncateSectionBytes(d, 4000)))
 	}
 	if intent != "" {
 		fmt.Fprintf(&b, promptIntent, untrusted(truncateSectionBytes(intent, 8000)))
@@ -743,8 +748,6 @@ func reviewPromptForRunner(pr *ForgePR, rules, focus, conversation, intent, hist
 	if history != "" {
 		fmt.Fprintf(&b, promptHistory, truncateSectionBytes(history, 12000))
 	}
-	b.WriteString(promptLimit)
-	b.WriteString(promptEvidence)
 	if conversation != "" {
 		fmt.Fprintf(&b, promptConversation, untrusted(truncateSectionBytes(conversation, 12000)), conversationRules)
 	}

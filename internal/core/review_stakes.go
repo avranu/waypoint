@@ -168,6 +168,8 @@ func (s *Service) roundStakes(ctx context.Context, roundID int64) (roundStakes, 
 	}
 	if r.bar == "" || isReviewFloorBar(r.bar) {
 		r.bar = reviewFloorBar
+	} else if isTrustedAuditBar(r.bar) {
+		r.bar = trustedAuditBar
 	}
 	return r, nil
 }
