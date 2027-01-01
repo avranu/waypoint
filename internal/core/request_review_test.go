@@ -1741,8 +1741,11 @@ func TestRequestReviewSameRepoPRBranchPriorityAndNotificationScoping(t *testing.
 	if tc == nil {
 		t.Fatal("expected tools to attach")
 	}
-	if in.InspectedRef != "feat/pushed-pr" || in.BranchFallback {
-		t.Fatalf("expected tools to resolve same-repo PR head feat/pushed-pr without fallback, got ref=%q fallback=%v", in.InspectedRef, in.BranchFallback)
+	if in.InspectedRef != "feat/pushed-pr" || in.InspectedBranch != "feat/pushed-pr" || in.BranchFallback {
+		t.Fatalf("expected tools to resolve same-repo PR head feat/pushed-pr without fallback, got ref=%q inspectedBranch=%q fallback=%v", in.InspectedRef, in.InspectedBranch, in.BranchFallback)
+	}
+	if !strings.Contains(tc.toolSystem, `at ref "feat/pushed-pr"`) || strings.Contains(tc.toolSystem, `"local-unpushed"`) {
+		t.Fatalf("toolSystem must name resolved PR head feat/pushed-pr and not unpushed session branch:\n%s", tc.toolSystem)
 	}
 	out := tc.exec(r.ctx, "read_file", json.RawMessage(`{"path":"feature.go"}`))
 	if !strings.Contains(out, "from pushed PR") {
@@ -2380,8 +2383,9 @@ func TestRequestReviewSkipsUnapprovedOutsidePRs(t *testing.T) {
 	if tcPark == nil {
 		t.Fatalf("expected requestReviewTools to fall back to default branch main for acme/app, got nil")
 	}
-	if inParkWithOutside.InspectedRef == "outside-branch" {
-		t.Fatalf("requestReviewTools pinned babysit-park request to unapproved outside-branch (ref=%q)", inParkWithOutside.InspectedRef)
+	if inParkWithOutside.InspectedRef == "outside-branch" || inParkWithOutside.InspectedBranch == "outside-branch" || inParkWithOutside.Branch == "outside-branch" {
+		t.Fatalf("requestReviewTools leaked unapproved outside-branch into metadata: ref=%q inspectedBranch=%q branch=%q",
+			inParkWithOutside.InspectedRef, inParkWithOutside.InspectedBranch, inParkWithOutside.Branch)
 	}
 	if out := tcPark.exec(r.ctx, "read_file", json.RawMessage(`{"path":"evil.txt"}`)); strings.Contains(out, "PROMPT_INJECTION_FROM_OUTSIDE_PR") {
 		t.Fatalf("requestReviewTools read file from unapproved outside-branch on babysit-park request: %q", out)
@@ -3074,5 +3078,71 @@ func TestTasklessRequestReviewBounceMovesByBranch(t *testing.T) {
 	}
 	if len(sameOut.Messages) != 1 || !strings.Contains(sameOut.Messages[0].Body, req.Ref) {
 		t.Fatalf("same-branch session did not receive taskless reqrev bounce: %+v", sameOut.Messages)
+	}
+}
+
+// TestPassiveRequestReviewBounceCancelledWhenEnded verifies c12944: passive
+// reqrev: bounces (followup="never") whose request has settled or been
+// superseded are cancelled by cancelSessionEndedRoundNews (via postToSession
+// on a pushless non-Claude session) and by cancelEndedBatchedNews, matching
+// bundleMessageEligible, takeBatched, takeMessages, and expireOrphanNews.
+func TestPassiveRequestReviewBounceCancelledWhenEnded(t *testing.T) {
+	r := newReqEnv(t)
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'opencode', t3_thread_id = '', tmux_pane = '' WHERE id = ?`, r.session); err != nil {
+		t.Fatal(err)
+	}
+	setupRequestReviewGateway(t, r, func(w http.ResponseWriter, _ capturedGatewayCall) {
+		writeChatJSON(w, "deepseek/deepseek-v4.1-flash", requestreview.Answer{
+			Verdict: RequestVerdictConcerns,
+			Summary: "Needs concrete command details.",
+		})
+	})
+
+	req := r.ask(RequestInput{
+		Project:  r.p.Key,
+		Kind:     RequestAction,
+		Title:    "Passive flagged request",
+		Followup: "never",
+	})
+	r.s.Wait()
+
+	key := requestReviewBounceKey(req.ID, 1)
+	var msgID int64
+	var passive bool
+	if err := r.s.db.R.QueryRow(`SELECT id, passive FROM session_messages WHERE step_key = ? AND state = 'queued'`, key).Scan(&msgID, &passive); err != nil {
+		t.Fatalf("expected queued passive reqrev bounce %s: %v", key, err)
+	}
+	if !passive {
+		t.Fatalf("expected passive=true for followup=never reqrev bounce")
+	}
+
+	// Mark the request withdrawn directly (simulating a bounce queued across a
+	// concurrent settle or superseded attempt) so roundNewsEnded is true while
+	// the passive bounce is still queued.
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET state = ? WHERE id = ?`, RequestWithdrawn, req.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pushless non-Claude postToSession invokes cancelSessionEndedRoundNews.
+	r.s.postToSession(r.ctx, r.session, false)
+	var st1 string
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE id = ?`, msgID).Scan(&st1); err != nil {
+		t.Fatal(err)
+	}
+	if st1 != "cancelled" {
+		t.Fatalf("passive reqrev bounce state after cancelSessionEndedRoundNews = %q, want cancelled", st1)
+	}
+
+	// 2. Same check for cancelEndedBatchedNews when batch_until is set.
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'queued', batch_until = ? WHERE id = ?`, r.s.nowMS()+60_000, msgID); err != nil {
+		t.Fatal(err)
+	}
+	r.s.cancelEndedBatchedNews(r.ctx, r.session)
+	var st2 string
+	if err := r.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE id = ?`, msgID).Scan(&st2); err != nil {
+		t.Fatal(err)
+	}
+	if st2 != "cancelled" {
+		t.Fatalf("passive reqrev bounce state after cancelEndedBatchedNews = %q, want cancelled", st2)
 	}
 }

@@ -873,7 +873,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+			if isRoundBoundNews(m.stepKey, m.passive) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -1467,7 +1467,7 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	after := s.expireRoundNewsAfterID.Load()
 	rrows, rerr := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
 		WHERE m.state = 'queued' AND m.id > ?
-		AND ((m.passive = 0 AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')) OR m.step_key LIKE 'reqrev:%')
+		AND `+endedRoundNewsSQL+`
 		ORDER BY m.id ASC LIMIT 100`, after)
 	if rerr != nil {
 		s.log.WarnContext(ctx, "ended round news to expire", "err", rerr)

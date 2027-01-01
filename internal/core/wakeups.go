@@ -59,6 +59,8 @@ func (s *Service) batchOrTell(ctx context.Context, sessionID, babysitID int64, b
 				if !blocking {
 					return
 				}
+			} else {
+				s.log.WarnContext(ctx, "hold session news in batch; releasing now", "session", sessionID, "err", err)
 			}
 		}
 	}
@@ -219,7 +221,7 @@ func (s *Service) takeBatched(ctx context.Context, sessionID int64) string {
 		}
 		var delivered []*SessionMessage
 		for _, m := range list {
-			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+			if isRoundBoundNews(m.stepKey, m.passive) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return err
@@ -505,13 +507,13 @@ func messageFromPerson(m *SessionMessage) bool {
 	return m != nil && m.From != "" && m.Agent == "" && m.AutomationID == 0
 }
 
-// cancelSessionEndedRoundNews cancels queued review:/check: messages on
-// sessionID whose review round has already ended, even when the session has
-// no push target (WP-2169, WP-2361).
+// cancelSessionEndedRoundNews cancels queued review:/check:/reqrev: messages
+// on sessionID whose review round or request has already ended, even when the
+// session has no push target (WP-2169, WP-2361, WP-2857).
 func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
+		WHERE m.session_id = ? AND m.state = 'queued' AND m.batch_until IS NULL
+		AND `+endedRoundNewsSQL+` ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -525,13 +527,13 @@ func (s *Service) cancelSessionEndedRoundNews(ctx context.Context, sessionID int
 	s.cancelEndedRoundMessages(ctx, sessionID, msgs)
 }
 
-// cancelEndedBatchedNews cancels a session's batched review:/check: news
-// whose round has ended, so a keep-warm pass that releases batched news
-// doesn't count rows postToSession would only cancel (audit 2746.2).
+// cancelEndedBatchedNews cancels a session's batched review:/check:/reqrev:
+// news whose round or request has ended, so a keep-warm pass that releases
+// batched news doesn't count rows postToSession would only cancel (audit 2746.2).
 func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
-		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'reqrev:%') ORDER BY m.id`, sessionID)
+		WHERE m.session_id = ? AND m.state = 'queued' AND m.batch_until IS NOT NULL
+		AND `+endedRoundNewsSQL+` ORDER BY m.id`, sessionID)
 	if err != nil {
 		return
 	}
@@ -545,14 +547,15 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 	s.cancelEndedRoundMessages(ctx, sessionID, msgs)
 }
 
-// cancelEndedRoundMessages cancels the review:/check: news in msgs whose round
-// has ended (WP-2169) and returns the rest, which postToSession may post. A
-// row whose round state can't be read is held back without being cancelled.
-// Each cancel is a state = 'queued' CAS through writeRows, logged at Info.
+// cancelEndedRoundMessages cancels the review:/check:/reqrev: news in msgs
+// whose round or request has ended (WP-2169, WP-2857) and returns the rest,
+// which postToSession may post. A row whose round state can't be read is held
+// back without being cancelled. Each cancel is a state = 'queued' CAS through
+// writeRows, logged at Info.
 func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") && !strings.HasPrefix(m.stepKey, "reqrev:") {
+		if !isRoundBoundNews(m.stepKey, m.passive) {
 			keep = append(keep, m)
 			continue
 		}

@@ -921,32 +921,24 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 				nonBase = append(nonBase, br)
 			}
 		}
-		ref, label := resolveRequestReviewRefs(ctx, cl, f, sr.Repo, nonBase, baseRef)
-		if ref == "" {
+		resolved := resolveRequestReviewRefs(ctx, cl, f, sr.Repo, nonBase, baseRef)
+		if resolved.ref == "" {
 			continue
 		}
-		private, err := s.privatePaths(ctx, cl, f, sr.Repo, ref, baseRef)
+		private, err := s.privatePaths(ctx, cl, f, sr.Repo, resolved.ref, baseRef)
 		if err != nil {
 			continue
 		}
-		matchedNonBase := slices.Contains(nonBase, label)
-		branchFallback := len(nonBase) > 0 && !matchedNonBase
-		primaryBranch := ""
-		if len(nonBase) > 0 {
-			primaryBranch = nonBase[0]
-		} else if len(cand.branches) > 0 {
-			primaryBranch = cand.branches[0]
-		}
 		if in != nil {
 			in.InspectedRepo = sr.Repo
-			in.InspectedRef = label
-			in.InspectedBranch = primaryBranch
-			in.BranchFallback = branchFallback
+			in.InspectedRef = resolved.label
+			in.InspectedBranch = resolved.inspectedBranch
+			in.BranchFallback = resolved.fallback
 			if in.Repo == "" {
 				in.Repo = sr.Repo
 			}
-			if in.Branch == "" && primaryBranch != "" {
-				in.Branch = primaryBranch
+			if in.Branch == "" && (resolved.fallback || len(nonBase) > 0) {
+				in.Branch = resolved.inspectedBranch
 			}
 		}
 		var files []fileDiff
@@ -955,23 +947,36 @@ func (s *Service) requestReviewTools(ctx context.Context, r *Request, in *reques
 				files = append(files, fileDiff{path: rf.Path, text: rf.Diff})
 			}
 		}
-		rt := newRepoTools(newHeadFiles(ctx, cl, f, sr.Repo, ref), cl, f, sr.Repo, ref, files, private)
+		rt := newRepoTools(newHeadFiles(ctx, cl, f, sr.Repo, resolved.ref), cl, f, sr.Repo, resolved.ref, files, private)
 		return &llmToolConfig{
 			tools:      rt.defs(),
 			exec:       rt.exec,
-			toolSystem: requestreview.SystemPromptWithContext(true, label, primaryBranch, branchFallback),
+			toolSystem: requestreview.SystemPromptWithContext(true, resolved.label, resolved.inspectedBranch, resolved.fallback),
 		}
 	}
 	return nil
 }
 
+// resolvedReviewRef is the verified forge ref that request review tools are
+// pinned to, together with its consistent prompt metadata (WP-2857).
+// When fallback is false, inspectedBranch equals label (the verified branch
+// actually inspected). When fallback is true, none of the requested non-base
+// branches existed on the forge, label is baseRef, and inspectedBranch is the
+// primary unpushed branch (nonBase[0]).
+type resolvedReviewRef struct {
+	ref             string
+	label           string
+	inspectedBranch string
+	fallback        bool
+}
+
 // resolveRequestReviewRefs verifies that a candidate ref exists on the forge
 // before pinning repoTools to it, falling back from unpushed local/PR branches
-// to baseRef (audit #4907.1, WP-2857). Returns ("", "") if no verified ref can
-// be read on the forge.
-func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo string, branches []string, baseRef string) (ref, label string) {
-	candidates := make([]string, 0, len(branches)+1)
-	for _, br := range branches {
+// to baseRef (audit #4907.1, WP-2857). Returns a zero resolvedReviewRef if no
+// verified ref can be read on the forge.
+func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo string, nonBase []string, baseRef string) resolvedReviewRef {
+	candidates := make([]string, 0, len(nonBase)+1)
+	for _, br := range nonBase {
 		if br != "" && !slices.Contains(candidates, br) {
 			candidates = append(candidates, br)
 		}
@@ -980,7 +985,21 @@ func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo s
 		candidates = append(candidates, baseRef)
 	}
 	if len(candidates) == 0 {
-		return "", ""
+		return resolvedReviewRef{}
+	}
+	result := func(ref, label string) resolvedReviewRef {
+		matchedNonBase := slices.Contains(nonBase, label)
+		fallback := len(nonBase) > 0 && !matchedNonBase
+		inspectedBranch := label
+		if fallback {
+			inspectedBranch = nonBase[0]
+		}
+		return resolvedReviewRef{
+			ref:             ref,
+			label:           label,
+			inspectedBranch: inspectedBranch,
+			fallback:        fallback,
+		}
 	}
 	type branchHeader interface {
 		BranchHead(ctx context.Context, f *Forge, repo, branch string) (string, error)
@@ -988,10 +1007,10 @@ func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo s
 	if bh, ok := cl.(branchHeader); ok {
 		for _, cand := range candidates {
 			if sha, err := bh.BranchHead(ctx, f, repo, cand); err == nil && strings.TrimSpace(sha) != "" {
-				return sha, cand
+				return result(sha, cand)
 			}
 		}
-		return "", ""
+		return resolvedReviewRef{}
 	}
 	type dirLister interface {
 		DirEntriesAt(ctx context.Context, f *Forge, repo, path, ref string) (files, dirs []string, err error)
@@ -999,17 +1018,17 @@ func resolveRequestReviewRefs(ctx context.Context, cl ForgePRs, f *Forge, repo s
 	if dl, ok := cl.(dirLister); ok {
 		for _, cand := range candidates {
 			if files, dirs, err := dl.DirEntriesAt(ctx, f, repo, "", cand); err == nil && (len(files) > 0 || len(dirs) > 0) {
-				return cand, cand
+				return result(cand, cand)
 			}
 		}
-		return "", ""
+		return resolvedReviewRef{}
 	}
 	// If the client exposes neither BranchHead nor DirEntriesAt, only trust
 	// baseRef (never an unverified local session branch).
 	if baseRef != "" {
-		return baseRef, baseRef
+		return result(baseRef, baseRef)
 	}
-	return "", ""
+	return resolvedReviewRef{}
 }
 
 // emitRequestReviewUpdate publishes a quiet EvRequestUpdated to the request's
