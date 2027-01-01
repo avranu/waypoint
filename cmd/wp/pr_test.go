@@ -24,13 +24,7 @@ func TestCLIPullRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.SetForgePeople(ctx, me, f.ID, []core.ForgePersonInput{
-		{Login: "robin", User: me.User.Username, PersonOnly: true},
-		{Login: "sam", User: me.User.Username, PersonOnly: true},
-		{Login: "claude", Agent: true}, // admin-listed agent account for PR #4 (WP-2706)
-	}); err != nil {
-		t.Fatal(err)
-	}
+	forgePeople(t, e, me, f)
 	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +56,7 @@ func TestCLIPullRequests(t *testing.T) {
 		e.svc.Wait()
 	}
 	hook(3, "A person's change.", "sam")
-	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>", "claude")
+	hook(4, "Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>", "robin")
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 
 	out := e.wp("pr")
