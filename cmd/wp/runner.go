@@ -544,7 +544,7 @@ func (p *runnerProc) register(ctx context.Context) error {
 			ID            int64    `json:"id"`
 			Features      []string `json:"features"`
 			ServerVersion string   `json:"server_version"`
-			OpenLLMsProxy bool     `json:"openllms_proxy"`
+			OpenLLMsProxy *bool    `json:"openllms_proxy"`
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
 		if _, carried := body["t3_models"]; err != nil && carried && isBadRequest(err) {
@@ -562,8 +562,12 @@ func (p *runnerProc) register(ctx context.Context) error {
 		}
 		if err == nil {
 			p.id, p.serverVersion = r.ID, r.ServerVersion
-			_, localErr := resolveOpenLLMsConfig()
-			p.setServerOpenLLMsProxy(r.OpenLLMsProxy || (localErr != nil && slices.Contains(r.Features, core.FeatureOpenLLMs)))
+			if r.OpenLLMsProxy != nil {
+				p.setServerOpenLLMsProxy(*r.OpenLLMsProxy)
+			} else {
+				_, localErr := resolveOpenLLMsConfig()
+				p.setServerOpenLLMsProxy(localErr != nil && slices.Contains(r.Features, core.FeatureOpenLLMs))
+			}
 			if p.c != nil && p.c.dir != "" {
 				_ = p.c.loadBurnPrices(true)
 			}

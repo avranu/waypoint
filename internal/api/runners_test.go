@@ -687,7 +687,11 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 		if fl != nil {
 			fl.Flush()
 		}
-		<-chunk2Gate
+		select {
+		case <-chunk2Gate:
+		case <-r.Context().Done():
+			return
+		}
 		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk2\"}}]}\n\ndata: [DONE]\n\n"))
 		if fl != nil {
 			fl.Flush()
@@ -717,7 +721,7 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 
 	// Register BEFORE configuring server gateway -> openllms_proxy is false and FeatureOpenLLMs is absent.
 	regBody := map[string]any{
-		"name": "chiron", "hostname": "chiron", "os": "linux", "arch": "amd64", "version": "test",
+		"name": "runner1", "hostname": "runner1", "os": "linux", "arch": "amd64", "version": "test",
 		"clis":     []map[string]any{{"name": "opencode", "signed_in": false}},
 		"features": []string{core.FeatureConfine, core.FeatureOpenLLMsProxy},
 	}
@@ -838,7 +842,9 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 
 	// True incremental streaming check: chunk1 must arrive before chunk2Gate closes.
 	bodyBytes, _ := json.Marshal(validBody)
-	req, err := http.NewRequest(http.MethodPost, ts.URL+chatPath, strings.NewReader(string(bodyBytes)))
+	streamCtx, streamCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer streamCancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, ts.URL+chatPath, strings.NewReader(string(bodyBytes)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -899,6 +905,33 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	_ = oversizedResp.Body.Close()
 	if oversizedResp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized status = %d, want 413", oversizedResp.StatusCode)
+	}
+
+	// Audit #7579.1: unauthorized / nonexistent jobs must fail BEFORE reading an
+	// oversized 32 MiB body (returning 404 / 403 rather than buffering and returning 413).
+	unauthOverReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runner/jobs/999999/openllms/chat/completions", io.LimitReader(zeroReader{}, core.OpenLLMsProxyBodyMax+1024))
+	unauthOverReq.Header.Set("Authorization", "Bearer "+rc.token)
+	unauthOverReq.Header.Set("Content-Type", "application/json")
+	unauthOverResp, err := http.DefaultClient.Do(unauthOverReq)
+	if err != nil {
+		t.Fatalf("nonexistent oversized POST: %v", err)
+	}
+	_, _ = io.ReadAll(unauthOverResp.Body)
+	_ = unauthOverResp.Body.Close()
+	if unauthOverResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("nonexistent job oversized status = %d, want 404 (must authorize before reading body)", unauthOverResp.StatusCode)
+	}
+	roOverReq, _ := http.NewRequest(http.MethodPost, ts.URL+chatPath, io.LimitReader(zeroReader{}, core.OpenLLMsProxyBodyMax+1024))
+	roOverReq.Header.Set("Authorization", "Bearer "+ro.token)
+	roOverReq.Header.Set("Content-Type", "application/json")
+	roOverResp, err := http.DefaultClient.Do(roOverReq)
+	if err != nil {
+		t.Fatalf("ro oversized POST: %v", err)
+	}
+	_, _ = io.ReadAll(roOverResp.Body)
+	_ = roOverResp.Body.Close()
+	if roOverResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ro oversized status = %d, want 403 (must authorize before reading body)", roOverResp.StatusCode)
 	}
 
 	// Mid-stream upstream drop MUST abort the HTTP response rather than sending

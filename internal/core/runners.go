@@ -492,9 +492,15 @@ func runnerNeedsOpenLLMsProxy(r *Runner) bool {
 
 // HasOpenLLMsProxy reports whether Waypoint server has an OpenAI-compatible
 // LLM gateway configured and can proxy opencode/openllms/* runner jobs
-// without requiring local OpenLLMs credentials on the runner (WP-3057).
-func (s *Service) HasOpenLLMsProxy(ctx context.Context) bool {
-	return s.hasOpenLLMsProxyQ(ctx, s.db.R)
+// without requiring local OpenLLMs credentials on the runner (WP-3057, c13108).
+func (s *Service) HasOpenLLMsProxy(ctx context.Context, actor *Actor) (bool, error) {
+	if err := actor.Need(PermRunnersHost); err != nil {
+		return false, err
+	}
+	if err := runnerActor(actor); err != nil {
+		return false, err
+	}
+	return s.hasOpenLLMsProxyQ(ctx, s.db.R), nil
 }
 
 func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {

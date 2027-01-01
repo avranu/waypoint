@@ -95,7 +95,7 @@ func TestRunnerOpencodeProxiesThroughWaypointServerWithoutLocalKeys(t *testing.T
 	}
 	p := &runnerProc{
 		c:    c,
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
 		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
 	}
 
@@ -249,7 +249,7 @@ func TestRunnerStartupWarningAndStatusWhenOpenLLMsUnavailable(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runners":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{
-					"id": 1, "name": "legba", "os": "linux", "arch": "amd64", "version": "0.218.0",
+					"id": 1, "name": "runner2", "os": "linux", "arch": "amd64", "version": "0.218.0",
 					"online": true, "last_seen_at": now,
 					"clis":     []map[string]any{{"name": "opencode", "signed_in": &yes}},
 					"features": []string{core.FeatureConfine},
@@ -278,7 +278,7 @@ func TestRunnerStartupWarningAndStatusWhenOpenLLMsUnavailable(t *testing.T) {
 	c := &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs}
 	p := &runnerProc{
 		c:    c,
-		opts: runnerOpts{Name: "legba", MaxJobs: 1, CacheDir: t.TempDir()},
+		opts: runnerOpts{Name: "runner2", MaxJobs: 1, CacheDir: t.TempDir()},
 		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
 	}
 	if err := p.register(context.Background()); err != nil {
@@ -304,24 +304,24 @@ func TestRunnerStartupWarningAndStatusWhenOpenLLMsUnavailable(t *testing.T) {
 		t.Fatalf("unexpected OpenLLMs warning for runner without opencode: %q", noOCLogs.String())
 	}
 
-	// 2. wp runner ls surfaces warning ONLY for legba (opencode without FeatureOpenLLMs).
+	// 2. wp runner ls surfaces warning ONLY for runner2 (opencode without FeatureOpenLLMs).
 	var statusOut bytes.Buffer
 	sc := &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &statusOut, err: &statusOut}
 	if err := cmdRunnerStatus(sc, nil); err != nil {
 		t.Fatalf("cmdRunnerStatus: %v", err)
 	}
 	out := statusOut.String()
-	legbaIdx := strings.Index(out, "\nlegba ")
+	runner2Idx := strings.Index(out, "\nrunner2 ")
 	eshuIdx := strings.Index(out, "\neshu ")
 	claudeIdx := strings.Index(out, "\nclaude-box ")
-	if legbaIdx < 0 || eshuIdx < 0 || claudeIdx < 0 {
+	if runner2Idx < 0 || eshuIdx < 0 || claudeIdx < 0 {
 		t.Fatalf("unexpected wp runner ls output:\n%s", out)
 	}
-	legbaBlock := out[legbaIdx:eshuIdx]
+	runner2Block := out[runner2Idx:eshuIdx]
 	eshuBlock := out[eshuIdx:claudeIdx]
 	claudeBlock := out[claudeIdx:]
-	if !strings.Contains(legbaBlock, "warning: opencode is installed without OpenLLMs") {
-		t.Fatalf("legba block missing OpenLLMs warning:\n%s", legbaBlock)
+	if !strings.Contains(runner2Block, "warning: opencode is installed without OpenLLMs") {
+		t.Fatalf("runner2 block missing OpenLLMs warning:\n%s", runner2Block)
 	}
 	if strings.Contains(eshuBlock, "warning: opencode") {
 		t.Fatalf("eshu block unexpectedly warned:\n%s", eshuBlock)
@@ -380,7 +380,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":2},"cost":0}}'
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir()},
 	}
 	p.setServerOpenLLMsProxy(true)
 	run := newRun(time.Minute)
@@ -438,7 +438,7 @@ func TestHelpersGatewayFailureDoesNotLoopBackToServerOpenLLMsProxy(t *testing.T)
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir()},
 	}
 	p.setServerOpenLLMsProxy(true)
 	run := newRun(time.Minute)
@@ -515,7 +515,7 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, PollWait: 0, CacheDir: t.TempDir()},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, PollWait: 0, CacheDir: t.TempDir()},
 		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
 	}
 
@@ -573,6 +573,35 @@ func TestRunnerPollToggleAndRegisterFeaturesFallback(t *testing.T) {
 	if n := strings.Count(logs.String(), warnPhrase); n != 2 {
 		t.Fatalf("warning count after recover+drop = %d, want 2 (logs:\n%s)", n, logs.String())
 	}
+
+	// Audit #7569.2: explicit register openllms_proxy=false MUST take precedence
+	// over FeatureOpenLLMs in returned features (distinguishing explicit false
+	// from an omitted field on older servers).
+	srvExplicitFalse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/runner/register" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":             34,
+				"features":       []string{core.FeatureConfine, core.FeatureOpenLLMsProxy, core.FeatureOpenLLMs},
+				"server_version": "test",
+				"openllms_proxy": false,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvExplicitFalse.Close()
+	p2 := &runnerProc{
+		c:    &cli{cfg: Config{Server: srvExplicitFalse.URL, Token: "runner-tok"}, out: &logs, err: &logs},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, PollWait: 0, CacheDir: t.TempDir()},
+		clis: []runnerCLI{{Name: "opencode", Version: "1.2.3"}},
+	}
+	if err := p2.register(context.Background()); err != nil {
+		t.Fatalf("register(explicit false): %v", err)
+	}
+	if p2.hasServerOpenLLMsProxy() {
+		t.Fatal("explicit register openllms_proxy=false was overridden by Features fallback")
+	}
 }
 
 // TestLoopbackProxyAbortsMidStreamUpstreamDrop proves audit #7497.1:
@@ -608,7 +637,7 @@ func TestLoopbackProxyAbortsMidStreamUpstreamDrop(t *testing.T) {
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir()},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir()},
 	}
 	p.setServerOpenLLMsProxy(true)
 
@@ -818,7 +847,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":5,"output":2},"cost":0}}'
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-exec-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
 	}
 	p.setServerOpenLLMsProxy(true)
 	run := newRun(time.Minute)
@@ -899,7 +928,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
 	var logs bytes.Buffer
 	p := &runnerProc{
 		c:    &cli{cfg: Config{Server: srv.URL, Token: "runner-exec-tok"}, out: &logs, err: &logs},
-		opts: runnerOpts{Name: "chiron", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
+		opts: runnerOpts{Name: "runner1", MaxJobs: 1, CacheDir: t.TempDir(), AllowLocalRepos: true},
 		clis: []runnerCLI{{Name: "opencode", SignedIn: &no}},
 	}
 
@@ -920,6 +949,39 @@ echo '{"type":"step_finish","part":{"tokens":{"input":3,"output":1},"cost":0}}'
 
 	// Positive case: server proxy enabled + run.id > 0 -> skips sign-in gate and proxies via server.
 	p.setServerOpenLLMsProxy(true)
+
+	// Audit #7569.4: direct checks on jobID <= 0 and run == nil / run.id == 0 gates.
+	if _, ok := p.resolveServerOpenLLMsProxy(0); ok {
+		t.Fatal("resolveServerOpenLLMsProxy(0) = true, want false")
+	}
+	if _, ok := p.resolveServerOpenLLMsProxy(-1); ok {
+		t.Fatal("resolveServerOpenLLMsProxy(-1) = true, want false")
+	}
+	oNilRun := p.execAgent(context.Background(), nil, "agent", agentJob{
+		CLI:        "opencode",
+		Model:      "",
+		Repo:       remote,
+		Prompt:     "Help",
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if oNilRun.State != "failed" || !strings.Contains(oNilRun.Error, "isn't signed in") {
+		t.Fatalf("with server proxy but nil run: state=%q err=%q, want failed with \"isn't signed in\"", oNilRun.State, oNilRun.Error)
+	}
+	runZero := newRun(time.Minute)
+	runZero.id = 0
+	oZeroRun := p.execAgent(context.Background(), runZero, "agent", agentJob{
+		CLI:        "opencode",
+		Model:      "",
+		Repo:       remote,
+		Prompt:     "Help",
+		ReadOnly:   true,
+		Permission: "read",
+	})
+	if oZeroRun.State != "failed" || !strings.Contains(oZeroRun.Error, "isn't signed in") {
+		t.Fatalf("with server proxy but run.id==0: state=%q err=%q, want failed with \"isn't signed in\"", oZeroRun.State, oZeroRun.Error)
+	}
+
 	runWithProxy := newRun(time.Minute)
 	runWithProxy.id = 92
 	oOK := p.execAgent(context.Background(), runWithProxy, "agent", agentJob{

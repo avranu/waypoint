@@ -64,11 +64,15 @@ func (s *Server) runnerRegister(w http.ResponseWriter, r *http.Request) (any, er
 	if err != nil {
 		return nil, err
 	}
+	hasProxy, err := s.svc.HasOpenLLMsProxy(r.Context(), actorFrom(r))
+	if err != nil {
+		return nil, err
+	}
 	return struct {
 		*core.Runner
 		ServerVersion string `json:"server_version"`
 		OpenLLMsProxy bool   `json:"openllms_proxy"`
-	}{run, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
+	}{run, s.cfg.Version, hasProxy}, nil
 }
 
 // runnerPoll holds the request up to 30 seconds for work; a shutdown ends it.
@@ -91,11 +95,15 @@ func (s *Server) runnerPoll(w http.ResponseWriter, r *http.Request) (any, error)
 	if err != nil {
 		return nil, err
 	}
+	hasProxy, err := s.svc.HasOpenLLMsProxy(r.Context(), actorFrom(r))
+	if err != nil {
+		return nil, err
+	}
 	return struct {
 		*core.RunnerWork
 		ServerVersion string `json:"server_version"`
 		OpenLLMsProxy bool   `json:"openllms_proxy"`
-	}{work, s.cfg.Version, s.svc.HasOpenLLMsProxy(r.Context())}, nil
+	}{work, s.cfg.Version, hasProxy}, nil
 }
 
 func (s *Server) runnerStalledJobs(w http.ResponseWriter, r *http.Request) (any, error) {
@@ -306,6 +314,11 @@ func (s *Server) runnerOpenLLMsProxy(w http.ResponseWriter, r *http.Request) (an
 	subPath, ok := strings.CutPrefix(r.URL.Path, fmt.Sprintf("/api/v1/runner/jobs/%d/openllms", id))
 	if !ok {
 		return nil, core.ErrNotFound
+	}
+	// Authorize runner/job ownership, liveness, and endpoint before buffering
+	// up to 32 MiB of request body (audit #7579.1).
+	if err := s.svc.AuthorizeOpenLLMsProxy(r.Context(), actorFrom(r), id, r.Method, subPath); err != nil {
+		return nil, err
 	}
 	var body []byte
 	if r.Method == http.MethodPost {

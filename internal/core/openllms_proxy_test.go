@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/egress"
 )
 
 // TestOpenLLMsProxyFeatureAdvertisementAndStreaming proves WP-3057 end-to-end
@@ -84,22 +86,29 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	}))
 	defer gw.Close()
 
+	// Actor-checked HasOpenLLMsProxy enforces runner auth (c13108).
+	if _, err := e.s.HasOpenLLMsProxy(e.ctx, nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("HasOpenLLMsProxy(nil) err = %v, want ErrUnauthorized", err)
+	}
+	if _, err := e.s.HasOpenLLMsProxy(e.ctx, &Actor{User: e.admin.User, ReadOnly: true}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("HasOpenLLMsProxy(ro) err = %v, want ErrForbidden", err)
+	}
 	// Without a server LLM gateway, a runner advertising FeatureOpenLLMsProxy
 	// must NOT receive effective FeatureOpenLLMs.
-	if e.s.HasOpenLLMsProxy(e.ctx) {
-		t.Fatal("HasOpenLLMsProxy = true before EnsureLLMGateway")
+	if ok, err := e.s.HasOpenLLMsProxy(e.ctx, e.admin); err != nil || ok {
+		t.Fatalf("HasOpenLLMsProxy = (%v, %v) before EnsureLLMGateway, want (false, nil)", ok, err)
 	}
 	signedOut := false
 	opencodeBox, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-		Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test",
+		Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test",
 		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &signedOut}},
 		Features: []string{FeatureConfine, FeatureAudit, FeatureOpenLLMsProxy},
 	})
 	if err != nil {
-		t.Fatalf("RegisterRunner(chiron): %v", err)
+		t.Fatalf("RegisterRunner(runner1): %v", err)
 	}
 	if slices.Contains(opencodeBox.Features, FeatureOpenLLMs) {
-		t.Fatalf("chiron got %q without server gateway: %v", FeatureOpenLLMs, opencodeBox.Features)
+		t.Fatalf("runner1 got %q without server gateway: %v", FeatureOpenLLMs, opencodeBox.Features)
 	}
 	claudeOnlyBox, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
 		Name: "claude-only", Hostname: "claude-only", OS: "linux", Arch: "amd64", Version: "test",
@@ -110,7 +119,7 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 		t.Fatalf("RegisterRunner(claude-only): %v", err)
 	}
 
-	// Configure Waypoint server's OpenLLMs gateway: chiron (with opencode +
+	// Configure Waypoint server's OpenLLMs gateway: runner1 (with opencode +
 	// FeatureOpenLLMsProxy) immediately gains effective FeatureOpenLLMs even
 	// without re-registering, while claude-only (no opencode) does not.
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
@@ -120,8 +129,8 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("EnsureLLMGateway: %v", err)
 	}
-	if !e.s.HasOpenLLMsProxy(e.ctx) {
-		t.Fatal("HasOpenLLMsProxy = false after EnsureLLMGateway")
+	if ok, err := e.s.HasOpenLLMsProxy(e.ctx, e.admin); err != nil || !ok {
+		t.Fatalf("HasOpenLLMsProxy = (%v, %v) after EnsureLLMGateway, want (true, nil)", ok, err)
 	}
 	listed, err := e.s.ListRunners(e.ctx, e.admin, false)
 	if err != nil {
@@ -131,11 +140,11 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	for _, r := range listed {
 		byName[r.Name] = r
 	}
-	if !slices.Contains(byName["chiron"].Features, FeatureOpenLLMs) {
-		t.Fatalf("chiron missing effective %q with server gateway: %v", FeatureOpenLLMs, byName["chiron"].Features)
+	if !slices.Contains(byName["runner1"].Features, FeatureOpenLLMs) {
+		t.Fatalf("runner1 missing effective %q with server gateway: %v", FeatureOpenLLMs, byName["runner1"].Features)
 	}
-	if !opencodeOpenLLMsReady(byName["chiron"]) {
-		t.Fatalf("opencodeOpenLLMsReady(chiron) = false, want true")
+	if !opencodeOpenLLMsReady(byName["runner1"]) {
+		t.Fatalf("opencodeOpenLLMsReady(runner1) = false, want true")
 	}
 	if slices.Contains(byName["claude-only"].Features, FeatureOpenLLMs) {
 		t.Fatalf("claude-only (no opencode) unexpectedly got %q: %v", FeatureOpenLLMs, byName["claude-only"].Features)
@@ -169,11 +178,11 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 		t.Fatal("queued job allowed OpenLLMsProxy")
 	}
 
-	// chiron claims the openllms/code job without any local openllms key!
+	// runner1 claims the openllms/code job without any local openllms key!
 	zero := 0.0
 	work, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: opencodeBox.ID, Wait: &zero})
 	if err != nil || work.Job == nil || work.Job.ID != job.ID {
-		t.Fatalf("chiron failed to claim openllms/code job: err=%v work=%+v", err, work)
+		t.Fatalf("runner1 failed to claim openllms/code job: err=%v work=%+v", err, work)
 	}
 
 	// Other user, read-only actor, and job-scoped actor must fail closed.
@@ -567,8 +576,17 @@ func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t
 	}
 
 	// Audit #7503.4: gateway declaring routes+exclude (without routing) still
-	// applies j.in.GatewayExclude on primary requests.
-	gotExclOnly, err := prepareOpenLLMsProxyBody(j, []byte(`{"model":"code","Exclude":["smuggled/*"],"messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayExclude}, "")
+	// applies GatewayExclude on primary requests that don't require routing.
+	jExclOnly := &openLLMsProxyJob{
+		id:             43,
+		primaryModelID: "code",
+		in: AgentJob{
+			CLI:            "opencode",
+			Model:          "openllms/code",
+			GatewayExclude: []string{"bad/*"},
+		},
+	}
+	gotExclOnly, err := prepareOpenLLMsProxyBody(jExclOnly, []byte(`{"model":"code","Exclude":["smuggled/*"],"messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayExclude}, "")
 	if err != nil {
 		t.Fatalf("prepareOpenLLMsProxyBody(exclude-only): %v", err)
 	}
@@ -637,7 +655,7 @@ func TestCIDoctorFlagsRunnerMissingOpenLLMs(t *testing.T) {
 
 	// Online runner with opencode + FeatureOpenLLMsProxy, but server has NO gateway.
 	_, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-		Name: "legba", Hostname: "legba", OS: "linux", Arch: "amd64", Version: "test",
+		Name: "runner2", Hostname: "runner2", OS: "linux", Arch: "amd64", Version: "test",
 		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &yes}},
 		Features: []string{FeatureConfine, FeatureOpenLLMsProxy},
 	})
@@ -659,11 +677,15 @@ func TestCIDoctorFlagsRunnerMissingOpenLLMs(t *testing.T) {
 		t.Fatalf("CIDoctor(no gateway): %v", err)
 	}
 	f1 := findMissing(doc1)
-	if f1 == nil || f1.Level != "warn" || !strings.Contains(f1.Title, "legba") {
-		t.Fatalf("want warn runner_missing_openllms for legba, got %+v (all findings: %+v)", f1, doc1.Findings)
+	if f1 == nil || f1.Level != "warn" || !strings.Contains(f1.Title, "runner2") {
+		t.Fatalf("want warn runner_missing_openllms for runner2, got %+v (all findings: %+v)", f1, doc1.Findings)
+	}
+	// c13109: gateway setup remediation must include LLM_GATEWAY_MODEL or LLM_GATEWAY_EXTENSIONS=routes.
+	if !strings.Contains(f1.Next, "LLM_GATEWAY_MODEL") || !strings.Contains(f1.Next, "LLM_GATEWAY_EXTENSIONS=routes") {
+		t.Fatalf("runner_missing_openllms Next = %q, want LLM_GATEWAY_MODEL and LLM_GATEWAY_EXTENSIONS=routes", f1.Next)
 	}
 
-	// Configure server LLM gateway -> legba now gets FeatureOpenLLMs via proxy,
+	// Configure server LLM gateway -> runner2 now gets FeatureOpenLLMs via proxy,
 	// so the warning clears.
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -751,8 +773,8 @@ func TestOpenLLMsProxyGuardBranches(t *testing.T) {
 		validOversized[i] = 'a'
 	}
 	copy(validOversized[len(validOversized)-len(suffix):], suffix)
-	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", validOversized); err == nil || !strings.Contains(err.Error(), "too large") {
-		t.Fatalf("valid oversized JSON err = %v, want 'too large'", err)
+	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", validOversized); err == nil || err.Error() != "request body too large" {
+		t.Fatalf("valid oversized JSON err = %v, want exact \"request body too large\"", err)
 	}
 
 	// 2. Without a configured LLM gateway, OpenLLMsProxy returns HTTP 503 no_gateway.
@@ -810,6 +832,246 @@ func TestOpenLLMsProxyGuardBranches(t *testing.T) {
 	e.exec(`UPDATE runner_jobs SET input = '{not-json' WHERE id = ?`, job.ID)
 	if _, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)); err == nil || !strings.Contains(err.Error(), "unreadable input") {
 		t.Fatalf("corrupted input err = %v, want 'unreadable input'", err)
+	}
+
+	// 5. Audit #7569.3: removing a runner while a job is running (without
+	// FinishRunnerJob) cleans up openLLMsProxyCalls via endRunnerJob.
+	if err := e.s.DeleteRunner(e.ctx, e.admin, box.ID); err != nil {
+		t.Fatalf("DeleteRunner: %v", err)
+	}
+	e.s.runners.mu.Lock()
+	_, stillTracked := e.s.runners.openLLMsProxyCalls[job.ID]
+	e.s.runners.mu.Unlock()
+	if stillTracked {
+		t.Fatalf("openLLMsProxyCalls leaked entry for job %d after DeleteRunner", job.ID)
+	}
+}
+
+// TestOpenLLMsProxyRejectsUnenforceablePolicyAndBadUpstream proves c13110,
+// c13111, 7569.1, 7579.2, and 7579.3:
+//  1. A gateway lacking GatewayRouting rejects jobs with explicit routing or
+//     spending constraints (GatewayPaid, GatewayWeakest, GatewayPriority,
+//     GatewayFamilies, GatewayExcludeFamilies, or explicit openllms/free) and
+//     a gateway lacking GatewayExclude rejects jobs with GatewayExclude.
+//  2. Upstream 2xx responses with non-JSON / non-SSE Content-Type (such as
+//     text/html, or text/event-stream on /models) are rejected with HTTP 502
+//     bad_content_type.
+//  3. Upstream 3xx redirect responses are bounded, scrubbed (including
+//     hostname without port), and forced to a safe non-HTML Content-Type.
+//  4. Upstream transport timeouts (net.Error Timeout() == true, such as
+//     ResponseHeaderTimeout before job j.left expires) map to HTTP 504 timeout.
+func TestOpenLLMsProxyRejectsUnenforceablePolicyAndBadUpstream(t *testing.T) {
+	// 1. c13110 & 7569.1: unenforceable routing / exclude policy must fail closed.
+	policyCases := []struct {
+		name string
+		job  openLLMsProxyJob
+		exts []string
+		body string
+	}{
+		{
+			name: "paid=never without routing extension",
+			job:  openLLMsProxyJob{id: 1, primaryModelID: "code", in: AgentJob{GatewayPaid: "never"}},
+			exts: nil,
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "weakest without routing extension",
+			job:  openLLMsProxyJob{id: 2, primaryModelID: "code", in: AgentJob{GatewayWeakest: "qwen3-coder-30b"}},
+			exts: []string{GatewayRoutes},
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "priority without routing extension",
+			job:  openLLMsProxyJob{id: 3, primaryModelID: "code", in: AgentJob{GatewayPriority: "speed"}},
+			exts: []string{GatewayRoutes},
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "families without routing extension",
+			job:  openLLMsProxyJob{id: 4, primaryModelID: "code", in: AgentJob{GatewayFamilies: []string{"gemini"}}},
+			exts: []string{GatewayRoutes},
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "exclude_families without routing extension",
+			job:  openLLMsProxyJob{id: 5, primaryModelID: "code", in: AgentJob{GatewayExcludeFamilies: []string{"claude"}}},
+			exts: []string{GatewayRoutes},
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "explicit openllms/free primary without routing extension",
+			job:  openLLMsProxyJob{id: 6, primaryModelID: "free", in: AgentJob{Model: "openllms/free"}},
+			exts: nil,
+			body: `{"model":"free","messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "exclude without exclude extension",
+			job:  openLLMsProxyJob{id: 7, primaryModelID: "code", in: AgentJob{GatewayExclude: []string{"bad/*"}}},
+			exts: []string{GatewayRoutes, GatewayRouting},
+			body: `{"model":"code","messages":[{"role":"user","content":"hi"}]}`,
+		},
+	}
+	for _, tc := range policyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := prepareOpenLLMsProxyBody(&tc.job, []byte(tc.body), tc.exts, "default-model"); err == nil {
+				t.Fatalf("prepareOpenLLMsProxyBody(%s) succeeded, want invalid error", tc.name)
+			}
+		})
+	}
+
+	// 2. scrubOpenLLMsUpstream scrubs hostname without port (audit #7579.3).
+	scrubbed := string(scrubOpenLLMsUpstream(
+		[]byte("dial tcp internal-gw.example: connection refused using sk-secret-999"),
+		&AIProvider{BaseURL: "http://internal-gw.example:8443/v1", apiKey: "sk-secret-999"},
+	))
+	if strings.Contains(scrubbed, "internal-gw.example") || strings.Contains(scrubbed, "sk-secret-999") {
+		t.Fatalf("scrubOpenLLMsUpstream leaked host or key: %q", scrubbed)
+	}
+
+	// 3. Upstream HTML 200 (c13111), SSE on /models (c13111), 302 redirect (7579.3),
+	// and ResponseHeaderTimeout transport timeout (7579.2).
+	const serverKey = "olm_secret_bad_upstream_key"
+	var (
+		mu   sync.Mutex
+		mode string
+	)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		m := mode
+		mu.Unlock()
+		switch m {
+		case "html200":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+		case "sse_models":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: hi\n\n"))
+		case "redirect302":
+			w.Header().Set("Location", "https://other.example/v1/chat/completions")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusFound)
+			_, _ = w.Write([]byte("<html>Moved from 127.0.0.1 key=" + serverKey + "</html>"))
+		case "slow_headers":
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer gw.Close()
+
+	e := newEnv(t)
+	e.s.LLM = &httpLLM{http: (egress.Policy{AllowLoopback: true}).StreamClient(60 * time.Millisecond)}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     serverKey,
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	box, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name: "upstream-box", Hostname: "upstream-box", OS: "linux", Arch: "amd64", Version: "test",
+		CLIs:     []RunnerCLI{{Name: "opencode", SignedIn: &yes}},
+		Features: []string{FeatureConfine, FeatureOpenLLMsProxy},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawIn, _ := json.Marshal(AgentJob{
+		CLI:        "opencode",
+		Model:      "openllms/code",
+		Repo:       "https://git.example.com/me/app.git",
+		Permission: "edit_run",
+		Prompt:     "Fix",
+	})
+	job, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: e.admin.User.ID,
+		Input:   rawIn,
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if work, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: box.ID, Wait: &zero}); err != nil || work.Job == nil {
+		t.Fatalf("RunnerPoll: work=%+v err=%v", work, err)
+	}
+
+	// HTML 200 on /models and /chat/completions -> 502 bad_content_type.
+	mu.Lock()
+	mode = "html200"
+	mu.Unlock()
+	for _, ep := range []struct {
+		method, path string
+		body         []byte
+	}{
+		{http.MethodGet, "/models", nil},
+		{http.MethodPost, "/chat/completions", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)},
+	} {
+		resp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, ep.method, ep.path, "", ep.body)
+		if err != nil {
+			t.Fatalf("html200 %s %s err: %v", ep.method, ep.path, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(b), `"bad_content_type"`) || strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+			t.Fatalf("html200 %s %s = %d ct=%q body=%s, want 502 bad_content_type JSON", ep.method, ep.path, resp.StatusCode, resp.Header.Get("Content-Type"), b)
+		}
+	}
+
+	// text/event-stream on GET /models -> 502 bad_content_type.
+	mu.Lock()
+	mode = "sse_models"
+	mu.Unlock()
+	sseResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodGet, "/models", "", nil)
+	if err != nil {
+		t.Fatalf("sse_models err: %v", err)
+	}
+	sseBody, _ := io.ReadAll(sseResp.Body)
+	_ = sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(sseBody), `"bad_content_type"`) {
+		t.Fatalf("sse_models = %d %s, want 502 bad_content_type", sseResp.StatusCode, sseBody)
+	}
+
+	// 302 redirect -> bounded, scrubbed (no serverKey, no 127.0.0.1), safe non-HTML Content-Type (7579.3).
+	mu.Lock()
+	mode = "redirect302"
+	mu.Unlock()
+	redirResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("redirect302 err: %v", err)
+	}
+	redirBody, _ := io.ReadAll(redirResp.Body)
+	_ = redirResp.Body.Close()
+	if redirResp.StatusCode != http.StatusFound {
+		t.Fatalf("redirect302 status = %d, want 302", redirResp.StatusCode)
+	}
+	if strings.Contains(string(redirBody), serverKey) || strings.Contains(string(redirBody), "127.0.0.1") {
+		t.Fatalf("redirect302 body leaked secret/host: %s", redirBody)
+	}
+	if strings.Contains(strings.ToLower(redirResp.Header.Get("Content-Type")), "text/html") {
+		t.Fatalf("redirect302 forwarded unsafe text/html Content-Type: %q", redirResp.Header.Get("Content-Type"))
+	}
+
+	// Transport ResponseHeaderTimeout before job j.left expires -> 504 timeout (7579.2).
+	mu.Lock()
+	mode = "slow_headers"
+	mu.Unlock()
+	toResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("slow_headers err: %v", err)
+	}
+	toBody, _ := io.ReadAll(toResp.Body)
+	_ = toResp.Body.Close()
+	if toResp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(toBody), `"timeout"`) {
+		t.Fatalf("slow_headers = %d %s, want 504 timeout", toResp.StatusCode, toBody)
 	}
 }
 
