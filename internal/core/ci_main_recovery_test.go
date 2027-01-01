@@ -2075,6 +2075,11 @@ func TestDecideMainRunVerdictPolicyMatrix(t *testing.T) {
 			want: mainVerdictRunnerFault,
 		},
 		{
+			name: "runner fault already handled by baseFaultAsked settles without polling",
+			in:   mainRunPolicyInput{wfKey: "ci.yml", run: ciRun, baseFaultOwned: true, baseFaultHandled: true, jobs: []mainJobFact{runnerFaultJob, cancelDeployJob}},
+			want: mainVerdictRunnerFaultHandled,
+		},
+		{
 			name: "unowned runner fault becomes deterministic",
 			in:   mainRunPolicyInput{wfKey: "ci.yml", run: ciRun, baseFaultOwned: false, jobs: []mainJobFact{runnerFaultJob}},
 			want: mainVerdictDeterministic,
@@ -2286,5 +2291,428 @@ func TestHasJobWordBoundaries(t *testing.T) {
 		if got := isDeployOrReleaseJob(tc.name); got != tc.want {
 			t.Errorf("isDeployOrReleaseJob(%q) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestMainRecoveryPendingNewerSHAPreservesBudgetAndOpenTask verifies c13047:
+// while a newer SHA is pending (e.g. during an automatic or manual rerun), an
+// older completed run on a different SHA must NOT delete the newer SHA's retry
+// budget, overwrite its workflow state, or prematurely resolve its open task.
+func TestMainRecoveryPendingNewerSHAPreservesBudgetAndOpenTask(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	af := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	se.s.Forges = af
+
+	sweep := func(advance time.Duration) {
+		t.Helper()
+		se.s.Wait()
+		se.setClock(se.clockNow().Add(advance))
+		se.s.noteCIActive(se.f.ID, "me/app")
+		se.s.RecordCIHistory(se.ctx)
+		se.s.Wait()
+	}
+
+	// Run #600 (SHA A) succeeded; Run #601 (SHA B) ended cancelled.
+	af.add(600, "main", "aaaa600", "success", "all green\n", se.clockNow().Add(-30*time.Minute))
+	af.add(601, "main", "bbbb601", "cancelled", "cancelled cleanly\n", se.clockNow().Add(-15*time.Minute))
+
+	// Pass 1: Run #601 gets automatic rerun #1 and transitions to running.
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+	if got := af.rerun(); !slices.Equal(got, []int64{701}) {
+		t.Fatalf("pass 1 reruns = %v, want [701]", got)
+	}
+
+	// Pass 2: while Run #601 is still running, Run #600 (success) is latestDone
+	// and must NOT delete Run #601's retry budget.
+	sweep(2 * time.Minute)
+
+	// Run #601 ends cancelled again -> Pass 3 triggers automatic rerun #2.
+	af.end(601, "cancelled")
+	sweep(10 * time.Minute)
+	if got := af.rerun(); !slices.Equal(got, []int64{701, 701}) {
+		t.Fatalf("pass 3 reruns = %v, want [701 701]", got)
+	}
+
+	// Pass 4: while rerun #2 is running, Run #600 must STILL preserve budget.
+	sweep(2 * time.Minute)
+
+	// Run #601 ends cancelled a 3rd time -> cap (2) exhausted; must file task
+	// and NOT trigger a 3rd rerun.
+	af.end(601, "cancelled")
+	sweep(10 * time.Minute)
+	if got := af.rerun(); len(got) != 2 {
+		t.Fatalf("rerun budget bypassed across pending passes: reruns = %v (want 2)", got)
+	}
+	issues := mainRedIssues(t, se)
+	if len(issues) != 1 || issues[0].Status.Category == "done" {
+		t.Fatalf("expected 1 open #ci-urgent task after exhaustion, got %+v", issues)
+	}
+
+	// Part B: manual rerun puts Run #601 back to running; older success #600
+	// must NOT resolve SHA B's open task while #601 is still running.
+	af.mu.Lock()
+	for i := range af.runs {
+		if af.runs[i].Index == 601 {
+			af.runs[i].Status = "running"
+		}
+	}
+	af.mu.Unlock()
+	sweep(5 * time.Minute)
+	issues = mainRedIssues(t, se)
+	if len(issues) != 1 || issues[0].Status.Category == "done" {
+		t.Fatalf("older passing run #600 falsely resolved open task while #601 was running: status=%q", issues[0].Status.Category)
+	}
+
+	// Part C: on a second workflow, an older failure must NOT overwrite a newer
+	// pending SHA's retry budget either.
+	af.add(610, "main", "cccc610", "failure", "ERROR: old failure\n🏁  Job failed\n", se.clockNow().Add(-20*time.Minute))
+	af.mu.Lock()
+	af.runs[len(af.runs)-1].WorkflowID = "alt.yml"
+	af.mu.Unlock()
+	af.add(611, "main", "dddd611", "cancelled", "cancelled cleanly\n", se.clockNow().Add(-10*time.Minute))
+	af.mu.Lock()
+	af.runs[len(af.runs)-1].WorkflowID = "alt.yml"
+	af.mu.Unlock()
+
+	sweep(5 * time.Minute) // rerun 1 of #611
+	sweep(2 * time.Minute) // #611 running while #610 (failure) is latestDone
+	af.end(611, "cancelled")
+	sweep(10 * time.Minute) // rerun 2 of #611
+	sweep(2 * time.Minute)  // #611 running again
+	af.end(611, "cancelled")
+	sweep(10 * time.Minute) // exhausted
+	var altReruns int
+	for _, id := range af.rerun() {
+		if id == 711 {
+			altReruns++
+		}
+	}
+	if altReruns != mainRecoveryMaxReruns {
+		t.Fatalf("older failure overwrote newer pending SHA budget: alt.yml reruns = %d, want %d", altReruns, mainRecoveryMaxReruns)
+	}
+}
+
+// TestMainRecoveryLongLogWithManyErrorsPreservesTerminalLine verifies c13048:
+// when a job log contains more distinct error lines than failingExcerpt's line
+// limit (>60), the terminal failure line is still preserved and secrets remain
+// redacted in the filed task.
+func TestMainRecoveryLongLogWithManyErrorsPreservesTerminalLine(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	af := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	se.s.Forges = af
+
+	var sb strings.Builder
+	for i := range 90 {
+		sb.WriteString("ERROR: verbose compiler step ")
+		sb.WriteString(itoa(i))
+		sb.WriteString(" " + strings.Repeat("w", 40) + "\n")
+	}
+	tokVal := "redacted_" + "bearer_" + "fixture_90"
+	sb.WriteString("ERROR: Auth" + "orization: " + "Bear" + "er " + tokVal + "\n")
+	sb.WriteString("ERROR: TERMINAL_BUILD_FAILURE_AFTER_90_LINES exit code 1\n")
+	sb.WriteString("🏁  Job failed\n")
+
+	af.add(620, "main", "aaaa620", "failure", sb.String(), se.clockNow().Add(-10*time.Minute))
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+
+	issues := mainRedIssues(t, se)
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 issue, got %d", len(issues))
+	}
+	if !strings.Contains(issues[0].Description, "TERMINAL_BUILD_FAILURE_AFTER_90_LINES") {
+		t.Errorf("excerpt after 90 distinct ERROR lines dropped terminal error:\n%s", issues[0].Description)
+	}
+	if strings.Contains(issues[0].Description, tokVal) {
+		t.Errorf("secret leaked in tail excerpt")
+	}
+}
+
+// TestMainRecoveryRestoreUrgentLabelFailureDoesNotSettle verifies c13049: if
+// restoring the ci-urgent label on an existing open task fails, the failure
+// update is NOT settled (no partial comment without label, NotedSHA not set)
+// and retries once the writer can edit the issue.
+func TestMainRecoveryRestoreUrgentLabelFailureDoesNotSettle(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	af := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	se.s.Forges = af
+
+	// File initial open task on SHA 1, then remove ci-urgent (as resolution fallback does).
+	af.add(630, "main", "aaaa630", "failure", "ERROR: first break\n🏁  Job failed\n", se.clockNow().Add(-30*time.Minute))
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+	issues := mainRedIssues(t, se)
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 open issue, got %d", len(issues))
+	}
+	key := issues[0].Key
+	if _, err := se.s.UpdateIssue(se.ctx, se.admin, key, IssuePatch{RemLabels: []string{CIUrgentLabel}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Select a viewer-only writer for SHA 2: AddComment would succeed, but
+	// UpdateIssue (to restore ci-urgent) fails with ErrForbidden.
+	viewer := se.user("viewer_c13049", false)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO project_members(project_id, user_id, role, created_at) VALUES (?, ?, 'viewer', 0)`, se.p.ID, viewer.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, base_ref, head_ref, head_sha, merge_sha, merged_at, armed_by, created_at, updated_at)
+		VALUES (?, 'me/app', 997, 'p', 'merged', 'main', 'feat', 'bbbb631', 'bbbb631', 100, ?, 100, 100)`, se.f.ID, viewer.ID()); err != nil {
+		t.Fatal(err)
+	}
+
+	af.add(631, "main", "bbbb631", "failure", "ERROR: second break\n🏁  Job failed\n", se.clockNow().Add(-10*time.Minute))
+	se.s.noteCIActive(se.f.ID, "me/app")
+	se.setClock(se.clockNow().Add(10 * time.Minute))
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+
+	// Must NOT have settled or posted an orphan comment while ci-urgent is missing.
+	got, err := se.s.GetIssue(se.ctx, se.admin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasIssueLabel(got, CIUrgentLabel) {
+		t.Fatalf("viewer unexpectedly added %q label", CIUrgentLabel)
+	}
+	if cs := issueComments(t, se, key); len(cs) != 0 {
+		t.Fatalf("partial comment posted even though restoring %q failed: %+v", CIUrgentLabel, cs)
+	}
+	settingKey := mainRecoverySettingKey(se.f.ID, "me/app", "main")
+	raw, err := se.s.serverSetting(se.ctx, se.s.db.R, settingKey)
+	if err != nil || strings.Contains(raw, `"settled":true`) || !strings.Contains(raw, `"no_writer_at"`) {
+		t.Fatalf("workflow should be throttled (not settled) when restoring ci-urgent fails: raw=%q err=%v", raw, err)
+	}
+
+	// Grant editor role and advance past throttle -> retry restores ci-urgent,
+	// posts the update comment, and settles.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE project_members SET role = 'editor' WHERE project_id = ? AND user_id = ?`, se.p.ID, viewer.ID()); err != nil {
+		t.Fatal(err)
+	}
+	se.s.noteCIActive(se.f.ID, "me/app")
+	se.setClock(se.clockNow().Add(mainRecoveryNoWriterRetry + 5*time.Minute))
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+
+	got, err = se.s.GetIssue(se.ctx, se.admin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasIssueLabel(got, CIUrgentLabel) {
+		t.Fatalf("retry after granting editor role did not restore %q label", CIUrgentLabel)
+	}
+	if cs := issueComments(t, se, key); len(cs) != 1 || !strings.Contains(cs[0].Body, "#631") {
+		t.Fatalf("retry did not post #631 failure update comment: %+v", cs)
+	}
+}
+
+// TestMainRecoveryLargeRecoveryNotesStayWithinCommentLimit verifies c13050:
+// oversized recovery notes (e.g. hundreds of long flaky test names) and large
+// run reference lists stay within mainRecoveryDetailsMax so AddComment never
+// fails with "comment is too long".
+func TestMainRecoveryLargeRecoveryNotesStayWithinCommentLimit(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	now := se.clockNow()
+
+	var manyFlakes []string
+	for i := range 200 {
+		manyFlakes = append(manyFlakes, "TestExtremelyVerboseFlakyTestNameNumber_"+itoa(i)+"_"+strings.Repeat("x", 260))
+	}
+	run := ActionRun{Index: 640, WorkflowID: "ci.yml", CommitSHA: "aaaa640"}
+	cr := mainClassifiedRun{
+		wfKey:   "ci.yml",
+		run:     run,
+		verdict: mainVerdictFlaky,
+		reason:  "known flaky test(s): " + joinAnd(manyFlakes),
+		jobs:    []mainFailedJob{{RunIndex: 640, JobName: "test", Status: "failure", Excerpt: "FAIL"}},
+	}
+	wfStates := map[string]*mainWorkflowState{"ci.yml": {SHA: "aaaa640", Reruns: 2}}
+	details := formatMainRedDetails("me/app", "main", []mainClassifiedRun{cr}, wfStates, "", now)
+	if len(details) > mainRecoveryDetailsMax {
+		t.Fatalf("details with 200 long flaky test names len = %d exceeds mainRecoveryDetailsMax (%d)", len(details), mainRecoveryDetailsMax)
+	}
+	if !strings.Contains(details, "FAIL") {
+		t.Errorf("oversized recovery notes starved out job excerpt:\n%s", details[max(0, len(details)-300):])
+	}
+
+	// Verify fileOrUpdateMainRedTask can post this update as a comment on an
+	// open task without hitting maxCommentLen.
+	made, err := se.s.CreateIssue(se.ctx, &Actor{User: se.admin.User, TextAgent: "waypoint"}, IssueInput{
+		Project:  se.p.Key,
+		Type:     "bug",
+		Priority: "urgent",
+		Labels:   []string{"ci", CIUrgentLabel},
+		Title:    mainRedTaskTitle("me/app", "main"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := mainRecoveryState{
+		IssueKey:  made.Key,
+		Workflows: wfStates,
+	}
+	if out := se.s.fileOrUpdateMainRedTask(se.ctx, se.f, "me/app", "main", []mainClassifiedRun{cr}, "", &st); out != mainTaskSettled {
+		t.Fatalf("fileOrUpdateMainRedTask returned %v, want mainTaskSettled", out)
+	}
+	if cs := issueComments(t, se, made.Key); len(cs) != 1 {
+		t.Fatalf("expected 1 update comment, got %d", len(cs))
+	}
+
+	// Many runs in runRefs also stay bounded within mainRecoveryDetailsMax.
+	var manyRuns []mainClassifiedRun
+	for i := range 150 {
+		r := ActionRun{
+			Index:      int64(700 + i),
+			WorkflowID: "workflow-" + itoa(i) + "-" + strings.Repeat("w", 40) + ".yml",
+			CommitSHA:  "sha" + itoa(i) + "00000",
+			HTMLURL:    "https://forge.example/me/app/actions/runs/" + itoa(700+i),
+		}
+		manyRuns = append(manyRuns, mainClassifiedRun{
+			wfKey:   r.WorkflowID,
+			run:     r,
+			verdict: mainVerdictDeterministic,
+			reason:  "deterministic failure",
+			jobs:    []mainFailedJob{{RunIndex: r.Index, JobName: "build", Status: "failure", Excerpt: "err"}},
+		})
+	}
+	manyOut := formatMainRedDetails("me/app", "main", manyRuns, nil, "", now)
+	if len(manyOut) > mainRecoveryDetailsMax {
+		t.Fatalf("details with 150 runs len = %d exceeds mainRecoveryDetailsMax (%d)", len(manyOut), mainRecoveryDetailsMax)
+	}
+}
+
+type countingDefaultBranchForge struct {
+	*baseFaultForge
+	defBranch string
+	noRetry   bool
+	defCalls  int
+	jobCalls  int
+	logCalls  int
+}
+
+func (c *countingDefaultBranchForge) CanRetryChecks(ctx context.Context, f *Forge) (bool, error) {
+	if c.noRetry {
+		return false, nil
+	}
+	return c.baseFaultForge.CanRetryChecks(ctx, f)
+}
+
+func (c *countingDefaultBranchForge) DefaultBranch(ctx context.Context, f *Forge, repo string) (string, error) {
+	c.mu.Lock()
+	c.defCalls++
+	b := c.defBranch
+	c.mu.Unlock()
+	return b, nil
+}
+
+func (c *countingDefaultBranchForge) ActionJobs(ctx context.Context, f *Forge, repo string, runID int64) ([]ActionJob, error) {
+	c.mu.Lock()
+	c.jobCalls++
+	c.mu.Unlock()
+	return c.baseFaultForge.ActionJobs(ctx, f, repo, runID)
+}
+
+func (c *countingDefaultBranchForge) ActionJobLog(ctx context.Context, f *Forge, repo string, jobID int64) (string, error) {
+	c.mu.Lock()
+	c.logCalls++
+	c.mu.Unlock()
+	return c.baseFaultForge.ActionJobLog(ctx, f, repo, jobID)
+}
+
+// TestMainRecoveryUsesCachedDefaultBranchAndFiltersByBranch verifies 7481.5:
+// mainRecoveryDefaultBranch uses cached ci_default_branch before calling the
+// live forge API, and mainPushRuns only loads default-branch push runs.
+func TestMainRecoveryUsesCachedDefaultBranchAndFiltersByBranch(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	base := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	cf := &countingDefaultBranchForge{baseFaultForge: base, defBranch: "main"}
+	se.s.Forges = cf
+
+	base.add(650, "main", "aaaa650", "success", "ok\n", se.clockNow().Add(-10*time.Minute))
+	base.add(651, "wp-queue/p1", "bbbb651", "failure", "ERROR: queue fail\n", se.clockNow().Add(-5*time.Minute))
+	base.add(652, "feature/other", "cccc652", "failure", "ERROR: feat fail\n", se.clockNow().Add(-4*time.Minute))
+
+	// First pass populates ci_default_branch cache via recordDefaultBranch.
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+
+	cf.mu.Lock()
+	callsAfterFirst := cf.defCalls
+	cf.mu.Unlock()
+
+	// Direct checkMainRecovery pass must hit cached ci_default_branch with zero
+	// live DefaultBranch calls.
+	if workLeft := se.s.checkMainRecovery(se.ctx, se.f, "me/app", nil); workLeft {
+		t.Fatalf("green main pass returned workLeft=true")
+	}
+	cf.mu.Lock()
+	callsAfterSecond := cf.defCalls
+	cf.mu.Unlock()
+	if callsAfterSecond != callsAfterFirst {
+		t.Fatalf("checkMainRecovery made live DefaultBranch call despite populated cache: %d -> %d", callsAfterFirst, callsAfterSecond)
+	}
+	runs, err := se.s.mainPushRuns(se.ctx, se.f.ID, "me/app", "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].Index != 650 || runs[0].PrettyRef != "main" {
+		t.Fatalf("mainPushRuns should load only default-branch runs, got %+v", runs)
+	}
+}
+
+// TestMainRecoveryBaseFaultAskedSettlesWithoutPollingOrDuplicateTask verifies
+// 7481.6: once checkBaseFaults files a runner-fault task and marks the branch
+// baseFaultAsked (forge cannot retry), checkMainRecovery settles without
+// holding workLeft=true, polling job logs on later passes, or filing a
+// duplicate #ci-urgent task after 24h.
+func TestMainRecoveryBaseFaultAskedSettlesWithoutPollingOrDuplicateTask(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	base := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	cf := &countingDefaultBranchForge{baseFaultForge: base, defBranch: "main", noRetry: true}
+	se.s.Forges = cf
+
+	base.add(660, "main", "aaaa660", "failure", dnsCheckoutLog, se.clockNow().Add(-10*time.Minute))
+
+	// Pass 1: checkBaseFaults records baseFaultAsked and files its runner-fault
+	// task; checkMainRecovery settles without filing a duplicate #ci-urgent task.
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+	if got := mainRedIssues(t, se); len(got) != 0 {
+		t.Fatalf("pass 1 filed duplicate #ci-urgent task for baseFaultAsked run: %d", len(got))
+	}
+
+	cf.mu.Lock()
+	jobsBefore := cf.jobCalls
+	logsBefore := cf.logCalls
+	cf.mu.Unlock()
+
+	// Pass 2 (within 24h): must return workLeft=false and not re-read jobs/logs.
+	if workLeft := se.s.checkMainRecovery(se.ctx, se.f, "me/app", nil); workLeft {
+		t.Fatalf("baseFaultAsked run kept workLeft=true on pass 2")
+	}
+	cf.mu.Lock()
+	jobsAfter := cf.jobCalls
+	logsAfter := cf.logCalls
+	cf.mu.Unlock()
+	if jobsAfter != jobsBefore || logsAfter != logsBefore {
+		t.Fatalf("settled baseFaultAsked run polled forge again: jobs %d->%d logs %d->%d", jobsBefore, jobsAfter, logsBefore, logsAfter)
+	}
+
+	// Pass 3 (past 24h baseFaultWindow): must STILL not poll or file a duplicate
+	// #ci-urgent task.
+	se.setClock(se.clockNow().Add(baseFaultWindow + time.Hour))
+	se.s.noteCIActive(se.f.ID, "me/app")
+	se.s.RecordCIHistory(se.ctx)
+	se.s.Wait()
+	if got := mainRedIssues(t, se); len(got) != 0 {
+		t.Fatalf("after 24h, baseFaultAsked run filed duplicate #ci-urgent task: %d", len(got))
+	}
+	cf.mu.Lock()
+	jobsAfter24h := cf.jobCalls
+	logsAfter24h := cf.logCalls
+	cf.mu.Unlock()
+	if jobsAfter24h != jobsAfter || logsAfter24h != logsAfter {
+		t.Fatalf("settled baseFaultAsked run polled forge after 24h: jobs %d->%d logs %d->%d", jobsAfter, jobsAfter24h, logsAfter, logsAfter24h)
 	}
 }

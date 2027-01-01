@@ -55,6 +55,8 @@ const (
 	// mainRecoveryDetailsMax bounds the full failure body well under both
 	// maxCommentLen (50_000) and maxDescriptionLen (100_000).
 	mainRecoveryDetailsMax  = 35_000
+	mainRecoveryRunRefsMax  = 2048
+	mainRecoveryNotesMax    = 4096
 	mainRecoveryFlakeWindow = evidenceKeep
 	mainDefaultWorkflowKey  = "(default)"
 )
@@ -75,16 +77,18 @@ var (
 // default branch so multi-workflow repos never let one passing workflow close
 // or mask another workflow's failure (6957.1, 6957.16).
 type mainWorkflowState struct {
-	SHA        string `json:"sha,omitempty"`
-	Reruns     int    `json:"reruns,omitempty"`       // completed RetryRun calls (err == nil && n > 0)
-	RerunErrs  int    `json:"rerun_errs,omitempty"`   // failed or 0-job RetryRun attempts
-	LastRerun  int64  `json:"last_rerun,omitempty"`   // unix ms of last rerun attempt
-	Settled    bool   `json:"settled,omitempty"`      // true once (SHA, SettledRun) is settled
-	SettledRun int64  `json:"settled_run,omitempty"`  // run index settled
-	NoWriterAt int64  `json:"no_writer_at,omitempty"` // unix ms when no project/owner prevented filing
-	NotedSHA   string `json:"noted_sha,omitempty"`    // last failing SHA filed/commented on IssueKey
-	NotedRun   int64  `json:"noted_run,omitempty"`    // last failing run index filed/commented on IssueKey
-	RedRun     int64  `json:"red_run,omitempty"`      // >0 while this workflow is broken on the open task
+	SHA              string `json:"sha,omitempty"`
+	Run              int64  `json:"run,omitempty"`                // highest run index tracked for SHA
+	Reruns           int    `json:"reruns,omitempty"`             // completed RetryRun calls (err == nil && n > 0)
+	RerunErrs        int    `json:"rerun_errs,omitempty"`         // failed or 0-job RetryRun attempts
+	LastRerun        int64  `json:"last_rerun,omitempty"`         // unix ms of last rerun attempt
+	Settled          bool   `json:"settled,omitempty"`            // true once (SHA, SettledRun) is settled
+	SettledRun       int64  `json:"settled_run,omitempty"`        // run index settled
+	RunnerFaultAsked bool   `json:"runner_fault_asked,omitempty"` // settled because checkBaseFaults ended baseFaultAsked
+	NoWriterAt       int64  `json:"no_writer_at,omitempty"`       // unix ms when no project/owner prevented filing
+	NotedSHA         string `json:"noted_sha,omitempty"`          // last failing SHA filed/commented on IssueKey
+	NotedRun         int64  `json:"noted_run,omitempty"`          // last failing run index filed/commented on IssueKey
+	RedRun           int64  `json:"red_run,omitempty"`            // >0 while this workflow is broken on the open task
 }
 
 func (w *mainWorkflowState) clone() *mainWorkflowState {
@@ -100,6 +104,13 @@ func (w *mainWorkflowState) totalAttempts() int {
 		return 0
 	}
 	return w.Reruns + w.RerunErrs
+}
+
+func (w *mainWorkflowState) maxRun() int64 {
+	if w == nil {
+		return 0
+	}
+	return max(w.Run, w.RedRun, w.SettledRun, w.NotedRun)
 }
 
 // mainRecoveryState is the durable recovery bookkeeping for one repo's default
@@ -338,6 +349,7 @@ const (
 	mainVerdictFlaky
 	mainVerdictCancelled
 	mainVerdictRunnerFault
+	mainVerdictRunnerFaultHandled
 	mainVerdictSuperseded
 	mainVerdictAdvisories
 )
@@ -427,30 +439,28 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 	if !ok || f.token == "" {
 		return false
 	}
-	states, err := s.mainRecoveryStates(ctx, f.ID, repo)
+	branch := s.mainRecoveryDefaultBranch(ctx, f, repo)
+	if branch == "" {
+		return true
+	}
+	key := mainRecoverySettingKey(f.ID, repo, branch)
+	st, had, corrupt, err := s.mainRecoveryStateFor(ctx, key)
 	if err != nil {
 		if kernel.ReadFault(err) {
 			s.log.WarnContext(ctx, "main recovery: read stored state", "repo", repo, "err", err)
 		}
 		return true
 	}
-	runsByBranch, err := s.mainPushRuns(ctx, f.ID, repo, fresh)
+	branchRuns, err := s.mainPushRuns(ctx, f.ID, repo, branch, fresh)
 	if err != nil {
 		if kernel.ReadFault(err) {
 			s.log.WarnContext(ctx, "main recovery: read push runs", "repo", repo, "err", err)
 		}
 		return true
 	}
-	if len(runsByBranch) == 0 && len(states) == 0 {
+	if len(branchRuns) == 0 && !had {
 		return false
 	}
-	branch := s.mainRecoveryDefaultBranch(ctx, f, repo)
-	if branch == "" {
-		return true
-	}
-	key := mainRecoverySettingKey(f.ID, repo, branch)
-	st, had := states[branch]
-	branchRuns := runsByBranch[branch]
 	tips := mainBranchWorkflowTips(branchRuns)
 	if len(tips) == 0 {
 		return false
@@ -493,9 +503,16 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 			workLeft = true
 			if wfSt != nil && wfSt.Settled && kernel.SameSHA(wfSt.SHA, tip.latest.CommitSHA) {
 				wfSt.Settled = false
+				wfSt.RunnerFaultAsked = false
 				stateDirty = true
 			}
-			if tip.latestDone != nil && !kernel.SameSHA(tip.latestDone.CommitSHA, tip.latest.CommitSHA) {
+			// Only apply an older completed run when wfSt does not already track
+			// tip.latest or a run newer than tip.latestDone (c13047): an older
+			// success must not delete the newer SHA's retry budget or resolve its
+			// task, and an older failure must not overwrite its state.
+			wfTracksNewer := wfSt != nil && (kernel.SameSHA(wfSt.SHA, tip.latest.CommitSHA) ||
+				(tip.latestDone != nil && wfSt.maxRun() > tip.latestDone.Index))
+			if !wfTracksNewer && tip.latestDone != nil && !kernel.SameSHA(tip.latestDone.CommitSHA, tip.latest.CommitSHA) {
 				if strings.EqualFold(strings.TrimSpace(tip.latestDone.Status), "success") {
 					// Busy main (7010.8): a passing run completed before the
 					// newer pending push, so clear this workflow's red state.
@@ -557,17 +574,22 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 		wfSt := st.workflow(wfKey)
 		if !kernel.SameSHA(wfSt.SHA, r.CommitSHA) {
 			wfSt.SHA = r.CommitSHA
+			wfSt.Run = r.Index
 			wfSt.Reruns = 0
 			wfSt.RerunErrs = 0
 			wfSt.LastRerun = 0
 			wfSt.Settled = false
 			wfSt.SettledRun = 0
+			wfSt.RunnerFaultAsked = false
 			wfSt.NoWriterAt = 0
+			stateDirty = true
+		} else if r.Index > wfSt.Run {
+			wfSt.Run = r.Index
 			stateDirty = true
 		}
 		_, inFresh := fresh[r.Index]
 		if wfSt.Settled && r.Index <= wfSt.SettledRun {
-			if wfSt.RedRun == 0 {
+			if wfSt.RedRun == 0 && !wfSt.RunnerFaultAsked {
 				// Settled as advisories-only: does not block main-red resolution
 				// and still supplies latestGreen so deferred resolves retry (7124.1).
 				clearedThisPass[wfKey] = true
@@ -601,6 +623,7 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 				if ciPending(cur.Status) {
 					workLeft = true
 					wfSt.Settled = false
+					wfSt.RunnerFaultAsked = false
 					stateDirty = true
 				}
 			}
@@ -668,6 +691,16 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 		case mainVerdictRunnerFault:
 			ciMainRecoveryTotal.WithLabelValues("skipped_runner_fault").Inc()
 			workLeft = true
+		case mainVerdictRunnerFaultHandled:
+			// checkBaseFaults already filed a runner-fault task and stopped
+			// retrying (baseFaultAsked; 7481.6): settle without holding
+			// workLeft=true or treating the run as green.
+			ciMainRecoveryTotal.WithLabelValues("skipped_runner_fault").Inc()
+			wfSt.RedRun = 0
+			wfSt.Settled = true
+			wfSt.SettledRun = cur.Index
+			wfSt.RunnerFaultAsked = true
+			stateDirty = true
 		case mainVerdictSuperseded:
 			ciMainRecoveryTotal.WithLabelValues("skipped_superseded").Inc()
 			workLeft = true
@@ -678,6 +711,7 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 			wfSt.RedRun = 0
 			wfSt.Settled = true
 			wfSt.SettledRun = cur.Index
+			wfSt.RunnerFaultAsked = false
 			clearedThisPass[wfKey] = true
 			if latestGreen == nil || cur.Index > latestGreen.Index {
 				cp := *cur
@@ -696,7 +730,8 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 		}
 	}
 	if !stillRed && len(deterministicRuns) == 0 && len(rerunnableRuns) == 0 && len(unrerunnableRuns) == 0 && !st.hasUnresolvedRed() {
-		if latestGreen != nil {
+		needResolve := st.IssueKey != "" || stateDirty || corrupt
+		if latestGreen != nil && needResolve {
 			res := s.resolveMainRedTask(ctx, f, repo, branch, latestGreen.CommitSHA, *latestGreen, &st, now)
 			switch res {
 			case mainResolveRetry:
@@ -754,6 +789,10 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 						return true
 					}
 				}
+			}
+		} else if had && len(st.Workflows) == 0 && st.IssueKey == "" {
+			if err := s.deleteSetting(ctx, key); err != nil {
+				return true
 			}
 		} else if stateDirty {
 			if err := s.keepSetting(ctx, key, encodeMainRecoveryState(st)); err != nil {
@@ -878,64 +917,64 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 	return workLeft
 }
 
-// baseFaultOwnsRun reports whether checkBaseFaults (ci_base_fault.go) will
-// handle a runner-fault failure on cur: it only inspects runs within
-// baseFaultWindow (24h) on the branch's newest pushed commit, and gives up
-// (baseFaultOther) when time-limit reruns are exhausted or another non-fault
-// job failed on the same tip (6957.4, 7010.2).
-func baseFaultOwnsRun(cur ActionRun, createdFallback time.Time, branch, branchHeadSHA string, now time.Time, loadBaseFaults func() map[string]baseFault) bool {
+// baseFaultStatus reports whether checkBaseFaults (ci_base_fault.go) owns a
+// runner-fault failure on cur: it inspects runs within baseFaultWindow (24h) on
+// the branch's newest pushed commit, gives up (baseFaultOther) when time-limit
+// reruns are exhausted or another non-fault job failed (6957.4, 7010.2), and
+// marks baseFaultAsked once it filed a runner-fault task because the forge
+// cannot retry (7481.6).
+func baseFaultStatus(cur ActionRun, createdFallback time.Time, branch, branchHeadSHA string, now time.Time, loadBaseFaults func() map[string]baseFault) (owned, handled bool) {
+	if bf, ok := loadBaseFaults()[branch]; ok && kernel.SameSHA(bf.sha, cur.CommitSHA) {
+		switch bf.ended {
+		case baseFaultAsked:
+			return true, true
+		case baseFaultOther:
+			return false, false
+		}
+	}
 	created := cur.Created
 	if !validTime(created) {
 		created = createdFallback
 	}
 	if !validTime(created) || now.Sub(created) >= baseFaultWindow {
-		return false
+		return false, false
 	}
 	if !kernel.SameSHA(cur.CommitSHA, branchHeadSHA) {
-		return false
+		return false, false
 	}
-	if bf, ok := loadBaseFaults()[branch]; ok && kernel.SameSHA(bf.sha, cur.CommitSHA) && bf.ended == baseFaultOther {
-		return false
-	}
-	return true
+	return true, false
 }
 
 func (s *Service) mainRecoveryDefaultBranch(ctx context.Context, f *Forge, repo string) string {
-	// Match checkBaseFaults precedence first (6957.25); fall back to cached
-	// ci_default_branch only when live lookup fails.
-	if d := strings.TrimPrefix(s.baseDefaultBranch(ctx, f, repo), "refs/heads/"); d != "" {
-		return d
-	}
+	// Prefer cached ci_default_branch (kept fresh by recordDefaultBranch on each
+	// RecordCIHistory pass) to avoid an extra live forge lookup per pass (7481.5);
+	// fall back to live baseDefaultBranch on cache miss.
 	key := ciDefaultBranchKey + kernel.Itoa64(f.ID) + "|" + strings.ToLower(repo)
 	if v, err := s.serverSetting(ctx, s.db.R, key); err == nil && strings.TrimSpace(v) != "" {
 		return strings.TrimPrefix(strings.TrimSpace(v), "refs/heads/")
 	}
+	if d := strings.TrimPrefix(s.baseDefaultBranch(ctx, f, repo), "refs/heads/"); d != "" {
+		return d
+	}
 	return ""
 }
 
-func (s *Service) mainRecoveryStates(ctx context.Context, forgeID int64, repo string) (map[string]mainRecoveryState, error) {
-	prefix := mainRecoverySettingKey(forgeID, repo, "")
-	rows, err := s.db.R.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key >= ? AND key < ?`, prefix, prefix+"\xff")
+func (s *Service) mainRecoveryStateFor(ctx context.Context, key string) (st mainRecoveryState, had, corrupt bool, err error) {
+	var v string
+	err = s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return mainRecoveryState{}, false, false, nil
+	}
 	if err != nil {
-		return nil, err
+		return mainRecoveryState{}, false, false, err
 	}
-	defer rows.Close()
-	out := map[string]mainRecoveryState{}
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
+	if v != "" {
+		if uerr := json.Unmarshal([]byte(v), &st); uerr != nil {
+			s.log.WarnContext(ctx, "main recovery: corrupt stored state; resetting", "key", key, "err", uerr)
+			return mainRecoveryState{}, true, true, nil
 		}
-		var st mainRecoveryState
-		if v != "" {
-			if uerr := json.Unmarshal([]byte(v), &st); uerr != nil {
-				s.log.WarnContext(ctx, "main recovery: corrupt stored state; resetting", "key", k, "err", uerr)
-				st = mainRecoveryState{}
-			}
-		}
-		out[strings.TrimPrefix(k, prefix)] = st
 	}
-	return out, rows.Err()
+	return st, true, false, nil
 }
 
 func (s *Service) deleteSetting(ctx context.Context, key string) error {
@@ -954,11 +993,12 @@ func (s *Service) updateCIRunStatus(ctx context.Context, forgeID int64, repo str
 	}
 }
 
-func (s *Service) mainPushRuns(ctx context.Context, forgeID int64, repo string, fresh map[int64]ActionRun) (map[string][]ActionRun, error) {
+func (s *Service) mainPushRuns(ctx context.Context, forgeID int64, repo, branch string, fresh map[int64]ActionRun) ([]ActionRun, error) {
 	since := s.now().Add(-mainRecoveryWindow)
 	byNum := map[int64]ActionRun{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT number, workflow, ref, sha, status, created_at, event FROM ci_runs
-		WHERE forge_id = ? AND repo = ? AND event = 'push' AND created_at >= ?`, forgeID, repo, since.UnixMilli())
+		WHERE forge_id = ? AND repo = ? AND event = 'push' AND ref IN (?, ?) AND created_at >= ?`,
+		forgeID, repo, branch, "refs/heads/"+branch, since.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -977,18 +1017,77 @@ func (s *Service) mainPushRuns(ctx context.Context, forgeID int64, repo string, 
 		return nil, err
 	}
 	for _, r := range fresh {
-		if r.Event == "push" && validTime(r.Created) && r.Created.After(since) {
+		if r.Event == "push" && validTime(r.Created) && r.Created.After(since) && strings.TrimPrefix(r.PrettyRef, "refs/heads/") == branch {
 			byNum[r.Index] = r
 		}
 	}
-	out := map[string][]ActionRun{}
+	out := make([]ActionRun, 0, len(byNum))
 	for _, r := range byNum {
 		r.PrettyRef = strings.TrimPrefix(r.PrettyRef, "refs/heads/")
-		if r.PrettyRef != "" && r.CommitSHA != "" {
-			out[r.PrettyRef] = append(out[r.PrettyRef], r)
+		if r.PrettyRef == branch && r.CommitSHA != "" {
+			out = append(out, r)
 		}
 	}
 	return out, nil
+}
+
+func matchesNonClosingLogRule(l string) bool {
+	for _, r := range logRules {
+		if r.re.MatchString(l) {
+			return !r.closing
+		}
+	}
+	return false
+}
+
+// mainRecoveryLogExcerpt extracts the failing excerpt while ensuring logs with
+// more matched error lines than failingExcerpt's line cap still retain their
+// terminal failure lines before redaction and byte-tail truncation (c13048).
+func mainRecoveryLogExcerpt(log string, maxBytes int) string {
+	ex := failingExcerpt(log, 60)
+	raw := ex.Text
+	if ex.Cut {
+		lines := cleanLog(log)
+		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+			lines = lines[:len(lines)-1]
+		}
+		const (
+			headKeep = 34
+			tailKeep = 25
+		)
+		end := len(lines)
+		if end > tailKeep {
+			lastErr := -1
+			for i := end - 1; i >= 0; i-- {
+				if l := lines[i]; l != "" && matchesNonClosingLogRule(l) {
+					lastErr = i
+					break
+				}
+			}
+			if lastErr >= 0 && end-1-lastErr > tailKeep/2 {
+				end = min(end, lastErr+3)
+			}
+		}
+		start := max(0, end-tailKeep)
+		var tb strings.Builder
+		if trimmed := strings.TrimRight(raw, "\n"); trimmed != "" {
+			headLines := strings.Split(trimmed, "\n")
+			if len(headLines) > headKeep {
+				headLines = headLines[:headKeep]
+			}
+			for _, l := range headLines {
+				tb.WriteString(l)
+				tb.WriteByte('\n')
+			}
+			tb.WriteString("…\n")
+		}
+		for _, l := range lines[start:end] {
+			tb.WriteString(cutLine(l))
+			tb.WriteByte('\n')
+		}
+		raw = tb.String()
+	}
+	return strings.ToValidUTF8(excerptTailKeepLines(redactCIExcerpt(raw), maxBytes), "")
 }
 
 func buildMainFailedJob(run ActionRun, j ActionJob, tests []string, log string) mainFailedJob {
@@ -1001,8 +1100,7 @@ func buildMainFailedJob(run ActionRun, j ActionJob, tests []string, log string) 
 		Tests:    tests,
 	}
 	if strings.TrimSpace(log) != "" {
-		raw := failingExcerpt(log, 60).Text
-		fj.Excerpt = strings.ToValidUTF8(redactCIExcerpt(excerptTailKeepLines(raw, mainRecoveryExcerptMax)), "")
+		fj.Excerpt = mainRecoveryLogExcerpt(log, mainRecoveryExcerptMax)
 	}
 	return fj
 }
@@ -1104,11 +1202,12 @@ type mainJobFact struct {
 }
 
 type mainRunPolicyInput struct {
-	wfKey          string
-	run            ActionRun
-	superseded     bool
-	baseFaultOwned bool
-	jobs           []mainJobFact
+	wfKey            string
+	run              ActionRun
+	superseded       bool
+	baseFaultOwned   bool
+	baseFaultHandled bool
+	jobs             []mainJobFact
 }
 
 // classifyMainJob inspects one failed or cancelled job's log and test history
@@ -1248,7 +1347,7 @@ func decideMainRunVerdict(in mainRunPolicyInput) mainClassifiedRun {
 		case mainJobCancelledUnverified:
 			cancelledUnverified = append(cancelledUnverified, jf.job)
 		case mainJobRunnerFault:
-			if in.superseded || in.baseFaultOwned {
+			if in.superseded || in.baseFaultOwned || in.baseFaultHandled {
 				ownedRunnerFaults++
 			} else {
 				deterministic = append(deterministic, jf.job)
@@ -1278,10 +1377,16 @@ func decideMainRunVerdict(in mainRunPolicyInput) mainClassifiedRun {
 		cr.verdict = mainVerdictSuperseded
 		cr.reason = "superseded by newer push"
 	case ownedRunnerFaults > 0:
-		// checkBaseFaults owns retrying this runner fault; any collateral-cancelled
-		// sibling jobs (including deploy/release) do not override it (7200.1).
-		cr.verdict = mainVerdictRunnerFault
-		cr.reason = "runner fault"
+		// checkBaseFaults owns retrying this runner fault (or already filed a
+		// runner-fault task via baseFaultAsked); any collateral-cancelled
+		// sibling jobs (including deploy/release) do not override it (7200.1, 7481.6).
+		if in.baseFaultHandled {
+			cr.verdict = mainVerdictRunnerFaultHandled
+			cr.reason = "runner fault already reported"
+		} else {
+			cr.verdict = mainVerdictRunnerFault
+			cr.reason = "runner fault"
+		}
 	case len(flaky) > 0:
 		// Never auto-rerun flaky jobs inside a deploy/release workflow or job
 		// (6957.2, 7010.9). Collateral-cancelled downstream jobs (e.g. a deploy
@@ -1375,13 +1480,17 @@ func (s *Service) classifyMainRedRun(
 		facts = append(facts, fact)
 	}
 
-	baseFaultOwned := hasRunnerFault && !superseded && baseFaultOwnsRun(cur, createdFallback, branch, branchHeadSHA, now, loadBaseFaults)
+	var baseFaultOwned, baseFaultHandled bool
+	if hasRunnerFault && !superseded {
+		baseFaultOwned, baseFaultHandled = baseFaultStatus(cur, createdFallback, branch, branchHeadSHA, now, loadBaseFaults)
+	}
 	return decideMainRunVerdict(mainRunPolicyInput{
-		wfKey:          wfKey,
-		run:            cur,
-		superseded:     superseded,
-		baseFaultOwned: baseFaultOwned,
-		jobs:           facts,
+		wfKey:            wfKey,
+		run:              cur,
+		superseded:       superseded,
+		baseFaultOwned:   baseFaultOwned,
+		baseFaultHandled: baseFaultHandled,
+		jobs:             facts,
 	}), true
 }
 
@@ -1584,13 +1693,17 @@ func (s *Service) fileOrUpdateMainRedTask(ctx context.Context, f *Forge, repo, b
 		st.IssueKey = openKey
 		st.ResolveNoWriterAt = 0
 		st.NotedResolveKey = ""
+		commentBody := "Default-branch CI failure update.\n\n" + details
+		var err error
 		if !s.taskUrgent(ctx, SystemActor(), openKey) {
-			if _, err := s.UpdateIssue(ctx, writer, openKey, IssuePatch{AddLabels: []string{CIUrgentLabel}}); err != nil {
-				s.log.WarnContext(ctx, "main recovery: add ci-urgent label to open task", "task", openKey, "err", err)
-			}
+			// Restore ci-urgent and post the update atomically so a label write
+			// failure never settles the workflow without ci-urgent (c13049).
+			_, err = s.UpdateIssue(ctx, writer, openKey, IssuePatch{AddLabels: []string{CIUrgentLabel}, Comment: commentBody})
+		} else {
+			_, err = s.AddComment(ctx, writer, openKey, commentBody)
 		}
-		if _, err := s.AddComment(ctx, writer, openKey, "Default-branch CI failure update.\n\n"+details); err != nil {
-			s.log.WarnContext(ctx, "main recovery: comment on open main-red task", "task", openKey, "err", err)
+		if err != nil {
+			s.log.WarnContext(ctx, "main recovery: update open main-red task", "task", openKey, "err", err)
 			if errors.Is(err, ErrNotFound) {
 				st.IssueKey = ""
 				return mainTaskRetry
@@ -1647,7 +1760,8 @@ func formatMainRedDetails(repo, branch string, runs []mainClassifiedRun, workflo
 	var runRefs []string
 	firstRun := int64(0)
 	firstSHA := ""
-	for _, cr := range runs {
+	runRefsLen := 0
+	for i, cr := range runs {
 		if firstRun == 0 {
 			firstRun = cr.run.Index
 			firstSHA = cr.run.CommitSHA
@@ -1662,7 +1776,20 @@ func formatMainRedDetails(repo, branch string, runs []mainClassifiedRun, workflo
 		if cr.run.HTMLURL != "" {
 			ref += " " + faultCode(cr.run.HTMLURL)
 		}
+		sep := 0
+		if len(runRefs) > 0 {
+			sep = 2
+		}
+		if len(runRefs) > 0 && runRefsLen+sep+len(ref) > mainRecoveryRunRefsMax {
+			omittedRuns := len(runs) - i
+			runRefs = append(runRefs, fmt.Sprintf("… (+%d more run%s)", omittedRuns, kernel.PluralS(omittedRuns)))
+			break
+		}
+		if len(runRefs) == 0 && len(ref) > mainRecoveryRunRefsMax {
+			ref = kernel.TruncateBytes(ref, mainRecoveryRunRefsMax-len("…")) + "…"
+		}
 		runRefs = append(runRefs, ref)
+		runRefsLen += sep + len(ref)
 	}
 	fmt.Fprintf(&b, "Observed on %s %s at %s (%s) in run %s.\n",
 		faultCode(repo), faultCode(branch), faultCode(kernel.ShortSHA(firstSHA)), now.UTC().Format("2006-01-02 15:04 UTC"), strings.Join(runRefs, ", "))
@@ -1695,7 +1822,11 @@ func formatMainRedDetails(repo, branch string, runs []mainClassifiedRun, workflo
 		}
 	}
 	if len(rerunNotes) > 0 {
-		fmt.Fprintf(&b, "\nAutomatic recovery: %s.\n", strings.Join(rerunNotes, "; "))
+		notes := strings.Join(rerunNotes, "; ")
+		if len(notes) > mainRecoveryNotesMax {
+			notes = kernel.TruncateBytes(notes, mainRecoveryNotesMax-len("…")) + "…"
+		}
+		fmt.Fprintf(&b, "\nAutomatic recovery: %s.\n", notes)
 	}
 
 	var allJobs []mainFailedJob
@@ -1707,8 +1838,15 @@ func formatMainRedDetails(repo, branch string, runs []mainClassifiedRun, workflo
 		footer = fmt.Sprintf("\nInspect full logs with `wp ci log --repo %s --run %d`.\n", ShellWord(repo), firstRun)
 	}
 	// Reserve headroom for omission note + footer so total output never exceeds
-	// mainRecoveryDetailsMax (safely under maxCommentLen and maxDescriptionLen; 6957.21).
+	// mainRecoveryDetailsMax (safely under maxCommentLen and maxDescriptionLen; 6957.21, c13050).
 	const reserve = 256
+	maxPreamble := max(0, mainRecoveryDetailsMax-len(footer)-reserve-1024)
+	if b.Len() > maxPreamble {
+		trimmed := kernel.TruncateBytes(b.String(), max(0, maxPreamble-len("…\n")))
+		b.Reset()
+		b.WriteString(trimmed)
+		b.WriteString("…\n")
+	}
 	omitted := 0
 	for i, j := range allJobs {
 		var jb strings.Builder
