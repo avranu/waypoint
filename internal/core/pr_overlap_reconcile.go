@@ -385,7 +385,7 @@ func (s *Service) dispatchPROverlapReconcileLocked(ctx context.Context, overlapI
 			}
 			why, rerr := s.retargetPRUnlessBlocked(ctx, f, projectID, parentPR, childPR, summary)
 			if why != "" {
-				return s.downgradeBlockedStackLocked(ctx, f, projectID, row, snap, 0, prA, prB, parentPR, childPR, row.Decision, why)
+				return s.downgradeBlockedStage2ApplyLocked(ctx, projectID, row, snap, prA, prB, targetPR, otherPR, why)
 			}
 			if rerr != nil {
 				if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
@@ -1902,7 +1902,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 				childPR = freshChild
 			}
 			if why := s.prBlockedForAutoParent(ctx, parentPR, childPR); why != "" {
-				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
+				if _, derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
 					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", row.Stage, "err", derr)
 				}
 				return
@@ -1917,7 +1917,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 			}
 			why, err := s.retargetPRUnlessBlocked(ctx, f, projectID, parentPR, childPR, dec.Summary)
 			if why != "" {
-				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, applySnap, 0, prA, prB, parentPR, childPR, dec, why); derr != nil {
+				if _, derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, applySnap, 0, prA, prB, parentPR, childPR, dec, why); derr != nil {
 					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", proverlap.StageApply, "err", derr)
 				}
 				return
@@ -1977,7 +1977,7 @@ func (s *Service) handleReconcileJobFinished(ctx context.Context, jobID int64) {
 		} else {
 			why, err = s.retargetPRUnlessBlocked(ctx, f, projectID, parentPR, childPR, dec.Summary)
 			if why != "" {
-				if derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
+				if _, derr := s.downgradeBlockedStackLocked(ctx, f, projectID, row, overlapSnapshot{id: row.ID}, jobID, prA, prB, parentPR, childPR, dec, why); derr != nil {
 					s.log.WarnContext(ctx, "downgrade blocked overlap stack", "overlap", row.ID, "stage", row.Stage, "err", derr)
 				}
 				return
@@ -2808,7 +2808,7 @@ func (s *Service) stage2BlockedReasonQ(ctx context.Context, q queryer, row *prOv
 	}
 }
 
-func (s *Service) escalateRevertFailureLocked(ctx context.Context, f *Forge, projectID int64, row *prOverlapRow, jobID int64, prA, prB, parentPR, childPR *PullRequest, dec *proverlap.ReconcileDecision, rerr error) error {
+func (s *Service) escalateRevertFailureLocked(ctx context.Context, f *Forge, projectID int64, row *prOverlapRow, jobID int64, prA, prB, parentPR, childPR *PullRequest, dec *proverlap.ReconcileDecision, rerr error) bool {
 	s.log.WarnContext(ctx, "revert unpushed stage-2 stack base after urgent guard", "overlap", row.ID, "err", rerr)
 	d := downgradedKeepSeparateDecision(dec, row.Decision)
 	d.Action = proverlap.ActionStack
@@ -2816,8 +2816,7 @@ func (s *Service) escalateRevertFailureLocked(ctx context.Context, f *Forge, pro
 	d.ChildPRNumber = childPR.Number
 	d.NeedsHumanReason = fmt.Sprintf("could not revert #%d base from %s back to %s (%v)", childPR.Number, childPR.BaseRef, row.BaseRef, rerr)
 	reqID := s.askAboutPROverlap(ctx, projectID, prA, prB, &d, false)
-	s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, parentPR.ID, childPR.ID, 0, 0, reqID, 0, "", d.NeedsHumanReason, f != nil)
-	return nil
+	return s.finalizeReconciliationCAS(ctx, f, projectID, overlapSnapshot{id: row.ID}, jobID, prA, prB, &d, proverlap.StatusNeedsPerson, parentPR.ID, childPR.ID, 0, 0, reqID, 0, "", d.NeedsHumanReason, f != nil)
 }
 
 // downgradeBlockedStackLocked is the single downgrade path for blocked
@@ -2825,7 +2824,9 @@ func (s *Service) escalateRevertFailureLocked(ctx context.Context, f *Forge, pro
 // completion, and reactive ci-urgent unblock; c12891). If Stage 1 already
 // retargeted childPR onto parentPR.HeadRef, it reverts childPR's base back to
 // row.BaseRef before finalizing StatusResolved / ActionKeepSeparate.
-func (s *Service) downgradeBlockedStackLocked(ctx context.Context, f *Forge, projectID int64, row *prOverlapRow, snap overlapSnapshot, jobID int64, prA, prB, parentPR, childPR *PullRequest, dec *proverlap.ReconcileDecision, why string) error {
+// Returns committed=true only when finalizeReconciliationCAS persisted the
+// terminal downgrade or escalation.
+func (s *Service) downgradeBlockedStackLocked(ctx context.Context, f *Forge, projectID int64, row *prOverlapRow, snap overlapSnapshot, jobID int64, prA, prB, parentPR, childPR *PullRequest, dec *proverlap.ReconcileDecision, why string) (bool, error) {
 	freshParent, freshChild := parentPR, childPR
 	if p, err := s.prByID(ctx, s.db.R, parentPR.ID); err == nil {
 		freshParent = p
@@ -2840,54 +2841,61 @@ func (s *Service) downgradeBlockedStackLocked(ctx context.Context, f *Forge, pro
 			forge, ferr = s.forgeByID(ctx, prA.ForgeID)
 			if ferr != nil {
 				if jobID == 0 {
-					return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge to revert stack base: "+ferr.Error(), true)
+					return false, s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay), "read forge to revert stack base: "+ferr.Error(), true)
 				}
-				return s.escalateRevertFailureLocked(ctx, nil, projectID, row, jobID, prA, prB, freshParent, freshChild, dec, ferr)
+				return s.escalateRevertFailureLocked(ctx, nil, projectID, row, jobID, prA, prB, freshParent, freshChild, dec, ferr), nil
 			}
 		}
 		if rerr := s.revertPRBaseForReconcile(ctx, forge, projectID, freshChild, row.BaseRef, why); rerr != nil {
 			if jobID == 0 {
 				if row.Attempts+1 >= maxAttemptsForStage(row.Stage) {
-					return s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
+					return false, s.markOverlapResolvedCAS(ctx, snap, proverlap.StatusFailed,
 						fmt.Sprintf("reverting #%d base from %s back to %s failed: %v", freshChild.Number, freshChild.BaseRef, row.BaseRef, rerr))
 				}
-				return s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
+				return false, s.deferOverlapRetryCAS(ctx, snap, s.now().Add(prReconcileRetryDelay),
 					fmt.Sprintf("reverting #%d base from %s back to %s failed (will retry): %v", freshChild.Number, freshChild.BaseRef, row.BaseRef, rerr), true)
 			}
-			return s.escalateRevertFailureLocked(ctx, forge, projectID, row, jobID, prA, prB, freshParent, freshChild, dec, rerr)
+			return s.escalateRevertFailureLocked(ctx, forge, projectID, row, jobID, prA, prB, freshParent, freshChild, dec, rerr), nil
 		}
 	}
 	note := fmt.Sprintf("kept pull requests separate (skipped auto-stacking #%d onto #%d: %s)", freshChild.Number, freshParent.Number, why)
 	s.log.InfoContext(ctx, "downgrading automatic overlap stack behind blocked parent",
 		"overlap", row.ID, "stage", row.Stage, "child", freshChild.Number, "parent", freshParent.Number, "why", why)
 	downgraded := downgradedKeepSeparateDecision(dec, row.Decision)
-	s.finalizeReconciliationCAS(ctx, nil, projectID, snap, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
-	return nil
+	committed := s.finalizeReconciliationCAS(ctx, nil, projectID, snap, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+	return committed, nil
 }
 
 // downgradeBlockedConsolidateLocked is the single downgrade path for blocked
 // pre-push ActionConsolidate rows (Stage-1 completion, Stage-2 dispatch, and
-// reactive ci-urgent unblock; c12891).
-func (s *Service) downgradeBlockedConsolidateLocked(ctx context.Context, projectID int64, row *prOverlapRow, snap overlapSnapshot, jobID int64, prA, prB, keepPR, closePR *PullRequest, dec *proverlap.ReconcileDecision, why string) {
+// reactive ci-urgent unblock; c12891). Returns true when finalizeReconciliationCAS
+// committed the downgrade.
+func (s *Service) downgradeBlockedConsolidateLocked(ctx context.Context, projectID int64, row *prOverlapRow, snap overlapSnapshot, jobID int64, prA, prB, keepPR, closePR *PullRequest, dec *proverlap.ReconcileDecision, why string) bool {
 	note := fmt.Sprintf("kept pull requests separate (skipped consolidating ci-urgent #%d into non-urgent #%d: %s)", closePR.Number, keepPR.Number, why)
 	s.log.InfoContext(ctx, "downgrading automatic overlap consolidate closing urgent PR into non-urgent PR",
 		"overlap", row.ID, "stage", row.Stage, "close", closePR.Number, "keep", keepPR.Number, "why", why)
 	downgraded := downgradedKeepSeparateDecision(dec, row.Decision)
-	s.finalizeReconciliationCAS(ctx, nil, projectID, snap, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
+	return s.finalizeReconciliationCAS(ctx, nil, projectID, snap, jobID, prA, prB, &downgraded, proverlap.StatusResolved, 0, 0, 0, 0, 0, 0, "", note, false)
 }
 
 func (s *Service) downgradeBlockedStage2ApplyLocked(ctx context.Context, projectID int64, row *prOverlapRow, snap overlapSnapshot, prA, prB, targetPR, otherPR *PullRequest, why string) error {
+	var committed bool
+	var err error
 	switch row.Action {
 	case proverlap.ActionStack:
 		parentPR, childPR := stage2StackPair(row, prA, prB, targetPR, otherPR)
-		return s.downgradeBlockedStackLocked(ctx, nil, projectID, row, snap, 0, prA, prB, parentPR, childPR, row.Decision, why)
+		committed, err = s.downgradeBlockedStackLocked(ctx, nil, projectID, row, snap, 0, prA, prB, parentPR, childPR, row.Decision, why)
 	case proverlap.ActionConsolidate:
 		keepPR, closePR := stage2ConsolidatePair(row, prA, prB, targetPR, otherPR)
-		s.downgradeBlockedConsolidateLocked(ctx, projectID, row, snap, 0, prA, prB, keepPR, closePR, row.Decision, why)
-		return nil
-	default:
-		return nil
+		committed = s.downgradeBlockedConsolidateLocked(ctx, projectID, row, snap, 0, prA, prB, keepPR, closePR, row.Decision, why)
 	}
+	if committed {
+		s.nudgeLine(ctx, prA)
+		s.nudgeLine(ctx, prB)
+		s.nudgeBabysit(prA.ID, false)
+		s.nudgeBabysit(prB.ID, false)
+	}
+	return err
 }
 
 // unblockUrgentPROverlaps checks any unpushed Stage-2 ActionStack or
@@ -2996,12 +3004,7 @@ func (s *Service) unblockUrgentPROverlapLocked(ctx context.Context, overlapID in
 	}
 	if derr := s.downgradeBlockedStage2ApplyLocked(ctx, projectID, row, snapshotOf(row), prA, prB, nil, nil, why); derr != nil {
 		s.log.WarnContext(ctx, "downgrade blocked Stage-2 overlap after ci-urgent", "overlap", row.ID, "err", derr)
-		return
 	}
-	s.nudgeLine(ctx, prA)
-	s.nudgeLine(ctx, prB)
-	s.nudgeBabysit(prA.ID, false)
-	s.nudgeBabysit(prB.ID, false)
 }
 
 // retargetPRUnlessBlocked is retargetPRForReconcile for a stack nothing has
