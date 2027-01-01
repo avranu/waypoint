@@ -310,11 +310,11 @@ func readLinuxMounts() []MountCapability {
 			continue
 		}
 		bsize := uint64(st.Bsize)
-		blocks := uint64(st.Blocks)
-		bfree := uint64(st.Bfree)
-		bavail := uint64(st.Bavail)
-		files := uint64(st.Files)
-		ffree := uint64(st.Ffree)
+		blocks := uint64(st.Blocks) //nolint:unconvert // Statfs_t fields are uint32 on 32-bit Linux (386/arm)
+		bfree := uint64(st.Bfree)   //nolint:unconvert // Statfs_t fields are uint32 on 32-bit Linux (386/arm)
+		bavail := uint64(st.Bavail) //nolint:unconvert // Statfs_t fields are uint32 on 32-bit Linux (386/arm)
+		files := uint64(st.Files)   //nolint:unconvert // Statfs_t fields are uint32 on 32-bit Linux (386/arm)
+		ffree := uint64(st.Ffree)   //nolint:unconvert // Statfs_t fields are uint32 on 32-bit Linux (386/arm)
 
 		total := blocks * bsize
 		avail := bavail * bsize
