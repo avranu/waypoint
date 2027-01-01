@@ -17,12 +17,15 @@ import (
 
 var ciCmd = &command{
 	name: "ci", group: "Code and CI", args: "[SUBCOMMAND]",
-	summary:  "CI health, what is running, job logs, workflow lint (history, tests, coverage: wp report ci)",
-	examples: []string{"wp ci doctor", "wp ci status", "wp ci log 3917043"},
-	about: `doctor says whether CI and the merge lines are healthy and what to do. log
-reads any CI job's log, such as main's push run, which wp pr log can't
-reach. lint needs no server or model. History, the merge line, tests, coverage
-and suppressions are wp report ci.`,
+	summary:  "CI health, PR fleet investigation, what is running, job logs, workflow lint (history, tests, coverage: wp report ci)",
+	examples: []string{"wp ci doctor", "wp ci investigate", "wp ci status", "wp ci log 3917043"},
+	about: `doctor says whether CI and the merge lines are healthy and what to do.
+investigate runs the local-first PR fleet & merge-line verification loop
+(Stage 0 deterministic ground truth, or --run for Qwen4 -> Adversarial Qwen4 ->
+free cross-family verification with zero Claude/Gemini quota). log reads any CI
+job's log, such as main's push run, which wp pr log can't reach. lint needs no
+server or model. History, the merge line, tests, coverage and suppressions are
+wp report ci.`,
 	subs: []*command{
 		{name: "doctor", args: "[--repo OWNER/NAME]", summary: "is CI healthy? the bottleneck, what is stuck, what to do",
 			about: `A verdict (OK, WARN or PROBLEM), the bottleneck, each finding with the
@@ -30,6 +33,27 @@ command that deals with it, then the numbers per merge line and runner pool.
 No model. --repo narrows findings and numbers (not the verdict).`,
 			examples: []string{"wp ci doctor --repo Robin/juno"},
 			run:      cmdCIDoctor},
+		{name: "investigate", args: "[--run | --stage0-only | --cross-verify-only | --status | --report | --dashboard] [--repo OWNER/NAME | -A | -p PROJECT] [--limit N] [--fresh] [--detach]",
+			summary: "local-first PR fleet & merge-line investigation (0 Claude/Gemini quota)",
+			about: `Runs the evidence-grounded PR fleet, merge-line, stacking, overlap, churn,
+nudge and manual-merge investigation loop (tools/verify-loop pr-fleet).
+With no mode flag, runs --stage0-only (~15s, 0 LLM tokens): deterministic
+fleet snapshot, merge-line state, git merge-tree conflict checks, stacking
+DAG and fail-closed manual-merge hard gates.
+With --run, executes Stage 1 local Qwen4 -> Stage 2 fresh Adversarial Qwen4 ->
+Stage 3 free cross-family verifier inside :ro Docker sandboxes (0 Claude/Gemini
+quota). Writes REPORT.md, fleet-summary.json and fleet-snapshot.json to the
+scoped state dir. Report ONLY verified buckets and facts from those files;
+never promote pending_cross_verify, escalated or Stage-0 leads into verified
+manual-merge candidates.`,
+			examples: []string{
+				"wp ci investigate",
+				"wp ci investigate --run --limit 8",
+				"wp ci investigate --run -A --fresh --detach",
+				"wp ci investigate --status",
+				"wp ci investigate --report",
+			},
+			run: cmdCIInvestigate},
 		{name: "status", args: "[-v] [-p PROJECT | -A | --repo OWNER/NAME]", summary: "the runner pool and this project's runs, with finish times",
 			about: `The shared pool in a line, its alerts, then this project's runs (the repo
 here; -p, -A or --repo change that): one line each, soonest first.

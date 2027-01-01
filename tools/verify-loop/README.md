@@ -32,16 +32,18 @@ node --test tools/verify-loop/verify-loop.test.mjs tools/verify-loop/pr-fleet.te
 
 # --- PR Fleet & Merge-Line Assessment (self-startable by Qwen4 in any fresh T3 session; 0 Claude/Gemini quota) ---
 
-# Fast deterministic Stage 0 fleet snapshot (~15s, 0 LLM tokens) for current repo or --all repos:
-node tools/verify-loop/pr-fleet.mjs --stage0-only --fresh
-node tools/verify-loop/pr-fleet.mjs --stage0-only --all --fresh
+# Recommended native wp CLI entrypoint (works from any repo/directory via embedded runtime):
+wp ci investigate                                                # fast Stage 0 sweep (~15s, 0 LLM tokens) for current repo
+wp ci investigate -A --fresh                                     # Stage 0 sweep across all repos
+wp ci investigate --run --fresh --limit 8                        # multi-stage verified Qwen4 -> Adversarial Qwen4 -> free verifier (:ro Docker)
+wp ci investigate --run -A --fresh --detach --dashboard          # full multi-repo sweep in background with live dashboard
+wp ci investigate --cross-verify-only                            # resume deferred Stage 3 checks (pass -A for --all runs)
+wp ci investigate --status                                       # live progress JSON (pass -A or --state-dir for --all runs)
+wp ci investigate --report                                       # regenerate REPORT.md & fleet-summary.json
 
-# Full multi-stage verified assessment (Qwen4 -> Adversarial Qwen4 -> DeepSeek Free in :ro Docker sandbox):
-node tools/verify-loop/pr-fleet.mjs --run --fresh --limit 8              # top 8 priority PRs (front-of-line, urgent, manual-merge leads)
-node tools/verify-loop/pr-fleet.mjs --run --all --fresh --detach --dashboard   # full multi-repo sweep in background
-node tools/verify-loop/pr-fleet.mjs --cross-verify-only                  # resume only deferred Stage 3 checks (pass --all for --all runs)
-node tools/verify-loop/pr-fleet.mjs --status                             # current repo status (pass --all or --state-dir for --all runs)
-node tools/verify-loop/pr-fleet.mjs --report                             # regenerate REPORT.md & fleet-summary.json (pass --all if run with --all)
+# Direct Node script equivalent (inside Waypoint checkout):
+node tools/verify-loop/pr-fleet.mjs --stage0-only --fresh
+node tools/verify-loop/pr-fleet.mjs --run --all --fresh --detach --dashboard
 
 # --- Waypoint Request Inbox Triage ---
 

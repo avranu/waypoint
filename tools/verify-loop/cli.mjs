@@ -220,7 +220,10 @@ async function main() {
               config.stateDir,
               adapter.name === 'pr-fleet' ? 'fleet-summary.json' : 'verify-summary.json'
             ),
-            statusCommand: `node ${cliPath} --adapter ${adapter.name} --state-dir ${config.stateDir} --status`,
+            statusCommand:
+              process.env.WP_CI_INVESTIGATE === '1' && adapter.name === 'pr-fleet'
+                ? `wp ci investigate --state-dir ${config.stateDir} --status`
+                : `node ${cliPath} --adapter ${adapter.name} --state-dir ${config.stateDir} --status`,
           },
           null,
           2
