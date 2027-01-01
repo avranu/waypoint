@@ -94,7 +94,7 @@ func cmdCodeqlDoctor(c *cli, args []string) error {
 	add(checkOK, "WP_CODEQL_IMAGE", "%s", img)
 	ctx, cancel := context.WithTimeout(context.Background(), doctorCallTimeout)
 	defer cancel()
-	if err := probeCodeqlImage(ctx, img); err != nil {
+	if err := codeqlDockerClient.HasImage(ctx, img); err != nil {
 		add(checkFail, "docker image", "%v", err)
 	} else {
 		add(checkOK, "docker image", "%s is available locally", img)
@@ -463,18 +463,50 @@ var codeqlImageCache = struct {
 	at     time.Time
 }{}
 
+func sameCodeqlDocker(a, b codeqlDocker) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func isContextProbeErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	return ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
 // probeCodeqlImage is HasImage, remembered per process for
-// codeqlImageCacheTTL: a hung or absent docker is not shelled out for
-// more than once in a minute (feature registration, wp doctor).
+// codeqlImageCacheTTL so repeated feature registration and wp doctor checks
+// do not shell out to docker on every call. Probes cut short by context
+// cancellation or deadline are not cached, so a transient timeout does not
+// become a sticky missing-image result.
 func probeCodeqlImage(ctx context.Context, img string) error {
 	codeqlImageCache.mu.Lock()
-	defer codeqlImageCache.mu.Unlock()
+	client := codeqlDockerClient
 	c := &codeqlImageCache
-	if c.client != nil && c.image == img && reflect.DeepEqual(c.client, codeqlDockerClient) && time.Since(c.at) < codeqlImageCacheTTL {
-		return c.err
+	if c.client != nil && c.image == img && sameCodeqlDocker(c.client, client) && time.Since(c.at) < codeqlImageCacheTTL {
+		err := c.err
+		codeqlImageCache.mu.Unlock()
+		return err
 	}
-	err := codeqlDockerClient.HasImage(ctx, img)
-	c.client, c.image, c.err, c.at = codeqlDockerClient, img, err, time.Now()
+	codeqlImageCache.mu.Unlock()
+
+	err := client.HasImage(ctx, img)
+	if isContextProbeErr(ctx, err) {
+		return err
+	}
+
+	codeqlImageCache.mu.Lock()
+	if sameCodeqlDocker(codeqlDockerClient, client) {
+		c.client, c.image, c.err, c.at = client, img, err, time.Now()
+	}
+	codeqlImageCache.mu.Unlock()
 	return err
 }
 
@@ -500,11 +532,14 @@ func (dockerCLI) HasImage(ctx context.Context, image string) error {
 	if err != nil {
 		return codeqlUnavailable{"docker is not installed (no docker on PATH)"}
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	probeCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput() // #nosec G204 -- docker with fixed arguments; the image is the caller's
+	out, err := exec.CommandContext(probeCtx, bin, "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput() // #nosec G204 -- docker with fixed arguments; the image is the caller's
 	if err == nil {
 		return nil
+	}
+	if probeCtx.Err() != nil {
+		return fmt.Errorf("%w (%w)", codeqlUnavailable{"docker did not answer in time"}, probeCtx.Err())
 	}
 	if strings.Contains(string(out), "No such image") {
 		return codeqlUnavailable{fmt.Sprintf("docker has no image %q; pull or build it, or name another with --image or WP_CODEQL_IMAGE", image)}

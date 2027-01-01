@@ -171,17 +171,21 @@ func TestCodeqlScript(t *testing.T) {
 // fakeDocker answers for docker: it "scans" by writing canned SARIF for the
 // language into the work dir mounted at /work.
 type fakeDocker struct {
-	missing   error
-	sarif     map[string]string
-	exit      map[string]int
-	fetch     string
-	ran       [][]string
-	fetched   int
-	inspected []string
+	missing    error
+	hasImageFn func(context.Context, string) error
+	sarif      map[string]string
+	exit       map[string]int
+	fetch      string
+	ran        [][]string
+	fetched    int
+	inspected  []string
 }
 
-func (f *fakeDocker) HasImage(_ context.Context, image string) error {
+func (f *fakeDocker) HasImage(ctx context.Context, image string) error {
 	f.inspected = append(f.inspected, image)
+	if f.hasImageFn != nil {
+		return f.hasImageFn(ctx, image)
+	}
 	return f.missing
 }
 
@@ -784,6 +788,89 @@ func TestCodeqlImageProbeRememberedPerProcess(t *testing.T) {
 	}
 	if checks != 2 {
 		t.Errorf("checkCodeql emitted %d checks, want 2", checks)
+	}
+}
+
+// WP-2058 (c13002): probeCodeqlImage must not cache probes cut short by
+// context deadline or cancellation, and explicit `wp codeql doctor` always
+// probes Docker live rather than serving a cached failure.
+func TestCodeqlImageProbeDoesNotCacheContextTimeout(t *testing.T) {
+	oldDocker := codeqlDockerClient
+	t.Cleanup(func() { codeqlDockerClient = oldDocker })
+
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-timeout-test:1")
+	calls := 0
+	fd := &fakeDocker{
+		hasImageFn: func(_ context.Context, _ string) error {
+			calls++
+			if calls == 1 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		},
+	}
+	codeqlDockerClient = fd
+
+	// First runnerFeatureList times out -> reports missing image, must NOT cache.
+	if feats := runnerFeatureList(); !slices.Contains(feats, "codeql_missing_image") || slices.Contains(feats, "codeql") {
+		t.Fatalf("first runnerFeatureList on timeout = %v, want codeql_missing_image", feats)
+	}
+	// Second runnerFeatureList re-probes -> observes healthy image and caches it.
+	if feats := runnerFeatureList(); !slices.Contains(feats, "codeql") || slices.Contains(feats, "codeql_missing_image") {
+		t.Fatalf("second runnerFeatureList after timeout = %v, want codeql (timeout must not be cached)", feats)
+	}
+	if len(fd.inspected) != 2 {
+		t.Fatalf("inspected %d times after timeout+recovery, want 2", len(fd.inspected))
+	}
+	// Subsequent checkCodeql reuses the remembered healthy result.
+	var gotState string
+	checkCodeql(true, func(state, _, _ string, _ ...any) { gotState = state })
+	if gotState != checkOK {
+		t.Errorf("checkCodeql state = %q, want %q", gotState, checkOK)
+	}
+	if len(fd.inspected) != 2 {
+		t.Errorf("checkCodeql probed docker again (%d total), want 2", len(fd.inspected))
+	}
+
+	// Caller-canceled context with a non-context error (e.g. exec killed) must not be cached.
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-canceled-test:1")
+	cancelCalls := 0
+	fdCancel := &fakeDocker{
+		hasImageFn: func(ctx context.Context, _ string) error {
+			cancelCalls++
+			if ctx.Err() != nil {
+				return codeqlUnavailable{"docker is not usable: signal: killed"}
+			}
+			return nil
+		},
+	}
+	codeqlDockerClient = fdCancel
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := probeCodeqlImage(canceledCtx, "codeql-canceled-test:1"); err == nil {
+		t.Fatal("probeCodeqlImage(canceledCtx) = nil, want error")
+	}
+	if err := probeCodeqlImage(context.Background(), "codeql-canceled-test:1"); err != nil {
+		t.Fatalf("probeCodeqlImage after canceled probe = %v, want nil", err)
+	}
+	if cancelCalls != 2 {
+		t.Errorf("cancelCalls = %d, want 2", cancelCalls)
+	}
+
+	// Explicit `wp codeql doctor` always probes Docker live even after a cached
+	// definitive missing-image error from runnerFeatureList.
+	e := newEnv(t)
+	e.login()
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-doctor-live:1")
+	fdLive := &fakeDocker{missing: codeqlUnavailable{`docker has no image "codeql-doctor-live:1"`}}
+	codeqlDockerClient = fdLive
+	if feats := runnerFeatureList(); !slices.Contains(feats, "codeql_missing_image") {
+		t.Fatalf("runnerFeatureList = %v, want codeql_missing_image", feats)
+	}
+	fdLive.missing = nil
+	out, code := e.run("codeql", "doctor")
+	if code != 0 || !strings.Contains(out, "ok    docker image") {
+		t.Errorf("wp codeql doctor served stale cache: exit %d\n%s", code, out)
 	}
 }
 
