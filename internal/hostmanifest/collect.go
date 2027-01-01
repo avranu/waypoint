@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -45,6 +46,8 @@ func Disabled(getenv func(string) string) bool {
 
 // Collect gathers a sanitized host capability document via sysadmin-doctor when
 // available, degrading gracefully to pure-Go CollectFallback otherwise.
+// opts.Timeout bounds the sysadmin-doctor subprocess (so a hanging probe
+// degrades cleanly to CollectFallback); ctx bounds the overall Collect call.
 // The returned source is "sysadmin-doctor", "wp-fallback", or "disabled".
 func Collect(ctx context.Context, opts CollectOpts) (*Document, string, error) {
 	opts = normalizeOpts(opts)
@@ -124,52 +127,63 @@ func normalizeOpts(opts CollectOpts) CollectOpts {
 		opts.LookPath = exec.LookPath
 	}
 	if opts.HomeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
+		if h := trustedUserHome(); h != "" {
+			opts.HomeDir = h
+		} else if h, err := os.UserHomeDir(); err == nil {
 			opts.HomeDir = h
 		}
 	}
 	return opts
 }
 
-func findDoctor(opts CollectOpts) string {
-	candidates := []string{
-		opts.DoctorPath,
-		opts.Getenv("WP_SYSADMIN_DOCTOR"),
+// trustedUserHome returns the current user's home directory from the OS user
+// database (immune to $HOME env overrides).
+func trustedUserHome() string {
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return u.HomeDir
 	}
-	if p, err := opts.LookPath("sysadmin-doctor"); err == nil && p != "" {
-		candidates = append(candidates, p)
-	}
-	if opts.HomeDir != "" {
-		candidates = append(candidates, filepath.Join(opts.HomeDir, ".local", "bin", "sysadmin-doctor"))
-	}
-	candidates = append(candidates, "/usr/local/bin/sysadmin-doctor")
+	return ""
+}
 
-	// When a mock runner is supplied, trust an explicitly configured path without
-	// requiring it to exist on disk.
-	if opts.RunDoctor != nil {
-		for _, c := range candidates {
-			if c = strings.TrimSpace(c); c != "" {
-				return c
-			}
+// findDoctor resolves the sysadmin-doctor binary from fixed, trusted install
+// locations only. It deliberately ignores PATH, $HOME, and env-var overrides so
+// an untrusted repository or unattended session cannot redirect the probe to an
+// attacker-controlled executable and poison the shared host-manifest cache.
+func findDoctor(opts CollectOpts) string {
+	// Explicit programmatic path (used by tests; never populated from env/CLI).
+	if p := strings.TrimSpace(opts.DoctorPath); p != "" {
+		if opts.RunDoctor != nil || isTrustedExecutable(p) {
+			return p
 		}
+		return ""
+	}
+	if opts.RunDoctor != nil {
 		return "sysadmin-doctor"
 	}
 
+	candidates := []string{
+		"/usr/local/bin/sysadmin-doctor",
+		"/usr/bin/sysadmin-doctor",
+		"/opt/homebrew/bin/sysadmin-doctor",
+	}
+	if home := trustedUserHome(); home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "sysadmin-doctor"))
+	}
 	for _, c := range candidates {
-		c = strings.TrimSpace(c)
-		if c != "" && isExecutableFile(c) {
+		if isTrustedExecutable(c) {
 			return c
 		}
 	}
 	return ""
 }
 
-func isExecutableFile(path string) bool {
+func isTrustedExecutable(path string) bool {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+	perm := fi.Mode().Perm()
+	return fi.Mode().IsRegular() && perm&0o111 != 0 && perm&0o002 == 0
 }
 
 func runDoctor(ctx context.Context, bin string, runner func(context.Context, string) ([]byte, error)) ([]byte, error) {

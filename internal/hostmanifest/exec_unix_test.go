@@ -19,28 +19,37 @@ func TestRunDoctorRealExecAndBoundedBuffer(t *testing.T) {
 	if err := os.WriteFile(goodScript, []byte(body), 0o700); err != nil { // #nosec G306 -- test executable
 		t.Fatal(err)
 	}
-	if !isExecutableFile(goodScript) {
-		t.Fatalf("expected %s to be executable", goodScript)
+	if !isTrustedExecutable(goodScript) {
+		t.Fatalf("expected %s to be trusted executable", goodScript)
 	}
 	nonExec := filepath.Join(dir, "not-exec")
 	if err := os.WriteFile(nonExec, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if isExecutableFile(nonExec) || isExecutableFile(dir) {
-		t.Fatal("non-executable file or directory should fail isExecutableFile")
+	worldWritable := filepath.Join(dir, "world-writable")
+	if err := os.WriteFile(worldWritable, []byte("#!/bin/sh\n"), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worldWritable, 0o777); err != nil { // #nosec G302 -- test world-writable rejection
+		t.Fatal(err)
+	}
+	if isTrustedExecutable(nonExec) || isTrustedExecutable(dir) || isTrustedExecutable(worldWritable) {
+		t.Fatal("non-executable, directory, or world-writable file must fail isTrustedExecutable")
 	}
 
+	// Untrusted env/PATH overrides must NEVER redirect findDoctor (Audit #7583.1).
 	found := findDoctor(CollectOpts{
+		HomeDir: dir,
 		Getenv: func(k string) string {
 			if k == "WP_SYSADMIN_DOCTOR" {
 				return goodScript
 			}
 			return ""
 		},
-		LookPath: func(string) (string, error) { return "", errors.New("not on path") },
+		LookPath: func(string) (string, error) { return goodScript, nil },
 	})
-	if found != goodScript {
-		t.Fatalf("findDoctor = %q, want %q", found, goodScript)
+	if found == goodScript {
+		t.Fatalf("findDoctor must ignore WP_SYSADMIN_DOCTOR and PATH overrides, got %q", found)
 	}
 
 	doc, src, err := Collect(context.Background(), CollectOpts{

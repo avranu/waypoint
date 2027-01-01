@@ -1,6 +1,7 @@
 package hostmanifest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -178,17 +180,27 @@ func TestParseDocumentRoundTrip(t *testing.T) {
 }
 
 func TestParseDocumentValidationErrors(t *testing.T) {
+	oversized := append(
+		append([]byte(`{"schema_version":1,"host_manifest":{"hostname":"box","role":"`), bytes.Repeat([]byte("a"), maxRawDocumentBytes)...),
+		[]byte(`"}}`)...,
+	)
+	if !json.Valid(oversized) {
+		t.Fatal("oversized test fixture must be valid JSON so the size check is what rejects it")
+	}
+
 	cases := []struct {
-		name string
-		raw  []byte
+		name       string
+		raw        []byte
+		wantErr    error
+		wantSubstr string
 	}{
-		{"empty", nil},
-		{"whitespace", []byte("   \n\t ")},
-		{"invalid json", []byte("{not json")},
-		{"wrong schema_version", []byte(`{"schema_version":2,"host_manifest":{"hostname":"box"}}`)},
-		{"zero schema_version", []byte(`{"host_manifest":{"hostname":"box"}}`)},
-		{"empty hostname", []byte(`{"schema_version":1,"host_manifest":{"hostname":"  \n\t\u0000 "}}`)},
-		{"oversized", append([]byte(`{"schema_version":1,"host_manifest":{"hostname":"box","role":"`), append(make([]byte, maxRawDocumentBytes), []byte(`"}}`)...)...)},
+		{name: "empty", raw: nil, wantErr: errEmptyDocument},
+		{name: "whitespace", raw: []byte("   \n\t "), wantErr: errEmptyDocument},
+		{name: "invalid json", raw: []byte("{not json"), wantSubstr: "decode json"},
+		{name: "wrong schema_version", raw: []byte(`{"schema_version":2,"host_manifest":{"hostname":"box"}}`), wantSubstr: "unsupported schema_version"},
+		{name: "zero schema_version", raw: []byte(`{"host_manifest":{"hostname":"box"}}`), wantSubstr: "unsupported schema_version"},
+		{name: "empty hostname", raw: []byte(`{"schema_version":1,"host_manifest":{"hostname":"  \n\t\u0000 "}}`), wantErr: errEmptyHostname},
+		{name: "oversized", raw: oversized, wantErr: errDocumentTooLarge},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,8 +208,11 @@ func TestParseDocumentValidationErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
-			if tc.name == "empty hostname" && !errors.Is(err, errEmptyHostname) {
-				t.Fatalf("expected errEmptyHostname, got %v", err)
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected %v, got %v", tc.wantErr, err)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSubstr, err)
 			}
 		})
 	}
@@ -372,6 +387,33 @@ func TestCollectBehavior(t *testing.T) {
 		}
 		if err != nil || src != SourceFallback || doc == nil {
 			t.Fatalf("got (%v, %q, %v)", doc, src, err)
+		}
+	})
+
+	t.Run("doctor timeout degrades to fallback on background ctx", func(t *testing.T) {
+		doc, src, err := Collect(context.Background(), CollectOpts{
+			DoctorPath: "/mock/sysadmin-doctor",
+			Timeout:    25 * time.Millisecond,
+			Getenv:     func(string) string { return "" },
+			RunDoctor: func(ctx context.Context, bin string) ([]byte, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+		if err != nil || src != SourceFallback || doc == nil {
+			t.Fatalf("doctor timeout should degrade to fallback: got (%v, %q, %v)", doc, src, err)
+		}
+	})
+
+	t.Run("canceled parent ctx aborts Collect", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		doc, src, err := Collect(ctx, CollectOpts{
+			SkipDoctor: true,
+			Getenv:     func(string) string { return "" },
+		})
+		if !errors.Is(err, context.Canceled) || doc != nil || src != SourceFallback {
+			t.Fatalf("expected context.Canceled, got (%v, %q, %v)", doc, src, err)
 		}
 	})
 }

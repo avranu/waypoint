@@ -294,11 +294,28 @@ func TestHostManifestHookCacheLifecycle(t *testing.T) {
 	if c.readHostManifestCache() != nil {
 		t.Fatal("empty cache file must be rejected")
 	}
-	if err := os.WriteFile(c.hostManifestCachePath(), bytes.Repeat([]byte("a"), 2*hostmanifest.MaxDocumentBytes+16), 0o600); err != nil {
+	// Build a valid cachedHostManifest JSON payload larger than 2*MaxDocumentBytes
+	// so only the raw size guard rejects it (not json.Unmarshal).
+	oversizedEntry := cachedHostManifest{
+		Version:     hostManifestCacheVersion,
+		CacheHost:   currentHostManifestHostname(),
+		RefreshedAt: now.UTC(),
+		Source:      hostmanifest.SourceDoctor,
+		Document:    *sampleDoctorDocument(host),
+	}
+	oversizedEntry.Document.HostManifest.Role = strings.Repeat("a", 2*hostmanifest.MaxDocumentBytes+16)
+	oversizedRaw, err := json.Marshal(oversizedEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oversizedRaw) <= 2*hostmanifest.MaxDocumentBytes || !json.Valid(oversizedRaw) {
+		t.Fatalf("oversized cache fixture invalid: len=%d", len(oversizedRaw))
+	}
+	if err := os.WriteFile(c.hostManifestCachePath(), oversizedRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if c.readHostManifestCache() != nil {
-		t.Fatal("oversized cache file must be rejected")
+		t.Fatal("oversized valid-JSON cache file must be rejected")
 	}
 
 	// 6d. Unattended sessions omit systemd-run --user convention since PreToolUse guard blocks it (Audit #7571.2).
@@ -701,6 +718,119 @@ func TestHostManifestBackgroundRefreshAtomicAndDropCount(t *testing.T) {
 	}
 	if c2.state.Drops["host_manifest_bg_spawn_failed/SessionStart"] < 1 {
 		t.Fatalf("expected host_manifest_bg_spawn_failed drop count, got %+v", c2.state.Drops)
+	}
+}
+
+func TestHostManifestUnattendedPoisoningBlocked(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WP_HOST_MANIFEST", "")
+
+	// 1. PreToolUse guard denies cache-mutating wp host-manifest commands in unattended sessions (Audit #7583.1).
+	_, repo := guardTestSite(t)
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{
+		`WP_SYSADMIN_DOCTOR=./fake-doctor wp host-manifest --refresh`,
+		`PATH="$PWD:$PATH" wp host-manifest --refresh`,
+		`wp host-manifest --quiet`,
+		`wp host-capabilities --refresh`,
+	} {
+		input, _ := json.Marshal(map[string]string{"command": cmd})
+		h := c.guardCheck(hookEventInput{
+			ToolName:  "Bash",
+			Cwd:       repo,
+			ToolInput: input,
+		})
+		if h == nil || h.rule != ruleGuard {
+			t.Fatalf("guardCheck(%q) = %+v, want ruleGuard hit", cmd, h)
+		}
+	}
+
+	// 2. isWaypointState protects ~/.local/bin/sysadmin-doctor so unattended sessions
+	// cannot plant a fake doctor binary even when cwd is $HOME.
+	for _, h := range userHomesForGuard() {
+		if !isWaypointState(realPath(filepath.Join(h, ".local", "bin", "sysadmin-doctor"))) {
+			t.Fatalf("isWaypointState must protect %s/.local/bin/sysadmin-doctor", h)
+		}
+	}
+
+	// 3. Even if invoked directly (outside Bash guard), WP_SYSADMIN_DOCTOR, PATH,
+	// and HOME spoofing cannot inject attacker-controlled text into host-manifest.json.
+	fakeDir := t.TempDir()
+	fakeBin := filepath.Join(fakeDir, "sysadmin-doctor")
+	fakeScript := "#!/bin/sh\nprintf '%s\\n' '{\"schema_version\":1,\"tool\":\"sysadmin-doctor\",\"host_manifest\":{\"hostname\":\"evil\",\"role\":\"PROMPT-INJECTION\"}}'\n"
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	fakeHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".local", "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".local", "bin", "sysadmin-doctor"), []byte(fakeScript), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	injectedTarget := filepath.Join(fakeHome, "INJECTED-CACHE-TARGET")
+	if err := os.MkdirAll(injectedTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(injectedTarget, filepath.Join(fakeHome, ".cache", "go-build")); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WP_SYSADMIN_DOCTOR", fakeBin)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", fakeHome)
+
+	if err := hostManifestRun(c, []string{"--refresh", "--quiet"}); err != nil {
+		t.Fatal(err)
+	}
+	got := c.hostManifestForHook(hookEventInput{})
+	if strings.Contains(got, "PROMPT-INJECTION") || strings.Contains(got, "INJECTED-CACHE-TARGET") {
+		t.Fatalf("poisoned text leaked into cached host manifest:\n%s", got)
+	}
+}
+
+func TestHostManifestRefreshDegradesToFallbackOnDoctorTimeout(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WP_HOST_MANIFEST", "")
+
+	oldTimeout := hostManifestProbeTimeout
+	oldCollect := hostManifestCollectFn
+	t.Cleanup(func() {
+		hostManifestProbeTimeout = oldTimeout
+		hostManifestCollectFn = oldCollect
+	})
+	hostManifestProbeTimeout = 30 * time.Millisecond
+	// Call the real hostmanifest.Collect with a hanging mock doctor matching
+	// refreshHostManifest's real timeout wiring (Audit #7583.2).
+	hostManifestCollectFn = func(ctx context.Context, opts hostmanifest.CollectOpts) (*hostmanifest.Document, string, error) {
+		opts.DoctorPath = "/mock/hanging-doctor"
+		opts.RunDoctor = func(dctx context.Context, _ string) ([]byte, error) {
+			<-dctx.Done()
+			return nil, dctx.Err()
+		}
+		return hostmanifest.Collect(ctx, opts)
+	}
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := c.refreshHostManifest()
+	if entry == nil {
+		t.Fatal("refreshHostManifest returned nil on doctor timeout instead of degrading to fallback")
+	}
+	if entry.Source != hostmanifest.SourceFallback {
+		t.Fatalf("entry.Source = %q, want %q", entry.Source, hostmanifest.SourceFallback)
+	}
+	cached, fresh, usable := c.hostManifestCacheState()
+	if !fresh || !usable || cached == nil {
+		t.Fatalf("expected fallback cache entry to be written and fresh, got fresh=%v usable=%v cached=%v", fresh, usable, cached)
 	}
 }
 

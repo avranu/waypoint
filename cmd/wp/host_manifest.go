@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,9 +18,12 @@ const (
 	hostManifestTTL             = 15 * time.Minute
 	hostManifestMaxStale        = 24 * time.Hour
 	hostManifestRefreshCooldown = 2 * time.Minute
-	hostManifestProbeTimeout    = 3 * time.Second
 	hostManifestColdHookBudget  = 150 * time.Millisecond
 )
+
+// hostManifestProbeTimeout bounds the external sysadmin-doctor subprocess.
+// A var so tests can verify timeout-to-fallback degradation quickly.
+var hostManifestProbeTimeout = 3 * time.Second
 
 // cachedHostManifest is the local on-disk cache (~/.config/waypoint/host-manifest.json)
 // so SessionStart hooks serve fresh/stale manifests from disk without invoking
@@ -140,6 +144,17 @@ func currentHostManifestHostname() string {
 	return strings.TrimSpace(h)
 }
 
+// hostManifestHomeDir returns the user's home directory from the OS user
+// database so $HOME overrides cannot spoof cache-directory symlinks into the
+// shared host-manifest cache.
+func hostManifestHomeDir() string {
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		return u.HomeDir
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
 func (c *cli) readHostManifestCache() *cachedHostManifest {
 	if c.dir == "" {
 		return nil
@@ -178,7 +193,7 @@ func (c *cli) readHostManifestCache() *cachedHostManifest {
 			return nil
 		}
 	}
-	home, _ := os.UserHomeDir()
+	home := hostManifestHomeDir()
 	entry.Rendered = hostmanifest.Render(&entry.Document, home)
 	if strings.TrimSpace(entry.Rendered) == "" {
 		return nil
@@ -258,10 +273,11 @@ func (c *cli) writeHostManifestCache(entry *cachedHostManifest) {
 }
 
 func (c *cli) refreshHostManifest() *cachedHostManifest {
-	home, _ := os.UserHomeDir()
-	ctx, cancel := context.WithTimeout(context.Background(), hostManifestProbeTimeout)
-	defer cancel()
-	doc, src, err := hostManifestCollectFn(ctx, hostmanifest.CollectOpts{
+	home := hostManifestHomeDir()
+	// Pass context.Background() with opts.Timeout so a hanging sysadmin-doctor
+	// subprocess times out and degrades cleanly to pure-Go CollectFallback
+	// instead of canceling the parent context and aborting cache population.
+	doc, src, err := hostManifestCollectFn(context.Background(), hostmanifest.CollectOpts{
 		Timeout: hostManifestProbeTimeout,
 		HomeDir: home,
 		Version: version,
@@ -366,7 +382,7 @@ func (c *cli) hostManifestForHook(in hookEventInput) (out string) {
 		return ""
 	}
 	unattended := c.hostManifestSessionUnattended(in)
-	home, _ := os.UserHomeDir()
+	home := hostManifestHomeDir()
 	if cached, fresh, usable := c.hostManifestCacheState(); usable {
 		if !fresh {
 			c.maybeRefreshHostManifestInBackground()
@@ -385,7 +401,7 @@ func (c *cli) hostManifestForHook(in hookEventInput) (out string) {
 }
 
 func runBoundedColdHookFallback(budget time.Duration, unattended bool) (string, bool) {
-	home, _ := os.UserHomeDir()
+	home := hostManifestHomeDir()
 	collectFn := hostManifestCollectFn
 	ver := version
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
