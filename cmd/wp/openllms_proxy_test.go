@@ -48,6 +48,7 @@ func TestRunnerOpencodeProxiesThroughWaypointServerWithoutLocalKeys(t *testing.T
 		proxyAuth      string
 		proxyPath      string
 		proxyModel     string
+		proxyHadRoute  bool
 		proxyCallCount int
 	)
 
@@ -75,6 +76,7 @@ func TestRunnerOpencodeProxiesThroughWaypointServerWithoutLocalKeys(t *testing.T
 			proxyAuth = r.Header.Get("Authorization")
 			proxyPath = r.URL.Path
 			proxyModel, _ = body["model"].(string)
+			_, proxyHadRoute = body["routing"]
 			proxyCallCount++
 			mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -174,6 +176,63 @@ func TestRunnerOpencodeProxiesThroughWaypointServerWithoutLocalKeys(t *testing.T
 	mu.Lock()
 	if proxyAuth != "Bearer "+runnerToken || proxyPath != "/api/v1/runner/jobs/77/openllms/chat/completions" || proxyModel != "code" || proxyCallCount != 1 {
 		t.Fatalf("server proxy saw auth=%q path=%q model=%q count=%d", proxyAuth, proxyPath, proxyModel, proxyCallCount)
+	}
+	if proxyHadRoute {
+		t.Fatalf("loopback proxy redundantly injected routing on server-proxied request (audit #7549.3)")
+	}
+	mu.Unlock()
+
+	// Empty Model fallback (Model: "") via server proxy must also start the
+	// loopback proxy, shield runnerToken, and forward without runner-side
+	// routing injection (c13151, audit #7549.3).
+	drvEmpty, err := p.opencodeDriver(context.Background(), agentJob{
+		CLI:            "opencode",
+		Model:          "",
+		Permission:     "edit_run",
+		JobID:          77,
+		GatewayPaid:    "never",
+		GatewayWeakest: "qwen3-coder-30b",
+	}, "Fix tests", "/bin/opencode", t.TempDir())
+	if err != nil {
+		t.Fatalf("opencodeDriver(empty model) via server proxy: %v", err)
+	}
+	defer drvEmpty.close()
+	emptyCfgJSON := drvEmpty.env["OPENCODE_CONFIG_CONTENT"]
+	if strings.Contains(emptyCfgJSON, runnerToken) {
+		t.Fatalf("empty-model OPENCODE_CONFIG_CONTENT leaked runner Waypoint token: %s", emptyCfgJSON)
+	}
+	var emptyCfg struct {
+		Model    string `json:"model"`
+		Provider struct {
+			OpenLLMs struct {
+				Options struct {
+					BaseURL string `json:"baseURL"`
+					APIKey  string `json:"apiKey"`
+				} `json:"options"`
+			} `json:"openllms"`
+		} `json:"provider"`
+	}
+	if err := json.Unmarshal([]byte(emptyCfgJSON), &emptyCfg); err != nil {
+		t.Fatalf("unmarshal empty-model OPENCODE_CONFIG_CONTENT: %v", err)
+	}
+	if emptyCfg.Model != "openllms/free" || !strings.HasPrefix(emptyCfg.Provider.OpenLLMs.Options.BaseURL, "http://127.0.0.1:") {
+		t.Fatalf("empty-model config = %+v, want openllms/free via loopback proxy", emptyCfg)
+	}
+	reqEmpty, _ := http.NewRequest(http.MethodPost, emptyCfg.Provider.OpenLLMs.Options.BaseURL+"/chat/completions", strings.NewReader(`{"model":"free","messages":[{"role":"user","content":"hi"}]}`))
+	reqEmpty.Header.Set("Authorization", "Bearer "+emptyCfg.Provider.OpenLLMs.Options.APIKey)
+	reqEmpty.Header.Set("Content-Type", "application/json")
+	respEmpty, err := http.DefaultClient.Do(reqEmpty)
+	if err != nil {
+		t.Fatalf("empty-model loopback -> server proxy request: %v", err)
+	}
+	_, _ = io.ReadAll(respEmpty.Body)
+	_ = respEmpty.Body.Close()
+	mu.Lock()
+	if proxyHadRoute {
+		t.Fatalf("empty-model server-proxied request redundantly injected routing on runner side (audit #7549.3)")
+	}
+	if proxyModel != "free" || proxyCallCount != 2 {
+		t.Fatalf("empty-model proxy saw model=%q count=%d", proxyModel, proxyCallCount)
 	}
 	mu.Unlock()
 

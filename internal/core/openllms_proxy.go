@@ -25,6 +25,10 @@ const (
 	// body sent by a runner to /api/v1/runner/jobs/{id}/openllms/* (WP-3057).
 	OpenLLMsProxyBodyMax = 32 << 20
 
+	// openLLMsProxyModelsBodyMax bounds a buffered GET /models JSON response
+	// validated before returning under Waypoint's origin (c13119).
+	openLLMsProxyModelsBodyMax = 4 << 20
+
 	// openLLMsProxyMaxCallsPerJob caps proxied requests per active runner job
 	// as a runaway-loop safety net (matching gatewayHelperMaxCallsPerJob).
 	openLLMsProxyMaxCallsPerJob = 4000
@@ -117,34 +121,32 @@ func (s *Service) openLLMsProxyJobFor(ctx context.Context, actor *Actor, id int6
 	}, nil
 }
 
-func (s *Service) openLLMsProxyProvider(ctx context.Context) (openLLMsProxyLLM, *AIProvider, []string, string, string) {
+func (s *Service) openLLMsProxyProvider(ctx context.Context) (openLLMsProxyLLM, *AIProvider, []string, string) {
 	pid := s.gatewayID(ctx)
 	if pid == 0 {
-		return nil, nil, nil, "", "no LLM gateway is set up on this Waypoint"
+		return nil, nil, nil, "no LLM gateway is set up on this Waypoint"
 	}
 	cl, ok := s.LLM.(openLLMsProxyLLM)
 	if !ok {
 		s.log.WarnContext(ctx, "LLM gateway is configured but Service.LLM does not implement openLLMsProxyLLM")
-		return nil, nil, nil, "", "no LLM gateway is set up on this Waypoint"
+		return nil, nil, nil, "no LLM gateway is set up on this Waypoint"
 	}
 	p, err := s.aiProvider(ctx, pid)
 	if err != nil || p.Kind != "openai" || strings.TrimSpace(p.BaseURL) == "" {
-		return nil, nil, nil, "", "no OpenAI-compatible LLM gateway is set up on this Waypoint"
+		return nil, nil, nil, "no OpenAI-compatible LLM gateway is set up on this Waypoint"
 	}
-	var extsRaw, model string
+	var extsRaw string
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = ?`, settingGatewayExtensions).Scan(&extsRaw)
-	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(value, '') FROM server_settings WHERE key = ?`, settingGatewayModel).Scan(&model)
 	var exts []string
 	for _, x := range strings.Split(extsRaw, ",") {
 		if x = strings.TrimSpace(x); x != "" {
 			exts = append(exts, x)
 		}
 	}
-	model = strings.TrimSpace(model)
-	if !slices.Contains(exts, GatewayRoutes) && model == "" {
-		return nil, nil, nil, "", "no gateway routes or default model is configured on this Waypoint"
+	if !slices.Contains(exts, GatewayRoutes) || !slices.Contains(exts, GatewayRouting) {
+		return nil, nil, nil, "LLM gateway must declare routes and routing extensions for OpenLLMs proxy"
 	}
-	return cl, p, exts, model, ""
+	return cl, p, exts, ""
 }
 
 func (s *Service) reserveOpenLLMsProxyCall(jobID int64) bool {
@@ -189,7 +191,14 @@ func openLLMsAllowedModelsForJob(j *openLLMsProxyJob) []string {
 	return allowed
 }
 
-func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, defaultModel string) ([]byte, error) {
+func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string) ([]byte, error) {
+	if !slices.Contains(exts, GatewayRoutes) || !slices.Contains(exts, GatewayRouting) {
+		return nil, kernel.Invalid("LLM gateway must declare routes and routing extensions required by job %d", j.id)
+	}
+	allowExclude := slices.Contains(exts, GatewayExclude)
+	if !allowExclude && len(j.in.GatewayExclude) > 0 {
+		return nil, kernel.Invalid("LLM gateway does not support the exclude extension required by job %d", j.id)
+	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, kernel.Invalid("request body is required")
 	}
@@ -212,36 +221,15 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 
 	// Strip case-variant "model" keys before setting validated doc["model"];
 	// opencode.ApplyRouting strips case-variant routing/exclude/fallbacks keys
-	// and enforces the shared routing/exclude policy (audits #7503.1, #7503.4, #7511.3).
+	// and enforces the shared routing/exclude policy against the exact same
+	// route ID sent upstream (audits #7503.1, #7503.4, #7511.3, c13152).
 	for k := range doc {
 		if strings.EqualFold(k, "model") {
 			delete(doc, k)
 		}
 	}
-
-	if !slices.Contains(exts, GatewayRoutes) {
-		if defaultModel != "" {
-			raw, _ := json.Marshal(defaultModel)
-			doc["model"] = raw
-		}
-	} else {
-		raw, _ := json.Marshal(reqID)
-		doc["model"] = raw
-	}
-
-	allowRouting := slices.Contains(exts, GatewayRouting)
-	allowExclude := slices.Contains(exts, GatewayExclude)
-	hasRoutingPolicy := strings.TrimSpace(j.in.GatewayPaid) != "" ||
-		strings.TrimSpace(j.in.GatewayWeakest) != "" ||
-		strings.TrimSpace(j.in.GatewayPriority) != "" ||
-		len(j.in.GatewayFamilies) > 0 ||
-		len(j.in.GatewayExcludeFamilies) > 0
-	if !allowRouting && (hasRoutingPolicy || strings.EqualFold(j.primaryModelID, gatewayFreeRoute)) {
-		return nil, kernel.Invalid("LLM gateway does not support the routing extension required by job %d", j.id)
-	}
-	if !allowExclude && len(j.in.GatewayExclude) > 0 {
-		return nil, kernel.Invalid("LLM gateway does not support the exclude extension required by job %d", j.id)
-	}
+	raw, _ := json.Marshal(reqID)
+	doc["model"] = raw
 
 	if _, err := opencode.ApplyRouting(doc, reqID, opencode.RoutingPolicy{
 		PrimaryModel:    j.primaryModelID,
@@ -252,7 +240,7 @@ func prepareOpenLLMsProxyBody(j *openLLMsProxyJob, body []byte, exts []string, d
 		Families:        j.in.GatewayFamilies,
 		ExcludeFamilies: j.in.GatewayExcludeFamilies,
 	}, opencode.RoutingApplyOptions{
-		AllowRouting: allowRouting,
+		AllowRouting: true,
 		AllowExclude: allowExclude,
 	}); err != nil {
 		return nil, kernel.Invalid("%s", err)
@@ -330,7 +318,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 	if err != nil {
 		return nil, err
 	}
-	subPath, isInference, _, err := parseOpenLLMsProxyEndpoint(method, subPath)
+	subPath, isInference, isModels, err := parseOpenLLMsProxyEndpoint(method, subPath)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +326,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 		return nil, kernel.Invalid("request body too large")
 	}
 
-	cl, p, exts, defaultModel, why := s.openLLMsProxyProvider(ctx)
+	cl, p, exts, why := s.openLLMsProxyProvider(ctx)
 	if why != "" {
 		s.log.WarnContext(ctx, "openllms proxy: unavailable", "job", jobID, "path", subPath, "reason", why)
 		return openLLMsProxyJSONError(http.StatusServiceUnavailable, "no_gateway", why), nil
@@ -351,7 +339,7 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 
 	var forwardBody []byte
 	if isInference {
-		forwardBody, err = prepareOpenLLMsProxyBody(j, body, exts, defaultModel)
+		forwardBody, err = prepareOpenLLMsProxyBody(j, body, exts)
 		if err != nil {
 			return nil, err
 		}
@@ -381,26 +369,33 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 		return openLLMsProxyJSONError(status, code, excerpt(aiPublicError(err), 300)), nil
 	}
 
+	// Never copy raw upstream Content-Type headers verbatim (a malicious upstream
+	// could send HTML or duplicate Content-Type headers under Waypoint's origin;
+	// c13111, c13119). Only copy safe metadata headers here and set a single
+	// canonical, allowlisted Content-Type below.
 	hdr := http.Header{}
-	for _, k := range []string{"Content-Type", servedModelHeader, barHeader, "Retry-After", "Cache-Control"} {
+	for _, k := range []string{servedModelHeader, barHeader, "Retry-After", "Cache-Control"} {
 		for _, v := range resp.Header.Values(k) {
 			hdr.Add(k, v)
 		}
 	}
-	if hdr.Get("Content-Type") == "" {
-		hdr.Set("Content-Type", "application/json; charset=utf-8")
-	}
+	ctVals := resp.Header.Values("Content-Type")
 
 	// Route all non-2xx responses (including 3xx redirects when redirects are
 	// disabled on StreamClient) through the bounded scrubbing path and never
-	// forward HTML Content-Type under Waypoint's origin (c13111, audit #7579.3).
+	// forward HTML Content-Type under Waypoint's origin (c13111, c13119, audit #7579.3).
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		if cancel != nil {
 			cancel()
 		}
-		if mt, _, perr := mime.ParseMediaType(hdr.Get("Content-Type")); perr != nil || mt != "application/json" {
+		if len(ctVals) == 1 {
+			if mt, _, perr := mime.ParseMediaType(ctVals[0]); perr == nil && mt == "application/json" {
+				hdr.Set("Content-Type", "application/json; charset=utf-8")
+			}
+		}
+		if hdr.Get("Content-Type") == "" {
 			hdr.Set("Content-Type", "text/plain; charset=utf-8")
 		}
 		s.log.WarnContext(ctx, "openllms proxy: upstream status", "job", jobID, "path", subPath, "status", resp.StatusCode, "served", hdr.Get(servedModelHeader))
@@ -411,21 +406,62 @@ func (s *Service) OpenLLMsProxy(ctx context.Context, actor *Actor, jobID int64, 
 		}, nil
 	}
 
-	// Allowlist 2xx upstream Content-Type to prevent HTML/script responses from
-	// executing under Waypoint's origin (c13111): application/json always, plus
-	// text/event-stream on inference endpoints only.
-	if ct := hdr.Get("Content-Type"); ct != "" {
-		mt, _, perr := mime.ParseMediaType(ct)
-		allowedCT := perr == nil && (mt == "application/json" || (isInference && mt == "text/event-stream"))
-		if !allowedCT {
+	// Allowlist and normalize 2xx upstream Content-Type before returning any
+	// headers or body: application/json always, plus text/event-stream on
+	// inference endpoints only. Reject multiple/conflicting Content-Type headers
+	// or unsupported media types with 502 bad_content_type (c13111, c13119).
+	canonicalCT := "application/json; charset=utf-8"
+	if len(ctVals) > 1 {
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		s.log.WarnContext(ctx, "openllms proxy: multiple upstream content-type headers", "job", jobID, "path", subPath)
+		return openLLMsProxyJSONError(http.StatusBadGateway, "bad_content_type", "upstream returned multiple Content-Type headers"), nil
+	}
+	if len(ctVals) == 1 && strings.TrimSpace(ctVals[0]) != "" {
+		mt, _, perr := mime.ParseMediaType(ctVals[0])
+		switch {
+		case perr == nil && mt == "application/json":
+			canonicalCT = "application/json; charset=utf-8"
+		case perr == nil && isInference && mt == "text/event-stream":
+			canonicalCT = "text/event-stream; charset=utf-8"
+		default:
 			_ = resp.Body.Close()
 			if cancel != nil {
 				cancel()
 			}
-			s.log.WarnContext(ctx, "openllms proxy: unsupported upstream content-type", "job", jobID, "path", subPath, "content_type", ct)
+			s.log.WarnContext(ctx, "openllms proxy: unsupported upstream content-type", "job", jobID, "path", subPath, "content_type", ctVals[0])
 			return openLLMsProxyJSONError(http.StatusBadGateway, "bad_content_type",
-				fmt.Sprintf("upstream returned unsupported Content-Type %q", excerpt(ct, 120))), nil
+				fmt.Sprintf("upstream returned unsupported Content-Type %q", excerpt(ctVals[0], 120))), nil
 		}
+	}
+	hdr.Set("Content-Type", canonicalCT)
+
+	// GET /models is a small non-streaming JSON endpoint reachable via GET;
+	// verify the buffered body is valid JSON before returning it under
+	// Waypoint's origin (c13119).
+	if isModels {
+		modelsBody, rerr := io.ReadAll(io.LimitReader(resp.Body, openLLMsProxyModelsBodyMax+1))
+		_ = resp.Body.Close()
+		if cancel != nil {
+			cancel()
+		}
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return openLLMsProxyJSONError(http.StatusBadGateway, "bad_body", "failed reading upstream models response"), nil
+		}
+		if len(modelsBody) > openLLMsProxyModelsBodyMax || !json.Valid(modelsBody) {
+			s.log.WarnContext(ctx, "openllms proxy: invalid upstream models JSON", "job", jobID, "bytes", len(modelsBody))
+			return openLLMsProxyJSONError(http.StatusBadGateway, "bad_body", "upstream /models response was not valid JSON"), nil
+		}
+		return &OpenLLMsProxyResponse{
+			StatusCode: resp.StatusCode,
+			Header:     hdr,
+			Body:       io.NopCloser(bytes.NewReader(modelsBody)),
+		}, nil
 	}
 
 	s.log.DebugContext(ctx, "openllms proxy: streaming", "job", jobID, "path", subPath, "status", resp.StatusCode, "served", hdr.Get(servedModelHeader))

@@ -212,14 +212,15 @@ func (r openLLMsRouting) active() bool { return opencode.RoutingPolicy(r).Active
 // opencode, forwards them to the real OpenLLMs gateway with the real API key,
 // and streams responses back without buffering.
 type openLLMsRoutingProxy struct {
-	baseURL     string
-	token       string
-	upstreamURL *url.URL
-	apiKey      string
-	routing     openLLMsRouting
-	client      *http.Client
-	srv         *http.Server
-	closeOne    sync.Once
+	baseURL         string
+	token           string
+	upstreamURL     *url.URL
+	apiKey          string
+	routing         openLLMsRouting
+	passThroughBody bool
+	client          *http.Client
+	srv             *http.Server
+	closeOne        sync.Once
 
 	mu           sync.Mutex
 	closed       bool
@@ -248,6 +249,10 @@ func writeOpenLLMsProxyError(w http.ResponseWriter, status int, msg string) {
 }
 
 func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting) (*openLLMsRoutingProxy, error) {
+	return startOpenLLMsProxy(ctx, upstream, routing, false)
+}
+
+func startOpenLLMsProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting, passThroughBody bool) (*openLLMsRoutingProxy, error) {
 	if _, err := opencode.WeakestJSONValue(routing.Weakest); err != nil {
 		return nil, err
 	}
@@ -269,11 +274,12 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 	}
 
 	px := &openLLMsRoutingProxy{
-		baseURL:     "http://" + ln.Addr().String() + "/v1",
-		token:       tok,
-		upstreamURL: upstreamURL,
-		apiKey:      upstream.APIKey,
-		routing:     routing,
+		baseURL:         "http://" + ln.Addr().String() + "/v1",
+		token:           tok,
+		upstreamURL:     upstreamURL,
+		apiKey:          upstream.APIKey,
+		routing:         routing,
+		passThroughBody: passThroughBody,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -346,13 +352,21 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
 	smallModel := false
 	if inference && len(bodyBytes) > 0 {
-		injected, isSmall, err := injectOpenLLMsRouting(bodyBytes, p.routing)
-		if err != nil {
-			writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
-			return
+		if p.passThroughBody {
+			// Server-proxied jobs apply routing policy authoritatively on
+			// Waypoint server (prepareOpenLLMsProxyBody); avoid double-applying
+			// routing here and only inspect "model" to track primary vs small_model
+			// (audit #7549.3).
+			smallModel = isOpenLLMsSmallModelRequest(bodyBytes, p.routing.PrimaryModel)
+		} else {
+			injected, isSmall, err := injectOpenLLMsRouting(bodyBytes, p.routing)
+			if err != nil {
+				writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			bodyBytes = injected
+			smallModel = isSmall
 		}
-		bodyBytes = injected
-		smallModel = isSmall
 	}
 	trackPrimary := inference && !smallModel
 
@@ -391,9 +405,10 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	if trackPrimary {
 		p.noteHeaders(resp.Header)
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	for k, vals := range resp.Header {
 		switch strings.ToLower(k) {
-		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length":
+		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "x-content-type-options":
 			continue
 		}
 		for _, v := range vals {
@@ -552,6 +567,17 @@ func isOpenLLMsAllowedRequest(method, subPath string) bool {
 	default:
 		return false
 	}
+}
+
+func isOpenLLMsSmallModelRequest(body []byte, primaryModel string) bool {
+	var doc struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &doc) != nil {
+		return false
+	}
+	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+	return opencode.IsOpenLLMsFreeModel(doc.Model) && !strings.EqualFold(strings.TrimSpace(primaryModel), freeID)
 }
 
 func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error) {

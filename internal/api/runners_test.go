@@ -830,11 +830,15 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	if code, b := ro.do("GET", modelsPath, nil); code != http.StatusForbidden {
 		t.Fatalf("ro GET models: %d %s", code, b)
 	}
-	if pollAns.Job.Token != "" {
-		jobCl := &client{t: t, base: ts.URL, http: http.DefaultClient, token: pollAns.Job.Token}
-		if code, b := jobCl.do("POST", chatPath, validBody); code != http.StatusForbidden && code != http.StatusBadRequest {
-			t.Fatalf("job token POST: %d %s", code, b)
-		}
+	if pollAns.Job.Token == "" {
+		t.Fatalf("poll returned empty job token; cannot verify job-token refusal (c13154)")
+	}
+	jobCl := &client{t: t, base: ts.URL, http: http.DefaultClient, token: pollAns.Job.Token}
+	if code, b := jobCl.do("POST", chatPath, validBody); code != http.StatusForbidden {
+		t.Fatalf("job token POST: %d %s, want 403", code, b)
+	}
+	if code, b := jobCl.do("GET", modelsPath, nil); code != http.StatusForbidden {
+		t.Fatalf("job token GET models: %d %s, want 403", code, b)
 	}
 	if code, b := sam.do("POST", chatPath, validBody); code != http.StatusNotFound {
 		t.Fatalf("other user: %d %s", code, b)
@@ -865,6 +869,12 @@ func TestRunnerOpenLLMsProxyEndpoint(t *testing.T) {
 	}
 	if resp.Header.Get("X-Accel-Buffering") != "no" {
 		t.Fatalf("X-Accel-Buffering = %q, want no", resp.Header.Get("X-Accel-Buffering"))
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", resp.Header.Get("X-Content-Type-Options"))
+	}
+	if resp.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("Content-Security-Policy = %q, want sandboxed default-src none", resp.Header.Get("Content-Security-Policy"))
 	}
 	buf := make([]byte, 512)
 	n, err := resp.Body.Read(buf)

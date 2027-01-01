@@ -350,12 +350,20 @@ func (s *Server) runnerOpenLLMsProxy(w http.ResponseWriter, r *http.Request) (an
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	for k, vals := range resp.Header {
+		if strings.EqualFold(k, "Content-Type") {
+			if len(vals) > 0 {
+				w.Header().Set("Content-Type", vals[0])
+			}
+			continue
+		}
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+	if strings.HasPrefix(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream") {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Accel-Buffering", "no")
 	}

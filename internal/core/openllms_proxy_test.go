@@ -40,7 +40,9 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		gotAuth = r.Header.Get("Authorization")
-		gotPaths = append(gotPaths, r.Method+" "+r.URL.Path)
+		if r.URL.Path != "/v1/key" {
+			gotPaths = append(gotPaths, r.Method+" "+r.URL.Path)
+		}
 		fail503 := failWith503
 		mu.Unlock()
 
@@ -254,10 +256,14 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 		t.Fatalf("models = %d %s", mResp.StatusCode, mBody)
 	}
 
-	// Verify server-side routing enforcement and server API key sent upstream.
+	// Verify server-side routing enforcement, upstream paths (c13157), and server API key sent upstream.
 	mu.Lock()
 	if gotAuth != "Bearer "+serverKey {
 		t.Fatalf("upstream auth = %q, want Bearer <serverKey>", gotAuth)
+	}
+	wantPaths := []string{"POST /v1/chat/completions", "POST /v1/responses", "GET /v1/models"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("upstream paths = %v, want %v", gotPaths, wantPaths)
 	}
 	if len(gotBodies) != 2 {
 		t.Fatalf("gotBodies len = %d, want 2", len(gotBodies))
@@ -295,6 +301,12 @@ func TestOpenLLMsProxyFeatureAdvertisementAndStreaming(t *testing.T) {
 	if !strings.Contains(string(errBody), "no_model_at_bar") {
 		t.Fatalf("503 body lost error code: %s", errBody)
 	}
+	mu.Lock()
+	wantPathsAfter503 := []string{"POST /v1/chat/completions", "POST /v1/responses", "GET /v1/models", "POST /v1/chat/completions"}
+	if !slices.Equal(gotPaths, wantPathsAfter503) {
+		t.Fatalf("upstream paths after 503 = %v, want %v", gotPaths, wantPathsAfter503)
+	}
+	mu.Unlock()
 
 	// Non-opencode running job must fail closed.
 	claudeIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "x", Repo: "https://x.test/a/b.git"})
@@ -536,7 +548,7 @@ func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t
 		"Exclude": ["keep/*"],
 		"messages": [{"role": "user", "content": "hi"}]
 	}`)
-	gotPrimary, err := prepareOpenLLMsProxyBody(j, primaryBody, GatewayExtensions, "")
+	gotPrimary, err := prepareOpenLLMsProxyBody(j, primaryBody, GatewayExtensions)
 	if err != nil {
 		t.Fatalf("prepareOpenLLMsProxyBody(primary): %v", err)
 	}
@@ -561,7 +573,7 @@ func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t
 		"Exclude": ["x"],
 		"messages": [{"role": "user", "content": "title"}]
 	}`)
-	gotFree, err := prepareOpenLLMsProxyBody(j, freeBody, GatewayExtensions, "")
+	gotFree, err := prepareOpenLLMsProxyBody(j, freeBody, GatewayExtensions)
 	if err != nil {
 		t.Fatalf("prepareOpenLLMsProxyBody(free): %v", err)
 	}
@@ -575,9 +587,9 @@ func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t
 		}
 	}
 
-	// Audit #7503.4: gateway declaring routes+exclude (without routing) still
-	// applies GatewayExclude on primary requests that don't require routing.
-	jExclOnly := &openLLMsProxyJob{
+	// Gateway declaring routes+routing+exclude applies GatewayExclude and strips
+	// case-variant Exclude; omitting GatewayRouting fails closed.
+	jExcl := &openLLMsProxyJob{
 		id:             43,
 		primaryModelID: "code",
 		in: AgentJob{
@@ -586,20 +598,23 @@ func TestOpenLLMsProxyStripsFallbacksCaseVariantsAndKeepsExcludeWithoutRouting(t
 			GatewayExclude: []string{"bad/*"},
 		},
 	}
-	gotExclOnly, err := prepareOpenLLMsProxyBody(jExclOnly, []byte(`{"model":"code","Exclude":["smuggled/*"],"messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayExclude}, "")
+	gotExcl, err := prepareOpenLLMsProxyBody(jExcl, []byte(`{"model":"code","Exclude":["smuggled/*"],"messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayRouting, GatewayExclude})
 	if err != nil {
-		t.Fatalf("prepareOpenLLMsProxyBody(exclude-only): %v", err)
+		t.Fatalf("prepareOpenLLMsProxyBody(routes+routing+exclude): %v", err)
 	}
 	var exclDoc map[string]any
-	if err := json.Unmarshal(gotExclOnly, &exclDoc); err != nil {
-		t.Fatalf("unmarshal exclude-only: %v", err)
+	if err := json.Unmarshal(gotExcl, &exclDoc); err != nil {
+		t.Fatalf("unmarshal exclude: %v", err)
 	}
 	excl, _ := exclDoc["exclude"].([]any)
 	if len(excl) != 1 || excl[0] != "bad/*" {
-		t.Errorf("exclude without routing extension = %v, want [bad/*] (full: %s)", exclDoc["exclude"], gotExclOnly)
+		t.Errorf("exclude = %v, want [bad/*] (full: %s)", exclDoc["exclude"], gotExcl)
 	}
 	if _, exists := exclDoc["Exclude"]; exists {
-		t.Errorf("exclude-only body leaked case-variant Exclude: %s", gotExclOnly)
+		t.Errorf("body leaked case-variant Exclude: %s", gotExcl)
+	}
+	if _, err := prepareOpenLLMsProxyBody(jExcl, []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRoutes, GatewayExclude}); err == nil {
+		t.Fatal("prepareOpenLLMsProxyBody succeeded without GatewayRouting")
 	}
 }
 
@@ -680,9 +695,9 @@ func TestCIDoctorFlagsRunnerMissingOpenLLMs(t *testing.T) {
 	if f1 == nil || f1.Level != "warn" || !strings.Contains(f1.Title, "runner2") {
 		t.Fatalf("want warn runner_missing_openllms for runner2, got %+v (all findings: %+v)", f1, doc1.Findings)
 	}
-	// c13109: gateway setup remediation must include LLM_GATEWAY_MODEL or LLM_GATEWAY_EXTENSIONS=routes.
-	if !strings.Contains(f1.Next, "LLM_GATEWAY_MODEL") || !strings.Contains(f1.Next, "LLM_GATEWAY_EXTENSIONS=routes") {
-		t.Fatalf("runner_missing_openllms Next = %q, want LLM_GATEWAY_MODEL and LLM_GATEWAY_EXTENSIONS=routes", f1.Next)
+	// c13109 / c13152: gateway setup remediation must name LLM_GATEWAY_EXTENSIONS=routes,routing.
+	if !strings.Contains(f1.Next, "LLM_GATEWAY_EXTENSIONS=routes,routing") {
+		t.Fatalf("runner_missing_openllms Next = %q, want LLM_GATEWAY_EXTENSIONS=routes,routing", f1.Next)
 	}
 
 	// Configure server LLM gateway -> runner2 now gets FeatureOpenLLMs via proxy,
@@ -822,10 +837,60 @@ func TestOpenLLMsProxyGuardBranches(t *testing.T) {
 		t.Fatalf("unreachable resp = %d %s, want 502 unreachable", unreachResp.StatusCode, unreachBody)
 	}
 
-	canceledCtx, cancel := context.WithCancel(e.ctx)
-	cancel()
-	if _, err := e.s.OpenLLMsProxy(canceledCtx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`)); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled ctx err = %v, want context.Canceled", err)
+	// In-flight client-canceled context propagation (c13156): wait until the
+	// upstream gateway actually receives the request before canceling ctx,
+	// proving OpenLLMsProxy propagates cancellation through upCtx to cl.OpenLLMsProxy
+	// and returns context.Canceled instead of a 502/504 JSON error.
+	upstreamEntered := make(chan struct{})
+	upstreamCtxDone := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	blockingGW := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain request body so net/http starts background read and observes
+		// client TCP close on r.Context().Done().
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(upstreamEntered)
+		select {
+		case <-r.Context().Done():
+			close(upstreamCtxDone)
+		case <-releaseUpstream:
+		}
+	}))
+	defer func() {
+		close(releaseUpstream)
+		blockingGW.Close()
+	}()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    blockingGW.URL,
+		APIKey:     "gw-key",
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inFlightCtx, inFlightCancel := context.WithCancel(e.ctx)
+	errCh := make(chan error, 1)
+	go func() {
+		_, callErr := e.s.OpenLLMsProxy(inFlightCtx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+		errCh <- callErr
+	}()
+	select {
+	case <-upstreamEntered:
+	case <-time.After(2 * time.Second):
+		inFlightCancel()
+		t.Fatal("OpenLLMsProxy never reached upstream gateway before cancel")
+	}
+	inFlightCancel()
+	select {
+	case callErr := <-errCh:
+		if !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("in-flight canceled ctx err = %v, want context.Canceled", callErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenLLMsProxy did not return after in-flight ctx cancel")
+	}
+	select {
+	case <-upstreamCtxDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight cancel did not propagate to upstream request context")
 	}
 
 	// 4. Corrupted runner_jobs.input in SQLite surfaces "has unreadable input".
@@ -913,10 +978,15 @@ func TestOpenLLMsProxyRejectsUnenforceablePolicyAndBadUpstream(t *testing.T) {
 	}
 	for _, tc := range policyCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := prepareOpenLLMsProxyBody(&tc.job, []byte(tc.body), tc.exts, "default-model"); err == nil {
+			if _, err := prepareOpenLLMsProxyBody(&tc.job, []byte(tc.body), tc.exts); err == nil {
 				t.Fatalf("prepareOpenLLMsProxyBody(%s) succeeded, want invalid error", tc.name)
 			}
 		})
+	}
+	// Missing GatewayRoutes even with GatewayRouting must also fail closed (c13152).
+	if _, err := prepareOpenLLMsProxyBody(&openLLMsProxyJob{id: 8, primaryModelID: "free", in: AgentJob{Model: "openllms/free"}},
+		[]byte(`{"model":"free","messages":[{"role":"user","content":"hi"}]}`), []string{GatewayRouting}); err == nil {
+		t.Fatal("prepareOpenLLMsProxyBody succeeded without GatewayRoutes")
 	}
 
 	// 2. scrubOpenLLMsUpstream scrubs hostname without port (audit #7579.3).
@@ -942,6 +1012,15 @@ func TestOpenLLMsProxyRejectsUnenforceablePolicyAndBadUpstream(t *testing.T) {
 		switch m {
 		case "html200":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+		case "multi_ct":
+			w.Header().Add("Content-Type", "application/json")
+			w.Header().Add("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case "bad_models_json":
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
 		case "sse_models":
@@ -1038,6 +1117,72 @@ func TestOpenLLMsProxyRejectsUnenforceablePolicyAndBadUpstream(t *testing.T) {
 	_ = sseResp.Body.Close()
 	if sseResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(sseBody), `"bad_content_type"`) {
 		t.Fatalf("sse_models = %d %s, want 502 bad_content_type", sseResp.StatusCode, sseBody)
+	}
+
+	// Multiple/conflicting Content-Type headers -> 502 bad_content_type (c13119).
+	mu.Lock()
+	mode = "multi_ct"
+	mu.Unlock()
+	multiResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodGet, "/models", "", nil)
+	if err != nil {
+		t.Fatalf("multi_ct err: %v", err)
+	}
+	multiBody, _ := io.ReadAll(multiResp.Body)
+	_ = multiResp.Body.Close()
+	if multiResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(multiBody), `"bad_content_type"`) {
+		t.Fatalf("multi_ct = %d %s, want 502 bad_content_type", multiResp.StatusCode, multiBody)
+	}
+
+	// Non-JSON body masquerading as application/json on GET /models -> 502 bad_body (c13119).
+	mu.Lock()
+	mode = "bad_models_json"
+	mu.Unlock()
+	badJSONResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodGet, "/models", "", nil)
+	if err != nil {
+		t.Fatalf("bad_models_json err: %v", err)
+	}
+	badJSONBody, _ := io.ReadAll(badJSONResp.Body)
+	_ = badJSONResp.Body.Close()
+	if badJSONResp.StatusCode != http.StatusBadGateway || !strings.Contains(string(badJSONBody), `"bad_body"`) {
+		t.Fatalf("bad_models_json = %d %s, want 502 bad_body", badJSONResp.StatusCode, badJSONBody)
+	}
+
+	// Model-only gateway (no routes) or routes-only gateway (no routing) must NOT
+	// advertise HasOpenLLMsProxy and must return 503 no_gateway (c13152).
+	for _, tc := range []struct {
+		name string
+		exts []string
+	}{
+		{"model-only (no routes/routing)", []string{}},
+		{"routes-only (no routing)", []string{GatewayRoutes}},
+	} {
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+			BaseURL:    gw.URL,
+			APIKey:     serverKey,
+			Model:      "gpt-4o",
+			Extensions: tc.exts,
+		}); err != nil {
+			t.Fatalf("EnsureLLMGateway(%s): %v", tc.name, err)
+		}
+		if ok, err := e.s.HasOpenLLMsProxy(e.ctx, e.admin); err != nil || ok {
+			t.Fatalf("HasOpenLLMsProxy(%s) = (%v, %v), want (false, nil)", tc.name, ok, err)
+		}
+		noExtResp, err := e.s.OpenLLMsProxy(e.ctx, e.admin, job.ID, http.MethodPost, "/chat/completions", "", []byte(`{"model":"code","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatalf("OpenLLMsProxy(%s) err: %v", tc.name, err)
+		}
+		noExtBody, _ := io.ReadAll(noExtResp.Body)
+		_ = noExtResp.Body.Close()
+		if noExtResp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(noExtBody), `"no_gateway"`) {
+			t.Fatalf("OpenLLMsProxy(%s) = %d %s, want 503 no_gateway", tc.name, noExtResp.StatusCode, noExtBody)
+		}
+	}
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    gw.URL,
+		APIKey:     serverKey,
+		Extensions: GatewayExtensions,
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	// 302 redirect -> bounded, scrubbed (no serverKey, no 127.0.0.1), safe non-HTML Content-Type (7579.3).

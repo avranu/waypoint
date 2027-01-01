@@ -111,7 +111,7 @@ func (s *Service) doctorOpenLLMsRunnerFindings(ctx context.Context, actor *Actor
 	var detail, next string
 	if !hasProxy {
 		detail = "opencode/openllms/* fallback jobs (babysit rounds, reviews, audits when Claude quota is exhausted) cannot run on these runners because Waypoint server has no OpenLLMs gateway configured and the runner(s) have no local openllms-url/openllms-key."
-		next = "wp runner ls; configure Waypoint's LLM gateway (LLM_GATEWAY_URL + LLM_GATEWAY_API_KEY + LLM_GATEWAY_MODEL or LLM_GATEWAY_EXTENSIONS=routes) or local openllms-url/openllms-key"
+		next = "wp runner ls; configure Waypoint's LLM gateway (LLM_GATEWAY_URL + LLM_GATEWAY_API_KEY + LLM_GATEWAY_EXTENSIONS=routes,routing) or local openllms-url/openllms-key"
 	} else if len(oldWP) > 0 {
 		detail = fmt.Sprintf("Waypoint server's OpenLLMs proxy is available, but %s %s running an older wp without %s and no local openllms-url/openllms-key, so opencode/openllms/* fallback jobs cannot run there.",
 			strings.Join(oldWP, ", "), map[bool]string{true: "is", false: "are"}[len(oldWP) == 1], FeatureOpenLLMsProxy)

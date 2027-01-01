@@ -1503,9 +1503,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			// Place the ephemeral loopback proxy in front of server-proxied
 			// OpenLLMs calls (so the child opencode process never sees the
 			// runner's Waypoint auth token; WP-3057) and local OpenLLMs calls
-			// with active routing constraints (audit #7570.1).
-			if useOpenLLMs && (routing.active() || viaServerProxy) {
-				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+			// with active routing constraints (audit #7570.1). useOpenLLMs is
+			// unconditionally true here (normalized above when model == "").
+			if routing.active() || viaServerProxy {
+				px, perr := startOpenLLMsProxy(ctx, cfg, routing, viaServerProxy)
 				if perr != nil {
 					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
 				}

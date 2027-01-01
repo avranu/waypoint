@@ -509,23 +509,28 @@ func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {
 	}
 	// Literal setting keys keep runner below gateway in internal/coremap/groups.txt
 	// (WP-ADR151) while resolving gateway readiness in a single SQL query (audit #7487.17, #7487.20).
+	// OpenLLMs proxying requires both "routes" (named openllms/* routes like code/free)
+	// and "routing" (paid="never"/weakest/priority/families enforcement).
 	var id int64
-	var kind, baseURL, exts, model string
+	var kind, baseURL, exts string
 	err := q.QueryRowContext(ctx, `SELECT a.id, a.kind, a.base_url,
-		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_extensions'), ''),
-		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_model'), '')
+		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_extensions'), '')
 		FROM server_settings p
 		JOIN ai_providers a ON a.id = CAST(p.value AS INTEGER)
-		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL, &exts, &model)
+		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL, &exts)
 	if err != nil || id == 0 || kind != "openai" || strings.TrimSpace(baseURL) == "" {
 		return false
 	}
+	var hasRoutes, hasRouting bool
 	for x := range strings.SplitSeq(exts, ",") {
-		if strings.TrimSpace(x) == "routes" {
-			return true
+		switch strings.TrimSpace(x) {
+		case "routes":
+			hasRoutes = true
+		case "routing":
+			hasRouting = true
 		}
 	}
-	return strings.TrimSpace(model) != ""
+	return hasRoutes && hasRouting
 }
 
 // applyOpenLLMsProxyFeature grants effective FeatureOpenLLMs to a runner that
