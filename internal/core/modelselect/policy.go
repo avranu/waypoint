@@ -263,14 +263,14 @@ func NormalizePolicy(p Policy) Policy {
 }
 
 func normalizeRoleConfig(cfg RoleConfig) RoleConfig {
-	cfg.Weakest = strings.TrimSpace(cfg.Weakest)
+	cfg.Weakest = opencode.NormalizeWeakest(cfg.Weakest)
 	cfg.Effort = normalize(cfg.Effort)
 	cfg.GatewayPaid = normalize(cfg.GatewayPaid)
 	if cfg.Candidates != nil {
 		cands := slices.Clone(cfg.Candidates)
 		for i := range cands {
 			cands[i].Effort = normalize(cands[i].Effort)
-			cands[i].GatewayWeakest = strings.TrimSpace(cands[i].GatewayWeakest)
+			cands[i].GatewayWeakest = opencode.NormalizeWeakest(cands[i].GatewayWeakest)
 			cands[i].GatewayPaid = normalize(cands[i].GatewayPaid)
 		}
 		cfg.Candidates = cands
@@ -302,30 +302,10 @@ func IsValidRoleSlug(name string) bool {
 }
 
 // IsValidWeakestName reports whether name matches OpenLLMs' gateway_weakest
-// model-name rule (ASCII alphanumeric start, up to 100 safe identifier chars).
+// rule: either a single concrete model name or a comma-separated list of
+// concrete model names (up to opencode.MaxWeakestModels entries).
 func IsValidWeakestName(name string) bool {
-	if len(name) == 0 || len(name) > 100 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if i == 0 {
-			if !isAlphaNum {
-				return false
-			}
-			continue
-		}
-		if isAlphaNum {
-			continue
-		}
-		switch c {
-		case '.', '_', ':', '/', '@', '+', ' ', '-':
-		default:
-			return false
-		}
-	}
-	return true
+	return opencode.IsValidWeakestSpec(name)
 }
 
 func validGatewayPaid(v string) bool {

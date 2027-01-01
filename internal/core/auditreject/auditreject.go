@@ -10,7 +10,6 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // VerdictVerifiedCrossFamily is the prefix stored in
@@ -189,17 +188,9 @@ func VerifierMeetsStrength(verifier, finder, bar strength.Model) (bool, string) 
 	return true, ""
 }
 
-var untrustedTagRE = lazyre.New(`(?i)</?untrusted>`)
-
-func escapeUntrustedTags(s string) string {
-	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.TrimSuffix(tag, ">") + `\>`
-	})
-}
-
 func untrustedBlock(s string) string {
 	s = strings.TrimRight(s, "\n")
-	return "<untrusted>\n" + escapeUntrustedTags(s) + "\n</untrusted>"
+	return "<untrusted>\n" + kernel.EscapeUntrustedTags(s) + "\n</untrusted>"
 }
 
 // BuildPrompt renders the verification prompt with all untrusted fields safely
@@ -258,12 +249,12 @@ func BuildPrompt(fc FindingContext) string {
 	if snippet := strings.TrimRight(fc.FileSnippet, "\n"); snippet != "" {
 		fence := kernel.MarkdownFence(snippet)
 		fmt.Fprintf(&b, "\nCode around the finding location at the audited commit (untrusted data):\n<untrusted>\n%s\n%s\n%s\n</untrusted>\n",
-			fence, escapeUntrustedTags(snippet), fence)
+			fence, kernel.EscapeUntrustedTags(snippet), fence)
 	}
 	if diff := strings.TrimRight(fc.DiffExcerpt, "\n"); diff != "" {
 		fence := kernel.MarkdownFence(diff)
 		fmt.Fprintf(&b, "\nRelevant pull request diff excerpt (untrusted data):\n<untrusted>\n%sdiff\n%s\n%s\n</untrusted>\n",
-			fence, escapeUntrustedTags(diff), fence)
+			fence, kernel.EscapeUntrustedTags(diff), fence)
 	}
 	return b.String()
 }

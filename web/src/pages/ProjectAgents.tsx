@@ -201,12 +201,25 @@ function Requests({ project, onOpen }: { project: string; onOpen: (ref: string) 
                 <ChevronRight className="size-4 shrink-0 text-subtle" />
               )}
             </button>
-            {flaggedOpen && flagged.length > 0 && (
-              <ul className="border-t border-line">
-                {flagged.map((r) => (
-                  <ProjectRequestRow key={r.id} r={r} onOpen={onOpen} />
-                ))}
-              </ul>
+            {flaggedOpen && (
+              <>
+                {flagged.length > 0 ? (
+                  <ul className="border-t border-line">
+                    {flagged.map((r) => (
+                      <ProjectRequestRow key={r.id} r={r} onOpen={onOpen} />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="border-t border-line px-4 py-2.5 text-[12px] text-subtle">
+                    No held requests loaded on this page.
+                  </p>
+                )}
+                {flagged.length > 0 && flaggedCount > flagged.length && (
+                  <p className="border-t border-line px-4 py-2 text-[12px] text-subtle">
+                    Showing the newest {flagged.length} of {flaggedCount} held requests.
+                  </p>
+                )}
+              </>
             )}
           </div>
         </section>

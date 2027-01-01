@@ -49,6 +49,7 @@ const kindIcon: Record<string, React.ReactNode> = {
   automation: <Zap />,
   request: <MessageSquareText />,
   quota: <Gauge />,
+  quota_reset: <Gauge />,
   objective: <Target />,
   server: <Server />,
 }
@@ -66,6 +67,7 @@ const kindName: Record<string, [string, string]> = {
   automation: ['automation', 'automations'],
   request: ['request', 'requests'],
   quota: ['quota alert', 'quota alerts'],
+  quota_reset: ['quota reset', 'quota resets'],
   risky: ['risky command', 'risky commands'],
   token: ['sign-in', 'sign-ins'],
   deploy: ['deploy notice', 'deploy notices'],

@@ -16,6 +16,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -213,7 +214,7 @@ func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredSta
 func arbiterWeakestModelName(reviewerModel string) string {
 	s := strength.StripProviderPrefixes(reviewerModel)
 	s = strength.NormalizeClaudeDots(strength.StripBedrockClaude(s))
-	if s == "" || !gatewayWeakestRE.MatchString(s) {
+	if !opencode.IsValidWeakestModel(s) {
 		return ""
 	}
 	for _, route := range []string{"sonnet", "haiku", "opus", "grok", "claude", "anthropic", "audit", "review", "review-verify", "verify", "code", "free", "fast", "best", "smart", "cheap"} {
@@ -234,7 +235,11 @@ func stageArbiterBarWith(reviewerModel string, resolve func(strength.Model) stre
 		return trustedAuditBar
 	}
 	rev := resolve(strength.Parse(trimmed, ""))
-	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, reviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
+	// Use legacyReviewFloorBar ("deepseek-v4.1-flash") rather than
+	// reviewFloorBar so Tier-1 reviewers don't invite unranked qwen4-35b-a3b
+	// models that adjudicateStageMaxRounds immediately rejects (!arbStrength.Known())
+	// and escalates to strongVerifierBar.
+	return strength.VerifierBar(rev, strength.Model{}, trustedAuditBar, legacyReviewFloorBar, strongVerifierBar, arbiterWeakestModelName)
 }
 
 func stageArbiterRoutingWith(stageID int64, reviewerModel string, resolve func(strength.Model) strength.Model) *gatewayRouting {
@@ -455,7 +460,7 @@ func (s *Service) adjudicateStageMaxRounds(ctx context.Context, p *Project, iss 
 			// If the gateway served a model that Waypoint ranks below the bar
 			// (e.g. Tier-1 deepseek-flash against trustedAuditBar), raise the
 			// gateway bar to Tier-3 flagship on retry so it selects a stronger model.
-			if routing.weakest == trustedAuditBar || routing.weakest == reviewFloorBar {
+			if isTrustedAuditBar(routing.weakest) || isReviewFloorBar(routing.weakest) {
 				routing.weakest = strongVerifierBar
 			}
 			continue

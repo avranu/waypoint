@@ -3044,8 +3044,8 @@ type Waiting struct {
 	// concerns or misdirected (WP-2857). They are held out of the primary inbox
 	// and Total badge while awaiting agent revision, while remaining reachable
 	// for human inspection or override.
-	FlaggedRequests []*Request `json:"flagged_requests,omitempty"`
-	FlaggedCount    int        `json:"flagged_count,omitempty"`
+	FlaggedRequests []*Request `json:"flagged_requests"`
+	FlaggedCount    int        `json:"flagged_count"`
 	// Design counts the design notes and edits to approve; Review the
 	// agent-written content to review. Pulls would count pull requests
 	// asking for your review; Waypoint doesn't hold that yet, so it is 0.
@@ -3081,7 +3081,7 @@ func (s *Service) waitingOnYou(ctx context.Context, actor *Actor, project, agent
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
-	w := &Waiting{Requests: []*Request{}, Hooks: []*HookProblem{}}
+	w := &Waiting{Requests: []*Request{}, FlaggedRequests: []*Request{}, Hooks: []*HookProblem{}}
 	now := s.nowMS()
 	baseWhere := `r.user_id = ? AND r.state = 'open' AND (r.snoozed_until IS NULL OR r.snoozed_until <= ?)`
 	baseArgs := []any{actor.ID(), now}

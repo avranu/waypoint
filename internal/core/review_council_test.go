@@ -835,9 +835,17 @@ func TestMultiModelCouncilExcludesAndRouting(t *testing.T) {
 	if len(ex) > 32 {
 		t.Fatalf("2459.3: exclude list exceeded 32 globs (%d): %v", len(ex), ex)
 	}
-	for _, want := range []string{"*qwen*", "*kimi*", "*glm*", "*llama*", "*gemini*", "*deepseek*", "*claude*"} {
+	for _, want := range []string{"*qwen*", "*kimi*", "*glm*", "*llama*", "*mimo*", "*inkling*", "*solar*", "*flint*", "*gemini*", "*deepseek*", "*claude*"} {
 		if !slices.Contains(ex, want) {
 			t.Errorf("2459.3: gatewayExcludeExceptFamily(mistral) missing %q: %v", want, ex)
+		}
+	}
+	// Newly admitted reviewFloorBar non-council families (mimo, inkling, solar, flint)
+	// must be excluded on targeted council audits (7131.5).
+	dsEx := gatewayExcludeExceptFamily("deepseek")
+	for _, sample := range []string{"nvidia/inkling-2-mini", "opencode/mimo-v2.6-flash-free", "upstage/solar-mini-4-5:free", "kilo/recursive/flint-v1.1:free"} {
+		if !slices.ContainsFunc(dsEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
+			t.Errorf("7131.5: gatewayExcludeExceptFamily(deepseek) failed to exclude %q: %v", sample, dsEx)
 		}
 	}
 	if slices.Contains(ex, "*mistral*") || slices.Contains(ex, "*magistral*") {
@@ -1307,9 +1315,9 @@ func TestMultiModelCouncilMetadataStakesAndReadError(t *testing.T) {
 	rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
 	roundID, _ := rRes.LastInsertId()
 
-	// Unrecognized primary model (gateway/qwen/qwen3-coder) with no target_family.
+	// Unrecognized primary model (gateway/acme/mystery-model-1) with no target_family.
 	pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
-		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/qwen/qwen3-coder', '', 'Reviewed.', ?, 'review', ?, ?, ?)`,
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/acme/mystery-model-1', '', 'Reviewed.', ?, 'review', ?, ?, ?)`,
 		a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+1000)
 	primaryID, _ := pRes.LastInsertId()
 	_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ?, audit_at = ? WHERE id = ?`, primaryID, now, roundID)

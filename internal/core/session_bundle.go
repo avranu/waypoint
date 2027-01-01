@@ -32,6 +32,18 @@ const promptNewsSQL = `(m.step_key LIKE 'babysit:%' OR m.step_key LIKE 'stalled:
 // active audit: rows are filtered out in Go).
 const bundleMessageSQL = `(m.passive = 1 OR ` + promptNewsSQL + ` OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%')`
 
+// endedRoundNewsSQL matches queued session_messages gated by roundNewsEnded:
+// active review:/check: messages and any reqrev: bounce (including passive
+// followup="never" bounces, WP-2857).
+const endedRoundNewsSQL = `((m.passive = 0 AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')) OR m.step_key LIKE 'reqrev:%')`
+
+// isRoundBoundNews is the Go counterpart of endedRoundNewsSQL: it reports
+// whether a session_messages row is gated by roundNewsEnded.
+func isRoundBoundNews(stepKey string, passive bool) bool {
+	return strings.HasPrefix(stepKey, "reqrev:") ||
+		(!passive && (strings.HasPrefix(stepKey, "review:") || strings.HasPrefix(stepKey, "check:")))
+}
+
 // SessionBundle is pending decided requests and Waypoint news/notifications
 // ready to bundle into an active session's tool output or pre-invocation
 // context (WP-1869), avoiding wasteful standalone Stop-hook re-prompts.
@@ -194,7 +206,7 @@ func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m 
 			return false
 		}
 	}
-	if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+	if isRoundBoundNews(m.stepKey, m.passive) {
 		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
 		if err != nil {
 			s.log.WarnContext(ctx, "session bundle: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)

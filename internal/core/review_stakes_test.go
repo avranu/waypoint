@@ -273,7 +273,7 @@ func TestReviewRoundStakes(t *testing.T) {
 			t.Fatal("no normal tier")
 			return -1
 		}
-		for weakest, want := range map[string]int{reviewFloorBar: 0, "": 0, elevatedAuditBar: 1, trustedAuditBar: 1} {
+		for weakest, want := range map[string]int{reviewFloorBar: 0, legacyReviewFloorBar: 0, "": 0, elevatedAuditBar: 1, trustedAuditBar: 1} {
 			if got := barred(weakest); got != want {
 				t.Errorf("a round whose audit was held to %q: Barred = %d, want %d", weakest, got, want)
 			}

@@ -815,18 +815,9 @@ func (s *Service) notifyRequestEvent(ctx context.Context, e *Event) {
 	if e.Kind != EvRequestCreated {
 		return
 	}
-	user := dataInt(e, "for")
-	reqID := dataInt(e, "request")
-	if reqID > 0 {
+	if reqID := dataInt(e, "request"); reqID > 0 {
 		s.ensureRequestNotification(ctx, reqID)
-		return
 	}
-	ref, _ := e.Data["ref"].(string)
-	title, _ := e.Data["title"].(string)
-	agent, _ := e.Data["agent"].(string)
-	kind, _ := e.Data["kind"].(string)
-	code, _ := e.Data["code"].(string)
-	s.notifyRequestCreated(ctx, user, ref, requestNumber(code), title, agent, kind)
 }
 
 // ensureRequestNotification atomically ensures an open, unheld request has a
@@ -884,17 +875,6 @@ func requestNotificationCopy(number int, title, agent, kind string) (notifTitle,
 	}[kind]
 	who := cmp(shortAgent(agent), "An agent")
 	return code + " " + title, who + " " + lead
-}
-
-// notifyRequestCreated tells the person a request is for about it.
-func (s *Service) notifyRequestCreated(ctx context.Context, user int64, ref string, number int, title, agent, kind string) {
-	notifTitle, notifBody := requestNotificationCopy(number, title, agent, kind)
-	s.notifyURL(ctx, user, nil, NotifyRequest, notifTitle, notifBody, "/requests/"+ref)
-}
-
-func requestNumber(code string) int {
-	n, _ := strconv.Atoi(strings.TrimPrefix(code, "R-"))
-	return n
 }
 
 // shortAgent is an agent identity as people say it: the model or tool.

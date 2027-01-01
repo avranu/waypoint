@@ -378,6 +378,7 @@ func (e *env) run(args ...string) (string, int) {
 
 func TestCLIAgainstServer(t *testing.T) {
 	e := newEnv(t)
+	e.svc.AllowUnconfiguredSafetyClear = true // tests CLI against server without configuring an AI screen model
 	t.Chdir(t.TempDir())
 	t.Setenv("WAYPOINT_PROJECT", "WAYF")
 	ctx := context.Background()

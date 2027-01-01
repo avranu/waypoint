@@ -9,6 +9,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // ToolDef describes one read-only function tool exposed to a model in an
@@ -71,13 +74,10 @@ type openaiToolCall struct {
 	ArgsJSON string
 }
 
-// escapeUntrustedTags breaks every <untrusted> mark in repository content, as
-// untrustedTagRE reads them, so the content can't break out of its wrapper.
-// The mark is escaped rather than removed so a reviewer still sees the text.
+// escapeUntrustedTags breaks every <untrusted> mark in repository content via
+// the canonical kernel.EscapeUntrustedTags helper (WP-2711).
 func escapeUntrustedTags(s string) string {
-	return untrustedTagRE.ReplaceAllStringFunc(s, func(tag string) string {
-		return strings.TrimSuffix(tag, ">") + `\>`
-	})
+	return kernel.EscapeUntrustedTags(s)
 }
 
 // CompleteWithTools runs an OpenAI-compatible chat completion loop with tools
@@ -108,6 +108,15 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 	messages := []map[string]any{
 		{"role": "system", "content": system + "\nWhen you are ready to answer (with no more tool calls), reply with only a JSON object matching this schema: " + string(sb)},
 		{"role": "user", "content": prompt},
+	}
+
+	var weakestVal any
+	if a := gatewayAskOf(ctx); a != nil {
+		var err error
+		weakestVal, err = opencode.WeakestJSONValue(a.weakest)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 
 	buildBody := func(withTools, withRespFormat, plainJSON, withStreamOpts bool) map[string]any {
@@ -146,8 +155,8 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 			if a.priority != "" {
 				routing["priority"] = a.priority
 			}
-			if a.weakest != "" {
-				routing["weakest"] = a.weakest
+			if weakestVal != nil {
+				routing["weakest"] = weakestVal
 			}
 			if len(routing) > 0 {
 				body["routing"] = routing

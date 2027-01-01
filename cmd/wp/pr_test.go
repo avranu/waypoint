@@ -64,7 +64,7 @@ func TestCLIPullRequests(t *testing.T) {
 		t.Errorf("wp pr:\n%s", out)
 	}
 	out = e.wp("pr", "show", "3")
-	if !strings.Contains(out, "robin/waypoint#3  Change 3  [open]") || !strings.Contains(out, "Not ready:") || !strings.Contains(out, "checks haven't been read yet") {
+	if !strings.Contains(out, "robin/waypoint#3  <untrusted>Change 3</untrusted>  [open]") || !strings.Contains(out, "Not ready:") || !strings.Contains(out, "checks haven't been read yet") {
 		t.Errorf("wp pr show:\n%s", out)
 	}
 	if !strings.Contains(out, "Armed by Merge automatically (repo setting)") || !strings.Contains(out, "scanner/codeql on abc1233 until") {

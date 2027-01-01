@@ -1,12 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -37,38 +39,122 @@ const (
 
 var reSedPrint = lazyre.New(`^['"]?(\$|\d+)(,(\$|\d+))?p['"]?$`)
 
+// Canonical input key aliases for native Grep and Glob tools across harnesses
+// (Claude Code, OpenCode, Antigravity, Gemini CLI). Shared with hook_classifier.go
+// so nudge and classifier extraction stay in sync.
+var (
+	grepPatternKeys = []string{"pattern", "Pattern", "query", "Query"}
+	grepPathKeys    = []string{"path", "Path", "file_path", "search_path", "SearchPath", "dir_path", "directory", "Directory"}
+	globPatternKeys = []string{"pattern", "Pattern", "glob", "Glob"}
+	globPathKeys    = []string{"path", "Path", "dir_path", "directory", "Directory", "search_directory", "SearchDirectory", "directory_path", "DirectoryPath"}
+)
+
+func firstMapString(m map[string]any, keys []string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok {
+			if strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// extractSearchArgs decodes pattern and target path for canonical ToolGrep and
+// ToolGlob payloads across harnesses. ok is false for invalid JSON or non-search tools.
+func extractSearchArgs(tool string, raw json.RawMessage) (pattern, path string, ok bool) {
+	var m map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &m) != nil || m == nil {
+		return "", "", false
+	}
+	switch tool {
+	case harness.ToolGrep:
+		return firstMapString(m, grepPatternKeys), firstMapString(m, grepPathKeys), true
+	case harness.ToolGlob:
+		return firstMapString(m, globPatternKeys), firstMapString(m, globPathKeys), true
+	default:
+		return "", "", false
+	}
+}
+
+// isSingleFileTarget reports whether p names a single file rather than a
+// directory or wildcard pattern. When cwd is set (or p is absolute) and p
+// exists on disk, os.Stat decides directly (so dotted directories like my.pkg,
+// " my.pkg ", or .github stay directories); otherwise falls back to allFiles.
+func isSingleFileTarget(p, cwd string) bool {
+	if strings.TrimSpace(p) == "" || strings.HasSuffix(p, "/") || strings.HasSuffix(p, `\`) ||
+		strings.ContainsAny(p, "*?[") || (strings.Contains(p, "{") && strings.Contains(p, "}")) {
+		return false
+	}
+	if cwd != "" || filepath.IsAbs(p) {
+		if fi, err := os.Stat(bigReadPath(p, cwd)); err == nil {
+			return !fi.IsDir()
+		}
+	}
+	return allFiles([]string{p})
+}
+
 // chainStep says which step of a chain a call is, or "".
 func chainStep(tool, cmd, path string) string {
+	return chainStepIn(tool, cmd, path, "")
+}
+
+// chainStepIn classifies a tool call as stepFind, stepLook, stepWP, or "",
+// using cwd to distinguish existing directories from files on disk.
+func chainStepIn(tool, cmd, path, cwd string) string {
 	switch tool {
-	case "Read":
+	case harness.ToolRead:
 		if path != "" {
 			return stepLook
 		}
 		return ""
-	case "Bash":
+	case harness.ToolGrep:
+		if strings.TrimSpace(cmd) == "" {
+			return ""
+		}
+		if isSingleFileTarget(path, cwd) {
+			return stepLook
+		}
+		return stepFind
+	case harness.ToolGlob:
+		if strings.TrimSpace(cmd) == "" {
+			return ""
+		}
+		if isSingleFileTarget(path, cwd) {
+			return stepLook
+		}
+		base := cwd
+		if strings.TrimSpace(path) != "" {
+			base = bigReadPath(path, cwd)
+		}
+		if isSingleFileTarget(cmd, base) {
+			return stepLook
+		}
+		return stepFind
+	case harness.ToolBash:
+		if len(cmd) > 2000 {
+			return ""
+		}
+		step := ""
+		for _, seg := range shellWords(cmd) {
+			words := stripWords(seg)
+			if len(words) == 0 {
+				continue
+			}
+			prog := filepath.Base(words[0])
+			switch {
+			case prog == "wp" && len(words) > 1 && (words[1] == "code" || words[1] == "brief"):
+				return stepWP
+			case searchPattern(words) != "":
+				step = stepFind
+			case step == "" && sliceOfFile(prog, words[1:]):
+				step = stepLook
+			}
+		}
+		return step
 	default:
 		return ""
 	}
-	if len(cmd) > 2000 {
-		return ""
-	}
-	step := ""
-	for _, seg := range shellWords(cmd) {
-		words := stripWords(seg)
-		if len(words) == 0 {
-			continue
-		}
-		prog := filepath.Base(words[0])
-		switch {
-		case prog == "wp" && len(words) > 1 && (words[1] == "code" || words[1] == "brief"):
-			return stepWP
-		case searchPattern(words) != "":
-			step = stepFind
-		case step == "" && sliceOfFile(prog, words[1:]):
-			step = stepLook
-		}
-	}
-	return step
 }
 
 // sliceOfFile: the command reads part of a named file.

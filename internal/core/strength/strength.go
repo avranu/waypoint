@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // Efforts are the reasoning levels, weakest first.
@@ -30,13 +31,13 @@ const (
 // same provider lineage, and reasoning effort compared across any pair in the
 // same tier).
 //
-// Tier 1 (fast/small):  haiku, gemini-flash, gemini-helium, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
-// Tier 2 (mid/pro):     sonnet, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
+// Tier 1 (fast/small):  haiku, gemini-flash, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
+// Tier 2 (mid/pro):     sonnet, gemini-helium, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
 // Tier 3 (flagship):    opus, gemini-neon, gemini-hydrogen, gpt (GPT-5+ / Codex), o-series (o3/o4)
 // Tier 4 (apex):        fable, mythos
 var tiers = [][]string{
-	{"haiku", "gemini-flash", "gemini-helium", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
-	{"sonnet", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
+	{"haiku", "gemini-flash", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
+	{"sonnet", "gemini-helium", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
 	{"opus", "gemini-neon", "gemini-hydrogen", "gpt", "o-series"},
 	{"fable", "mythos"},
 }
@@ -503,14 +504,79 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
 }
 
+// parseBarModels parses a single model name or comma-separated weakest bar list
+// via opencode.ParseWeakest (the single weakest-list syntax parser) and parses
+// each entry individually so family-match precedence and trailing effort
+// suffixes never bleed across entries (WP-3053). Empty or malformed specs
+// return nil so VerifierBar fails closed instead of diverging from wire
+// validation.
+func parseBarModels(bar string) []Model {
+	names, ok := opencode.ParseWeakest(bar)
+	if !ok || len(names) == 0 {
+		return nil
+	}
+	out := make([]Model, 0, len(names))
+	for _, name := range names {
+		out = append(out, Parse(name, ""))
+	}
+	return out
+}
+
+// barWeakerThan reports whether any entry in trustedModels is weaker than
+// target (meaning OpenLLMs's weakest-of-list bar could admit a verifier weaker
+// than target).
+func barWeakerThan(trustedModels []Model, target Model) bool {
+	if len(trustedModels) == 0 {
+		v, _ := Compare(Model{}, target)
+		return v == Weaker
+	}
+	for _, m := range trustedModels {
+		if v, _ := Compare(m, target); v == Weaker {
+			return true
+		}
+	}
+	return false
+}
+
+// targetWeakerThanBar reports whether target is strictly weaker than every
+// entry in trustedModels (so a lower floorBar can stand in safely).
+func targetWeakerThanBar(target Model, trustedModels []Model) bool {
+	if len(trustedModels) == 0 {
+		v, _ := Compare(target, Model{})
+		return v == Weaker
+	}
+	for _, m := range trustedModels {
+		if v, _ := Compare(target, m); v != Weaker {
+			return false
+		}
+	}
+	return true
+}
+
+// minBarTier returns the lowest known tier among models, or TierUnknown when
+// models is empty or contains an unranked entry.
+func minBarTier(models []Model) int {
+	minTier := TierUnknown
+	for _, m := range models {
+		t := m.Tier()
+		if t == TierUnknown {
+			return TierUnknown
+		}
+		if minTier == TierUnknown || t < minTier {
+			minTier = t
+		}
+	}
+	return minTier
+}
+
 // VerifierBar chooses the gateway routing.weakest model bar needed for an
 // independent verifier or stage arbiter to be at least as strong as finder
 // (given optional recorded audit bar). bareModel turns a model name into a
 // concrete gateway-safe model identifier (or "" when none applies).
 func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, bareModel func(string) string) string {
-	trusted := Parse(trustedBar, "")
+	trustedModels := parseBarModels(trustedBar)
 	if finder.Known() {
-		if v, _ := Compare(trusted, finder); v == Weaker {
+		if barWeakerThan(trustedModels, finder) {
 			if bareModel != nil {
 				if bare := bareModel(finder.Name); bare != "" {
 					return bare
@@ -521,7 +587,14 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 			}
 			return trustedBar
 		}
-		if v, _ := Compare(finder, trusted); v == Weaker {
+		if targetWeakerThanBar(finder, trustedModels) {
+			// A finder weaker than every bar entry only by effort/version while
+			// still in the lowest bar entry's tier (e.g. sonnet at low effort
+			// against a Tier-2 trustedBar) stays at trustedBar rather than
+			// dropping to a lower-tier floorBar.
+			if minTier := minBarTier(trustedModels); minTier > TierUnknown && finder.Tier() >= minTier {
+				return trustedBar
+			}
 			// Tier-1 high/xhigh/max finders ask for trustedBar (Tier 2),
 			// which outranks Tier 1 at any effort without sending unrated
 			// effort-suffixed Tier-1 names to the gateway.
@@ -543,7 +616,7 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 	}
 	if IsFreeModel(finder.Name) || bar.Known() {
 		if bar.Known() {
-			if v, _ := Compare(trusted, bar); v == Weaker {
+			if barWeakerThan(trustedModels, bar) {
 				if bareModel != nil {
 					if bare := bareModel(bar.Name); bare != "" {
 						return bare

@@ -408,6 +408,20 @@ func TestPromptContextGuidanceReferencedIssuesPRsAndBranchFallback(t *testing.T)
 		t.Errorf("non-fallback SystemPromptWithContext unexpectedly included fallback warning:\n%s", sysExact)
 	}
 
+	// Generic fallback when BranchFallback is true and no branch name is known
+	// must emit a fallback notice in BuildPrompt matching SystemPromptWithContext.
+	genericPrompt, _ := BuildPrompt(Input{
+		Ref:            "WP:R-670",
+		Kind:           "question",
+		Title:          "Check fallback",
+		InspectedRepo:  "acme/waypoint",
+		InspectedRef:   "main",
+		BranchFallback: true,
+	})
+	if !strings.Contains(genericPrompt, "Inspected repo ref: acme/waypoint @ main (fallback:") {
+		t.Errorf("generic BranchFallback prompt missing fallback note:\n%s", genericPrompt)
+	}
+
 	longTitle := strings.Repeat("checksum-verification-detail-", 25) // >700 bytes, <1000 bytes
 	prompt, truncated := BuildPrompt(Input{
 		Ref:            "WP:R-669",

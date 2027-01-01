@@ -111,10 +111,11 @@ type Input struct {
 	SessionTitle string
 
 	// InspectedRepo / InspectedRef record the verified forge repository and ref
-	// that read-only repo tools are pinned to (if any). InspectedBranch is the
-	// candidate branch requested for InspectedRepo, and BranchFallback is true
-	// when that branch was not found on the forge so tools fell back to
-	// InspectedRef (e.g. default branch; WP-2857).
+	// that read-only repo tools are pinned to (if any). When BranchFallback is
+	// false, InspectedBranch matches InspectedRef (the verified branch tools
+	// read); when BranchFallback is true, InspectedBranch names the primary
+	// unpushed branch that could not be resolved on the forge so tools fell back
+	// to InspectedRef (e.g. default branch; WP-2857).
 	InspectedRepo   string
 	InspectedRef    string
 	InspectedBranch string

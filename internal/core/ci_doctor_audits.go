@@ -291,7 +291,7 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 			Detail: detail,
 			Next:   fmt.Sprintf("wp audit show %d", a.id),
 			URL:    url,
-			key:    fmt.Sprintf("stranded_audit:%d", a.id),
+			Key:    fmt.Sprintf("stranded_audit:%d", a.id),
 		})
 	}
 
@@ -989,7 +989,7 @@ func (s *Service) doctorGatewayAudits(ctx context.Context, actor *Actor, now tim
 		Title:  title,
 		Detail: strings.Join(details, " "),
 		Next:   "wp server problems; wp audit ls",
-		key:    "gateway_audit_stalled",
+		Key:    "gateway_audit_stalled",
 	}}, nil
 }
 

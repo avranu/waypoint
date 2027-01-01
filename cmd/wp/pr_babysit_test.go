@@ -41,6 +41,7 @@ func (f *noteForge) ReactTo(ctx context.Context, fg *core.Forge, repo string, n 
 
 func TestCLIBabysit(t *testing.T) {
 	e := newEnv(t)
+	e.svc.AllowUnconfiguredSafetyClear = true // tests CLI babysit flow without configuring an AI screen model
 	me := e.login()
 	fg := &noteForge{notes: []core.PRNote{
 		{ID: "701", Kind: "comment", Author: "carol", Body: "Please add a test for the empty case.", At: time.Now()},

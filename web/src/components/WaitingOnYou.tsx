@@ -247,14 +247,20 @@ export function WaitingOnYou({
                 <ChevronRight className="size-4 shrink-0 text-subtle" />
               )}
             </button>
-            {flaggedOpen && flagged.length > 0 && (
+            {flaggedOpen && (
               <>
-                <ul className="border-t border-line">
-                  {flagged.map((r) => (
-                    <WaitingRequestRow key={r.id} r={r} onOpen={onOpen} className={row} />
-                  ))}
-                </ul>
-                {flaggedCount > flagged.length && (
+                {flagged.length > 0 ? (
+                  <ul className="border-t border-line">
+                    {flagged.map((r) => (
+                      <WaitingRequestRow key={r.id} r={r} onOpen={onOpen} className={row} />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="border-t border-line px-4 py-2.5 text-[12px] text-subtle">
+                    No held requests loaded on this page.
+                  </p>
+                )}
+                {flagged.length > 0 && flaggedCount > flagged.length && (
                   <p className="border-t border-line px-4 py-2 text-[12px] text-subtle">
                     Showing the newest {flagged.length} of {flaggedCount} held requests.
                   </p>

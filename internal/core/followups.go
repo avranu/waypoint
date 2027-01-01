@@ -873,7 +873,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if strings.HasPrefix(m.stepKey, "reqrev:") || (!m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:"))) {
+			if isRoundBoundNews(m.stepKey, m.passive) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -1341,9 +1341,9 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	return task, bound
 }
 
-// messageBranch is the branch of a taskless review round a message belongs
-// to (WP-2158): bound is true only for review-round messages whose work_log
-// row has no issue_id.
+// messageBranch is the branch of a taskless review round or flagged-request
+// bounce a message belongs to (WP-2158, WP-2857): bound is true only when the
+// underlying row has no issue_id.
 func messageBranch(ctx context.Context, q queryer, stepKey string) (branch string, bound bool) {
 	kind, id := stepKeySource(stepKey)
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1352,6 +1352,14 @@ func messageBranch(ctx context.Context, q queryer, stepKey string) (branch strin
 	}
 	var roundID int64
 	switch kind {
+	case "reqrev":
+		var br string
+		if q.QueryRowContext(ctx, `SELECT coalesce(s.branch, '') FROM requests r
+			JOIN agent_sessions s ON s.id = r.session_id
+			WHERE r.id = ? AND r.issue_id IS NULL`, n).Scan(&br) != nil {
+			return "", false
+		}
+		return br, true
 	case "shipped", "review":
 		if q.QueryRowContext(ctx, `SELECT id FROM work_log WHERE id = ? AND issue_id IS NULL`, n).Scan(&roundID) != nil {
 			return "", false
@@ -1459,7 +1467,7 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 	after := s.expireRoundNewsAfterID.Load()
 	rrows, rerr := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
 		WHERE m.state = 'queued' AND m.id > ?
-		AND ((m.passive = 0 AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')) OR m.step_key LIKE 'reqrev:%')
+		AND `+endedRoundNewsSQL+`
 		ORDER BY m.id ASC LIMIT 100`, after)
 	if rerr != nil {
 		s.log.WarnContext(ctx, "ended round news to expire", "err", rerr)

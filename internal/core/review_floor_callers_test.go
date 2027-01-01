@@ -69,7 +69,7 @@ func TestNoModelAtBarSkipsOnlyTheGatewayEntries(t *testing.T) {
 		t.Errorf("%d requests reached the gateway after no_model_at_bar, want 1", len(g.bodies))
 	}
 	for i := range g.bodies {
-		if w := g.weakestOfLocked(i); w != reviewFloorBar {
+		if w := g.weakestOfLocked(i); !weakestMatches(w, reviewFloorBar) {
 			t.Errorf("request %d went without the bar: %v", i, w)
 		}
 	}
@@ -116,7 +116,7 @@ func TestFixCheckAndReplyCallersCarryTheirRouting(t *testing.T) {
 		t.Fatalf("verifyFindings: %+v", out)
 	}
 	g.mu.Lock()
-	if len(g.bodies) != 1 || g.weakestOfLocked(0) != reviewFloorBar || !strings.HasPrefix(g.ids[0], "wp-fixcheck-41-") {
+	if len(g.bodies) != 1 || !weakestMatches(g.weakestOfLocked(0), reviewFloorBar) || !strings.HasPrefix(g.ids[0], "wp-fixcheck-41-") {
 		t.Errorf("fix check's request: weakest %v, ids %v", g.weakestOfLocked(0), g.ids)
 	}
 	g.mu.Unlock()
@@ -146,7 +146,7 @@ func TestFixCheckAndReplyCallersCarryTheirRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.mu.Lock()
-	if len(g.bodies) != 1 || g.weakestOfLocked(0) != reviewFloorBar || !strings.HasPrefix(g.ids[0], "wp-reply-55-") {
+	if len(g.bodies) != 1 || !weakestMatches(g.weakestOfLocked(0), reviewFloorBar) || !strings.HasPrefix(g.ids[0], "wp-reply-55-") {
 		t.Errorf("reply's request: %d bodies, weakest %v, ids %v", len(g.bodies), g.weakestOfLocked(0), g.ids)
 	}
 	g.mu.Unlock()
@@ -284,7 +284,7 @@ func TestVerifierAtNoModelAtBarKeepsFindings(t *testing.T) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.bodies) == 0 || g.weakestOfLocked(0) != reviewFloorBar || !strings.HasPrefix(g.ids[0], "wp-verify-4-") {
+	if len(g.bodies) == 0 || !weakestMatches(g.weakestOfLocked(0), reviewFloorBar) || !strings.HasPrefix(g.ids[0], "wp-verify-4-") {
 		t.Errorf("verifier's request: weakest %v ids %v", g.weakestOfLocked(0), g.ids)
 	}
 }
@@ -325,7 +325,7 @@ func TestNoModelAtBarWithRetryAfterIsAskedAgain(t *testing.T) {
 		t.Fatalf("%d requests, want 2", len(g.bodies))
 	}
 	for i := range g.bodies {
-		if w := g.weakestOfLocked(i); w != reviewFloorBar {
+		if w := g.weakestOfLocked(i); !weakestMatches(w, reviewFloorBar) {
 			t.Errorf("request %d went without the bar: %v", i, w)
 		}
 	}
