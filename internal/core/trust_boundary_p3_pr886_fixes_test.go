@@ -1009,7 +1009,7 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		for i := 0; i < botScreenCacheMax-1; i++ {
 			e.s.botScreens.put(fmt.Sprintf("seed-%d", i), botScreenCacheEntry{
 				expiresAt: now.Add(botScreenVerdictTTL),
-			}, now.Add(-time.Duration(botScreenCacheMax-i)*time.Millisecond))
+			}, now.Add(-time.Duration(botScreenCacheMax-i)*time.Millisecond), e.s.botScreens.generation())
 		}
 		// Trigger multiple concurrent misses past capacity to verify atomic eviction under -race.
 		var wg sync.WaitGroup

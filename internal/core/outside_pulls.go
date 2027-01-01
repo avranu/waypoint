@@ -361,19 +361,23 @@ const (
 // c12917, c12920). It makes a model call on a miss: call it outside a
 // transaction.
 // botScreenConfigKey returns a fingerprint of the active task_safety model
-// configuration so cached bot-text verdicts never survive a model or fallback
-// chain change (c12208).
+// configuration — the provider, its base URL and API key, the model and the
+// fallback chain — so cached bot-text verdicts never survive a backend or
+// credential change behind the same provider id (c12208, audit 7492.3).
 func (s *Service) botScreenConfigKey(ctx context.Context) (cfgKey string, configured bool, err error) {
 	var providerID int64
 	var model, fallbacks string
-	err = s.db.R.QueryRowContext(ctx, `SELECT provider_id, model, fallbacks FROM ai_tasks WHERE task = 'task_safety'`).Scan(&providerID, &model, &fallbacks)
+	var base, apiKey string
+	err = s.db.R.QueryRowContext(ctx, `SELECT t.provider_id, t.model, t.fallbacks, coalesce(p.base_url, ''), coalesce(p.api_key, '')
+		FROM ai_tasks t LEFT JOIN ai_providers p ON p.id = t.provider_id
+		WHERE t.task = 'task_safety'`).Scan(&providerID, &model, &fallbacks, &base, &apiKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	return fmt.Sprintf("%d|%s|%s", providerID, model, fallbacks), true, nil
+	return fmt.Sprintf("%d|%s|%s|%s|%s", providerID, model, fallbacks, textHash(base), textHash(apiKey)), true, nil
 }
 
 func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, bool) {
@@ -402,6 +406,7 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 		}
 		return nil, false
 	}
+	gen := s.botScreens.generation()
 	ans, _, err := s.screenWith(ctx, "relayed-bot-text", &screenInput{title: "Relayed review bot text", desc: text, textAgent: "relayed review bot", hash: textKey}, false)
 	now = s.now()
 	entry := botScreenCacheEntry{expiresAt: now.Add(botScreenVerdictTTL)}
@@ -417,7 +422,7 @@ func (s *Service) botTextScreen(ctx context.Context, text string) ([]string, boo
 			entry.why = cmp(clipRunes(strings.Join(strings.Fields(ans.Reason), " "), 300), "flagged "+strings.Join(flags, ", "))
 		}
 	}
-	s.botScreens.put(cacheKey, entry, now)
+	s.botScreens.put(cacheKey, entry, now, gen)
 	if entry.why != "" {
 		return []string{entry.why}, entry.transient
 	}
