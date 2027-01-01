@@ -613,9 +613,16 @@ func (s *Service) parkBabysitWith(ctx context.Context, b *Babysit, pr *PullReque
 			r.ParkNamed = open
 		}
 	}
-	r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
-	if len(r.WaitsOn) == 0 && len(unverifiedFindings) == 0 && !parkedChurn {
-		r.WaitsOn = s.sharedWaits(ctx, pr, liftChecks)
+	if churnEscalation {
+		// A Waypoint-generated CHURN HOLD escalation must ask the PR's owner
+		// for a `wp pr diagnose` verdict rather than letting an unrelated
+		// request ID mentioned in the agent's prose hijack r.WaitsOn (7522.2).
+		r.WaitsOn = nil
+	} else {
+		r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
+		if len(r.WaitsOn) == 0 && len(unverifiedFindings) == 0 && !parkedChurn {
+			r.WaitsOn = s.sharedWaits(ctx, pr, liftChecks)
+		}
 	}
 	r.ParkedChecks = slices.Clone(liftChecks)
 	// A diagnosis answers neither an agent's question nor a request, except
@@ -635,6 +642,8 @@ func (s *Service) parkBabysitWith(ctx context.Context, b *Babysit, pr *PullReque
 				r.RestUntil = until.Add(time.Minute)
 			}
 		}
+	} else {
+		r.RestedAt, r.RestUntil = time.Time{}, time.Time{}
 	}
 	raw, _ := json.Marshal(b.Rounds)
 	rounds := string(raw)

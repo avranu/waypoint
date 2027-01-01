@@ -2108,4 +2108,132 @@ func TestChurnEscalationPreservesBareAgentQuestionAndPersistsParkedChurnAtomical
 				reloaded.State, r2)
 		}
 	})
+
+	t.Run("longBareQuestionBareBecauseAndUnrelatedRequestRefPreserved", func(t *testing.T) {
+		// 1. Long (>280 chars) bare Question without Because + an unrelated open
+		// request ID mentioned in the agent's prose: full Question must NOT be
+		// clipped to 280 chars, and the unrelated open request must NOT hijack
+		// r.WaitsOn (audit 7522.2).
+		longQ := "Should we replace the entire regex extraction layer with an AST-based parser across all three downstream packages (" +
+			strings.Repeat("module-context-detail ", 15) +
+			"final-sentinel-phrase)?"
+		if len(longQ) <= 280 {
+			t.Fatalf("test setup error: longQ must exceed 280 chars, got %d", len(longQ))
+		}
+		be, pr, _ := setupFinishedDiagnose(t, "I reviewed unrelated request R-1 while checking the tree.\n\nQuestion: "+longQ+"\n")
+		// Open an unrelated request R-1 in the same project before CheckBabysits.
+		req, _, err := be.s.CreateRequest(be.ctx, be.admin, RequestInput{
+			Kind:      RequestQuestion,
+			Title:     "Unrelated open request",
+			Body:      "Should we upgrade Go?",
+			Questions: []Question{{Question: "Should we upgrade Go?"}},
+			Project:   be.p.Key,
+		})
+		if err != nil {
+			t.Fatalf("CreateRequest: %v", err)
+		}
+		if req.Number != 1 {
+			t.Fatalf("expected unrelated request number 1, got %d", req.Number)
+		}
+
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+
+		b := be.babysit()
+		r := lastRound(b)
+		if b.State != BabysitNeedsPerson || r == nil || !r.ParkedChurn {
+			t.Fatalf("expected BabysitNeedsPerson + ParkedChurn=true, got state=%q round=%+v", b.State, r)
+		}
+		if len(r.WaitsOn) != 0 {
+			t.Fatalf("expected unrelated request mention in Answer not to hijack churn escalation WaitsOn (7522.2), got %+v", r.WaitsOn)
+		}
+		if !strings.Contains(r.Question, longQ) {
+			t.Fatalf("expected full unclipped long Question preserved in stored round (7522.2), got %q", r.Question)
+		}
+		if n := openParkQuestions(t, be); n != 1 {
+			t.Fatalf("expected 1 open park escalation request filed for owner despite unrelated R-1 mention, got %d", n)
+		}
+
+		// 2. Bare Because without Question: original Because must be preserved
+		// in stored r.Because rather than overwritten (audit 7522.2).
+		bareBecause := "Dropping legacy v1 parsing changes the documented task scope and requires product owner sign-off."
+		be2, _, _ := setupFinishedDiagnose(t, "Diagnosis findings summarized.\n\nBecause: "+bareBecause+"\n")
+		be2.s.CheckBabysits(be2.ctx)
+		be2.s.Wait()
+
+		b2 := be2.babysit()
+		r2 := lastRound(b2)
+		if b2.State != BabysitNeedsPerson || r2 == nil || !r2.ParkedChurn {
+			t.Fatalf("expected BabysitNeedsPerson + ParkedChurn=true for bare Because, got state=%q round=%+v", b2.State, r2)
+		}
+		if !strings.Contains(r2.Because, bareBecause) {
+			t.Fatalf("expected original bare Because preserved in stored round (7522.2), got %q", r2.Because)
+		}
+		_ = pr
+	})
+
+	t.Run("alreadyRestingExhaustedChurnAssessorsEscalateImmediately", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		start := be.clockNow().Add(-5 * time.Hour)
+		seedJobHunt376Churn(t, be, pr, 4, start)
+		be.push(pr.HeadSHA)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		now := be.clockNow()
+		var rounds []BabysitRound
+		for i := 1; i <= babysitMaxAssessors; i++ {
+			at := start.Add(time.Duration(i*30) * time.Minute)
+			rd := BabysitRound{
+				N:           i,
+				SHA:         pr.HeadSHA,
+				At:          at,
+				EndedAt:     at.Add(10 * time.Minute),
+				To:          "runner",
+				Assessor:    true,
+				ChurnHold:   true,
+				Outcome:     "done, nothing pushed",
+				Parked:      "assessor didn't settle it",
+				ParkSHA:     pr.HeadSHA,
+				ParkedChurn: true,
+			}
+			if i < babysitMaxAssessors {
+				rd.Reply = "Rest ended."
+			} else {
+				rd.RestedAt = now.Add(-10 * time.Minute)
+				rd.RestUntil = now.Add(24 * time.Hour)
+			}
+			rounds = append(rounds, rd)
+		}
+		b := be.babysit()
+		b.Rounds = rounds
+		b.Round, b.RoundSHA = len(rounds), pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{
+			"round": len(rounds), "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.setState(be.ctx, b, pr, BabysitResting, restWaitText(&b.Rounds[len(b.Rounds)-1]))
+
+		be.s.CheckBabysits(be.ctx)
+		be.s.Wait()
+
+		got := be.babysit()
+		r := lastRound(got)
+		if got.State != BabysitNeedsPerson || r == nil || !r.ParkedChurn || !r.RestUntil.IsZero() {
+			t.Fatalf("expected already-resting PR with %d exhausted ChurnHold assessors to escalate immediately to BabysitNeedsPerson with RestUntil cleared, got state=%q wait=%q round=%+v",
+				babysitMaxAssessors, got.State, got.Wait, r)
+		}
+		if n := openParkQuestions(t, be); n != 1 {
+			t.Fatalf("expected 1 open escalation request for already-resting exhausted PR, got %d", n)
+		}
+		if len(be.jobs()) != 0 {
+			t.Fatalf("expected no duplicate diagnosis job dispatched for already-exhausted PR, got %d", len(be.jobs()))
+		}
+	})
 }

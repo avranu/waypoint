@@ -55,14 +55,20 @@ func churnEscalationEpoch(st *PRChurnStatus) int64 {
 	return 0
 }
 
-// churnDiagnosisAttempted reports whether an automatic architectural diagnosis
+// churnDiagnosisAttempted reports whether an architectural diagnosis attempt
 // has already been completed or dispatched on a runner for pr's current churn
-// escalation epoch, using b.Rounds as the single source of truth. Session
-// handoffs (r.To != "runner") do not count as an automatic diagnosis attempt;
-// withdrawn rounds (cancelHeldChurnDiagnosisJob -> withdrawRoundWith) and
-// infrastructure failures (usage limits, runner faults, held-job expiry via
-// recordRoundOutcome) are deleted from b.Rounds by takeBackRound so they never
-// permanently burn the single attempt (WP-2953, audit 7012.1).
+// escalation epoch, using b.Rounds as the single source of truth. Both
+// dedicated ChurnDiagnose rounds and runner-executed ChurnHold Assessor rounds
+// count because dispatchRound -> assessorPrompt (babysit_assess.go) already
+// runs on assessorModel/assessorEffort with the full prchurn.RenderAssessorSection
+// mandate (`wp pr diagnose`), and WP-2289 (pr_churn_test.go) relies on an
+// unresolved ordinary ChurnHold Assessor resting rather than immediately
+// firing a duplicate back-to-back diagnosis job. Session handoffs
+// (r.To != "runner") do not count; withdrawn rounds (cancelHeldChurnDiagnosisJob
+// -> withdrawRoundWith) and infrastructure failures (usage limits, runner
+// faults, held-job expiry via recordRoundOutcome) are deleted from b.Rounds by
+// takeBackRound so they never permanently burn the attempt (WP-2953, audits
+// 7012.1, 7522.1).
 func churnDiagnosisAttempted(b *Babysit, st *PRChurnStatus) bool {
 	if b == nil || st == nil {
 		return true
@@ -431,14 +437,19 @@ func (s *Service) maybeDispatchChurnDiagnosisHeld(ctx context.Context, b *Babysi
 // escalateUnresolvedChurnDiagnosis runs right after a ChurnDiagnose round (or
 // an ordinary runner-executed ChurnHold Assessor round that exhausted the
 // assessor budget for this churn epoch) finishes without recording a
-// `wp pr diagnose` verdict. Rather than silently resting or looping, it
-// escalates once to the PR's owner in BabysitNeedsPerson with a park request,
-// notification, and audit event, while setting ParkedChurn so recording a
-// diagnosis later still unparks cleanly and withdraws the request (WP-2953,
-// audits 6955.8, 6955.35, 7012.1, 7012.3).
+// `wp pr diagnose` verdict — as well as on an already-resting PR whose epoch
+// has already exhausted that budget. Rather than silently resting or looping,
+// it escalates once to the PR's owner in BabysitNeedsPerson with a park
+// request, notification, and audit event, while setting ParkedChurn so
+// recording a diagnosis later still unparks cleanly and withdraws the request
+// (WP-2953, audits 6955.8, 6955.35, 7012.1, 7012.3, 7522.2).
 func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	r := lastRound(b)
-	if r == nil || r.Outcome == "" || r.Parked != "" || r.Reply != "" || heldEditActive(r.Held) {
+	if r == nil || r.Outcome == "" || r.Reply != "" || heldEditActive(r.Held) {
+		return false
+	}
+	alreadyResting := resting(r)
+	if r.Parked != "" && !alreadyResting {
 		return false
 	}
 	if !r.ChurnDiagnose && (!r.Assessor || !r.ChurnHold || r.To != "runner") {
@@ -447,9 +458,9 @@ func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babys
 	if asksPerson(r) {
 		// The diagnosis agent itself asked a person a concrete question with a
 		// Because reason; let the normal closingLines -> parkBabysit path
-		// handle it. A bare Question without Because does not satisfy
+		// handle it. A bare Question or bare Because does not satisfy
 		// asksPerson (parkBabysit would silently rest it), so it still
-		// escalates below while preserving the agent's question text (c13006).
+		// escalates below while preserving the agent's full text (c13006, 7522.2).
 		return false
 	}
 	st := s.prChurnStatus(ctx, pr)
@@ -462,6 +473,9 @@ func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babys
 	if !r.ChurnDiagnose && churnEpochRunnerAssessors(b, st) < babysitMaxAssessors && (b.MaxRounds <= 0 || b.Round < b.MaxRounds) {
 		return false
 	}
+	if alreadyResting && (!parkedOn(b, pr.HeadSHA) || s.churnDiagnosisBlockedByHumanOrHold(ctx, b, pr) || s.parkQuestionClosed(ctx, b, r)) {
+		return false
+	}
 	roundPushed := r.Pushed || (r.Held != nil && r.Held.State == heldApplied)
 	if roundPushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", r.N))
@@ -470,27 +484,28 @@ func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babys
 
 	origQuestion, origBecause := r.Question, r.Because
 	agentQ := strings.TrimSpace(origQuestion)
-	var why string
+	agentB := strings.TrimSpace(origBecause)
+	var why, escalationQ, escalationB string
 	outcome := cmp(r.Outcome, "no outcome")
 	if r.ChurnDiagnose {
 		why = fmt.Sprintf("automatic one-shot CHURN HOLD diagnosis (round %d, %s) finished without recording a verdict", r.N, outcome)
-		if agentQ != "" {
-			r.Question = fmt.Sprintf("%s (Automatic architectural diagnosis round %d did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed.)",
-				excerpt(agentQ, 280), r.N, pr.Repo, pr.Number, pr.Number)
-		} else {
-			r.Question = fmt.Sprintf("Automatic architectural diagnosis (round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", r.N, pr.Repo, pr.Number, pr.Number)
-		}
-		r.Because = fmt.Sprintf("The single automatic CHURN HOLD diagnosis attempt (%s) ended without clearing the hold; automatic diagnosis is capped at 1 attempt per churn escalation so a person must decide.", outcome)
+		escalationQ = fmt.Sprintf("Automatic architectural diagnosis (round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", r.N, pr.Repo, pr.Number, pr.Number)
+		escalationB = fmt.Sprintf("The single automatic CHURN HOLD diagnosis attempt (%s) ended without clearing the hold; automatic diagnosis is capped at 1 attempt per churn escalation so a person must decide.", outcome)
 	} else {
 		attempts := churnEpochRunnerAssessors(b, st)
 		why = fmt.Sprintf("churn-hold assessor rounds (%d attempt%s; round %d, %s) finished without clearing CHURN HOLD", attempts, plural(attempts), r.N, outcome)
-		if agentQ != "" {
-			r.Question = fmt.Sprintf("%s (Assessor rounds (%d attempt%s, last round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed.)",
-				excerpt(agentQ, 280), attempts, plural(attempts), r.N, pr.Repo, pr.Number, pr.Number)
-		} else {
-			r.Question = fmt.Sprintf("Assessor rounds (%d attempt%s, last round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", attempts, plural(attempts), r.N, pr.Repo, pr.Number, pr.Number)
-		}
-		r.Because = fmt.Sprintf("Assessor rounds under CHURN HOLD exhausted their budget (%d attempt%s; last %s) without clearing the hold so a person must decide.", attempts, plural(attempts), outcome)
+		escalationQ = fmt.Sprintf("Assessor rounds (%d attempt%s, last round %d) did not clear CHURN HOLD on %s#%d — record a verdict with `wp pr diagnose %d` or advise how to proceed?", attempts, plural(attempts), r.N, pr.Repo, pr.Number, pr.Number)
+		escalationB = fmt.Sprintf("Assessor rounds under CHURN HOLD exhausted their budget (%d attempt%s; last %s) without clearing the hold so a person must decide.", attempts, plural(attempts), outcome)
+	}
+	if agentQ != "" {
+		r.Question = agentQ + "\n\n" + escalationQ
+	} else {
+		r.Question = escalationQ
+	}
+	if agentB != "" {
+		r.Because = agentB + "\n\n" + escalationB
+	} else {
+		r.Because = escalationB
 	}
 	if !s.parkBabysitWith(ctx, b, pr, why, r.Question, r.Checks, r.Conflict, r.Comments, r.Findings, true) {
 		r.Question, r.Because = origQuestion, origBecause
