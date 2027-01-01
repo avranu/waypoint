@@ -184,22 +184,70 @@ func TestHostManifestHookCacheLifecycle(t *testing.T) {
 		t.Fatalf("expected exactly 1 throttled background refresh during cooldown, got %d (%v)", len(bgStarts), bgStarts)
 	}
 
-	// 5. After cooldown expires (2m+), another stale hit triggers refresh again.
-	now = now.Add(3 * time.Minute)
+	// 5. At the exact 2-minute cooldown boundary, refresh is allowed (Audit #7565.28).
+	now = now.Add(hostManifestRefreshCooldown)
 	_ = c.hostManifestForHook()
 	if len(bgStarts) != 3 {
-		t.Fatalf("expected refresh after cooldown, got %d", len(bgStarts))
+		t.Fatalf("expected refresh at exact 2m boundary, got %d", len(bgStarts))
 	}
 
-	// 6. Hostname mismatch invalidates cached entry (e.g. cloned VM or shared home dir).
-	badEntry := c.readHostManifestCache()
-	if badEntry == nil {
+	// 5b. Stamp file ModTime fallback when content is non-RFC3339 (Audit #7565.27).
+	stampPath := c.hostManifestRefreshStampPath()
+	if err := os.WriteFile(stampPath, []byte("not-a-timestamp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recent := now.Add(-30 * time.Second)
+	if err := os.Chtimes(stampPath, recent, recent); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.hostManifestForHook()
+	if len(bgStarts) != 3 {
+		t.Fatalf("expected ModTime fallback to throttle recent non-RFC3339 stamp, got %d", len(bgStarts))
+	}
+	oldStamp := now.Add(-hostManifestRefreshCooldown - time.Second)
+	if err := os.Chtimes(stampPath, oldStamp, oldStamp); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.hostManifestForHook()
+	if len(bgStarts) != 4 {
+		t.Fatalf("expected ModTime fallback to allow refresh after cooldown, got %d", len(bgStarts))
+	}
+
+	// 6. Short hostname from sysadmin-doctor still hits cache when os.Hostname() is FQDN (Audit #7565.2).
+	entry := c.readHostManifestCache()
+	if entry == nil {
+		t.Fatal("expected readable cache before FQDN check")
+	}
+	entry.Document.HostManifest.Hostname = "short-doctor-name"
+	c.writeHostManifestCache(entry)
+	if c.readHostManifestCache() == nil {
+		t.Fatal("cache written by this host should remain valid when doctor emits short hostname vs os.Hostname()")
+	}
+
+	// 6b. Cache from a different host (CacheHost mismatch) is invalidated.
+	other := c.readHostManifestCache()
+	if other == nil {
 		t.Fatal("expected readable cache before mismatch test")
 	}
-	badEntry.Document.HostManifest.Hostname = "other-host-clone"
-	c.writeHostManifestCache(badEntry)
+	other.CacheHost = "other-host-clone"
+	other.Document.HostManifest.Hostname = "other-host-clone"
+	c.writeHostManifestCache(other)
 	if c.readHostManifestCache() != nil {
-		t.Fatal("cache with different hostname must be ignored")
+		t.Fatal("cache from different host must be ignored")
+	}
+
+	// 6c. Empty and oversized cache files are rejected safely (Audit #7565.26).
+	if err := os.WriteFile(c.hostManifestCachePath(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c.readHostManifestCache() != nil {
+		t.Fatal("empty cache file must be rejected")
+	}
+	if err := os.WriteFile(c.hostManifestCachePath(), bytes.Repeat([]byte("a"), 2*hostmanifest.MaxDocumentBytes+16), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c.readHostManifestCache() != nil {
+		t.Fatal("oversized cache file must be rejected")
 	}
 
 	// 7. WP_HOST_MANIFEST=0 disables delivery completely.
@@ -254,6 +302,20 @@ func TestHostManifestCLICommandAndJSON(t *testing.T) {
 	}
 	if slices.Contains(parsed.HostManifest.EnvVarNames, "SECRET_TOKEN=leaked-value") {
 		t.Fatalf("json output did not sanitize env_var_names: %v", parsed.HostManifest.EnvVarNames)
+	}
+
+	// Disabled with --json must still emit valid JSON (Audit #7565.11).
+	t.Setenv("WP_HOST_MANIFEST", "0")
+	out.Reset()
+	if err := hostManifestRun(c, []string{"--json"}); err != nil {
+		t.Fatal(err)
+	}
+	var disabledResp struct {
+		Disabled bool   `json:"disabled"`
+		Source   string `json:"source"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &disabledResp); err != nil || !disabledResp.Disabled || disabledResp.Source != "disabled" {
+		t.Fatalf("disabled --json output invalid: %v (%q)", err, out.String())
 	}
 }
 
@@ -412,8 +474,17 @@ func TestSessionStartContextBudgetWithHostManifest(t *testing.T) {
 	idxHint := strings.Index(ctx, sessionHint)
 	idxHost := strings.Index(ctx, hostBlock)
 	idxKit := strings.Index(ctx, "From the agent kit:")
-	if idxRule < 0 || idxRule >= idxHint || idxHint >= idxHost || idxHost >= idxKit {
-		t.Fatalf("unexpected section ordering: rule=%d hint=%d host=%d kit=%d", idxRule, idxHint, idxHost, idxKit)
+	if idxRule < 0 || idxRule >= idxHint || idxHint >= idxKit || idxKit >= idxHost {
+		t.Fatalf("unexpected section ordering (kit must precede host manifest): rule=%d hint=%d kit=%d host=%d", idxRule, idxHint, idxKit, idxHost)
+	}
+
+	// When budget is tight, kit notes must not be cut ahead of host manifest (Audit #7565.5).
+	tightText := strings.Repeat("r", maxSessionContext-len(sessionHint)-120)
+	tightKit := "From the agent kit:\n- important kit rule"
+	tightHost := "Host capabilities:\n- " + strings.Repeat("h", 400)
+	tightCtx, tightCut := buildSessionStartContextWithHostTracked(tightText, tightHost, tightKit)
+	if !tightCut || len(tightCtx) > maxSessionContext || !strings.Contains(tightCtx, "important kit rule") {
+		t.Fatalf("kit notes must be preserved before host manifest when budget is tight: len=%d cut=%v", len(tightCtx), tightCut)
 	}
 
 	// Oversized server text must preserve sessionHint and stay within maxSessionContext.
@@ -458,5 +529,74 @@ func TestKitReportIncludesSanitizedHostManifest(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(c.dir, "marker"), []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestHostManifestColdHookRespectsTimeoutBudget(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WP_HOST_MANIFEST", "")
+
+	oldCollect := hostManifestCollectFn
+	oldStart := backgroundStart
+	t.Cleanup(func() {
+		hostManifestCollectFn = oldCollect
+		backgroundStart = oldStart
+	})
+	backgroundStart = func(string, ...string) bool { return false }
+
+	block := make(chan struct{})
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(block)
+		<-done
+	})
+	hostManifestCollectFn = func(ctx context.Context, opts hostmanifest.CollectOpts) (*hostmanifest.Document, string, error) {
+		defer close(done)
+		select {
+		case <-block:
+		case <-ctx.Done():
+		}
+		return nil, hostmanifest.SourceFallback, ctx.Err()
+	}
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if got := c.hostManifestForHook(); got != "" {
+		t.Fatalf("expected empty manifest when cold fallback blocks, got %q", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("cold hook fallback blocked too long: %v", elapsed)
+	}
+}
+
+func BenchmarkHostManifestHookFreshCache(b *testing.B) {
+	b.Setenv("WAYPOINT_CONFIG_DIR", b.TempDir())
+	b.Setenv("WP_HOST_MANIFEST", "")
+
+	oldCollect := hostManifestCollectFn
+	b.Cleanup(func() { hostManifestCollectFn = oldCollect })
+	host := currentHostManifestHostname()
+	if host == "" {
+		host = "chiron"
+	}
+	hostManifestCollectFn = func(ctx context.Context, opts hostmanifest.CollectOpts) (*hostmanifest.Document, string, error) {
+		return sampleDoctorDocument(host), hostmanifest.SourceDoctor, nil
+	}
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if c.refreshHostManifest() == nil {
+		b.Fatal("failed to seed cache")
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got := c.hostManifestForHook(); got == "" {
+			b.Fatal("empty cached manifest")
+		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,12 +18,15 @@ const (
 	hostManifestMaxStale        = 24 * time.Hour
 	hostManifestRefreshCooldown = 2 * time.Minute
 	hostManifestProbeTimeout    = 3 * time.Second
+	hostManifestColdHookBudget  = 150 * time.Millisecond
 )
 
 // cachedHostManifest is the local on-disk cache (~/.config/waypoint/host-manifest.json)
-// so SessionStart hooks stay sub-millisecond and never block on slow probes.
+// so SessionStart hooks serve fresh/stale manifests from disk without invoking
+// external probes.
 type cachedHostManifest struct {
 	Version     int                   `json:"version"`
+	CacheHost   string                `json:"cache_host,omitempty"`
 	RefreshedAt time.Time             `json:"refreshed_at"`
 	Source      string                `json:"source"`
 	Document    hostmanifest.Document `json:"document"`
@@ -44,8 +48,10 @@ var hostManifestCmd = &command{
 sysadmin-doctor --manifest --json (falling back to a lightweight local probe
 when sysadmin-doctor is not installed). Waypoint caches the result locally for
 15 minutes so SessionStart hooks across Claude Code, Antigravity (T3/wp-chat),
-Codex, OpenCode, and Gemini CLI stay sub-millisecond and never block session
-startup. Set WP_HOST_MANIFEST=0 to opt out.`,
+Codex, OpenCode, and Gemini CLI stay fast and never block session startup.
+On Linux hosts, the manifest standardizes background dev servers on:
+  systemd-run --user -d -E PATH --expand-environment=no -- <cmd>
+Set WP_HOST_MANIFEST=0 to opt out.`,
 	examples: []string{
 		"wp host-manifest",
 		"wp host-manifest --refresh",
@@ -62,21 +68,31 @@ func hostManifestRun(c *cli, args []string) error {
 		return err
 	}
 	if hostmanifest.Disabled(os.Getenv) {
-		if !*quiet && !c.asJSON {
-			c.printf("Host manifest is disabled (WP_HOST_MANIFEST).\n")
+		if *quiet {
+			return nil
 		}
+		if c.asJSON {
+			return c.emitValue(map[string]any{"disabled": true, "source": "disabled"})
+		}
+		c.printf("Host manifest is disabled (WP_HOST_MANIFEST).\n")
 		return nil
 	}
 	var entry *cachedHostManifest
 	if !*refresh && !*quiet {
-		if cached := c.readHostManifestCache(); cached != nil && hostManifestNow().Sub(cached.RefreshedAt) < hostManifestTTL {
+		if cached, fresh, _ := c.hostManifestCacheState(); fresh {
 			entry = cached
 		}
 	}
 	if entry == nil {
 		entry = c.refreshHostManifest()
 	}
-	if *quiet || entry == nil {
+	if *quiet {
+		return nil
+	}
+	if entry == nil {
+		if c.asJSON {
+			return c.emitValue(map[string]any{"disabled": false, "source": "unavailable"})
+		}
 		return nil
 	}
 	if c.asJSON {
@@ -135,10 +151,42 @@ func (c *cli) readHostManifestCache() *cachedHostManifest {
 		entry.RefreshedAt.IsZero() {
 		return nil
 	}
-	if host := currentHostManifestHostname(); host != "" && !strings.EqualFold(entry.Document.HostManifest.Hostname, host) {
-		return nil
+	if host := currentHostManifestHostname(); host != "" {
+		if entry.CacheHost != "" {
+			if !strings.EqualFold(entry.CacheHost, host) {
+				return nil
+			}
+		} else if !sameShortHostname(entry.Document.HostManifest.Hostname, host) {
+			return nil
+		}
 	}
 	return &entry
+}
+
+func sameShortHostname(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	shortA, _, _ := strings.Cut(a, ".")
+	shortB, _, _ := strings.Cut(b, ".")
+	return shortA != "" && strings.EqualFold(shortA, shortB)
+}
+
+// hostManifestCacheState evaluates the local cache against hostManifestTTL and
+// hostManifestMaxStale in one place so CLI, hook, and report paths agree.
+func (c *cli) hostManifestCacheState() (entry *cachedHostManifest, fresh, usable bool) {
+	entry = c.readHostManifestCache()
+	if entry == nil {
+		return nil, false, false
+	}
+	age := hostManifestNow().Sub(entry.RefreshedAt)
+	if age < hostManifestTTL {
+		return entry, true, true
+	}
+	if age < hostManifestMaxStale {
+		return entry, false, true
+	}
+	return nil, false, false
 }
 
 func (c *cli) writeHostManifestCache(entry *cachedHostManifest) {
@@ -195,6 +243,7 @@ func (c *cli) refreshHostManifest() *cachedHostManifest {
 	}
 	entry := &cachedHostManifest{
 		Version:     hostManifestCacheVersion,
+		CacheHost:   currentHostManifestHostname(),
 		RefreshedAt: hostManifestNow().UTC(),
 		Source:      src,
 		Document:    *doc,
@@ -223,59 +272,89 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 	if err != nil || throwawayBuild(exe) {
 		return
 	}
+	if !backgroundStart(exe, "host-manifest", "--refresh", "--quiet") {
+		return
+	}
 	_ = os.MkdirAll(c.dir, 0o700)
 	_ = os.WriteFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"), 0o600)
-	backgroundStart(exe, "host-manifest", "--refresh", "--quiet")
 }
 
 // hostManifestForHook returns the rendered host-capability block for
-// SessionStart hooks without ever blocking on external probes:
-//   - Fresh cache (<15m): served directly from disk in sub-millisecond time.
+// SessionStart hooks without blocking on external probes:
+//   - Fresh cache (<15m): served directly from disk without spawning probes.
 //   - Stale cache (15m..24h): served immediately while a detached background
 //     refresh updates the cache.
-//   - Cold/expired cache: triggers a detached background refresh and renders a
-//     fast pure-Go local fallback in memory (no subprocesses).
-func (c *cli) hostManifestForHook() string {
+//   - Cold/expired cache: triggers a detached background refresh and runs a
+//     bounded pure-Go fallback (150ms ceiling) so a hung mount never stalls
+//     SessionStart.
+func (c *cli) hostManifestForHook() (out string) {
 	defer func() {
-		_ = recover()
+		if r := recover(); r != nil {
+			out = ""
+			fmt.Fprintf(os.Stderr, "wp hook: host manifest panic recovered: %v\n", r)
+			c.countDrop("host_manifest_panic", "SessionStart", 1)
+		}
 	}()
 	if hostmanifest.Disabled(os.Getenv) {
 		return ""
 	}
-	now := hostManifestNow()
-	if cached := c.readHostManifestCache(); cached != nil {
-		age := now.Sub(cached.RefreshedAt)
-		if age < hostManifestTTL {
-			return cached.Rendered
-		}
-		if age < hostManifestMaxStale {
+	if cached, fresh, usable := c.hostManifestCacheState(); usable {
+		if !fresh {
 			c.maybeRefreshHostManifestInBackground()
-			return cached.Rendered
 		}
+		return cached.Rendered
 	}
 	c.maybeRefreshHostManifestInBackground()
+	return runBoundedColdHookFallback(hostManifestColdHookBudget)
+}
+
+func runBoundedColdHookFallback(budget time.Duration) string {
 	home, _ := os.UserHomeDir()
-	doc, _, err := hostManifestCollectFn(context.Background(), hostmanifest.CollectOpts{
-		HomeDir:    home,
-		SkipDoctor: true,
-		Version:    version,
-	})
-	if err != nil || doc == nil {
+	collectFn := hostManifestCollectFn
+	ver := version
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	ch := make(chan string, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(os.Stderr, "wp hook: cold host manifest fallback panic: %v\n", r)
+				ch <- ""
+			}
+		}()
+		doc, _, err := collectFn(ctx, hostmanifest.CollectOpts{
+			Timeout:    budget,
+			HomeDir:    home,
+			SkipDoctor: true,
+			Version:    ver,
+		})
+		if err != nil || doc == nil {
+			ch <- ""
+			return
+		}
+		ch <- hostmanifest.Render(doc, home)
+	}()
+	select {
+	case rendered := <-ch:
+		return rendered
+	case <-ctx.Done():
 		return ""
 	}
-	return hostmanifest.Render(doc, home)
 }
 
 // hostManifestForReport returns a fresh sanitized host-capability document for
 // WP-ADR44 machine reports (`wp kit report` / `wp kit sync`).
-func (c *cli) hostManifestForReport() *hostmanifest.Document {
+func (c *cli) hostManifestForReport() (out *hostmanifest.Document) {
 	defer func() {
-		_ = recover()
+		if r := recover(); r != nil {
+			out = nil
+			fmt.Fprintf(os.Stderr, "wp kit report: host manifest panic recovered: %v\n", r)
+		}
 	}()
 	if hostmanifest.Disabled(os.Getenv) {
 		return nil
 	}
-	if cached := c.readHostManifestCache(); cached != nil && hostManifestNow().Sub(cached.RefreshedAt) < hostManifestTTL {
+	if cached, fresh, _ := c.hostManifestCacheState(); fresh {
 		doc := cached.Document
 		doc.Sanitize()
 		return &doc

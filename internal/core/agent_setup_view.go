@@ -668,11 +668,19 @@ func (s *Service) ReportMachine(ctx context.Context, actor *Actor, in MachineRep
 	fj, _ := json.Marshal(files)
 	cj, _ := json.Marshal(checks)
 	hmJSON := ""
-	if in.HostManifest != nil && in.HostManifest.SchemaVersion == hostmanifest.SchemaVersion {
-		doc := *in.HostManifest
-		doc.Sanitize()
-		if doc.HostManifest.Hostname != "" {
-			if raw, err := json.Marshal(&doc); err == nil && len(raw) <= hostmanifest.MaxDocumentBytes {
+	if in.HostManifest != nil {
+		if in.HostManifest.SchemaVersion != hostmanifest.SchemaVersion {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "unsupported_schema", "schema_version", in.HostManifest.SchemaVersion)
+		} else {
+			doc := *in.HostManifest
+			doc.Sanitize()
+			if doc.HostManifest.Hostname == "" {
+				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "empty_hostname")
+			} else if raw, err := json.Marshal(&doc); err != nil {
+				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "marshal_error", "err", err)
+			} else if len(raw) > hostmanifest.MaxDocumentBytes {
+				s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "oversized", "bytes", len(raw))
+			} else {
 				hmJSON = string(raw)
 			}
 		}

@@ -13,9 +13,26 @@ import (
 	"syscall"
 )
 
-var fastMountPaths = map[string]bool{
+// knownDataMounts lists well-known fast agent data volumes in priority order
+// (single source of truth for mount discovery and extra cache probing).
+var knownDataMounts = []string{
+	"/mnt/Vodun",
+	"/mnt/gaunab-data",
+}
+
+var knownDataMountSet = map[string]bool{
 	"/mnt/Vodun":       true,
 	"/mnt/gaunab-data": true,
+}
+
+var knownExtraCaches = []struct {
+	name string
+	path string
+}{
+	{"vodun-pnpm-store", "/mnt/Vodun/.pnpm-store"},
+	{"vodun-agents", "/mnt/Vodun/agents"},
+	{"vodun-claude", "/mnt/Vodun/claude"},
+	{"gaunab-data", "/mnt/gaunab-data"},
 }
 
 func collectPlatform(doc *Document, opts CollectOpts) {
@@ -33,15 +50,7 @@ func collectPlatform(doc *Document, opts CollectOpts) {
 	m.Mounts = readLinuxMounts()
 
 	caches := homeCacheDirs(opts.HomeDir)
-	for _, extra := range []struct {
-		name string
-		path string
-	}{
-		{"vodun-pnpm-store", "/mnt/Vodun/.pnpm-store"},
-		{"vodun-agents", "/mnt/Vodun/agents"},
-		{"vodun-claude", "/mnt/Vodun/claude"},
-		{"gaunab-data", "/mnt/gaunab-data"},
-	} {
+	for _, extra := range knownExtraCaches {
 		cd := inspectCacheDir(extra.name, extra.path)
 		if cd.Exists {
 			caches = append(caches, cd)
@@ -259,13 +268,14 @@ func readLinuxMounts() []MountCapability {
 	defer func() { _ = f.Close() }()
 
 	type rawMount struct {
+		source  string
 		path    string
 		fstype  string
 		options []string
 	}
 	// Keep the last entry per path so a real filesystem shadows rootfs on "/".
-	byPath := make(map[string]rawMount, 3)
-	order := []string{"/mnt/Vodun", "/mnt/gaunab-data", "/"}
+	byPath := make(map[string]rawMount, len(knownDataMounts)+1)
+	order := append(append([]string(nil), knownDataMounts...), "/")
 
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
@@ -274,7 +284,7 @@ func readLinuxMounts() []MountCapability {
 			continue
 		}
 		mp := unescapeMountPath(fields[1])
-		if mp != "/" && !fastMountPaths[mp] {
+		if mp != "/" && !knownDataMountSet[mp] {
 			continue
 		}
 		fstype := fields[2]
@@ -282,6 +292,7 @@ func readLinuxMounts() []MountCapability {
 			continue
 		}
 		byPath[mp] = rawMount{
+			source:  fields[0],
 			path:    mp,
 			fstype:  fstype,
 			options: strings.Split(fields[3], ","),
@@ -299,12 +310,18 @@ func readLinuxMounts() []MountCapability {
 			continue
 		}
 		bsize := uint64(st.Bsize)
-		total := st.Blocks * bsize
-		avail := st.Bavail * bsize
+		blocks := uint64(st.Blocks)
+		bfree := uint64(st.Bfree)
+		bavail := uint64(st.Bavail)
+		files := uint64(st.Files)
+		ffree := uint64(st.Ffree)
+
+		total := blocks * bsize
+		avail := bavail * bsize
 		var usedPct float64
-		if st.Blocks >= st.Bfree {
-			used := st.Blocks - st.Bfree
-			denom := used + st.Bavail
+		if blocks >= bfree {
+			used := blocks - bfree
+			denom := used + bavail
 			if denom > 0 {
 				usedPct = float64(used) * 100 / float64(denom)
 				if usedPct > 100 {
@@ -313,8 +330,8 @@ func readLinuxMounts() []MountCapability {
 			}
 		}
 		var inodesUsedPct float64
-		if st.Files > 0 && st.Files >= st.Ffree {
-			inodesUsedPct = float64(st.Files-st.Ffree) * 100 / float64(st.Files)
+		if files > 0 && files >= ffree {
+			inodesUsedPct = float64(files-ffree) * 100 / float64(files)
 		}
 		lowerFS := strings.ToLower(rm.fstype)
 		out = append(out, MountCapability{
@@ -324,14 +341,34 @@ func readLinuxMounts() []MountCapability {
 			TotalBytes:        total,
 			AvailBytes:        avail,
 			UsedPercent:       usedPct,
-			InodesTotal:       st.Files,
-			InodesAvail:       st.Ffree,
+			InodesTotal:       files,
+			InodesAvail:       ffree,
 			InodesUsedPercent: inodesUsedPct,
-			FastStorage:       fastMountPaths[rm.path],
+			FastStorage:       knownDataMountSet[rm.path] || isNonRotationalDevice(rm.source),
 			ReflinkCapable:    lowerFS == "xfs" || lowerFS == "btrfs",
 		})
 	}
 	return out
+}
+
+func isNonRotationalDevice(source string) bool {
+	if !strings.HasPrefix(source, "/dev/") {
+		return false
+	}
+	base := filepath.Base(source)
+	// Strip partition suffixes (nvme0n1p1 -> nvme0n1, sda1 -> sda, vda1 -> vda).
+	if strings.HasPrefix(base, "nvme") {
+		if idx := strings.LastIndexByte(base, 'p'); idx > 0 {
+			base = base[:idx]
+		}
+	} else {
+		base = strings.TrimRight(base, "0123456789")
+	}
+	if base == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join("/sys/block", base, "queue", "rotational")) // #nosec G304 -- /sys/block lookup for mounted block device
+	return err == nil && strings.TrimSpace(string(data)) == "0"
 }
 
 func unescapeMountPath(s string) string {

@@ -12,12 +12,15 @@ import (
 const (
 	maxRenderedMounts = 4
 	maxRenderedCaches = 8
+	maxRenderedGPUs   = 2
 	diskWarnPercent   = 85.0
 )
 
 // Render formats doc as a token-efficient Markdown bullet block hard-capped at
 // MaxRenderedBytes. It never mutates doc and never emits EnvVarNames or any
-// environment variable value.
+// environment variable value. Priority-aware budgeting preserves Host,
+// Compute, Storage, Services, Browser, and Background dev servers ahead of
+// long Tools/Caches lists so critical conventions are never tail-truncated.
 func Render(doc *Document, homeDir string) string {
 	if doc == nil {
 		return ""
@@ -30,36 +33,74 @@ func Render(doc *Document, homeDir string) string {
 		return ""
 	}
 
-	var lines []string
+	header := "Host capabilities (auto-generated, fallback):"
 	if d.Tool == SourceDoctor {
-		lines = append(lines, "Host capabilities (auto-generated via sysadmin-doctor):")
-	} else {
-		lines = append(lines, "Host capabilities (auto-generated, fallback):")
+		header = "Host capabilities (auto-generated via sysadmin-doctor):"
 	}
 
-	if hostLine := renderHostLine(m); hostLine != "" {
-		lines = append(lines, hostLine)
+	hostLine := renderHostLine(m)
+	computeLine := renderComputeLine(m)
+	storageLine := renderStorageLine(m)
+	cacheLine := renderCacheLine(m, homeDir)
+	toolLine := renderToolsLine(d.Tool, m)
+	svcLine := renderServicesLine(m)
+	browserLine := renderBrowserLine(d.Tool, m)
+	bgLine := renderBackgroundLine(m)
+
+	// Compute the bytes required by the core lines (everything except Caches
+	// and Tools) so verbose tool/cache lists are trimmed first to fit within
+	// MaxRenderedBytes rather than cutting off Services/Browser/Background.
+	coreLen := len(header)
+	for _, l := range []string{hostLine, computeLine, storageLine, svcLine, browserLine, bgLine} {
+		if l != "" {
+			coreLen += 1 + len(l)
+		}
 	}
-	if computeLine := renderComputeLine(m); computeLine != "" {
-		lines = append(lines, computeLine)
+
+	rem := MaxRenderedBytes - coreLen
+	if rem < 0 {
+		rem = 0
 	}
-	if storageLine := renderStorageLine(m); storageLine != "" {
-		lines = append(lines, storageLine)
+	fitOptional := func(line string, budget int) string {
+		if line == "" || budget <= 0 {
+			return ""
+		}
+		if len(line)+1 <= budget {
+			return line
+		}
+		const minUseful = 24
+		if budget-1 < minUseful {
+			return ""
+		}
+		return truncateUTF8(line, budget-1)
 	}
-	if cacheLine := renderCacheLine(m, homeDir); cacheLine != "" {
-		lines = append(lines, cacheLine)
+
+	// Give Caches up to half of remaining space (or all if Tools is empty),
+	// then give Tools whatever remains.
+	if cacheLine != "" && toolLine != "" {
+		if len(cacheLine)+1+len(toolLine)+1 > rem {
+			cacheBudget := rem / 2
+			if len(cacheLine)+1 < cacheBudget {
+				cacheBudget = len(cacheLine) + 1
+			}
+			cacheLine = fitOptional(cacheLine, cacheBudget)
+			if cacheLine != "" {
+				rem -= len(cacheLine) + 1
+			}
+			toolLine = fitOptional(toolLine, rem)
+		}
+	} else if cacheLine != "" {
+		cacheLine = fitOptional(cacheLine, rem)
+	} else if toolLine != "" {
+		toolLine = fitOptional(toolLine, rem)
 	}
-	if toolLine := renderToolsLine(d.Tool, m); toolLine != "" {
-		lines = append(lines, toolLine)
-	}
-	if svcLine := renderServicesLine(m); svcLine != "" {
-		lines = append(lines, svcLine)
-	}
-	if browserLine := renderBrowserLine(d.Tool, m); browserLine != "" {
-		lines = append(lines, browserLine)
-	}
-	if bgLine := renderBackgroundLine(m); bgLine != "" {
-		lines = append(lines, bgLine)
+
+	lines := make([]string, 0, 9)
+	lines = append(lines, header)
+	for _, l := range []string{hostLine, computeLine, storageLine, cacheLine, toolLine, svcLine, browserLine, bgLine} {
+		if l != "" {
+			lines = append(lines, l)
+		}
 	}
 
 	return truncateUTF8(strings.Join(lines, "\n"), MaxRenderedBytes)
@@ -140,7 +181,11 @@ func renderComputeLine(m *Manifest) string {
 		}
 	}
 	if len(hw.GPUs) > 0 {
-		parts = append(parts, "GPU: "+strings.Join(hw.GPUs, ", "))
+		if len(hw.GPUs) > maxRenderedGPUs {
+			parts = append(parts, fmt.Sprintf("GPU: %s (+%d more)", strings.Join(hw.GPUs[:maxRenderedGPUs], ", "), len(hw.GPUs)-maxRenderedGPUs))
+		} else {
+			parts = append(parts, "GPU: "+strings.Join(hw.GPUs, ", "))
+		}
 	}
 
 	if len(parts) == 0 {
@@ -192,11 +237,22 @@ func renderCacheLine(m *Manifest, homeDir string) string {
 	if len(m.CacheDirs) == 0 {
 		return ""
 	}
+	seenTargets := make(map[string]bool, len(m.CacheDirs))
 	items := make([]string, 0, maxRenderedCaches)
 	for _, cd := range m.CacheDirs {
 		if !cd.Exists {
 			continue
 		}
+		target := cd.Path
+		if cd.ResolvedPath != "" {
+			target = cd.ResolvedPath
+		}
+		if seenTargets[cd.Path] || seenTargets[target] {
+			continue
+		}
+		seenTargets[cd.Path] = true
+		seenTargets[target] = true
+
 		entry := shortenHome(cd.Path, homeDir)
 		if cd.ResolvedPath != "" && cd.ResolvedPath != cd.Path {
 			entry += " -> " + shortenHome(cd.ResolvedPath, homeDir)

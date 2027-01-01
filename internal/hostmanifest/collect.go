@@ -185,11 +185,12 @@ func runDoctor(ctx context.Context, bin string, runner func(context.Context, str
 	cmd.WaitDelay = 500 * time.Millisecond
 	buf := &boundedBuffer{limit: maxRawDocumentBytes}
 	cmd.Stdout = buf
-	if err := cmd.Run(); err != nil {
-		return nil, err
-	}
+	err := cmd.Run()
 	if buf.overflow {
 		return nil, errDocumentTooLarge
+	}
+	if err != nil {
+		return nil, err
 	}
 	return buf.buf.Bytes(), nil
 }

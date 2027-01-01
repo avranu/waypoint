@@ -915,7 +915,7 @@ func TestAgentSetupMachineHostManifest(t *testing.T) {
 				BackgroundDevServer: hostmanifest.DefaultBackgroundDevServer,
 				TargetCPUBaseline:   hostmanifest.DefaultTargetCPUBaseline,
 			},
-			EnvVarNames: []string{"PATH", "API_KEY=sk-secret-must-strip"},
+			EnvVarNames: []string{"MY_SENSITIVE_ENV", "API_KEY=sk-secret-must-strip"},
 		},
 	}
 
@@ -947,8 +947,39 @@ func TestAgentSetupMachineHostManifest(t *testing.T) {
 	if !strings.Contains(mine[0].HostSummary, "/mnt/Vodun") || !strings.Contains(mine[0].HostSummary, hostmanifest.DefaultBackgroundDevServer) {
 		t.Errorf("HostSummary missing expected fields:\n%s", mine[0].HostSummary)
 	}
-	if strings.Contains(mine[0].HostSummary, "PATH") && strings.Contains(mine[0].HostSummary, "sk-secret") {
-		t.Errorf("HostSummary leaked secret:\n%s", mine[0].HostSummary)
+	if strings.Contains(mine[0].HostSummary, "MY_SENSITIVE_ENV") || strings.Contains(mine[0].HostSummary, "sk-secret") {
+		t.Errorf("HostSummary leaked env var name or secret:\n%s", mine[0].HostSummary)
+	}
+
+	// Oversized host_manifest (>64 KiB) is dropped cleanly without failing ReportMachine (Audit #7565.25).
+	hugeDoc := &hostmanifest.Document{
+		SchemaVersion: hostmanifest.SchemaVersion,
+		Tool:          hostmanifest.SourceDoctor,
+		HostManifest: hostmanifest.Manifest{
+			Hostname: "chiron",
+			Role:     strings.Repeat("x", hostmanifest.MaxDocumentBytes+1024),
+		},
+	}
+	if err := se.s.ReportMachine(se.ctx, sam, MachineReport{
+		Machine:      "chiron",
+		OS:           "linux/amd64",
+		WPVersion:    "v0.218.1",
+		HostManifest: hugeDoc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mine = se.setup(sam).Machines
+	if mine[0].HostManifest != nil || mine[0].HostSummary != "" {
+		t.Fatalf("oversized host_manifest should be dropped, got %+v", mine[0].HostManifest)
+	}
+
+	// Corrupt stored host_manifest in machine_reports does not break GetAgentSetup (Audit #7565.29).
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE machine_reports SET host_manifest = ? WHERE user_id = ? AND machine = ?`, `{corrupt-json`, sam.ID(), "chiron"); err != nil {
+		t.Fatal(err)
+	}
+	mine = se.setup(sam).Machines
+	if len(mine) != 1 || mine[0].HostManifest != nil || mine[0].HostSummary != "" {
+		t.Fatalf("corrupt stored host_manifest should degrade cleanly, got %+v", mine)
 	}
 
 	// Unsupported schema_version is ignored cleanly without breaking machine report.

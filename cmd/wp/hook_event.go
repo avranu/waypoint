@@ -1139,8 +1139,8 @@ func buildSessionStartContextWithHostTracked(text, hostCap, kit string) (string,
 			ctx += "\n\n" + block
 		}
 	}
-	appendBounded(hostCap)
 	appendBounded(kit)
+	appendBounded(hostCap)
 	return ctx, cut
 }
 
