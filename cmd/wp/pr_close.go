@@ -82,6 +82,7 @@ func cmdPRClose(c *cli, args []string) error {
 		AssessorModel   string `json:"assessor_model"`
 		Assessment      string `json:"assessment"`
 		RequestCode     string `json:"request_code"`
+		RequestExisting bool   `json:"request_existing"`
 		Warning         string `json:"warning"`
 	}
 	if err := jsonInto(raw, &res); err != nil {
@@ -101,7 +102,11 @@ func cmdPRClose(c *cli, args []string) error {
 				fmt.Fprintf(&b, ": %s", res.Assessment)
 			}
 			if res.RequestCode != "" {
-				fmt.Fprintf(&b, "\nFiled request %s for a person to decide.", res.RequestCode)
+				if res.RequestExisting {
+					fmt.Fprintf(&b, "\nWaiting on existing request %s for a person to decide.", res.RequestCode)
+				} else {
+					fmt.Fprintf(&b, "\nFiled request %s for a person to decide.", res.RequestCode)
+				}
 			}
 			return b.String()
 		}

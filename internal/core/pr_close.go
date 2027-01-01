@@ -57,6 +57,7 @@ type ClosePRResult struct {
 	AssessorModel   string    `json:"assessor_model,omitempty"`
 	Assessment      string    `json:"assessment,omitempty"`
 	RequestCode     string    `json:"request_code,omitempty"`
+	RequestExisting bool      `json:"request_existing,omitempty"`
 	Warning         string    `json:"warning,omitempty"`
 }
 
@@ -147,10 +148,11 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 				return nil, derr
 			}
 			return &ClosePRResult{
-				PR:          detail,
-				Closed:      false,
-				Assessment:  fmt.Sprintf("A close review request (%s) is already open for %s#%d at head %s.", priorCode, pr.Repo, pr.Number, short(pr.HeadSHA)),
-				RequestCode: priorCode,
+				PR:              detail,
+				Closed:          false,
+				Assessment:      fmt.Sprintf("A close review request (%s) is already open for %s#%d at head %s.", priorCode, pr.Repo, pr.Number, short(pr.HeadSHA)),
+				RequestCode:     priorCode,
+				RequestExisting: true,
 			}, nil
 		}
 
@@ -197,11 +199,12 @@ func (s *Service) ClosePullRequest(ctx context.Context, actor *Actor, prID int64
 					return nil, derr
 				}
 				return &ClosePRResult{
-					PR:            detail,
-					Closed:        false,
-					AssessorModel: assessorModel,
-					Assessment:    fmt.Sprintf("A close review request (%s) is already open for %s#%d at head %s.", priorCode, pr.Repo, pr.Number, short(pr.HeadSHA)),
-					RequestCode:   priorCode,
+					PR:              detail,
+					Closed:          false,
+					AssessorModel:   assessorModel,
+					Assessment:      fmt.Sprintf("A close review request (%s) is already open for %s#%d at head %s.", priorCode, pr.Repo, pr.Number, short(pr.HeadSHA)),
+					RequestCode:     priorCode,
+					RequestExisting: true,
 				}, nil
 			}
 			reqCode, reqWarn := s.filePRCloseRequest(ctx, actor, projectID, pr, reason, closerModel, competent, assessorModel, why)

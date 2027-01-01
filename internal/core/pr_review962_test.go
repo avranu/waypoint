@@ -232,6 +232,19 @@ func TestPR962ReviewFindings(t *testing.T) {
 		}
 	})
 
+	t.Run("a repeated agent close marks the open close Request as existing", func(t *testing.T) {
+		se, _, pr := setupAudit7228CloseEnv(t, 612, "aaaa6120001")
+		se.llm.answers["claude-sonnet-5-5"] = holdClose
+		first, err := se.s.ClosePullRequest(se.ctx, neonFor(se), pr.ID, ClosePRInput{Reason: closeWhy})
+		if err != nil || first.Closed || first.RequestCode == "" || first.RequestExisting {
+			t.Fatalf("first close = %+v, %v; want newly filed request", first, err)
+		}
+		second, err := se.s.ClosePullRequest(se.ctx, neonFor(se), pr.ID, ClosePRInput{Reason: closeWhy})
+		if err != nil || second.Closed || second.RequestCode != first.RequestCode || !second.RequestExisting {
+			t.Fatalf("second close = %+v, %v; want existing request %s", second, err, first.RequestCode)
+		}
+	})
+
 	t.Run("a draft whose local write failed is still held after reconciling", func(t *testing.T) {
 		se, _, pr := setupLabelEnv(t, "forgejo", 608)
 		now := time.Now().UnixMilli()

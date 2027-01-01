@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,7 +22,8 @@ import (
 func TestCLIPRCloseDraftAndLabel(t *testing.T) {
 	var mu sync.Mutex
 	var lastTitle, lastState string
-	var labels []string
+	var addedLabels []string
+	var removedLabels []string
 	var comments []string
 	prState := "open"
 	prTitle := "WIP: Feature 42"
@@ -61,15 +63,21 @@ func TestCLIPRCloseDraftAndLabel(t *testing.T) {
 			for _, id := range body.Labels {
 				switch id {
 				case 1:
-					labels = append(labels, "backend")
+					addedLabels = append(addedLabels, "backend")
 				case 2:
-					labels = append(labels, "priority")
+					addedLabels = append(addedLabels, "priority")
 				}
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/robin/waypoint/issues/42/labels":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "backend"}, {"id": 2, "name": "priority"}})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/robin/waypoint/issues/42/labels/"):
+			switch strings.TrimPrefix(r.URL.Path, "/api/v1/repos/robin/waypoint/issues/42/labels/") {
+			case "1":
+				removedLabels = append(removedLabels, "backend")
+			case "2":
+				removedLabels = append(removedLabels, "priority")
+			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/robin/waypoint/issues/42/comments":
 			var body map[string]string
@@ -159,6 +167,16 @@ func TestCLIPRCloseDraftAndLabel(t *testing.T) {
 	if !strings.Contains(out, "Updated labels on robin/waypoint#42") {
 		t.Fatalf("wp pr label 42:\n%s", out)
 	}
+	mu.Lock()
+	gotAdded := append([]string(nil), addedLabels...)
+	gotRemoved := append([]string(nil), removedLabels...)
+	mu.Unlock()
+	if !slices.Equal(gotAdded, []string{"backend", "priority"}) {
+		t.Fatalf("forge added labels = %v, want [backend priority]", gotAdded)
+	}
+	if !slices.Equal(gotRemoved, []string{"priority"}) {
+		t.Fatalf("forge removed labels = %v, want [priority]", gotRemoved)
+	}
 
 	// 4. wp pr close 42 as agent on person_only login is refused.
 	if out, code := e.run("pr", "close", "42", "-m", "Obsolete change no longer needed"); code == 0 || !strings.Contains(out, "person's alone") {
@@ -173,6 +191,12 @@ func TestCLIPRCloseDraftAndLabel(t *testing.T) {
 	out = e.wp("pr", "close", "42", "-m", "Obsolete change no longer needed because the fix already landed")
 	if !strings.Contains(out, "Did not close robin/waypoint#42") || !strings.Contains(out, "Filed request") {
 		t.Fatalf("expected agent close without assessor to file request:\n%s", out)
+	}
+	// Repeating wp pr close while that request is already open reports the
+	// existing request instead of claiming a new one was filed (c13160).
+	out = e.wp("pr", "close", "42", "-m", "Obsolete change no longer needed because the fix already landed")
+	if !strings.Contains(out, "Did not close robin/waypoint#42") || !strings.Contains(out, "Waiting on existing request") || strings.Contains(out, "Filed request") {
+		t.Fatalf("expected repeated agent close to report existing request, not filed:\n%s", out)
 	}
 
 	// 6. wp pr close 42 as a person closes immediately on the forge.

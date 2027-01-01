@@ -60,20 +60,7 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 	if draft && pr.State == "draft" {
 		unlockMerge := forgeLocks.lock(fmt.Sprintf("merge:%d", pr.ID))
 		err = s.write(ctx, actor, func(t *tx) error {
-			cur, err := s.prByID(ctx, t, pr.ID)
-			if err != nil {
-				return err
-			}
-			hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
-				ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
-				armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
-				armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
-				arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
-				WHERE id = ? AND state = 'draft' AND outside = 0`, hasAutoLabel, pr.ID); err != nil {
-				return err
-			}
-			if err := closeLineSpan(ctx, t, pr.ID, s.now(), "marked draft"); err != nil {
+			if err := s.holdDraftedPR(ctx, t, pr.ID, false); err != nil {
 				return err
 			}
 			t.audit(AuditEntry{Action: "pr.draft", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
@@ -109,9 +96,11 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 		return s.GetPullRequest(ctx, actor, pr.ID)
 	}
 
-	projects, err := s.botProjects(ctx, f.ID, pr.Repo)
-	if err != nil {
-		return nil, err
+	var projects []int64
+	if !draft {
+		if projects, err = s.botProjects(ctx, f.ID, pr.Repo); err != nil {
+			return nil, err
+		}
 	}
 	cleanTitle := stripWIP(pr.Title)
 	if cleanTitle == "" {
@@ -154,8 +143,10 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 			// Explicitly drafting a PR clears wip_auto and disarms/unqueues
 			// auto-merge (and suppresses armByLabel when automerge label is
 			// present) so neither the merge line nor the forge webhook re-arms
-			// or promotes it (#7228.7, #7260.4).
-			if err := s.holdDraftedPR(ctx, t, pr.ID); err != nil {
+			// or promotes it (#7228.7, #7260.4). open→draft produces no
+			// prHistory rows or EvPRUpdated/EvPRLabeled bot events in recordPR
+			// either, so noteLocalPRChange applies only to the undraft branch.
+			if err := s.holdDraftedPR(ctx, t, pr.ID, true); err != nil {
 				return err
 			}
 		} else {
@@ -184,7 +175,7 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 			// The forge read brings back the state alone: the hold on
 			// promoting and merging it is Waypoint's to record again.
 			after = func(bg context.Context) {
-				if err := s.write(bg, actor, func(t *tx) error { return s.holdDraftedPR(bg, t, pr.ID) }); err != nil {
+				if err := s.write(bg, actor, func(t *tx) error { return s.holdDraftedPR(bg, t, pr.ID, true) }); err != nil {
 					s.log.WarnContext(bg, "hold drafted pull request after reconciling", "repo", pr.Repo, "number", pr.Number, "err", err)
 				}
 			}
@@ -201,19 +192,24 @@ func (s *Service) SetPRDraft(ctx context.Context, actor *Actor, prID int64, draf
 }
 
 // holdDraftedPR records a person's or agent's explicit draft: it clears
-// wip_auto and disarms and unqueues auto-merge.
-func (s *Service) holdDraftedPR(ctx context.Context, t *tx, prID int64) error {
+// wip_auto and disarms and unqueues auto-merge. When setDraft is true (after
+// updating the forge to draft), it also transitions open rows to draft; when
+// false (clearing auto-promotion on an already-draft row without touching the
+// forge), it only updates rows that are still draft.
+func (s *Service) holdDraftedPR(ctx context.Context, t *tx, prID int64, setDraft bool) error {
 	cur, err := s.prByID(ctx, t, prID)
 	if err != nil {
 		return err
 	}
 	hasAutoLabel := slices.ContainsFunc(cur.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
 	if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET
-		state = 'draft', ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
+		state = CASE WHEN ? THEN 'draft' ELSE state END,
+		ready_at = NULL, ready_sha = '', ready_cand = 0, wip_auto = 0,
 		armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
 		armed_label = CASE WHEN armed_label = 1 OR ? THEN 2 ELSE armed_label END,
 		arm_declined = 1, merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
-		WHERE id = ? AND state IN ('open', 'draft') AND outside = 0`, hasAutoLabel, prID); err != nil {
+		WHERE id = ? AND (state = 'draft' OR (? AND state = 'open')) AND outside = 0`,
+		setDraft, hasAutoLabel, prID, setDraft); err != nil {
 		return err
 	}
 	return closeLineSpan(ctx, t, prID, s.now(), "marked draft")
