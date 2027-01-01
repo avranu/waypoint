@@ -3357,7 +3357,6 @@ func (s *Service) dropInvertedReconcileMergeAfter(ctx context.Context, prID, aft
 	}
 	return cleared
 }
-
 // prBlockedForAutoParent reports a reason why parent must not automatically
 // become a blocking prerequisite (via ActionStack or reconcile merge_after)
 // for child PR. Prevents priority inversion (stacking or ordering a ci-urgent
