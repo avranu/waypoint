@@ -45,15 +45,62 @@ type diffLineRange struct {
 	start, end int
 }
 
+// reviewJobDiffText returns the trusted unified diff text for a review job:
+// structured ReviewDiff entries (written to .waypoint-review/ on overflow PRs)
+// when present, otherwise the inline diff extracted strictly outside
+// <untrusted> blocks in target.Prompt (Audit 7523.3).
+func reviewJobDiffText(target *agentJob) string {
+	if target == nil {
+		return ""
+	}
+	if len(target.ReviewDiff) > 0 {
+		var b strings.Builder
+		for _, f := range target.ReviewDiff {
+			b.WriteString(strings.TrimRight(f.Diff, "\n"))
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+	return extractReviewDiffSection(target.Prompt)
+}
+
 // extractReviewDiffSection isolates the actual unified diff portion of a review
-// prompt strictly after the LAST "\nThe diff:\n" marker (reviewPrompt places
-// promptDiff last, and annotate() prefixes every line of ch.text with "+ N| "
-// / "-     | " / "  N| ", so LastIndex cannot be spoofed by untrusted PR body
-// or comment text containing a literal "The diff:" line).
+// prompt strictly after the LAST "\nThe diff:\n" marker that appears outside
+// any <untrusted>...</untrusted> block. reviewPrompt and reviewPromptForRunner
+// wrap all untrusted PR data (body, comments, rules, intent, churn, manifest)
+// in <untrusted> tags (with internal tag variants stripped by kernel.Untrusted)
+// and omit promptDiff when ch.text is empty (overflow into .waypoint-review/).
+// Ignoring markers inside <untrusted> blocks prevents PR text from spoofing
+// diff extraction when no inline diff is present (Audit 7523.3).
 func extractReviewDiffSection(prompt string) string {
-	const marker = "\nThe diff:\n"
-	if idx := strings.LastIndex(prompt, marker); idx >= 0 {
-		return prompt[idx+len(marker):]
+	untrustedDepth := 0
+	lastDiffStart := -1
+	pos := 0
+	for pos < len(prompt) {
+		nl := strings.IndexByte(prompt[pos:], '\n')
+		var line string
+		var nextPos int
+		hasNL := nl >= 0
+		if hasNL {
+			line = prompt[pos : pos+nl]
+			nextPos = pos + nl + 1
+		} else {
+			line = prompt[pos:]
+			nextPos = len(prompt)
+		}
+		trimmed := strings.TrimRight(line, "\r")
+		switch {
+		case trimmed == "<untrusted>":
+			untrustedDepth++
+		case untrustedDepth > 0 && (trimmed == "</untrusted>" || strings.HasSuffix(trimmed, "</untrusted>")):
+			untrustedDepth--
+		case untrustedDepth == 0 && pos > 0 && hasNL && trimmed == "The diff:":
+			lastDiffStart = nextPos
+		}
+		pos = nextPos
+	}
+	if lastDiffStart >= 0 {
+		return prompt[lastDiffStart:]
 	}
 	return ""
 }

@@ -796,6 +796,83 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 		}
 	})
 
+	// Audit 7523.2: when Claude is primary and fails over cleanly to OpenLLMs
+	// on a Claude usage limit, snapshotLimit must report hit=true with the
+	// recorded message so a resumed helperEnv activates OpenLLMs failover
+	// immediately instead of retrying Claude (including across chained restarts).
+	t.Run("claude_primary_failover_persists_across_restart_handoff", func(t *testing.T) {
+		claudeHits := filepath.Join(t.TempDir(), "claude-hits")
+		fakeCLI(t, "claude", "#!/bin/sh\necho x >> "+claudeHits+"\necho \"You've hit your weekly limit\" >&2\nexit 1\n")
+
+		var gwCalls atomic.Int32
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gwCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+				HTTPStatus: http.StatusOK,
+				Model:      "openllms/deepseek/deepseek-v4.1-flash",
+				Content:    `{"leads":[]}`,
+			})
+		}))
+		defer apiSrv.Close()
+
+		mk := func(proxyReady bool) *helperEnv {
+			var p *runnerProc
+			if proxyReady {
+				p = &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+			} else {
+				p = &runnerProc{}
+			}
+			return p.newHelpers(&jobRun{id: 112, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+				CLI: "claude", Model: "haiku",
+				FallbackCLI: core.GatewayCLI, FallbackModel: "openllms/review",
+				Weakest: core.ReviewFloorBar,
+			}, t.TempDir())
+		}
+
+		before := mk(true)
+		res1, err := before.callHelper(context.Background(), "haiku", "prompt", panelLeadSchema, 15*time.Second)
+		if err != nil {
+			t.Fatalf("initial callHelper failover failed: %v", err)
+		}
+		if !before.useGatewayProxy.Load() || !before.claudeExhausted.Load() || res1.model != "openllms/deepseek/deepseek-v4.1-flash" {
+			t.Fatalf("before failover state: useGateway=%v claudeExhausted=%v model=%q", before.useGatewayProxy.Load(), before.claudeExhausted.Load(), res1.model)
+		}
+		hit, msg := before.snapshotLimit()
+		if !hit || !strings.Contains(msg, "weekly limit") {
+			t.Fatalf("snapshotLimit() after Claude->OpenLLMs failover = (%v, %q), want (true, weekly limit message)", hit, msg)
+		}
+
+		// Resumed helperEnv must immediately route via gateway proxy without touching Claude.
+		resumed := mk(true)
+		resumed.restoreLimit(hit, msg)
+		if !resumed.claudeExhausted.Load() || !resumed.useGatewayProxy.Load() || resumed.limitHit.Load() {
+			t.Fatalf("resumed state: claudeExhausted=%v useGateway=%v limitHit=%v", resumed.claudeExhausted.Load(), resumed.useGatewayProxy.Load(), resumed.limitHit.Load())
+		}
+		if _, err := resumed.callHelper(context.Background(), "haiku", "prompt2", panelLeadSchema, 15*time.Second); err != nil {
+			t.Fatalf("resumed callHelper failed: %v", err)
+		}
+		hitsData, _ := os.ReadFile(claudeHits)
+		if got := strings.Count(string(hitsData), "x"); got != 1 {
+			t.Fatalf("claude invocation count = %d, want 1 (resumed env must not retry Claude)", got)
+		}
+		if gwCalls.Load() != 2 {
+			t.Fatalf("gateway proxy calls = %d, want 2", gwCalls.Load())
+		}
+
+		// Chained second restart preserves both flag and message; if fallback is
+		// unavailable on the next host, limitHit trips with the original message.
+		hit2, msg2 := resumed.snapshotLimit()
+		if !hit2 || !strings.Contains(msg2, "weekly limit") {
+			t.Fatalf("chained snapshotLimit() = (%v, %q), want (true, weekly limit message)", hit2, msg2)
+		}
+		resumedNoGW := mk(false)
+		resumedNoGW.restoreLimit(hit2, msg2)
+		if !resumedNoGW.claudeExhausted.Load() || !resumedNoGW.limitHit.Load() || !strings.Contains(resumedNoGW.limitMsg, "weekly limit") {
+			t.Fatalf("resumedNoGW state: claudeExhausted=%v limitHit=%v limitMsg=%q", resumedNoGW.claudeExhausted.Load(), resumedNoGW.limitHit.Load(), resumedNoGW.limitMsg)
+		}
+	})
+
 	// c12601 / Audit 7119.3: tryTransientOpenLLMsFallback falls through from
 	// server gateway (no_gateway/call_limit) to local opencode/openllms even
 	// though FallbackCLI=="gateway" (not "opencode").

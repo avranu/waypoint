@@ -816,10 +816,10 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		var symCtx string
 		switch {
 		case kind == "review":
-			// Strictly isolate the diff portion after the LAST "\nThe diff:\n"
-			// so quoted diff snippets inside untrusted PR descriptions/comments
-			// can never spoof or evict changed files.
-			symCtx = buildDiffSymbolContext(ctx, work, extractReviewDiffSection(target.Prompt))
+			// Use structured ReviewDiff when present (overflow PRs written to
+			// .waypoint-review/); otherwise isolate the trusted "\nThe diff:\n"
+			// section strictly outside <untrusted> blocks (Audit 7523.3).
+			symCtx = buildDiffSymbolContext(ctx, work, reviewJobDiffText(target))
 		case overMade != "" && sinceSection != "":
 			symCtx = buildDiffSymbolContext(ctx, work, sinceSection)
 		case changeSymCtx != "":

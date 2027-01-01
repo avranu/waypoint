@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // reviewMaxReviewers bounds the chains one review runs in parallel.
@@ -60,7 +61,8 @@ func reviewerChains(first []ChainModel, more [][]ChainModel, gateway int64) [][]
 			continue
 		}
 		key := fmt.Sprint(c)
-		if seen[key] && (gateway == 0 || c[0].ProviderID != gateway) {
+		isGatewayVirtual := (gateway != 0 && c[0].ProviderID == gateway) || (c[0].CLI == "opencode" && opencode.IsOpenLLMs(c[0].Model))
+		if seen[key] && !isGatewayVirtual {
 			continue
 		}
 		seen[key] = true
@@ -84,24 +86,12 @@ type reviewerAnswer struct {
 // its own prompt (its arm's strategy). The first answers first; the others
 // then run at once, asking the gateway to leave out the model that answered
 // the first, so a second reviewer is a second model (WP-365).
-func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompts, runnerPrompts []string) []reviewerAnswer {
+func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompts []string) []reviewerAnswer {
 	out := make([]reviewerAnswer, len(chains))
 	if len(chains) == 0 {
 		return out
 	}
-	slotCtx := func(base context.Context, i int) context.Context {
-		if i >= len(runnerPrompts) || runnerPrompts[i] == "" {
-			return base
-		}
-		tc := llmToolsOf(base)
-		if tc == nil {
-			return base
-		}
-		cp := *tc
-		cp.runnerPrompt = runnerPrompts[i]
-		return withLLMTools(base, &cp)
-	}
-	out[0] = s.reviewOnce(slotCtx(ctx, 0), chains[0], prompts[0])
+	out[0] = s.reviewOnce(ctx, chains[0], prompts[0])
 	rest := ctx
 	if out[0].err == nil {
 		rest = withGatewayExclude(ctx, []string{out[0].model})
@@ -111,7 +101,7 @@ func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[n] = s.reviewOnce(slotCtx(rest, n), chains[n], prompts[n])
+			out[n] = s.reviewOnce(rest, chains[n], prompts[n])
 		}()
 	}
 	wg.Wait()

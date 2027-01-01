@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 type alternatingSeqLLM struct {
@@ -2338,4 +2341,235 @@ func TestReviewPRPartialHTTPDoesNotCapDropTailFiles(t *testing.T) {
 	if len(runs2) != 1 || runs2[0].Status == "done" {
 		t.Fatalf("subcase 5 runs = %+v, want deferred/retry (not done)", runs2)
 	}
+}
+
+// c12782 & Audit 7523.1:
+//   - Phase A attaches reviewRouting via withGatewayRouting so openllms/*
+//     runner jobs receive GatewayWeakest, and when a later lead slot uses
+//     opencode/openllms/*, lead 0 runs first and passes its served_model as
+//     GatewayExclude to enforce WP-365 model diversity.
+//   - When lead slots beyond slot 0 do not use opencode/openllms/* (e.g.
+//     claude + codex), Phase A launches all lead slots concurrently without
+//     serializing on lead 0.
+func TestReviewPRPhaseALeadOpenLLMsDiversityAndNonOpenLLMsConcurrency(t *testing.T) {
+	t.Run("openllms_leads_serialize_for_diversity_and_carry_gateway_routing", func(t *testing.T) {
+		ae, _ := runnerChainEnv(t)
+		ocBox, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+			Name:     "oc-openllms-lead",
+			CLIs:     []RunnerCLI{{Name: "opencode"}},
+			Features: []string{FeatureConfine, FeatureOpenLLMs, FeatureReviewDiff},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rule *Automation
+		for _, a := range list {
+			if a.Name == "Review pull requests" {
+				rule = a
+				break
+			}
+		}
+		if rule == nil {
+			t.Fatal("no review rule")
+		}
+		r := rule.Rule
+		r.Actions[0].Models = []ChainModel{{CLI: "opencode", Model: opencode.OpenLLMsReview}}
+		r.Actions[0].Extra = map[string]any{
+			"second_models": []any{map[string]any{"cli": "opencode", "model": opencode.OpenLLMsReview}},
+		}
+		if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+			t.Fatal(err)
+		}
+
+		diff, headFiles := makeMultiFileDiff(1, 200)
+		ae.fg.mu.Lock()
+		for k, v := range headFiles {
+			ae.fg.files[k] = v
+		}
+		ae.fg.mu.Unlock()
+		ae.diffs = map[string]string{"div1111aaaa": diff}
+		ae.pullHook("opened", ForgePR{Number: 121, Title: "Two OpenLLMs runner leads", Author: "robin", HeadRef: "div-1", HeadSHA: "div1111aaaa", State: "open", HeadRepo: "me/app"})
+
+		done := make(chan []*BotRun, 1)
+		go func() {
+			runs, derr := drainNoFatal(ae.ctx, ae.s)
+			if derr != nil {
+				t.Errorf("drain: %v", derr)
+			}
+			done <- runs
+		}()
+
+		// Claim slot 0.
+		var job1 *RunnerClaim
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			w, perr := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ocBox)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if w.Job != nil {
+				job1 = w.Job
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if job1 == nil {
+			t.Fatal("timed out waiting for slot 0 openllms job")
+		}
+		in1 := agentJobOf(t, job1)
+		if in1.GatewayWeakest != ReviewFloorBar {
+			t.Errorf("slot 0 GatewayWeakest = %q, want %q", in1.GatewayWeakest, ReviewFloorBar)
+		}
+		if len(in1.GatewayExclude) != 0 {
+			t.Errorf("slot 0 GatewayExclude = %v, want empty", in1.GatewayExclude)
+		}
+		// Slot 1 must NOT be queued yet while slot 0 is still running.
+		if w, perr := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ocBox); perr != nil {
+			t.Fatal(perr)
+		} else if w.Job != nil {
+			t.Fatalf("slot 1 enqueued before slot 0 finished: %+v", w.Job)
+		}
+
+		// Finish slot 0 reporting served_model.
+		if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, job1.ID, "done", map[string]any{
+			"served_model": "deepseek/deepseek-v4.1-flash",
+			"structured":   map[string]any{"findings": []any{}},
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now slot 1 should be enqueued with slot 0's model excluded.
+		var job2 *RunnerClaim
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			w, perr := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ocBox)
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			if w.Job != nil {
+				job2 = w.Job
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if job2 == nil {
+			t.Fatal("timed out waiting for slot 1 openllms job")
+		}
+		in2 := agentJobOf(t, job2)
+		if in2.GatewayWeakest != ReviewFloorBar {
+			t.Errorf("slot 1 GatewayWeakest = %q, want %q", in2.GatewayWeakest, ReviewFloorBar)
+		}
+		if !slices.ContainsFunc(in2.GatewayExclude, func(p string) bool {
+			return strings.Contains(p, "deepseek")
+		}) {
+			t.Errorf("slot 1 GatewayExclude = %v, want exclusion covering deepseek/deepseek-v4.1-flash", in2.GatewayExclude)
+		}
+
+		if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, job2.ID, "done", map[string]any{
+			"served_model": "qwen/qwen3-coder",
+			"structured":   map[string]any{"findings": []any{}},
+		}, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		runs := <-done
+		if len(runs) != 1 || runs[0].Status != "done" {
+			t.Fatalf("runs = %+v, want done", runs)
+		}
+	})
+
+	t.Run("non_openllms_leads_run_concurrently", func(t *testing.T) {
+		ae, _ := runnerChainEnv(t)
+		claudeBox2, err := ae.s.RegisterRunner(ae.ctx, ae.admin, RunnerRegistration{
+			Name:     "claude-lead-2",
+			CLIs:     []RunnerCLI{{Name: "claude"}},
+			Features: []string{FeatureConfine, FeatureReviewDiff},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rule *Automation
+		for _, a := range list {
+			if a.Name == "Review pull requests" {
+				rule = a
+				break
+			}
+		}
+		if rule == nil {
+			t.Fatal("no review rule")
+		}
+		r := rule.Rule
+		r.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}}
+		r.Actions[0].Extra = map[string]any{
+			"second_models": []any{map[string]any{"cli": "claude", "model": "opus"}},
+		}
+		if _, err := ae.s.UpdateAutomation(ae.ctx, ae.admin, rule.ID, AutomationInput{Rule: &r}); err != nil {
+			t.Fatal(err)
+		}
+
+		diff, headFiles := makeMultiFileDiff(1, 200)
+		ae.fg.mu.Lock()
+		for k, v := range headFiles {
+			ae.fg.files[k] = v
+		}
+		ae.fg.mu.Unlock()
+		ae.diffs = map[string]string{"par1111aaaa": diff}
+		ae.pullHook("opened", ForgePR{Number: 122, Title: "Concurrent non-OpenLLMs runner leads", Author: "robin", HeadRef: "par-1", HeadSHA: "par1111aaaa", State: "open", HeadRepo: "me/app"})
+
+		done := make(chan []*BotRun, 1)
+		go func() {
+			runs, derr := drainNoFatal(ae.ctx, ae.s)
+			if derr != nil {
+				t.Errorf("drain: %v", derr)
+			}
+			done <- runs
+		}()
+
+		// Both non-OpenLLMs runner leads (sonnet + opus) must be claimable
+		// concurrently before either one finishes.
+		var jobA, jobB *RunnerClaim
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && (jobA == nil || jobB == nil) {
+			if jobA == nil {
+				if w, perr := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, ae.box); perr != nil {
+					t.Fatal(perr)
+				} else if w.Job != nil {
+					jobA = w.Job
+				}
+			}
+			if jobB == nil {
+				if w, perr := pollRunnerNoFatal(ae.ctx, ae.s, ae.admin, claudeBox2); perr != nil {
+					t.Fatal(perr)
+				} else if w.Job != nil {
+					jobB = w.Job
+				}
+			}
+			if jobA == nil || jobB == nil {
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		if jobA == nil || jobB == nil {
+			t.Fatalf("expected both non-OpenLLMs leads concurrently: box1=%v box2=%v", jobA != nil, jobB != nil)
+		}
+
+		for _, j := range []*RunnerClaim{jobA, jobB} {
+			if err := finishRunnerNoFatal(ae.ctx, ae.s, ae.admin, j.ID, "done", map[string]any{
+				"structured": map[string]any{"findings": []any{}},
+			}, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runs := <-done
+		if len(runs) != 1 || runs[0].Status != "done" {
+			t.Fatalf("runs = %+v, want done", runs)
+		}
+	})
 }

@@ -16,6 +16,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // PR events; they reach automations, live updates and webhooks.
@@ -2201,25 +2202,45 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(leadJobs) == 1 {
 		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
 	} else if len(leadJobs) > 1 {
-		// WP-365 model diversity, as reviewChunk gives HTTP slots: the first
-		// lead slot answers first, then the rest run at once with the gateway
-		// asked to leave out the model that answered, so two openllms leads
-		// do not pick the same upstream model.
-		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
-		restCtx := ctx
-		for _, rc := range leadJobs[0].out.results {
-			if rc.ans.err == nil && rc.ans.model != "" {
-				restCtx = withGatewayExclude(ctx, []string{rc.ans.model})
-				break
-			}
+		// WP-365 model diversity: only slots containing an opencode/openllms/*
+		// entry consume GatewayExclude in runnerAttempt. Non-OpenLLMs leads run
+		// concurrently with leadJobs[0] (no latency penalty), while OpenLLMs
+		// leads in leadJobs[1:] wait for leadJobs[0] so they receive its model
+		// as a gateway exclude and do not pick the same upstream weights.
+		chainUsesOpenLLMs := func(chain []ChainModel) bool {
+			return slices.ContainsFunc(chain, func(cm ChainModel) bool {
+				return cm.CLI == "opencode" && opencode.IsOpenLLMs(cm.Model)
+			})
 		}
+		var openLLMsRest []int
 		var wg sync.WaitGroup
 		for j := 1; j < len(leadJobs); j++ {
+			if chainUsesOpenLLMs(leadJobs[j].runners) {
+				openLLMsRest = append(openLLMsRest, j)
+				continue
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				leadJobs[j].out = runRunnerChain(restCtx, leadJobs[j].runners, files)
+				leadJobs[j].out = runRunnerChain(ctx, leadJobs[j].runners, files)
 			}()
+		}
+		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
+		if len(openLLMsRest) > 0 {
+			restCtx := ctx
+			for _, rc := range leadJobs[0].out.results {
+				if rc.ans.err == nil && rc.ans.model != "" {
+					restCtx = withGatewayExclude(ctx, []string{rc.ans.model})
+					break
+				}
+			}
+			for _, j := range openLLMsRest {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					leadJobs[j].out = runRunnerChain(restCtx, leadJobs[j].runners, files)
+				}()
+			}
 		}
 		wg.Wait()
 	}
@@ -2318,7 +2339,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				chunkChains[k] = slotSegs[i][0].models
 				chunkPrompts[k] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 			}
-			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts, nil)
+			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts)
 			reviewed := false
 			slotAnsweredHTTP := make([]bool, len(activeSlots))
 			for k, a := range answers {
@@ -2347,8 +2368,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					continue
 				}
 				fbHTTPCtx := httpCtxBase
+				fbRunCtx := ctx
 				if k > 0 && answers[0].err == nil && answers[0].model != "" {
 					fbHTTPCtx = withGatewayExclude(httpCtxBase, []string{answers[0].model})
+					fbRunCtx = withGatewayExclude(ctx, []string{answers[0].model})
 				}
 				for segIdx := 1; segIdx < len(slotSegs[i]); segIdx++ {
 					if slotSegExhausted[i][segIdx] {
@@ -2357,7 +2380,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					seg := slotSegs[i][segIdx]
 					if seg.runner {
 						trTarget := uncoveredFiles(files, cov.slotUncut[i])
-						trOut := runRunnerChain(ctx, seg.models, trTarget)
+						trOut := runRunnerChain(fbRunCtx, seg.models, trTarget)
 						res.log = append(res.log, trOut.log...)
 						if trOut.err != nil {
 							return res, trOut.err

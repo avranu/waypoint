@@ -368,10 +368,11 @@ func (e *helperEnv) activateOpenLLMsFallback() (string, bool) {
 	return "", false
 }
 
-// snapshotLimit returns whether the helper usage-limit circuit breaker tripped
-// and its recorded message, for persistence across gateway restart handoffs.
+// snapshotLimit returns whether the helper usage-limit circuit breaker or
+// Claude-exhaustion failover tripped and its recorded message, for persistence
+// across gateway restart handoffs (Audit 7119.6, 7523.2).
 func (e *helperEnv) snapshotLimit() (bool, string) {
-	if e == nil || !e.limitHit.Load() {
+	if e == nil || (!e.limitHit.Load() && !e.claudeExhausted.Load()) {
 		return false, ""
 	}
 	e.mu.Lock()
@@ -388,14 +389,14 @@ func (e *helperEnv) restoreLimit(hit bool, msg string) {
 		return
 	}
 	e.claudeExhausted.Store(true)
-	if _, ok := e.activateOpenLLMsFallback(); ok {
-		return
-	}
 	e.mu.Lock()
 	if e.limitMsg == "" {
 		e.limitMsg = msg
 	}
 	e.mu.Unlock()
+	if _, ok := e.activateOpenLLMsFallback(); ok {
+		return
+	}
 	e.limitHit.Store(true)
 }
 
@@ -557,6 +558,7 @@ func (e *helperEnv) callHelperOpt(ctx context.Context, model, prompt, schema str
 		res, err = e.runHelperModel(ctx, model, prompt, schema, limit, noTools)
 	}
 	if err != nil && !e.usingOpenLLMs() && isHelperUsageLimitError(err) {
+		e.claudeExhausted.Store(true)
 		e.mu.Lock()
 		if e.limitMsg == "" {
 			e.limitMsg = excerpt(err.Error(), 240)
@@ -2391,6 +2393,11 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 	if err != nil && !errors.Is(err, errHelperTimedOut) && !errors.Is(err, errHelperStopped) && parent.Err() == nil {
 		if isHelperUsageLimitError(err) {
 			e.claudeExhausted.Store(true)
+			e.mu.Lock()
+			if e.limitMsg == "" {
+				e.limitMsg = excerpt(err.Error(), 240)
+			}
+			e.mu.Unlock()
 			if backend, ok := e.activateOpenLLMsFallback(); ok {
 				e.openLLMsFailoverOnce.Do(func() {
 					e.logWarning(fmt.Sprintf("Helpers: claude hit a usage limit (%s); switching remaining helpers to %s (bar: %s)\n",
