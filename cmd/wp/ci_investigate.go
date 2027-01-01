@@ -1,42 +1,45 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
-	verifyloop "git.jmann.me/claude/waypoint/tools/verify-loop"
+	"git.jmann.me/claude/waypoint/internal/verifyloop"
+	"git.jmann.me/claude/waypoint/internal/verifyloop/prfleet"
+	"git.jmann.me/claude/waypoint/internal/verifyloop/requests"
 )
 
-// Test seams for cmdCIInvestigate.
+// Test seams for verify-loop CLI commands.
 var (
-	ciInvestigateLookPath = exec.LookPath
-	ciInvestigateOrigin   = originRepo
-	ciInvestigateRun      = runCIInvestigateCmd
+	ciInvestigateOrigin  = originRepo
+	verifyLoopRunHook    func(ctx context.Context, opts verifyLoopRunRequest) error
+	verifyLoopDetachHook func(bin string, args, env []string, stateDir string) (int, error)
 )
 
-func runCIInvestigateCmd(nodeBin string, argv, env []string, stdout, stderr io.Writer) error {
-	cmd := exec.Command(nodeBin, argv...) // #nosec G204 -- node binary from PATH and our own cli.mjs with validated flags
-	cmd.Env = env
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() > 0 {
-			return exitCode(ee.ExitCode())
-		}
-		return err
-	}
-	return nil
+type verifyLoopRunRequest struct {
+	Adapter              verifyloop.Adapter
+	Config               verifyloop.Config
+	Mode                 string // run | stage0-only | cross-verify-only | status | report | dashboard | apply
+	AttachDashboard      bool
+	Fresh                bool
+	Detach               bool
+	DetachSubcommand     []string
+	DetachArgs           []string
+	StatusCommandPrefix  string
+	IncludeDeterministic bool
+	IncludeVerified      bool
+	Stdout               io.Writer
+	Stderr               io.Writer
 }
 
 func cmdCIInvestigate(c *cli, args []string) error {
@@ -83,174 +86,277 @@ func cmdCIInvestigate(c *cli, args []string) error {
 		return c.usage("unexpected %q", joinArgs(pos))
 	}
 
-	modeFlag, attachDashboard, err := pickCIInvestigateMode(c, *runMode, *stage0Only, *crossVerifyOnly, *statusMode, *reportMode, *dashboardOnly, *dashboard)
+	mode, attachDashboard, err := pickVerifyLoopMode(c, *runMode, *stage0Only, *crossVerifyOnly, *statusMode, *reportMode, *dashboardOnly, *dashboard, false)
 	if err != nil {
 		return err
 	}
-	if *limit < 0 {
-		return c.usage("--limit must be >= 0")
-	}
-	if *dashPort < 0 || *dashPort > 65535 {
-		return c.usage("--dashboard-port must be between 0 and 65535")
-	}
-	if *fresh && modeFlag == "--cross-verify-only" {
-		return c.usage("--fresh cannot be combined with --cross-verify-only (would wipe deferred Stage 3 items)")
-	}
-	if *sandbox != "" && *sandbox != "docker" && *sandbox != "host" {
-		return c.usage("--sandbox must be \"docker\" or \"host\", got %q", *sandbox)
-	}
-	if *sandbox == "host" && !*allowUnsafeHost {
-		return c.usage("--sandbox host requires --allow-unsafe-host")
+	if err := validateVerifyLoopCommonFlags(c, mode, *limit, *dashPort, *fresh, *sandbox, *allowUnsafeHost); err != nil {
+		return err
 	}
 
-	nodeBin, err := ciInvestigateLookPath("node")
-	if err != nil {
-		return errors.New("wp ci investigate needs Node.js (node on PATH)")
+	adapter := prfleet.New()
+	scopeRepos := repos
+	scopeAll := *all
+	scopeProject := strings.TrimSpace(*project)
+	scopeStateDir := strings.TrimSpace(*stateDir)
+	if len(scopeRepos) == 0 && !scopeAll && scopeProject == "" && scopeStateDir == "" {
+		if cwdRepo := ciInvestigateOrigin("."); cwdRepo != "" {
+			scopeRepos = []string{cwdRepo}
+		} else {
+			scopeAll = true
+		}
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "."
-	}
-	runtimeDir, err := resolveVerifyLoopDir(cwd)
-	if err != nil {
-		return fmt.Errorf("prepare verify-loop runtime: %w", err)
-	}
-	cliScript := filepath.Join(runtimeDir, "cli.mjs")
 
-	argv := buildCIInvestigateArgv(cliScript, ciInvestigateOpts{
-		modeFlag:        modeFlag,
-		repos:           repos,
-		all:             *all,
-		project:         strings.TrimSpace(*project),
-		stateDir:        strings.TrimSpace(*stateDir),
-		limit:           *limit,
-		fresh:           *fresh,
-		detach:          *detach,
-		deep:            *deep,
-		noFetch:         *noFetch,
-		sandbox:         *sandbox,
-		allowUnsafeHost: *allowUnsafeHost,
-		allowGoFallback: *allowGoFallback,
-		attachDashboard: attachDashboard,
-		dashHost:        strings.TrimSpace(*dashHost),
-		dashPort:        *dashPort,
-		cwdRepo:         ciInvestigateOrigin("."),
+	adapterOpts := verifyloop.AdapterOpts{
+		Repos:    scopeRepos,
+		Project:  scopeProject,
+		AllRepos: scopeAll,
+		NoFetch:  *noFetch,
+		Deep:     *deep,
+		Fresh:    *fresh,
+	}
+	dryRun := true
+	cfg := verifyloop.BuildConfig(verifyloop.ConfigOptions{
+		Adapter:         adapter.Name(),
+		AdapterOpts:     adapterOpts,
+		StateDir:        scopeStateDir,
+		StateDirSlug:    adapter.StateDirSlug(adapterOpts),
+		Limit:           *limit,
+		SandboxMode:     *sandbox,
+		AllowUnsafeHost: *allowUnsafeHost,
+		AllowGoFallback: *allowGoFallback,
+		DryRun:          &dryRun,
+		DashboardHost:   strings.TrimSpace(*dashHost),
+		DashboardPort:   *dashPort,
+		Env:             buildVerifyLoopEnv(c, os.Environ()),
 	})
-	env := buildCIInvestigateEnv(c, os.Environ())
-	return ciInvestigateRun(nodeBin, argv, env, c.out, c.err)
+
+	req := verifyLoopRunRequest{
+		Adapter:             adapter,
+		Config:              cfg,
+		Mode:                mode,
+		AttachDashboard:     attachDashboard,
+		Fresh:               *fresh,
+		Detach:              *detach,
+		DetachSubcommand:    []string{"ci", "investigate"},
+		DetachArgs:          buildDetachedChildFlags(mode, attachDashboard, cfg, scopeRepos, scopeAll, scopeProject, *deep, *noFetch, false, false),
+		StatusCommandPrefix: "wp ci investigate",
+		Stdout:              c.out,
+		Stderr:              c.err,
+	}
+	if verifyLoopRunHook != nil {
+		return verifyLoopRunHook(context.Background(), req)
+	}
+	return executeVerifyLoop(context.Background(), req)
 }
 
-type ciInvestigateOpts struct {
-	modeFlag        string
-	repos           []string
-	all             bool
-	project         string
-	stateDir        string
-	limit           int
-	fresh           bool
-	detach          bool
-	deep            bool
-	noFetch         bool
-	sandbox         string
-	allowUnsafeHost bool
-	allowGoFallback bool
-	attachDashboard bool
-	dashHost        string
-	dashPort        int
-	cwdRepo         string
+func cmdRequestTriage(c *cli, args []string) error {
+	fsFlags := c.flags()
+	runMode := fsFlags.Bool("run", false, "run full multi-stage verified triage loop (Qwen4 -> Adversarial Qwen4 -> Free Cross-Family in :ro Docker sandbox)")
+	stage0Only := fsFlags.Bool("stage0-only", false, "run deterministic Stage 0 sweep only (0 LLM tokens; default when no mode flag is set)")
+	crossVerifyOnly := fsFlags.Bool("cross-verify-only", false, "re-run only Stage 3 cross-family verification for pending_cross_verify items")
+	statusMode := fsFlags.Bool("status", false, "print live progress JSON for the state dir")
+	reportMode := fsFlags.Bool("report", false, "regenerate REPORT.md and apply-actions.sh from persisted state")
+	dashboardOnly := fsFlags.Bool("dashboard-only", false, "run standalone read-only live HTML status dashboard")
+	dashboard := fsFlags.Bool("dashboard", false, "serve read-only live HTML status dashboard alongside --run (or standalone if no other mode flag is set)")
+	applyActions := fsFlags.Bool("apply-actions", false, "explicitly execute guarded dismissals with live TOCTOU/safety checks")
+	applyDismiss := fsFlags.Bool("apply-dismiss", false, "alias for --apply-actions")
+	detOnly := fsFlags.Bool("deterministic-only", false, "with --apply-actions, only apply deterministic Stage 0 dismissals")
+
+	stateDir := fsFlags.String("state-dir", "", "override resumable state directory `DIR`")
+	limit := fsFlags.Int("limit", 0, "process at most `N` requests in this run (0 = all)")
+	fresh := fsFlags.Bool("fresh", false, "reset state dir under state.lock before starting")
+	detach := fsFlags.Bool("detach", false, "spawn detached background worker and print PID/log/report/status JSON")
+	sandbox := fsFlags.String("sandbox", "", "worker sandbox `MODE`: docker (default) or host (requires --allow-unsafe-host)")
+	allowUnsafeHost := fsFlags.Bool("allow-unsafe-host", false, "explicitly permit --sandbox host (no Docker isolation)")
+	allowGoFallback := fsFlags.Bool("allow-go-fallback", false, "allow opt-in fallback to OpenCode Go models if free-tier quota exhausts")
+	dashHost := fsFlags.String("dashboard-host", "", "bind `HOST` for --dashboard (default 127.0.0.1)")
+	dashPort := fsFlags.Int("dashboard-port", 0, "port for --dashboard (default 21580)")
+
+	pos, err := c.parse(fsFlags, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
+	}
+
+	applyMode := *applyActions || *applyDismiss
+	mode, attachDashboard, err := pickVerifyLoopMode(c, *runMode, *stage0Only, *crossVerifyOnly, *statusMode, *reportMode, *dashboardOnly, *dashboard, applyMode)
+	if err != nil {
+		return err
+	}
+	if err := validateVerifyLoopCommonFlags(c, mode, *limit, *dashPort, *fresh, *sandbox, *allowUnsafeHost); err != nil {
+		return err
+	}
+
+	adapter := requests.New()
+	dryRun := mode != "apply"
+	cfg := verifyloop.BuildConfig(verifyloop.ConfigOptions{
+		Adapter:         adapter.Name(),
+		AdapterOpts:     verifyloop.AdapterOpts{Fresh: *fresh},
+		StateDir:        strings.TrimSpace(*stateDir),
+		Limit:           *limit,
+		SandboxMode:     *sandbox,
+		AllowUnsafeHost: *allowUnsafeHost,
+		AllowGoFallback: *allowGoFallback,
+		DryRun:          &dryRun,
+		DashboardHost:   strings.TrimSpace(*dashHost),
+		DashboardPort:   *dashPort,
+		Env:             buildVerifyLoopEnv(c, os.Environ()),
+	})
+
+	req := verifyLoopRunRequest{
+		Adapter:              adapter,
+		Config:               cfg,
+		Mode:                 mode,
+		AttachDashboard:      attachDashboard,
+		Fresh:                *fresh,
+		Detach:               *detach,
+		DetachSubcommand:     []string{"request", "triage"},
+		DetachArgs:           buildDetachedChildFlags(mode, attachDashboard, cfg, nil, false, "", false, false, applyMode, *detOnly),
+		StatusCommandPrefix:  "wp request triage",
+		IncludeDeterministic: true,
+		IncludeVerified:      !*detOnly,
+		Stdout:               c.out,
+		Stderr:               c.err,
+	}
+	if verifyLoopRunHook != nil {
+		return verifyLoopRunHook(context.Background(), req)
+	}
+	return executeVerifyLoop(context.Background(), req)
 }
 
-func pickCIInvestigateMode(c *cli, runMode, stage0Only, crossVerifyOnly, statusMode, reportMode, dashboardOnly, dashboard bool) (modeFlag string, attachDashboard bool, err error) {
+func pickVerifyLoopMode(c *cli, runMode, stage0Only, crossVerifyOnly, statusMode, reportMode, dashboardOnly, dashboard, applyMode bool) (mode string, attachDashboard bool, err error) {
 	var modes []string
 	if runMode {
-		modes = append(modes, "--run")
+		modes = append(modes, "run")
 	}
 	if stage0Only {
-		modes = append(modes, "--stage0-only")
+		modes = append(modes, "stage0-only")
 	}
 	if crossVerifyOnly {
-		modes = append(modes, "--cross-verify-only")
+		modes = append(modes, "cross-verify-only")
 	}
 	if statusMode {
-		modes = append(modes, "--status")
+		modes = append(modes, "status")
 	}
 	if reportMode {
-		modes = append(modes, "--report")
+		modes = append(modes, "report")
 	}
 	if dashboardOnly {
-		modes = append(modes, "--dashboard-only")
+		modes = append(modes, "dashboard")
+	}
+	if applyMode {
+		modes = append(modes, "apply")
 	}
 	if len(modes) > 1 {
-		return "", false, c.usage("choose only one mode (%s)", strings.Join(modes, ", "))
+		labeled := make([]string, len(modes))
+		for i, m := range modes {
+			switch m {
+			case "dashboard":
+				labeled[i] = "--dashboard-only"
+			case "apply":
+				labeled[i] = "--apply-actions"
+			default:
+				labeled[i] = "--" + m
+			}
+		}
+		return "", false, c.usage("choose only one mode (%s)", strings.Join(labeled, ", "))
 	}
 	if len(modes) == 1 {
-		if dashboard && modes[0] != "--dashboard-only" {
+		if dashboard && modes[0] != "dashboard" {
+			// Only attach dashboard to execution modes (run/stage0-only/cross-verify-only); reject ambiguous status/report/apply+--dashboard (fixes #13225).
+			if modes[0] != "run" && modes[0] != "stage0-only" && modes[0] != "cross-verify-only" {
+				return "", false, c.usage("--dashboard cannot be combined with --%s (use --dashboard-only or attach to --run)", modes[0])
+			}
 			attachDashboard = true
 		}
 		return modes[0], attachDashboard, nil
 	}
 	if dashboard {
-		return "--dashboard-only", false, nil
+		return "dashboard", false, nil
 	}
-	return "--stage0-only", false, nil
+	return "stage0-only", false, nil
 }
 
-func buildCIInvestigateArgv(cliScript string, o ciInvestigateOpts) []string {
-	argv := []string{cliScript, "--adapter", "pr-fleet", o.modeFlag}
-	switch {
-	case len(o.repos) > 0:
-		argv = append(argv, "--repo", strings.Join(o.repos, ","))
-	case o.all:
-		argv = append(argv, "--all")
-	case o.project != "":
-		argv = append(argv, "--project", o.project)
-	case o.stateDir == "":
-		if o.cwdRepo != "" {
-			argv = append(argv, "--repo", o.cwdRepo)
-		} else {
-			argv = append(argv, "--all")
-		}
+func validateVerifyLoopCommonFlags(c *cli, mode string, limit, dashPort int, fresh bool, sandbox string, allowUnsafeHost bool) error {
+	if limit < 0 {
+		return c.usage("--limit must be >= 0")
 	}
-	if o.stateDir != "" {
-		argv = append(argv, "--state-dir", o.stateDir)
+	if dashPort < 0 || dashPort > 65535 {
+		return c.usage("--dashboard-port must be between 0 and 65535")
 	}
-	if o.limit > 0 {
-		argv = append(argv, "--limit", strconv.Itoa(o.limit))
+	if fresh && mode == "cross-verify-only" {
+		return c.usage("--fresh cannot be combined with --cross-verify-only (would wipe deferred Stage 3 items)")
 	}
-	if o.fresh {
-		argv = append(argv, "--fresh")
+	if sandbox != "" && sandbox != verifyloop.SandboxModeDocker && sandbox != verifyloop.SandboxModeHost {
+		return c.usage("--sandbox must be %q or %q, got %q", verifyloop.SandboxModeDocker, verifyloop.SandboxModeHost, sandbox)
 	}
-	if o.detach {
-		argv = append(argv, "--detach")
+	if sandbox == verifyloop.SandboxModeHost && !allowUnsafeHost {
+		return c.usage("--sandbox host requires --allow-unsafe-host")
 	}
-	if o.deep {
-		argv = append(argv, "--deep")
-	}
-	if o.noFetch {
-		argv = append(argv, "--no-fetch")
-	}
-	if o.sandbox != "" {
-		argv = append(argv, "--sandbox", o.sandbox)
-	}
-	if o.allowUnsafeHost {
-		argv = append(argv, "--allow-unsafe-host")
-	}
-	if o.allowGoFallback {
-		argv = append(argv, "--allow-go-fallback")
-	}
-	if o.attachDashboard {
-		argv = append(argv, "--dashboard")
-	}
-	if o.dashHost != "" {
-		argv = append(argv, "--host", o.dashHost)
-	}
-	if o.dashPort > 0 {
-		argv = append(argv, "--port", strconv.Itoa(o.dashPort))
-	}
-	return argv
+	return nil
 }
 
-func buildCIInvestigateEnv(c *cli, base []string) []string {
+func buildDetachedChildFlags(mode string, attachDash bool, cfg verifyloop.Config, repos []string, all bool, project string, deep, noFetch, applyMode, detOnly bool) []string {
+	var args []string
+	switch mode {
+	case "run":
+		args = append(args, "--run")
+	case "stage0-only":
+		args = append(args, "--stage0-only")
+	case "cross-verify-only":
+		args = append(args, "--cross-verify-only")
+	case "dashboard":
+		args = append(args, "--dashboard-only")
+	case "apply":
+		args = append(args, "--apply-actions")
+	}
+	if len(repos) > 0 {
+		args = append(args, "--repo", strings.Join(repos, ","))
+	} else if all {
+		args = append(args, "--all")
+	} else if project != "" {
+		args = append(args, "--project", project)
+	}
+	if cfg.StateDir != "" {
+		args = append(args, "--state-dir", cfg.StateDir)
+	}
+	if cfg.Limit > 0 {
+		args = append(args, "--limit", strconv.Itoa(cfg.Limit))
+	}
+	if deep {
+		args = append(args, "--deep")
+	}
+	if noFetch {
+		args = append(args, "--no-fetch")
+	}
+	if cfg.SandboxMode != "" && cfg.SandboxMode != verifyloop.SandboxModeDocker {
+		args = append(args, "--sandbox", cfg.SandboxMode)
+	}
+	if cfg.AllowUnsafeHost {
+		args = append(args, "--allow-unsafe-host")
+	}
+	if cfg.AllowGoFallback {
+		args = append(args, "--allow-go-fallback")
+	}
+	if attachDash {
+		args = append(args, "--dashboard")
+	}
+	if cfg.DashboardHost != "" && cfg.DashboardHost != verifyloop.DefaultDashboardHost {
+		args = append(args, "--dashboard-host", cfg.DashboardHost)
+	}
+	if cfg.DashboardPort > 0 && cfg.DashboardPort != verifyloop.DefaultDashboardPort {
+		args = append(args, "--dashboard-port", strconv.Itoa(cfg.DashboardPort))
+	}
+	if applyMode && detOnly {
+		args = append(args, "--deterministic-only")
+	}
+	return args
+}
+
+func buildVerifyLoopEnv(c *cli, base []string) []string {
 	overrides := map[string]string{
 		"WP_CI_INVESTIGATE": "1",
 	}
@@ -266,8 +372,7 @@ func buildCIInvestigateEnv(c *cli, base []string) []string {
 
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok {
+		if k, _, ok := strings.Cut(entry, "="); ok {
 			if _, drop := overrides[k]; drop {
 				continue
 			}
@@ -285,121 +390,233 @@ func buildCIInvestigateEnv(c *cli, base []string) []string {
 	return out
 }
 
-// resolveVerifyLoopDir locates tools/verify-loop: explicit env override first,
-// then a local Waypoint checkout ancestor of cwd, else the embedded runtime
-// materialized into a content-hashed cache directory.
-func resolveVerifyLoopDir(cwd string) (string, error) {
-	if envDir := strings.TrimSpace(os.Getenv("WAYPOINT_VERIFY_LOOP_DIR")); envDir != "" {
-		if hasVerifyLoopRuntime(envDir) {
-			return envDir, nil
-		}
-		return "", fmt.Errorf("WAYPOINT_VERIFY_LOOP_DIR=%q does not contain cli.mjs and adapters/pr-fleet.mjs", envDir)
+func spawnDetachedWorker(bin string, args, env []string, stateDir string) (int, error) {
+	if err := os.MkdirAll(stateDir, 0o750); err != nil {
+		return 0, err
 	}
-	if local := findLocalVerifyLoopDir(cwd); local != "" {
-		return local, nil
-	}
-	cacheRoot, err := os.UserCacheDir()
-	if err != nil || strings.TrimSpace(cacheRoot) == "" {
-		cacheRoot = os.TempDir()
-	}
-	return materializeVerifyLoopRuntime(filepath.Join(cacheRoot, "wp-verify-loop", "runtime"))
-}
-
-func hasVerifyLoopRuntime(dir string) bool {
-	if dir == "" {
-		return false
-	}
-	for _, rel := range []string{"cli.mjs", filepath.Join("adapters", "pr-fleet.mjs")} {
-		st, err := os.Stat(filepath.Join(dir, rel))
-		if err != nil || st.IsDir() {
-			return false
-		}
-	}
-	return true
-}
-
-func findLocalVerifyLoopDir(cwd string) string {
-	dir, err := filepath.Abs(cwd)
+	logPath := filepath.Join(stateDir, "worker.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // #nosec G304 -- worker log in stateDir
 	if err != nil {
-		return ""
+		return 0, err
 	}
-	for {
-		cand := filepath.Join(dir, "tools", "verify-loop")
-		if hasVerifyLoopRuntime(cand) {
-			return cand
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
+	defer func() { _ = logFile.Close() }()
+
+	cmd := exec.Command(bin, args...) // #nosec G204 -- re-execing our own wp binary with validated flags
+	cmd.Env = env
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = detachedProc()
+	if err := cmd.Start(); err != nil {
+		return 0, err
 	}
+	pid := cmd.Process.Pid
+	_ = os.WriteFile(filepath.Join(stateDir, "worker.pid"), []byte(strconv.Itoa(pid)+"\n"), 0o600)
+	_ = cmd.Process.Release()
+	return pid, nil
 }
 
-func materializeVerifyLoopRuntime(baseDir string) (string, error) {
-	var paths []string
-	if err := fs.WalkDir(verifyloop.Runtime, ".", func(p string, d fs.DirEntry, err error) error {
+func executeVerifyLoop(ctx context.Context, req verifyLoopRunRequest) error {
+	cfg := req.Config
+	adapter := req.Adapter
+	out := req.Stdout
+	if out == nil {
+		out = os.Stdout
+	}
+
+	if req.Detach && (req.Mode == "run" || req.Mode == "stage0-only" || req.Mode == "cross-verify-only" || req.Mode == "dashboard") {
+		if err := os.MkdirAll(cfg.StateDir, 0o750); err != nil {
+			return err
+		}
+		// Reset BEFORE spawning so worker.log created for the child is never unlinked (fixes #13267).
+		if req.Fresh && (req.Mode == "run" || req.Mode == "stage0-only") {
+			if err := verifyloop.ResetStateDirForFreshRun(cfg.StateDir); err != nil {
+				return err
+			}
+		} else if req.Mode != "dashboard" {
+			// Fail fast if another worker already holds the lock.
+			probeUnlock, err := verifyloop.AcquireStateLock(cfg.StateDir)
+			if err != nil {
+				return err
+			}
+			probeUnlock()
+		}
+
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate wp executable for --detach: %w", err)
+		}
+		childArgs := append(append([]string{}, req.DetachSubcommand...), req.DetachArgs...)
+		spawnFn := spawnDetachedWorker
+		if verifyLoopDetachHook != nil {
+			spawnFn = verifyLoopDetachHook
+		}
+		pid, err := spawnFn(exe, childArgs, cfg.Env, cfg.StateDir)
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() {
-			paths = append(paths, p)
+		summaryFile := "verify-summary.json"
+		if adapter.Name() == "pr-fleet" {
+			summaryFile = "fleet-summary.json"
+		}
+		payload := map[string]any{
+			"detached":      true,
+			"pid":           pid,
+			"adapter":       adapter.Name(),
+			"mode":          req.Mode,
+			"stateDir":      cfg.StateDir,
+			"logFile":       filepath.Join(cfg.StateDir, "worker.log"),
+			"reportPath":    filepath.Join(cfg.StateDir, "REPORT.md"),
+			"summaryPath":   filepath.Join(cfg.StateDir, summaryFile),
+			"statusCommand": fmt.Sprintf("%s --state-dir %s --status", req.StatusCommandPrefix, cfg.StateDir),
+		}
+		return writeIndentedJSON(out, payload)
+	}
+
+	if req.Fresh && (req.Mode == "run" || req.Mode == "stage0-only") {
+		if err := verifyloop.ResetStateDirForFreshRun(cfg.StateDir); err != nil {
+			return err
+		}
+	}
+
+	switch req.Mode {
+	case "status":
+		state, err := verifyloop.LoadState(cfg.StateDir, adapter.Name())
+		if err != nil {
+			return err
+		}
+		if beat := verifyloop.LoadHeartbeat(cfg.StateDir); beat != nil {
+			state.Heartbeat = beat
+		}
+		summary := verifyloop.SummarizeState(state, adapter.KnownBuckets(), adapter.InProgressBuckets())
+		return writeIndentedJSON(out, summary)
+
+	case "report":
+		state, err := verifyloop.LoadState(cfg.StateDir, adapter.Name())
+		if err != nil {
+			return err
+		}
+		if _, err := verifyloop.WriteReports(cfg, adapter, state); err != nil {
+			return err
+		}
+		var extras []string
+		if _, err := os.Stat(filepath.Join(cfg.StateDir, "fleet-summary.json")); err == nil {
+			extras = append(extras, "fleet-summary.json")
+		}
+		if _, err := os.Stat(filepath.Join(cfg.StateDir, "apply-actions.sh")); err == nil {
+			extras = append(extras, "apply-actions.sh")
+		}
+		suffix := ""
+		if len(extras) > 0 {
+			suffix = " and " + strings.Join(extras, ", ")
+		}
+		_, _ = fmt.Fprintf(out, "Wrote %s%s\n", filepath.Join(cfg.StateDir, "REPORT.md"), suffix)
+		return nil
+
+	case "dashboard":
+		srv, err := startAdapterDashboard(adapter, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = srv.Close() }()
+		_, _ = fmt.Fprintf(out, "Dashboard listening on http://%s\n", srv.Addr)
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+		select {
+		case <-ctx.Done():
+		case <-sigCh:
 		}
 		return nil
-	}); err != nil {
-		return "", err
-	}
-	sort.Strings(paths)
 
-	h := sha256.New()
-	files := make(map[string][]byte, len(paths))
-	for _, p := range paths {
-		b, err := fs.ReadFile(verifyloop.Runtime, p)
+	case "apply":
+		var eligible []string
+		if aa, ok := adapter.(verifyloop.ActionAdapter); ok {
+			eligible = aa.ApplyEligibleBuckets(req.IncludeDeterministic, req.IncludeVerified)
+		}
+		res, err := verifyloop.ApplyAdapterActions(ctx, verifyloop.ApplyActionsOptions{
+			Config:          cfg,
+			Adapter:         adapter,
+			EligibleBuckets: eligible,
+			Limit:           cfg.Limit,
+			Log:             func(msg string) { _, _ = fmt.Fprintln(out, msg) },
+		})
 		if err != nil {
-			return "", err
+			return err
 		}
-		files[p] = b
-		_, _ = io.WriteString(h, p)
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(b)
-		_, _ = h.Write([]byte{0})
-	}
-	digest := hex.EncodeToString(h.Sum(nil))[:16]
-	targetDir := filepath.Join(baseDir, digest)
-	if hasVerifyLoopRuntime(targetDir) {
-		return targetDir, nil
+		return writeIndentedJSON(out, res)
 	}
 
-	if err := os.MkdirAll(baseDir, 0o750); err != nil {
-		return "", err
+	var dashSrv *verifyloop.DashboardServer
+	if req.AttachDashboard {
+		var err error
+		dashSrv, err = startAdapterDashboard(adapter, cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = dashSrv.Close() }()
+		_, _ = fmt.Fprintf(out, "[dashboard] Listening on http://%s\n", dashSrv.Addr)
 	}
-	tmpDir, err := os.MkdirTemp(baseDir, "extract-*")
+
+	var onlyStages []string
+	if req.Mode == "cross-verify-only" {
+		onlyStages = adapter.ResumeStageIDs()
+	}
+	res, err := verifyloop.RunVerifyLoop(ctx, verifyloop.RunLoopOptions{
+		Config:       cfg,
+		Adapter:      adapter,
+		Stage0Only:   req.Mode == "stage0-only",
+		OnlyStageIDs: onlyStages,
+		Log:          func(msg string) { _, _ = fmt.Fprintln(out, msg) },
+	})
 	if err != nil {
-		return "", err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
-
-	for _, p := range paths {
-		dst := filepath.Join(tmpDir, filepath.FromSlash(p))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(dst, files[p], 0o600); err != nil {
-			return "", err
-		}
+		return err
 	}
 
-	if err := os.Rename(tmpDir, targetDir); err != nil {
-		if hasVerifyLoopRuntime(targetDir) {
-			return targetDir, nil
-		}
-		return "", err
+	payload := map[string]any{
+		"adapter":        res.Summary.Adapter,
+		"status":         res.Summary.Status,
+		"outerPass":      res.Summary.OuterPass,
+		"total":          res.Summary.Total,
+		"done":           res.Summary.Done,
+		"counts":         res.Summary.Counts,
+		"stage0RuleHits": res.Summary.Stage0RuleHits,
+		"updatedAt":      res.Summary.UpdatedAt,
+		"heartbeat":      res.Summary.Heartbeat,
+		"stateDir":       cfg.StateDir,
+		"reportPath":     filepath.Join(cfg.StateDir, "REPORT.md"),
 	}
-	cleanup = false
-	return targetDir, nil
+	fleetSumPath := filepath.Join(cfg.StateDir, "fleet-summary.json")
+	if _, err := os.Stat(fleetSumPath); err == nil {
+		payload["fleetSummaryPath"] = fleetSumPath
+	}
+	return writeIndentedJSON(out, payload)
+}
+
+func startAdapterDashboard(adapter verifyloop.Adapter, cfg verifyloop.Config) (*verifyloop.DashboardServer, error) {
+	stages := adapter.Stages()
+	stageIDs := make([]string, len(stages))
+	for i, s := range stages {
+		stageIDs[i] = s.ID
+	}
+	return verifyloop.StartDashboardServer(verifyloop.DashboardOptions{
+		StateDir:          cfg.StateDir,
+		AdapterName:       adapter.Name(),
+		KnownBuckets:      adapter.KnownBuckets(),
+		InProgressBuckets: adapter.InProgressBuckets(),
+		StageIDs:          stageIDs,
+		SummarizeStage0:   adapter.SummarizeStage0ForDashboard,
+		BucketTones:       adapter.BucketTones(),
+		Host:              cfg.DashboardHost,
+		Port:              cfg.DashboardPort,
+	})
+}
+
+func writeIndentedJSON(w io.Writer, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
 }

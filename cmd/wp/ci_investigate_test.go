@@ -2,11 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,61 +14,43 @@ import (
 func TestCIInvestigateValidationErrors(t *testing.T) {
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	for name, args := range map[string][]string{
-		"conflicting modes":        {"ci", "investigate", "--run", "--status"},
-		"fresh with cross-verify":  {"ci", "investigate", "--cross-verify-only", "--fresh"},
-		"negative limit":           {"ci", "investigate", "--limit", "-1"},
-		"invalid sandbox":          {"ci", "investigate", "--sandbox", "podman"},
-		"host without unsafe flag": {"ci", "investigate", "--sandbox", "host"},
-		"bad dashboard port":       {"ci", "investigate", "--dashboard-port", "70000"},
-		"unexpected positional":    {"ci", "investigate", "extra"},
+		"conflicting modes":         {"ci", "investigate", "--run", "--status"},
+		"fresh with cross-verify":   {"ci", "investigate", "--cross-verify-only", "--fresh"},
+		"dashboard with status":     {"ci", "investigate", "--status", "--dashboard"},
+		"negative limit":            {"ci", "investigate", "--limit", "-1"},
+		"invalid sandbox":           {"ci", "investigate", "--sandbox", "podman"},
+		"host without unsafe flag":  {"ci", "investigate", "--sandbox", "host"},
+		"bad dashboard port":        {"ci", "investigate", "--dashboard-port", "70000"},
+		"unexpected positional":     {"ci", "investigate", "extra"},
+		"triage conflicting modes":  {"request", "triage", "--apply-actions", "--run"},
+		"triage host without allow": {"request", "triage", "--sandbox", "host"},
 	} {
 		var out, errOut bytes.Buffer
 		code := run(args, &out, &errOut)
 		if code != 2 {
 			t.Errorf("%s: got exit %d, want 2 (stdout=%q stderr=%q)", name, code, out.String(), errOut.String())
 		}
-		if !strings.Contains(errOut.String(), "wp ci investigate") {
-			t.Errorf("%s: stderr %q does not mention wp ci investigate", name, errOut.String())
-		}
 	}
 }
 
-func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
+func TestCIInvestigateNativeRoutingAndEnvForwarding(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
 	t.Setenv("WAYPOINT_SERVER", "https://wp.example.test")
 	t.Setenv("WAYPOINT_TOKEN", "tok-abc")
 
-	fakeRuntime := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(fakeRuntime, "adapters"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fakeRuntime, "cli.mjs"), []byte("// cli\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fakeRuntime, "adapters", "pr-fleet.mjs"), []byte("// adapter\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", fakeRuntime)
-
-	origLook := ciInvestigateLookPath
 	origOrigin := ciInvestigateOrigin
-	origRun := ciInvestigateRun
+	origHook := verifyLoopRunHook
 	t.Cleanup(func() {
-		ciInvestigateLookPath = origLook
 		ciInvestigateOrigin = origOrigin
-		ciInvestigateRun = origRun
+		verifyLoopRunHook = origHook
 	})
 
-	ciInvestigateLookPath = func(file string) (string, error) { return "/usr/bin/node", nil }
-	ciInvestigateOrigin = func(string) string { return "Jess/waypoint" }
+	ciInvestigateOrigin = func(string) string { return "acme/app" }
 
-	var gotNode string
-	var gotArgv, gotEnv []string
-	ciInvestigateRun = func(nodeBin string, argv, env []string, stdout, stderr io.Writer) error {
-		gotNode = nodeBin
-		gotArgv = slices.Clone(argv)
-		gotEnv = slices.Clone(env)
+	var gotReq verifyLoopRunRequest
+	verifyLoopRunHook = func(_ context.Context, req verifyLoopRunRequest) error {
+		gotReq = req
 		return nil
 	}
 
@@ -79,27 +59,21 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 	if code := run([]string{"ci", "investigate"}, &out, &errOut); code != 0 {
 		t.Fatalf("default run exit=%d stderr=%q", code, errOut.String())
 	}
-	if gotNode != "/usr/bin/node" {
-		t.Fatalf("node=%q, want /usr/bin/node", gotNode)
+	if gotReq.Adapter.Name() != "pr-fleet" || gotReq.Mode != "stage0-only" {
+		t.Fatalf("got adapter=%q mode=%q", gotReq.Adapter.Name(), gotReq.Mode)
 	}
-	wantDefault := []string{
-		filepath.Join(fakeRuntime, "cli.mjs"),
-		"--adapter", "pr-fleet",
-		"--stage0-only",
-		"--repo", "Jess/waypoint",
+	if !slices.Equal(gotReq.Config.AdapterOpts.Repos, []string{"acme/app"}) {
+		t.Fatalf("default repos=%v, want [acme/app]", gotReq.Config.AdapterOpts.Repos)
 	}
-	if !slices.Equal(gotArgv, wantDefault) {
-		t.Fatalf("default argv=%v, want %v", gotArgv, wantDefault)
+	if !slices.Contains(gotReq.Config.Env, "WAYPOINT_SERVER=https://wp.example.test") ||
+		!slices.Contains(gotReq.Config.Env, "WAYPOINT_TOKEN=tok-abc") ||
+		!slices.Contains(gotReq.Config.Env, "WAYPOINT_CONFIG_DIR="+cfgDir) ||
+		!slices.Contains(gotReq.Config.Env, "WP_CI_INVESTIGATE=1") {
+		t.Fatalf("expected server/token/config/marker in env, got %v", gotReq.Config.Env)
 	}
-	if !slices.Contains(gotEnv, "WAYPOINT_SERVER=https://wp.example.test") ||
-		!slices.Contains(gotEnv, "WAYPOINT_TOKEN=tok-abc") ||
-		!slices.Contains(gotEnv, "WAYPOINT_CONFIG_DIR="+cfgDir) ||
-		!slices.Contains(gotEnv, "WP_CI_INVESTIGATE=1") {
-		t.Fatalf("expected server/token/config/marker in env, got %v", gotEnv)
-	}
-	for _, a := range gotArgv {
+	for _, a := range gotReq.DetachArgs {
 		if strings.Contains(a, "tok-abc") {
-			t.Fatalf("token leaked into argv: %v", gotArgv)
+			t.Fatalf("token leaked into detach args: %v", gotReq.DetachArgs)
 		}
 	}
 
@@ -108,95 +82,55 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{
 		"ci", "investigate",
-		"--run", "--repo", "Jess/waypoint", "--repo", "Jess/openllms,Jess/JobHunt",
+		"--run", "--repo", "acme/app", "--repo", "acme/tools,robin/juno",
 		"--limit", "8", "--fresh", "--detach", "--deep", "--no-fetch",
 		"--dashboard", "--dashboard-host", "0.0.0.0", "--dashboard-port", "21581",
 		"--allow-go-fallback",
 	}, &out, &errOut); code != 0 {
 		t.Fatalf("full run exit=%d stderr=%q", code, errOut.String())
 	}
-	wantFull := []string{
-		filepath.Join(fakeRuntime, "cli.mjs"),
-		"--adapter", "pr-fleet",
-		"--run",
-		"--repo", "Jess/waypoint,Jess/openllms,Jess/JobHunt",
-		"--limit", "8",
-		"--fresh",
-		"--detach",
-		"--deep",
-		"--no-fetch",
-		"--allow-go-fallback",
-		"--dashboard",
-		"--host", "0.0.0.0",
-		"--port", "21581",
+	if gotReq.Mode != "run" || !gotReq.AttachDashboard || !gotReq.Fresh || !gotReq.Detach {
+		t.Fatalf("unexpected run flags: %+v", gotReq)
 	}
-	if !slices.Equal(gotArgv, wantFull) {
-		t.Fatalf("full argv=%v\nwant %v", gotArgv, wantFull)
+	if !slices.Equal(gotReq.Config.AdapterOpts.Repos, []string{"acme/app", "acme/tools", "robin/juno"}) {
+		t.Fatalf("repos=%v", gotReq.Config.AdapterOpts.Repos)
+	}
+	if gotReq.Config.Limit != 8 || !gotReq.Config.AdapterOpts.Deep || !gotReq.Config.AdapterOpts.NoFetch || !gotReq.Config.AllowGoFallback {
+		t.Fatalf("unexpected config opts: %+v", gotReq.Config)
+	}
+	if gotReq.Config.DashboardHost != "0.0.0.0" || gotReq.Config.DashboardPort != 21581 {
+		t.Fatalf("dashboard=%s:%d", gotReq.Config.DashboardHost, gotReq.Config.DashboardPort)
 	}
 
-	// Standalone --dashboard maps to --dashboard-only and falls back to --all when outside git repo.
+	// Standalone --dashboard maps to dashboard mode and falls back to --all when outside git repo.
 	ciInvestigateOrigin = func(string) string { return "" }
 	out.Reset()
 	errOut.Reset()
 	if code := run([]string{"ci", "investigate", "--dashboard"}, &out, &errOut); code != 0 {
 		t.Fatalf("standalone dashboard exit=%d stderr=%q", code, errOut.String())
 	}
-	wantDash := []string{
-		filepath.Join(fakeRuntime, "cli.mjs"),
-		"--adapter", "pr-fleet",
-		"--dashboard-only",
-		"--all",
-	}
-	if !slices.Equal(gotArgv, wantDash) {
-		t.Fatalf("dashboard argv=%v, want %v", gotArgv, wantDash)
+	if gotReq.Mode != "dashboard" || gotReq.AttachDashboard || !gotReq.Config.AdapterOpts.AllRepos {
+		t.Fatalf("unexpected standalone dashboard req: mode=%q attach=%v all=%v", gotReq.Mode, gotReq.AttachDashboard, gotReq.Config.AdapterOpts.AllRepos)
 	}
 
-	// Missing node binary returns a crisp error.
-	ciInvestigateLookPath = func(string) (string, error) { return "", errors.New("not found") }
+	// Native `wp request triage --apply-actions --deterministic-only` sets DryRun=false and IncludeVerified=false.
 	out.Reset()
 	errOut.Reset()
-	if code := run([]string{"ci", "investigate"}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "Node.js") {
-		t.Fatalf("missing node: code=%d stderr=%q", code, errOut.String())
+	if code := run([]string{"request", "triage", "--apply-actions", "--deterministic-only", "--limit", "5"}, &out, &errOut); code != 0 {
+		t.Fatalf("request triage apply exit=%d stderr=%q", code, errOut.String())
+	}
+	if gotReq.Adapter.Name() != "waypoint-requests" || gotReq.Mode != "apply" || gotReq.Config.DryRun || !gotReq.IncludeDeterministic || gotReq.IncludeVerified || gotReq.Config.Limit != 5 {
+		t.Fatalf("unexpected request triage apply req: %+v", gotReq)
 	}
 }
 
-func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
-	cacheBase := t.TempDir()
-	dir1, err := materializeVerifyLoopRuntime(cacheBase)
-	if err != nil {
-		t.Fatalf("materializeVerifyLoopRuntime: %v", err)
-	}
-	if !hasVerifyLoopRuntime(dir1) {
-		t.Fatalf("materialized dir %q missing runtime files", dir1)
-	}
-	// Idempotent second call returns identical content-hashed path.
-	dir2, err := materializeVerifyLoopRuntime(cacheBase)
-	if err != nil || dir2 != dir1 {
-		t.Fatalf("second materialize got (%q, %v), want %q", dir2, err, dir1)
-	}
-
-	// Running resolveVerifyLoopDir from an unrelated outside directory uses the embedded runtime.
-	outside := t.TempDir()
-	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", "")
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	resolved, err := resolveVerifyLoopDir(outside)
-	if err != nil {
-		t.Fatalf("resolveVerifyLoopDir(outside): %v", err)
-	}
-	if !hasVerifyLoopRuntime(resolved) {
-		t.Fatalf("resolved embedded runtime %q incomplete", resolved)
-	}
-
-	// Real Node end-to-end execution of `wp ci investigate --status --state-dir <tmp>`
-	// against the materialized embedded runtime (proves all embedded ESM imports resolve!).
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not on PATH")
-	}
-	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", dir1)
+func TestCIInvestigateAndRequestTriageNativeStatusAndDetach(t *testing.T) {
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
-	stateDir := t.TempDir()
+
+	// Native `wp ci investigate --status --state-dir <tmp>` runs with ZERO Node.js dependency.
+	prStateDir := t.TempDir()
 	var out, errOut bytes.Buffer
-	if code := run([]string{"ci", "investigate", "--status", "--state-dir", stateDir}, &out, &errOut); code != 0 {
+	if code := run([]string{"ci", "investigate", "--status", "--state-dir", prStateDir}, &out, &errOut); code != 0 {
 		t.Fatalf("wp ci investigate --status exit=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
 	}
 	var parsed struct {
@@ -206,7 +140,54 @@ func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
 		t.Fatalf("expected valid status JSON, got %q (%v)", out.String(), err)
 	}
-	if parsed.Adapter != "pr-fleet" {
-		t.Fatalf("adapter=%q, want pr-fleet", parsed.Adapter)
+	if parsed.Adapter != "pr-fleet" || parsed.Status != "idle" {
+		t.Fatalf("got %+v, want pr-fleet/idle", parsed)
+	}
+
+	// Native `wp request triage --status --state-dir <tmp>`.
+	reqStateDir := t.TempDir()
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"request", "triage", "--status", "--state-dir", reqStateDir}, &out, &errOut); code != 0 {
+		t.Fatalf("wp request triage --status exit=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil || parsed.Adapter != "waypoint-requests" {
+		t.Fatalf("expected waypoint-requests status JSON, got %q (%v)", out.String(), err)
+	}
+
+	// Native --detach with --fresh cleans stale files before spawning child and prints JSON.
+	detachDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(detachDir, "REPORT.md"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origDetach := verifyLoopDetachHook
+	t.Cleanup(func() { verifyLoopDetachHook = origDetach })
+	var gotChildArgs []string
+	verifyLoopDetachHook = func(_ string, args, _ []string, _ string) (int, error) {
+		gotChildArgs = slices.Clone(args)
+		return 42424, nil
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"ci", "investigate", "--stage0-only", "--fresh", "--detach", "--state-dir", detachDir}, &out, &errOut); code != 0 {
+		t.Fatalf("detach exit=%d stdout=%q stderr=%q", code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(detachDir, "REPORT.md")); err == nil {
+		t.Fatal("expected stale REPORT.md to be cleaned by --fresh before detach")
+	}
+	if slices.Contains(gotChildArgs, "--detach") || slices.Contains(gotChildArgs, "--fresh") {
+		t.Fatalf("child args must strip --detach and --fresh: %v", gotChildArgs)
+	}
+	var detachOut struct {
+		Detached      bool   `json:"detached"`
+		PID           int    `json:"pid"`
+		Adapter       string `json:"adapter"`
+		StatusCommand string `json:"statusCommand"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &detachOut); err != nil {
+		t.Fatalf("bad detach JSON %q: %v", out.String(), err)
+	}
+	if !detachOut.Detached || detachOut.PID != 42424 || detachOut.Adapter != "pr-fleet" || !strings.Contains(detachOut.StatusCommand, "wp ci investigate") {
+		t.Fatalf("unexpected detach JSON: %+v", detachOut)
 	}
 }
