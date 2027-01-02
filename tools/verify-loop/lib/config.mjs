@@ -71,14 +71,15 @@ export function defaultStateDirForAdapter(hostHome, adapterName, adapterOpts = {
 }
 
 export function buildConfig(overrides = {}) {
-  const hostHome = overrides.hostHome || os.homedir();
+  const hostHome = path.resolve(overrides.hostHome || os.homedir());
   const adapterName = overrides.adapter || 'waypoint-requests';
   const adapterOpts =
     overrides.adapterOpts && typeof overrides.adapterOpts === 'object'
       ? { ...overrides.adapterOpts }
       : {};
-  const stateDir =
-    overrides.stateDir || defaultStateDirForAdapter(hostHome, adapterName, adapterOpts);
+  const stateDir = path.resolve(
+    overrides.stateDir || defaultStateDirForAdapter(hostHome, adapterName, adapterOpts)
+  );
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
 
@@ -97,11 +98,12 @@ export function buildConfig(overrides = {}) {
     adapter: adapterName,
     adapterOpts,
     stateDir,
-    rubricExtensionsFile:
-      overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md'),
+    rubricExtensionsFile: path.resolve(
+      overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md')
+    ),
     workspaceAccess: overrides.workspaceAccess || 'ro',
     hostHome,
-    projectsRoot: overrides.projectsRoot || '/projects',
+    projectsRoot: path.resolve(overrides.projectsRoot || '/projects'),
     opencodeBin:
       overrides.opencodeBin ||
       resolveBin('opencode', [

@@ -67,7 +67,7 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
           2
         )
       );
-      const tone = bucketToneClass(it.bucket, bucketTones);
+      const tone = esc(bucketToneClass(it.bucket, bucketTones));
       return `<tr data-bucket="${esc(it.bucket)}">
         <td><strong>${esc(it.key)}</strong><br><small>${esc(it.kind)}</small></td>
         <td><span class="badge ${tone}">${esc(it.bucket)}</span></td>
@@ -79,17 +79,28 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
     })
     .join('\n');
 
+  // Bucket names are adapter-provided; never interpolate them into inline JS
+  // source (e.g. won't_fix breaks the handler). Keep the escaped name in a
+  // data attribute and read it from a bound click listener instead.
   const pills = Object.entries(summary.counts)
     .map(
       ([b, n]) =>
-        `<button class="pill ${bucketToneClass(b, bucketTones)}" onclick="filterBucket('${esc(b)}')">${esc(b)}: <b>${n}</b></button>`
+        `<button class="pill ${esc(bucketToneClass(b, bucketTones))}" data-bucket="${esc(b)}">${esc(b)}: <b>${n}</b></button>`
     )
     .join(' ');
 
   const stageHeaders = cols.map((sid) => `<th>${esc(sid)}</th>`).join('');
+  const stateSig = JSON.stringify([
+    summary.status || '',
+    summary.updatedAt || '',
+    summary.done || 0,
+    summary.total || 0,
+    summary.heartbeat ? `${summary.heartbeat.itemKey || ''}:${summary.heartbeat.model || ''}:${summary.heartbeat.lastOutputAt || ''}` : '',
+  ]);
 
   return `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<noscript><meta http-equiv="refresh" content="10"></noscript>
 <title>Verify Loop — ${esc(summary.adapter)}</title>
 <style>
   body { font-family: system-ui, sans-serif; background:#0f1117; color:#e6e8ef; margin:20px; }
@@ -109,18 +120,51 @@ function renderHtml(state, summary, { stageIds = [], summarizeStage0 = null, buc
   .t-muted { background:#1d212b; color:#8c95a6; }
   pre { background:#141821; padding:8px; border-radius:6px; overflow:auto; max-height:280px; font-size:11px; }
   details summary { cursor:pointer; color:#7fb3ff; font-size:12px; margin-top:4px; }
-</style></head><body>
+</style></head><body data-state-sig="${esc(stateSig)}">
   <h1>Verify Loop: ${esc(summary.adapter)} (${summary.done}/${summary.total} done — ${esc(summary.status)})</h1>
   <div class="meta">Updated: ${esc(summary.updatedAt)}${summary.heartbeat ? ` | Active: ${esc(summary.heartbeat.itemKey)} (${esc(summary.heartbeat.model)})` : ''}</div>
-  <div class="pills"><button class="pill" onclick="filterBucket('')">ALL: <b>${summary.total}</b></button> ${pills}</div>
+  <div class="pills"><button class="pill" data-bucket="">ALL: <b>${summary.total}</b></button> ${pills}</div>
   <table><thead><tr><th>Key</th><th>Bucket</th><th>Title / Reason</th>${stageHeaders}</tr></thead>
   <tbody id="rows">${rows}</tbody></table>
   <script>
+    const FILTER_KEY = 'wp-verify-loop-bucket-filter';
     function filterBucket(b) {
+      try {
+        if (b) sessionStorage.setItem(FILTER_KEY, b);
+        else sessionStorage.removeItem(FILTER_KEY);
+      } catch {}
       for (const tr of document.querySelectorAll('#rows tr')) {
         tr.style.display = (!b || tr.dataset.bucket === b) ? '' : 'none';
       }
     }
+    for (const btn of document.querySelectorAll('.pill[data-bucket]')) {
+      btn.addEventListener('click', () => filterBucket(btn.dataset.bucket || ''));
+    }
+    try {
+      const saved = sessionStorage.getItem(FILTER_KEY);
+      if (saved) filterBucket(saved);
+    } catch {}
+    // Live polling: reload when run status, progress, updatedAt, or active heartbeat changes.
+    let lastSig = document.body.dataset.stateSig || '';
+    async function pollSummary() {
+      try {
+        const res = await fetch('/api/summary', { cache: 'no-store' });
+        if (!res.ok) return;
+        const s = await res.json();
+        const sig = JSON.stringify([
+          s.status || '',
+          s.updatedAt || '',
+          s.done || 0,
+          s.total || 0,
+          s.heartbeat ? (s.heartbeat.itemKey || '') + ':' + (s.heartbeat.model || '') + ':' + (s.heartbeat.lastOutputAt || '') : '',
+        ]);
+        if (sig !== lastSig) {
+          lastSig = sig;
+          location.reload();
+        }
+      } catch {}
+    }
+    setInterval(pollSummary, 5000);
   </script>
 </body></html>`;
 }

@@ -34,14 +34,14 @@ export function acquireStateLock(stateDir) {
       `Another verify-loop process holds lock ${file} (unknown holder pid (inspected by pid=${process.pid}), fresh/empty lock startup race, age=${Math.round(ageMs)}ms)`
     );
 
-  const inspectIncumbent = () => {
+  const inspectLockFile = (targetFile) => {
     let raw;
     let stat;
     try {
-      raw = fs.readFileSync(file, 'utf8');
-      stat = fs.statSync(file);
+      raw = fs.readFileSync(targetFile, 'utf8');
+      stat = fs.statSync(targetFile);
     } catch {
-      return null; // incumbent vanished mid-inspection
+      return null; // vanished mid-inspection
     }
     let pid = null;
     let startedAt = null;
@@ -56,6 +56,55 @@ export function acquireStateLock(stateDir) {
     }
     return { pid, startedAt, corrupt, stat };
   };
+  const inspectIncumbent = () => inspectLockFile(file);
+
+  // Atomically publish a lock file pre-populated with `{ pid, startedAt }`
+  // via write-temp + POSIX `link(2)` so peers never observe an empty file.
+  // Falls back to `openSync('wx')` + write if the filesystem rejects hardlinks.
+  const createExclusiveLockWithPid = (targetFile) => {
+    const payload = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n';
+    const tmpFile = `${targetFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.writeFileSync(tmpFile, payload, { flag: 'wx', encoding: 'utf8' });
+      try {
+        fs.linkSync(tmpFile, targetFile);
+        return true;
+      } catch (err) {
+        if (err.code === 'EEXIST') return false;
+        if (err.code !== 'EPERM' && err.code !== 'ENOTSUP' && err.code !== 'EXDEV' && err.code !== 'EOPNOTSUPP') {
+          throw err;
+        }
+      } finally {
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {
+          // Best-effort temp cleanup.
+        }
+      }
+    } catch (err) {
+      if (err.code !== 'EPERM' && err.code !== 'ENOTSUP' && err.code !== 'EXDEV' && err.code !== 'EOPNOTSUPP') {
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {
+          // Ignore.
+        }
+        throw err;
+      }
+    }
+    let fd;
+    try {
+      fd = fs.openSync(targetFile, 'wx');
+    } catch (err) {
+      if (err.code === 'EEXIST') return false;
+      throw err;
+    }
+    try {
+      fs.writeSync(fd, payload);
+    } finally {
+      fs.closeSync(fd);
+    }
+    return true;
+  };
 
   // Liveness: 'live' | 'dead' (ESRCH). EPERM counts as live (other UID).
   const liveness = (pid) => {
@@ -69,40 +118,63 @@ export function acquireStateLock(stateDir) {
     }
   };
 
+  // A failed reclaim usually means another live reclaimer holds serialization
+  // right now. Wait briefly (bounded) for it to finish and retry, so transient
+  // two-launcher contention doesn't surface as "could not acquire after 3
+  // attempts". Returns true when the dead lock was removed (caller retries
+  // the exclusive create), false when contention persists.
+  const blockingWait = new Int32Array(new SharedArrayBuffer(4));
+  const reclaimWithWait = () => {
+    for (let i = 0; i < 40; i++) {
+      if (reclaimStaleLock()) return true;
+      Atomics.wait(blockingWait, 0, 0, 50); // up to ~2s total
+    }
+    return reclaimStaleLock();
+  };
+
   /**
    * Serialized stale-lock reclaim: only the process that atomically creates
-   * `${file}.reclaim` ('wx', >10s-stale reclaim files cleaned up) may unlink
+   * `${file}.reclaim` (pre-populated with `{ pid, startedAt }`) may unlink
    * the incumbent lock — and only after re-verifying it is STILL dead/stale
-   * under the reclaim lock. This prevents a second reclaimer from ever
-   * stealing the first reclaimer's newly acquired live lock. Returns true
-   * when the lock file was removed (caller retries exclusive create),
-   * false when another reclaimer holds the reclaim lock.
+   * under the reclaim lock. A live reclaimer's guard is NEVER expired by age
+   * alone: `${file}.reclaim` is only cleaned up when its recorded PID is dead
+   * (`ESRCH`) or when a corrupt/unparseable leftover is >10s old. Returns true
+   * when the lock file was removed (caller retries exclusive create), false
+   * when another live reclaimer holds the reclaim lock.
    */
   const reclaimStaleLock = () => {
-    let rfd = null;
-    for (let rAttempt = 0; rAttempt < 3 && rfd === null; rAttempt++) {
-      try {
-        rfd = fs.openSync(reclaimFile, 'wx');
-      } catch (err) {
-        if (err.code !== 'EEXIST') throw err;
-        let rStat = null;
-        try {
-          rStat = fs.statSync(reclaimFile);
-        } catch {
-          continue; // reclaim holder finished between attempts; retry
-        }
-        if (rStat && Date.now() - rStat.mtimeMs > 10_000) {
-          try {
-            fs.unlinkSync(reclaimFile); // stale reclaim from a dead reclaimer
-          } catch {
-            // Another process cleaned it first.
-          }
-          continue;
-        }
-        return false; // another live reclaimer owns serialization right now
+    let acquiredReclaim = false;
+    for (let rAttempt = 0; rAttempt < 3 && !acquiredReclaim; rAttempt++) {
+      if (createExclusiveLockWithPid(reclaimFile)) {
+        acquiredReclaim = true;
+        break;
       }
+      const rInc = inspectLockFile(reclaimFile);
+      if (!rInc) continue; // reclaim holder finished between attempts; retry
+      if (!rInc.corrupt && rInc.pid) {
+        // NEVER revoke a live reclaimer's guard based on file age.
+        if (liveness(rInc.pid) === 'live') return false;
+        try {
+          fs.unlinkSync(reclaimFile); // ESRCH: reclaimer process died
+        } catch {
+          // Another process cleaned it first.
+        }
+        continue;
+      }
+      // Corrupt/empty reclaim file: only reclaim after 10s so a fresh write
+      // race is never revoked.
+      const ageMs = rInc.stat ? Date.now() - rInc.stat.mtimeMs : 0;
+      if (ageMs > 10_000) {
+        try {
+          fs.unlinkSync(reclaimFile);
+        } catch {
+          // Another process cleaned it first.
+        }
+        continue;
+      }
+      return false;
     }
-    if (rfd === null) return false;
+    if (!acquiredReclaim) return false;
     try {
       const inc = inspectIncumbent();
       if (!inc) return true; // vanished; caller retries exclusive create
@@ -127,12 +199,8 @@ export function acquireStateLock(stateDir) {
       return true;
     } finally {
       try {
-        fs.closeSync(rfd);
-      } catch {
-        // Already closed.
-      }
-      try {
-        fs.unlinkSync(reclaimFile);
+        const cur = inspectLockFile(reclaimFile);
+        if (cur && cur.pid === process.pid) fs.unlinkSync(reclaimFile);
       } catch {
         // Best-effort reclaim unlock.
       }
@@ -142,31 +210,27 @@ export function acquireStateLock(stateDir) {
   // Try exclusive creation FIRST (up to 3 attempts). Only on EEXIST do we
   // inspect the incumbent; reclaims are serialized via `${file}.reclaim`.
   for (let attempt = 0; attempt < 3; attempt++) {
-    let fd;
-    try {
-      fd = fs.openSync(file, 'wx');
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
+    if (!createExclusiveLockWithPid(file)) {
       const inc = inspectIncumbent();
       if (!inc) continue; // incumbent vanished mid-inspection; retry
       if (!inc.corrupt && inc.pid) {
         if (liveness(inc.pid) === 'live') throw holdsLock(inc.pid, inc.startedAt);
         // Dead PID: reclaim under the sibling reclaim lock, then retry.
-        reclaimStaleLock();
+        if (!reclaimWithWait()) {
+          throw new Error(
+            `Another verify-loop process is reclaiming stale lock ${file} right now (pid=${process.pid}); retry shortly`
+          );
+        }
         continue;
       }
       const ageMs = inc.stat ? Date.now() - inc.stat.mtimeMs : Infinity;
       if (ageMs < 5000) throw freshEmptyLock(ageMs);
-      reclaimStaleLock();
+      if (!reclaimWithWait()) {
+        throw new Error(
+          `Another verify-loop process is reclaiming stale lock ${file} right now (pid=${process.pid}); retry shortly`
+        );
+      }
       continue;
-    }
-    try {
-      fs.writeSync(
-        fd,
-        JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n'
-      );
-    } finally {
-      fs.closeSync(fd);
     }
     return () => {
       try {

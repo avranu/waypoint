@@ -2,44 +2,180 @@ import fs from 'node:fs';
 
 export const CONFIDENCE_LEVELS = Object.freeze(['high', 'medium', 'low']);
 
+const MAX_OUTPUT_FILE_BYTES = 16 * 1024 * 1024;
+
 /**
- * Removes any stale output file before launching a worker attempt so a prior
- * run's JSON can never satisfy a retried or crashed step.
+ * Removes any stale output file (including dangling symlinks) before launching
+ * a worker attempt so a prior run's JSON can never satisfy a retried or crashed
+ * step. Returns false when the file exists but cannot be removed — callers MUST
+ * NOT launch the worker while a stale file may remain.
  */
 export function clearStaleOutput(filePath) {
-  if (!filePath) return;
+  if (!filePath) return true;
   try {
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-  } catch {
-    // Best-effort cleanup; validation still fails closed if unreadable.
+    fs.unlinkSync(filePath);
+    return true;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return true;
+    return false;
   }
+}
+
+function readRegularFileNoFollow(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { exists: false };
+    return {
+      exists: true,
+      error:
+        err?.code === 'ELOOP'
+          ? 'Refusing to read symlinked output file'
+          : `Output file open error: ${err.message}`,
+    };
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      return { exists: true, error: 'Output path is not a regular file' };
+    }
+    if (stat.size > MAX_OUTPUT_FILE_BYTES) {
+      return {
+        exists: true,
+        error: `Output file exceeds maximum size (${stat.size} > ${MAX_OUTPUT_FILE_BYTES} bytes)`,
+      };
+    }
+    const buf = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < stat.size) {
+      const n = fs.readSync(fd, buf, offset, stat.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { exists: true, raw: buf.subarray(0, offset).toString('utf8') };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function nextNonWsChar(text, idx) {
+  for (let i = idx; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 10 && c !== 13) return text[i];
+  }
+  return '';
+}
+
+function scanJsonCandidates(text, startIndex, parseBudgetRef) {
+  const stack = [];
+  const candidates = [];
+  let inStr = false;
+  let esc = false;
+  for (let i = startIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) {
+        esc = false;
+      } else if (ch === '\\') {
+        esc = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      // Ignore stray prose quotes outside any open '{...}' object so prose
+      // like `I said "hi\n{"final":true}` never blinds the JSON scanner.
+      if (stack.length > 0) inStr = true;
+    } else if (ch === '{') {
+      stack.push(i);
+    } else if (ch === '}') {
+      const start = stack.pop();
+      if (start !== undefined) candidates.push([start, i + 1]);
+    }
+  }
+
+  // Candidates close in left-to-right order (inner before outer, earlier
+  // before later). Walking in reverse tests the LAST (and outermost) span
+  // first, matching "last valid plain JSON object wins" while returning on
+  // the very first parse hit.
+  for (let idx = candidates.length - 1; idx >= 0; idx--) {
+    const [start, end] = candidates[idx];
+    // O(1) structural pre-filter: every valid JSON object starts with `{"` or `{}`.
+    const firstInner = nextNonWsChar(text, start + 1);
+    if (firstInner !== '"' && firstInner !== '}') continue;
+    const len = end - start;
+    if (parseBudgetRef.remaining < len) break;
+    parseBudgetRef.remaining -= len;
+    try {
+      const parsed = JSON.parse(text.slice(start, end));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { found: parsed, endedInStr: false, firstUnclosed: -1 };
+      }
+    } catch {
+      // Invalid candidate: continue checking earlier spans within budget.
+    }
+  }
+  return {
+    found: null,
+    endedInStr: inStr,
+    firstUnclosed: stack.length > 0 ? stack[0] : -1,
+  };
+}
+
+function extractFencedBlocks(text) {
+  const blocks = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf('```', pos);
+    if (open === -1) break;
+    let bodyStart = open + 3;
+    if (text.slice(bodyStart, bodyStart + 4).toLowerCase() === 'json') {
+      bodyStart += 4;
+    }
+    const close = text.indexOf('```', bodyStart);
+    if (close === -1) break;
+    const block = text.slice(bodyStart, close).trim();
+    if (block) blocks.push(block);
+    pos = close + 3;
+  }
+  return blocks;
 }
 
 /**
  * Extracts a plain JSON object from a file (preferred) or trailing stdout text.
- * Rejects arrays, primitives, and malformed JSON.
+ * Rejects symlinks, arrays, primitives, and malformed JSON.
+ * Strictly bounded to O(n) time even on adversarial/malformed brace or fence input.
  */
 export function readOrExtractJsonObject(filePath, stdoutTail = '') {
-  if (filePath && fs.existsSync(filePath)) {
-    try {
-      const raw = fs.readFileSync(filePath, 'utf8').trim();
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { ok: true, source: 'file', value: parsed };
+  if (filePath) {
+    const fileRes = readRegularFileNoFollow(filePath);
+    if (fileRes.exists) {
+      if (fileRes.error) return { ok: false, error: fileRes.error };
+      try {
+        const parsed = JSON.parse(fileRes.raw.trim());
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ok: true, source: 'file', value: parsed };
+        }
+        return { ok: false, error: 'Output file is not a plain JSON object' };
+      } catch (err) {
+        return { ok: false, error: `Output file JSON parse error: ${err.message}` };
       }
-      return { ok: false, error: 'Output file is not a plain JSON object' };
-    } catch (err) {
-      return { ok: false, error: `Output file JSON parse error: ${err.message}` };
     }
   }
 
   const text = String(stdoutTail || '').trim();
   if (!text) return { ok: false, error: 'No output file written and stdout empty' };
 
-  const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
-  for (const m of fenced) {
+  const parseBudgetRef = { remaining: Math.max(256 * 1024, text.length * 4) };
+
+  const fenced = extractFencedBlocks(text).reverse();
+  for (const block of fenced) {
+    if (parseBudgetRef.remaining < block.length) break;
+    parseBudgetRef.remaining -= block.length;
     try {
-      const parsed = JSON.parse(m[1].trim());
+      const parsed = JSON.parse(block);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return { ok: true, source: 'stdout_fence', value: parsed };
       }
@@ -48,53 +184,27 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
     }
   }
 
-  // Forward scanner: walk left-to-right, tracking inStr/esc/brace depth for
-  // each top-level '{' candidate. Returns the LAST valid plain JSON object.
-  // (A backward scan hangs when text starts with '}' and breaks on escaped \".)
-  let lastValid = null;
-  for (let start = 0; start < text.length; start++) {
-    if (text[start] !== '{') continue;
-    let depth = 0;
-    let inStr = false;
-    let esc = false;
-    let end = -1;
-    for (let i = start; i < text.length; i++) {
-      const ch = text[i];
-      if (inStr) {
-        if (esc) {
-          esc = false;
-        } else if (ch === '\\') {
-          esc = true;
-        } else if (ch === '"') {
-          inStr = false;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        inStr = true;
-      } else if (ch === '{') {
-        depth++;
-      } else if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-        if (depth < 0) break;
-      }
-    }
-    if (end === -1) continue;
+  if (text.startsWith('{') && text.endsWith('}')) {
     try {
-      const parsed = JSON.parse(text.slice(start, end + 1));
+      const parsed = JSON.parse(text);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        lastValid = parsed;
-        start = end; // skip past this top-level object (nested '{' are not separate candidates)
+        return { ok: true, source: 'stdout_scan', value: parsed };
       }
     } catch {
-      // Invalid candidate: keep scanning from the next character.
+      // Fall through to bounded span scan.
     }
   }
-  if (lastValid) return { ok: true, source: 'stdout_scan', value: lastValid };
+
+  const firstPass = scanJsonCandidates(text, 0, parseBudgetRef);
+  if (firstPass.found) return { ok: true, source: 'stdout_scan', value: firstPass.found };
+
+  // If an unclosed `{` followed by a stray prose `"` poisoned `inStr` in the
+  // first pass, retry once starting after that unclosed `{` (still bounded by
+  // the same total parse budget).
+  if (firstPass.endedInStr && firstPass.firstUnclosed >= 0 && firstPass.firstUnclosed + 1 < text.length) {
+    const secondPass = scanJsonCandidates(text, firstPass.firstUnclosed + 1, parseBudgetRef);
+    if (secondPass.found) return { ok: true, source: 'stdout_scan', value: secondPass.found };
+  }
 
   return { ok: false, error: 'Could not extract a plain JSON object from output' };
 }
@@ -163,11 +273,12 @@ export function validateFinalEnvelope(
   }
 
   let explanation = '';
+  const summaryValues = {};
   for (const field of summaryFields) {
     const val = String(obj[field] || '').trim();
-    if (val) {
+    if (val) summaryValues[field] = val;
+    if (!explanation && val) {
       explanation = val;
-      break;
     }
   }
   if (explanation.length < minSummaryLength) {
@@ -200,6 +311,9 @@ export function validateFinalEnvelope(
       original_verdict: verdict,
       downgraded_from_low_confidence: Boolean(downgraded),
       confidence,
+      // Preserve every caller-declared summary field that was provided —
+      // later stages read them, so silently dropping all but the first is data loss.
+      ...summaryValues,
       [summaryFields[0]]: downgraded ? `[Auto-downgraded from low-confidence ${verdict}] ${explanation}` : explanation,
       evidence: ev.value,
       ...extra,
