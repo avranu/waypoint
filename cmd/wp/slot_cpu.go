@@ -206,11 +206,12 @@ func cgroupBounded(procCgroup, root string) bool {
 // slotScopeMarker runs first in the scope: it says on fd 3 that the scope
 // started, "x" when the scope's cgroup has a cpu.max quota and "n" when it
 // has none (unreadable counts as none), closes fd 3 so the command doesn't
-// have it, and becomes the command. A scope with no quota bounds nothing, so
-// there it first sets the Go limits runInScope handed it (slotNoQuota…), and
-// in either case drops them. systemd-run exits 1 when it can't start the
-// scope, as a command may, so without the marker the two can't be told apart.
-const slotScopeMarker = `q=; { read q _ < /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max; } 2>/dev/null; m=n; [ -n "$q" ] && [ "$q" != max ] && m=x; if [ $m = n ]; then [ -n "${WP_SLOT_NOQUOTA_GOMAXPROCS:-}" ] && export GOMAXPROCS="$WP_SLOT_NOQUOTA_GOMAXPROCS"; [ -n "${WP_SLOT_NOQUOTA_GOFLAGS:-}" ] && export GOFLAGS="$WP_SLOT_NOQUOTA_GOFLAGS"; fi; [ -n "${WP_SLOT_UNSET_XDG_RUNTIME_DIR:-}" ] && unset XDG_RUNTIME_DIR; unset WP_SLOT_NOQUOTA_GOMAXPROCS WP_SLOT_NOQUOTA_GOFLAGS WP_SLOT_UNSET_XDG_RUNTIME_DIR; printf %s "$m" >&3; exec 3>&-; exec "$@"`
+// have it, and becomes the command at lower scheduling priority (nice -n 10
+// when available, WP-2551). A scope with no quota bounds nothing, so there it
+// first sets the Go limits runInScope handed it (slotNoQuota…), and in either
+// case drops them. systemd-run exits 1 when it can't start the scope, as a
+// command may, so without the marker the two can't be told apart.
+const slotScopeMarker = `q=; { read q _ < /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max; } 2>/dev/null; m=n; [ -n "$q" ] && [ "$q" != max ] && m=x; if [ $m = n ]; then [ -n "${WP_SLOT_NOQUOTA_GOMAXPROCS:-}" ] && export GOMAXPROCS="$WP_SLOT_NOQUOTA_GOMAXPROCS"; [ -n "${WP_SLOT_NOQUOTA_GOFLAGS:-}" ] && export GOFLAGS="$WP_SLOT_NOQUOTA_GOFLAGS"; fi; [ -n "${WP_SLOT_UNSET_XDG_RUNTIME_DIR:-}" ] && unset XDG_RUNTIME_DIR; unset WP_SLOT_NOQUOTA_GOMAXPROCS WP_SLOT_NOQUOTA_GOFLAGS WP_SLOT_UNSET_XDG_RUNTIME_DIR; printf %s "$m" >&3; exec 3>&-; if command -v nice >/dev/null 2>&1; then exec nice -n 10 -- "$@"; fi; exec "$@"`
 
 // slotNoQuotaPrefix names the variables that carry the Go limits into a
 // scope, for slotScopeMarker to apply should the scope have no quota.
@@ -251,11 +252,30 @@ func envLookup(env []string, key string) (string, bool) {
 	return val, found
 }
 
+// slotQuotaCores is the whole-core concurrency count for a percent quota:
+// max(1, quota/100) so the env fallback never exceeds the quota (WP-2414).
+func slotQuotaCores(quota int) int {
+	return max(1, quota/100)
+}
+
+// cargoBoundEnv sets CARGO_BUILD_JOBS to the quota's core count when the
+// caller has not set a non-empty one: unlike Go 1.25+, Cargo ignores cgroup
+// cpu.max and would otherwise spawn NumCPU() rustc jobs inside a bounded scope
+// (WP-2551).
+func cargoBoundEnv(env []string, quota int) []string {
+	if v, ok := envLookup(env, "CARGO_BUILD_JOBS"); ok && strings.TrimSpace(v) != "" {
+		return env
+	}
+	out := slices.DeleteFunc(slices.Clone(env), func(e string) bool { return strings.HasPrefix(e, "CARGO_BUILD_JOBS=") })
+	return append(out, "CARGO_BUILD_JOBS="+strconv.Itoa(slotQuotaCores(quota)))
+}
+
 // scopeEnv builds the environment passed to systemd-run: noQuotaEnv plus
-// XDG_RUNTIME_DIR=busDir (marked for slotScopeMarker to unset before exec)
-// when the caller's environment has no XDG_RUNTIME_DIR.
+// CARGO_BUILD_JOBS (when unset) and XDG_RUNTIME_DIR=busDir (marked for
+// slotScopeMarker to unset before exec) when the caller's environment has no
+// XDG_RUNTIME_DIR.
 func scopeEnv(env []string, quota int, busDir string) []string {
-	out := noQuotaEnv(env, quota)
+	out := cargoBoundEnv(noQuotaEnv(env, quota), quota)
 	if busDir == "" {
 		return out
 	}
@@ -273,15 +293,20 @@ func nextScopeUnit() string {
 	return fmt.Sprintf("waypoint-slot-%d-%d.scope", os.Getpid(), scopeUnitSeq.Add(1))
 }
 
+// slotScopeCPUWeight is the cgroup v2 cpu.weight (default 100) assigned to
+// heavy slot scopes so interactive shells, harnesses, and local services stay
+// responsive under contention (WP-2551).
+const slotScopeCPUWeight = "20"
+
 // scopeArgv is the command line that runs argv in a systemd user scope with
-// the quota (percent); bin is systemd-run and unit (when non-empty) names the
-// scope so cancellation can stop every process inside it.
+// the quota (percent) and low CPUWeight; bin is systemd-run and unit (when
+// non-empty) names the scope so cancellation can stop every process inside it.
 func scopeArgv(bin, unit string, quota int, argv []string) []string {
 	out := []string{bin, "--user", "--scope", "--quiet", "--collect", "--slice=" + slotCPUSlice}
 	if unit != "" {
 		out = append(out, "--unit="+unit)
 	}
-	out = append(out, "-p", "CPUQuota="+strconv.Itoa(quota)+"%",
+	out = append(out, "-p", "CPUQuota="+strconv.Itoa(quota)+"%", "-p", "CPUWeight="+slotScopeCPUWeight,
 		"--", "/bin/sh", "-c", slotScopeMarker, "sh")
 	return append(out, argv...)
 }
@@ -306,27 +331,40 @@ func savedGoFlags() string {
 	return strings.TrimSpace(string(out))
 }
 
-// goBoundEnv is env with Go held to the cores of the quota: GOMAXPROCS and a
-// -p in GOFLAGS, each only when the caller hasn't set one. It binds Go and
-// nothing else. An environment GOFLAGS overrides the flags saved with go env
+// goBoundEnv is env with Go and Cargo held to the cores of the quota:
+// GOMAXPROCS, a -p in GOFLAGS, and CARGO_BUILD_JOBS, each only when the caller
+// hasn't set one. An environment GOFLAGS overrides the flags saved with go env
 // -w, so when the environment has none the -p is added to the saved ones
 // (saved, nil for none), and left out when they have a -p of their own.
 func goBoundEnv(env []string, quota int, saved func() string) []string {
-	k := strconv.Itoa(max(1, quota/100))
-	procs, flags, fromEnv := false, "", false
-	out := make([]string, 0, len(env)+2)
+	k := strconv.Itoa(slotQuotaCores(quota))
+	procsVal, procsOK := envLookup(env, "GOMAXPROCS")
+	hasProcs := procsOK && strings.TrimSpace(procsVal) != ""
+	cargoVal, cargoOK := envLookup(env, "CARGO_BUILD_JOBS")
+	hasCargo := cargoOK && strings.TrimSpace(cargoVal) != ""
+	flags, fromEnv := "", false
+	out := make([]string, 0, len(env)+3)
 	for _, e := range env {
 		switch {
 		case strings.HasPrefix(e, "GOMAXPROCS="):
-			procs = true
+			if !hasProcs {
+				continue
+			}
+		case strings.HasPrefix(e, "CARGO_BUILD_JOBS="):
+			if !hasCargo {
+				continue
+			}
 		case strings.HasPrefix(e, "GOFLAGS="):
 			flags, fromEnv = strings.TrimPrefix(e, "GOFLAGS="), true
 			continue
 		}
 		out = append(out, e)
 	}
-	if !procs {
+	if !hasProcs {
 		out = append(out, "GOMAXPROCS="+k)
+	}
+	if !hasCargo {
+		out = append(out, "CARGO_BUILD_JOBS="+k)
 	}
 	if !fromEnv && saved != nil {
 		flags = saved()
@@ -377,12 +415,36 @@ func runSlotBound(ctx context.Context, dir string, env, argv []string, in io.Rea
 		}
 		kind = slotBoundEnv
 	}
+	niced := false
 	if kind == slotBoundEnv {
 		env = goBoundEnv(env, quota, slotSavedGoFlagsFn)
+		niced = true
 	}
 	tell()
-	code, err := runSlotPlain(ctx, dir, env, argv, in, out, errw)
+	code, err := runSlotPlainMaybeNice(ctx, dir, env, argv, in, out, errw, niced)
 	return code, kind, err
+}
+
+// runSlotPlainMaybeNice runs argv via runSlotPlain, lowering scheduling
+// priority with `nice -n 10` on Unix when niced is true and nice is available
+// (WP-2551). Resolves argv[0] against dir and env's PATH first so missing
+// commands report the same 127 error and custom PATH entries work.
+func runSlotPlainMaybeNice(ctx context.Context, dir string, env, argv []string, in io.Reader, out, errw io.Writer, niced bool) (int, error) {
+	if !niced || runtime.GOOS == "windows" || len(argv) == 0 {
+		return runSlotPlain(ctx, dir, env, argv, in, out, errw)
+	}
+	resolved, err := lookPathIn(argv[0], dir, env)
+	if err != nil {
+		return 127, fmt.Errorf("%s: %w", argv[0], err)
+	}
+	niceBin, err := exec.LookPath("nice")
+	if err != nil {
+		return runSlotPlain(ctx, dir, env, argv, in, out, errw)
+	}
+	niceArgv := make([]string, 0, len(argv)+4)
+	niceArgv = append(niceArgv, niceBin, "-n", "10", "--", resolved)
+	niceArgv = append(niceArgv, argv[1:]...)
+	return runSlotPlain(ctx, dir, env, niceArgv, in, out, errw)
 }
 
 // slotRanKeyT is the context key of a *slotRan runSlotBound tells the bound
@@ -487,6 +549,7 @@ func runInScope(ctx context.Context, dir string, env, argv []string, quota int, 
 	full := scopeArgv(bin, unit, quota, argv)
 	cmd := exec.Command(full[0], full[1:]...) // #nosec G204 G702 -- running the command is the point
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, scopeEnv(env, quota, busDir), in, out, errw
+	setSlotWaitDelay(cmd, out, errw)
 	cmd.ExtraFiles = []*os.File{w}
 	grouped := !isTerminalReader(in)
 	defer slotLockOSThread(grouped)()

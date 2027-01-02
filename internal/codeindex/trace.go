@@ -1,8 +1,10 @@
 package codeindex
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -66,6 +68,7 @@ type fixRepo struct {
 	root   string
 	chains map[string]map[string]bool
 	sizes  map[string]int
+	runCmd func(ctx context.Context, dir string, env, argv []string, stdout, stderr io.Writer) (int, error)
 }
 
 func (r *fixRepo) git(args ...string) (string, error) { return gitOut(r.root, args...) }

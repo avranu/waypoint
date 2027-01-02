@@ -798,6 +798,55 @@ func slotBlockedSlotsFor(dir, name, myRepo string, arrival int64, now time.Time)
 	}
 }
 
+// slotBlockedHostSlotsFor enforces cross-name FCFS + bounded per-repo fairness
+// on the shared host heavy-slot pool (WP-2551). Only live waiters actively
+// contending for the host pool (HostWaiting==true) block host slots, so a
+// waiter blocked on its own named pool (e.g. lint -n 1) never head-of-line
+// blocks an unrelated slot name (e.g. tests) from taking a free host slot.
+func slotBlockedHostSlotsFor(dir, myRepo string, arrival int64, now time.Time) (blocked func(slot int) bool) {
+	me := os.Getpid()
+	var live []slotWaiter
+	needRepos := false
+	for _, w := range slotLiveWaitersAll(dir, "") {
+		if w.pid != me && !w.q.BehindOwn && w.q.HostWaiting && len(w.q.HostOrder) > 0 && now.Sub(w.seen) <= slotWaiterStale {
+			live = append(live, w)
+			if w.q.Repo != myRepo {
+				needRepos = true
+			}
+		}
+	}
+	var activeRepos map[string]bool
+	if needRepos {
+		for _, h := range slotHolders(dir, slotHostPoolName) {
+			if h.Repo != "" {
+				if activeRepos == nil {
+					activeRepos = make(map[string]bool)
+				}
+				activeRepos[h.Repo] = true
+			}
+		}
+	}
+	demoted := func(repo string, at int64) bool {
+		return repo != "" && activeRepos[repo] && now.Sub(time.Unix(0, at)) < slotRepoFairMaxAge
+	}
+	meDemoted := demoted(myRepo, arrival)
+	var ahead []slotWaiter
+	for _, w := range live {
+		wDemoted := demoted(w.q.Repo, w.at)
+		if (!wDemoted && meDemoted) || (wDemoted == meDemoted && (w.at < arrival || (w.at == arrival && w.pid < me))) {
+			ahead = append(ahead, w)
+		}
+	}
+	return func(slot int) bool {
+		for _, w := range ahead {
+			if slices.Contains(w.q.HostOrder, slot) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // slotWaitersAheadOf returns the live slot waiters (excluding runs still
 // behind their own worktree) that began before this process (session == "") or
 // before session's latest waiter, ordered earliest first.
