@@ -316,6 +316,15 @@ func wordIndex(low, word string) int {
 
 func hasWord(low, word string) bool { return wordIndex(low, word) >= 0 }
 
+// SameLineage reports whether two families share a version lineage (for
+// example gemini-carbon and gemini-pro both belong to gemini), which is what
+// Compare uses to decide whether versions are comparable. Unranked families
+// never share a lineage.
+func SameLineage(a, b string) bool {
+	la, lb := lineage[a], lineage[b]
+	return la != "" && la == lb
+}
+
 // Known says whether the family is one of the ordered ones.
 func (m Model) Known() bool { return m.Family != "" }
 
@@ -504,6 +513,64 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 	return AtLeast, fmt.Sprintf("%s is as strong as %s", rejecter, finder)
 }
 
+// bareModelWithEffort resolves an effort-bearing model to a concrete
+// gateway-safe id that keeps the effort. When the effort-suffixed candidate
+// cannot be constructed (e.g. provider tags/versions containing ':', '@', or
+// '[') or is rejected by bareModel (e.g. by IsValidWeakestModel), the
+// effort-less bare name would silently drop the observed effort, so report
+// failure instead and let the caller fall through to the flagship-with-effort
+// path. An effort-less model (or one whose effort does not exceed bare's
+// effective effort) still returns the bare name as before.
+func bareModelWithEffort(m Model, bareModel func(string) string) string {
+	if bareModel == nil {
+		return ""
+	}
+	bare := bareModel(m.Name)
+	if bare == "" {
+		return ""
+	}
+	if m.Effort != "" {
+		base, suff := SplitEffort(bare)
+		mIdx := slices.Index(Efforts, m.Effort)
+		sIdx := slices.Index(Efforts, suff)
+		medIdx := slices.Index(Efforts, "medium")
+		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
+			if strings.ContainsAny(base, "[:@") {
+				return ""
+			}
+			if withEff := bareModel(base + "-" + m.Effort); withEff != "" {
+				return withEff
+			}
+			return ""
+		}
+	}
+	return bare
+}
+
+func flagshipBarWithEffort(flagshipBar string, m Model, bareModel func(string) string) string {
+	if flagshipBar == "" {
+		return ""
+	}
+	if m.Tier() >= TierFlagship && m.Effort != "" {
+		base, suff := SplitEffort(flagshipBar)
+		mIdx := slices.Index(Efforts, m.Effort)
+		sIdx := slices.Index(Efforts, suff)
+		medIdx := slices.Index(Efforts, "medium")
+		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
+			if !strings.ContainsAny(base, "[:@") {
+				cand := base + "-" + m.Effort
+				if bareModel == nil {
+					return cand
+				}
+				if valid := bareModel(cand); valid != "" {
+					return valid
+				}
+			}
+		}
+	}
+	return flagshipBar
+}
+
 // parseBarModels parses a single model name or comma-separated weakest bar list
 // via opencode.ParseWeakest (the single weakest-list syntax parser) and parses
 // each entry individually so family-match precedence and trailing effort
@@ -522,20 +589,55 @@ func parseBarModels(bar string) []Model {
 	return out
 }
 
-// barWeakerThan reports whether any entry in trustedModels is weaker than
-// target (meaning OpenLLMs's weakest-of-list bar could admit a verifier weaker
-// than target).
+// barEntryEffortIndex returns the effective minimum reasoning effort enforced
+// by a gateway routing.weakest bar entry: its explicit effort when named, or
+// "medium" when omitted (effort-less bar entries like "claude-sonnet-5-5" or
+// "gemini-helium" admit medium-effort models on OpenLLMs).
+func barEntryEffortIndex(e string) int {
+	if idx := slices.Index(Efforts, e); idx >= 0 {
+		return idx
+	}
+	return slices.Index(Efforts, "medium")
+}
+
+// barWeakerThan reports whether any entry in trustedModels could admit a
+// verifier that Compare(verifier, target) would reject as Weaker: either the
+// entry itself compares Weaker than target, or it sits in target's tier with a
+// lower effective effort floor than target (even if a newer same-lineage
+// version in m short-circuited Compare, because OpenLLMs can still serve a
+// cross-lineage model at m's tier and effort).
 func barWeakerThan(trustedModels []Model, target Model) bool {
 	if len(trustedModels) == 0 {
 		v, _ := Compare(Model{}, target)
 		return v == Weaker
 	}
+	targetEff := slices.Index(Efforts, target.Effort)
 	for _, m := range trustedModels {
 		if v, _ := Compare(m, target); v == Weaker {
 			return true
 		}
+		if target.Known() && m.Known() && m.Tier() == target.Tier() && targetEff >= 0 && barEntryEffortIndex(m.Effort) < targetEff {
+			return true
+		}
 	}
 	return false
+}
+
+// strongerThanTrustedBar returns a gateway weakest bar for target when
+// trustedBar is weaker than target: target's concrete effort-preserving id
+// when available, else flagshipBar (with effort when target is flagship+) so
+// VerifierBar never falls back to an under-bar trustedBar.
+func strongerThanTrustedBar(target Model, trustedBar, flagshipBar string, bareModel func(string) string) string {
+	if bare := bareModelWithEffort(target, bareModel); bare != "" {
+		return bare
+	}
+	if flagshipBar != "" {
+		if target.Tier() >= TierFlagship {
+			return flagshipBarWithEffort(flagshipBar, target, bareModel)
+		}
+		return flagshipBar
+	}
+	return trustedBar
 }
 
 // targetWeakerThanBar reports whether target is strictly weaker than every
@@ -575,17 +677,10 @@ func minBarTier(models []Model) int {
 // concrete gateway-safe model identifier (or "" when none applies).
 func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, bareModel func(string) string) string {
 	trustedModels := parseBarModels(trustedBar)
+	medIdx := slices.Index(Efforts, "medium")
 	if finder.Known() {
 		if barWeakerThan(trustedModels, finder) {
-			if bareModel != nil {
-				if bare := bareModel(finder.Name); bare != "" {
-					return bare
-				}
-			}
-			if finder.Tier() >= TierFlagship {
-				return flagshipBar
-			}
-			return trustedBar
+			return strongerThanTrustedBar(finder, trustedBar, flagshipBar, bareModel)
 		}
 		if targetWeakerThanBar(finder, trustedModels) {
 			// A finder weaker than every bar entry only by effort/version while
@@ -598,7 +693,7 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 			// Tier-1 high/xhigh/max finders ask for trustedBar (Tier 2),
 			// which outranks Tier 1 at any effort without sending unrated
 			// effort-suffixed Tier-1 names to the gateway.
-			if finder.Effort != "" && finder.Effort != "minimal" && finder.Effort != "low" && finder.Effort != "medium" {
+			if slices.Index(Efforts, finder.Effort) > medIdx {
 				return trustedBar
 			}
 			if floorBar != "" {
@@ -615,17 +710,8 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 		return trustedBar
 	}
 	if IsFreeModel(finder.Name) || bar.Known() {
-		if bar.Known() {
-			if barWeakerThan(trustedModels, bar) {
-				if bareModel != nil {
-					if bare := bareModel(bar.Name); bare != "" {
-						return bare
-					}
-				}
-				if bar.Tier() >= TierFlagship {
-					return flagshipBar
-				}
-			}
+		if bar.Known() && barWeakerThan(trustedModels, bar) {
+			return strongerThanTrustedBar(bar, trustedBar, flagshipBar, bareModel)
 		}
 		return trustedBar
 	}

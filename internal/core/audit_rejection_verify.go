@@ -22,7 +22,9 @@ var rejectionVerifySchema = auditreject.Schema
 const (
 	maxCrossFamilyBatchVerify       = 10
 	maxCrossFamilyVerifyConcurrency = 4
+	maxCrossFamilyQualifyAttempts   = 4
 	rejectionVerifyPerCallTime      = 60 * time.Second
+	rejectionVerifyOverallTimeout   = rejectionVerifyPerCallTime * maxCrossFamilyQualifyAttempts
 	rejectionVerifyDiffMax          = 8 << 10
 )
 
@@ -191,6 +193,320 @@ func rejectionGatewayExclude(rejecterModel string) []string {
 		}
 	}
 	return out
+}
+
+// verifierMinTier returns the minimum ranked tier any cross-family verifier or
+// withdrawal assessor must satisfy for finder (with optional audit bar).
+func verifierMinTier(finder, bar strength.Model) int {
+	if !finder.Known() && strength.IsUnrecorded(finder.Name) {
+		return strength.TierFlagship
+	}
+	return max(strength.TierMid, finder.EffectiveFinderTier(bar))
+}
+
+// effectiveStrengthRef returns the single known ranked model that
+// CompareWithBar / VerifierMeetsStrength compares a verifier against: finder
+// when finder is known, bar when finder is a recorded unranked model with a
+// known audit bar, and the zero Model otherwise (tier-only).
+func effectiveStrengthRef(finder, bar strength.Model) strength.Model {
+	if finder.Known() {
+		return finder
+	}
+	if !strength.IsUnrecorded(finder.Name) && bar.Known() {
+		return bar
+	}
+	return strength.Model{}
+}
+
+// subTierFamilyGlobs returns gateway exclude globs scoped to a single ranked
+// model family (e.g. "sonnet" -> "*sonnet*"), never wider than that family.
+// Families whose tokens collide under OpenLLMs substring globbing with either
+// higher-tier composite model names (gemini-orchestrator, gemini-pro inside
+// Tier-3 gemini-pro-orchestrator-neon) or reasoning effort suffixes (grok-mini,
+// gpt-mini, o-mini where "mini" matches "-minimal" in gpt-5.2-minimal,
+// o3-minimal, grok-4.7-minimal) return nil so wildcard pre-excludes never
+// exclude qualifying models or falsely trip alreadyExcluded; if served,
+// dynamic retry excludes the exact served model via excludePatterns instead.
+func subTierFamilyGlobs(family string) []string {
+	switch family {
+	case "haiku":
+		return []string{"*haiku*"}
+	case "sonnet":
+		return []string{"*sonnet*"}
+	case "opus":
+		return []string{"*opus*"}
+	case "gemini-flash":
+		return []string{"*gemini*flash*"}
+	case "gemini-helium":
+		return []string{"*gemini*helium*"}
+	case "gemini-carbon":
+		return []string{"*gemini*carbon*"}
+	case "gemini-argon":
+		return []string{"*gemini*argon*"}
+	case "gemini-orchestrator", "gemini-pro":
+		return nil
+	case "gemini-neon":
+		return []string{"*gemini*neon*"}
+	case "gemini-hydrogen":
+		return []string{"*gemini*hydrogen*"}
+	case "grok-mini", "gpt-mini", "o-mini":
+		return nil
+	case "grok":
+		return []string{"*grok*"}
+	case "gpt-oss":
+		return []string{"*gpt-oss*"}
+	case "gpt-4":
+		return []string{"*gpt-4*"}
+	case "gpt":
+		return []string{"*gpt*", "*codex*"}
+	case "o-series":
+		return []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
+	case "deepseek-flash":
+		return []string{"*deepseek*flash*"}
+	default:
+		return nil
+	}
+}
+
+// subTierGatewayExcludes derives gateway exclude globs directly from
+// strength.RankedFamilyModels() for every ranked family strictly below
+// minTier whose representative is not already covered by existing family
+// excludes (WP-3014). Every glob is strictly scoped so no qualifying model at
+// or above minTier is excluded.
+func subTierGatewayExcludes(minTier int, existing []string) []string {
+	covered := func(sample string) bool {
+		return sample != "" && slices.ContainsFunc(existing, func(g string) bool {
+			return gatewayGlobMatch(g, sample)
+		})
+	}
+	var out []string
+	for _, rep := range strength.RankedFamilyModels() {
+		if rep.Tier() >= minTier {
+			continue
+		}
+		if covered(rep.Name) {
+			continue
+		}
+		for _, glob := range subTierFamilyGlobs(rep.Family) {
+			if !slices.Contains(existing, glob) && !slices.Contains(out, glob) {
+				out = append(out, glob)
+			}
+		}
+	}
+	return out
+}
+
+// underBarRetryExcludes returns gateway exclude patterns for a model that
+// answered a cross-family verification or withdrawal assessment call but failed
+// either the family-independence check or the required strength bar (WP-3014).
+// The same-lineage version exclusion applies against ref (the single effective
+// strength reference from effectiveStrengthRef), so an older same-lineage model
+// is excluded on retry without over-excluding qualifying same-version models on
+// effort-only retries.
+func underBarRetryExcludes(served string, servedStrength, ref strength.Model, minTier int, familyViolation bool) []string {
+	served = strings.TrimSpace(served)
+	if served == "" {
+		return nil
+	}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, p := range excludePatterns(served) {
+		add(p)
+	}
+	if familyViolation {
+		for _, p := range rejectionGatewayExclude(served) {
+			add(p)
+		}
+		return out
+	}
+	if !servedStrength.Known() {
+		switch modelFamilyOf(served) {
+		case "claude", "gpt", "gemini", "grok", "deepseek":
+			// Never widen an unranked model whose name touches a ranked
+			// gateway family into a whole-family exclude.
+		default:
+			if pats, ok := safetyCrossFamilyExcludes(served); ok {
+				for _, p := range pats {
+					add(p)
+				}
+			}
+		}
+		return out
+	}
+	if servedStrength.Tier() < minTier {
+		for _, g := range subTierFamilyGlobs(servedStrength.Family) {
+			add(g)
+		}
+		return out
+	}
+	// Same tier: if served is an older same-lineage version than the effective
+	// strength reference, exclude all effort/provider spellings of that older
+	// version without touching qualifying newer versions or effort-only peers.
+	if ref.Known() && servedStrength.Tier() == ref.Tier() &&
+		servedStrength.Major > 0 && ref.Major > 0 &&
+		strength.SameLineage(servedStrength.Family, ref.Family) {
+		sNoEff, bNoEff := servedStrength, ref
+		sNoEff.Effort, bNoEff.Effort = "", ""
+		if v, _ := strength.Compare(sNoEff, bNoEff); v == strength.Weaker {
+			dashGlob := fmt.Sprintf("*%s-%d-%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+			dotGlob := fmt.Sprintf("*%s-%d.%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+			if (gatewayGlobMatch(dashGlob, served) || gatewayGlobMatch(dotGlob, served)) &&
+				!gatewayGlobMatch(dashGlob, ref.Name) && !gatewayGlobMatch(dotGlob, ref.Name) {
+				add(dashGlob)
+				add(dotGlob)
+			}
+		}
+	}
+	return out
+}
+
+// orderedGatewayExcludes combines mandatory cross-family excludes, dynamic
+// retry excludes from rejected gateway answers, and pre-emptive sub-tier
+// excludes in priority order so mandatory and retry excludes are never crowded
+// out by the gateway's maxExcludes cap.
+func orderedGatewayExcludes(familyExcludes, retryExcludes, subTierExcludes []string) []string {
+	out := make([]string, 0, len(familyExcludes)+len(retryExcludes)+len(subTierExcludes))
+	for _, list := range [][]string{familyExcludes, retryExcludes, subTierExcludes} {
+		for _, p := range list {
+			if p != "" && !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// pruneWeakChainSpan removes the entries in chain[from:end] responsible for a
+// rejected (under-bar or wrong-family) answer so remaining entries in chain
+// get a turn. Virtual gateway routes in a batched span are dropped together
+// while untouched concrete models stay in the chain; if every entry in the
+// span is concrete and none matched used's bare name (e.g. a gateway-remapped
+// model id), only chain[from] is dropped so remaining concrete siblings still
+// get a turn while guaranteeing strict progress.
+func pruneWeakChainSpan(chain []ChainModel, from, end int, used ChainModel) []ChainModel {
+	if from < 0 {
+		from = 0
+	}
+	if end > len(chain) {
+		end = len(chain)
+	}
+	if from >= end {
+		return chain
+	}
+	if end-from == 1 {
+		return slices.Delete(chain, from, end)
+	}
+	usedBare := strength.NormalizeClaudeDots(strength.StripBedrockClaude(strength.StripProviderPrefixes(used.Model)))
+	out := make([]ChainModel, 0, len(chain))
+	out = append(out, chain[:from]...)
+	dropped := 0
+	for _, m := range chain[from:end] {
+		parsed := strength.Parse(m.Model, "")
+		mBare := strength.NormalizeClaudeDots(strength.StripBedrockClaude(strength.StripProviderPrefixes(m.Model)))
+		if !parsed.Known() || strings.EqualFold(mBare, usedBare) {
+			dropped++
+			continue
+		}
+		out = append(out, m)
+	}
+	if dropped == 0 {
+		return slices.Delete(chain, from, from+1)
+	}
+	out = append(out, chain[end:]...)
+	return out
+}
+
+// qualifyChainOpts carries the state runQualifyingChain needs. strengthRef is
+// the single effective strength reference from effectiveStrengthRef, used for
+// same-lineage retry exclusion. overallTimeout bounds wall-clock time across
+// all attempts (and any batched fallbacks or tool loops) so synchronous RPC
+// handlers cannot hang indefinitely.
+type qualifyChainOpts struct {
+	chain          []ChainModel
+	system         string
+	prompt         string
+	perCall        time.Duration
+	overallTimeout time.Duration
+	familyExcludes []string
+	strengthRef    strength.Model
+	minTier        int
+	logMsg         string
+	logKey         string
+	logVal         string
+	resetOut       func() any
+	check          func(used ChainModel) (servedStrength strength.Model, familyViolation bool, rejectWhy string)
+}
+
+// runQualifyingChain runs chain through runChainAt up to
+// maxCrossFamilyQualifyAttempts times under opts.overallTimeout (when set),
+// excluding under-bar or wrong-family gateway models and pruning ineligible
+// chain spans until an eligible model answers or all attempts/entries are
+// exhausted (WP-3014). Every eligibility rejection is logged via slog with
+// action="retry" or action="prune". schema is a direct parameter so wplint's
+// schemachain rule traces every caller's package-level schema.
+func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]any, opts qualifyChainOpts) (ChainModel, string, error) {
+	loopCtx := baseCtx
+	var cancel context.CancelFunc
+	if opts.overallTimeout > 0 {
+		loopCtx, cancel = context.WithTimeout(baseCtx, opts.overallTimeout)
+		defer cancel()
+	}
+
+	subTierExcludes := subTierGatewayExcludes(opts.minTier, opts.familyExcludes)
+	exID := s.gatewayWith(loopCtx, GatewayExclude)
+	activeChain := slices.Clone(opts.chain)
+	var retryExcludes []string
+	var seenRejectedModels []string
+	var lastRejectWhy string
+
+	for attempt := 0; attempt < maxCrossFamilyQualifyAttempts && len(activeChain) > 0; attempt++ {
+		if err := loopCtx.Err(); err != nil {
+			return ChainModel{}, lastRejectWhy, err
+		}
+		currentExcludes := orderedGatewayExcludes(opts.familyExcludes, retryExcludes, subTierExcludes)
+		callCtx := withGatewayExclude(loopCtx, currentExcludes)
+		out := opts.resetOut()
+		used, end, attempts, err := s.runChainAt(callCtx, activeChain, opts.system, opts.prompt, schema, out, opts.perCall)
+		if err != nil {
+			return ChainModel{}, lastRejectWhy, err
+		}
+		servedStrength, familyViolation, rejectWhy := opts.check(used)
+		if rejectWhy == "" {
+			return used, "", nil
+		}
+
+		lastRejectWhy = rejectWhy
+		normUsed := strings.ToLower(strings.TrimSpace(used.Model))
+		alreadyExcluded := slices.ContainsFunc(gatewayExcludeOf(callCtx), func(g string) bool {
+			return gatewayGlobMatch(g, used.Model)
+		})
+		shouldRetry := exID != 0 && used.ProviderID == exID && normUsed != "" && !alreadyExcluded && !slices.Contains(seenRejectedModels, normUsed)
+		action := "prune"
+		if shouldRetry {
+			action = "retry"
+		}
+		s.log.InfoContext(loopCtx, opts.logMsg, opts.logKey, opts.logVal, "model", used.Model, "why", rejectWhy, "action", action)
+		if shouldRetry {
+			seenRejectedModels = append(seenRejectedModels, normUsed)
+			for _, ex := range underBarRetryExcludes(used.Model, servedStrength, opts.strengthRef, opts.minTier, familyViolation) {
+				if !slices.Contains(retryExcludes, ex) {
+					retryExcludes = append(retryExcludes, ex)
+				}
+			}
+			continue
+		}
+		from := end - 1
+		if len(attempts) > 0 {
+			from = attempts[len(attempts)-1].chainFrom
+		}
+		activeChain = pruneWeakChainSpan(activeChain, from, end, used)
+	}
+	return ChainModel{}, lastRejectWhy, nil
 }
 
 // crossFamilyRejectionChain returns the configured review chain with every
@@ -542,60 +858,83 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 	// (WP-6053.2, WP-6055.1): a verdict from any of them cannot count. A gpt
 	// author family also excludes the OpenAI o-series, as a gpt rejecter
 	// would be excluded (WP-6055.2).
-	excludes := rejectionGatewayExclude(rejecter.Name)
+	familyExcludes := rejectionGatewayExclude(rejecter.Name)
 	for _, fam := range item.authorFamilies {
 		globs := gatewayExcludeForFamilies([]string{fam})
 		if fam == "gpt" {
 			globs = append(globs, gatewayGPTOSeriesGlobs...)
 		}
 		for _, g := range globs {
-			if !slices.Contains(excludes, g) {
-				excludes = append(excludes, g)
+			if !slices.Contains(familyExcludes, g) {
+				familyExcludes = append(familyExcludes, g)
 			}
 		}
 	}
+	minTier := verifierMinTier(item.finder, item.bar)
+
 	// safetyFloor + perRequestExclude (WP-6097.3): weakest here is a hard
 	// floor a verdict must meet to count, and a no_model_at_bar answer under
 	// these per-request family excludes says the constraint set is
 	// unsatisfiable, not that capacity is short — never park the shared
 	// gateway route for it (runChain skips noteWait for excludedNoBar).
-	callCtx := withGatewayExclude(
-		withGatewayRouting(aiContext(ctx, "rejection_verify"), &gatewayRouting{
-			prefix:            fmt.Sprintf("wp-reject-verify-%d-%d", item.ref.audit, item.ref.n),
-			paid:              "allowed",
-			weakest:           barName,
-			safetyFloor:       true,
-			perRequestExclude: true,
-		}),
-		excludes,
-	)
+	baseCtx := withGatewayRouting(aiContext(ctx, "rejection_verify"), &gatewayRouting{
+		prefix:            fmt.Sprintf("wp-reject-verify-%d-%d", item.ref.audit, item.ref.n),
+		paid:              "allowed",
+		weakest:           barName,
+		safetyFloor:       true,
+		perRequestExclude: true,
+	})
 	if tc != nil {
-		callCtx = withNoToolSystem(withLLMTools(callCtx, tc), auditreject.SystemPrompt)
+		baseCtx = withNoToolSystem(withLLMTools(baseCtx, tc), auditreject.SystemPrompt)
 	}
 
 	var ans auditreject.Answer
-	used, _, err := s.runChain(callCtx, chain, auditreject.SystemPrompt, prompt, rejectionVerifySchema, &ans, rejectionVerifyPerCallTime)
+	used, lastRejectWhy, err := s.runQualifyingChain(baseCtx, rejectionVerifySchema, qualifyChainOpts{
+		chain:          chain,
+		system:         auditreject.SystemPrompt,
+		prompt:         prompt,
+		perCall:        rejectionVerifyPerCallTime,
+		overallTimeout: rejectionVerifyOverallTimeout,
+		familyExcludes: familyExcludes,
+		strengthRef:    effectiveStrengthRef(item.finder, item.bar),
+		minTier:        minTier,
+		logMsg:         "cross-family rejection verifier failed eligibility check",
+		logKey:         "finding",
+		logVal:         id,
+		resetOut: func() any {
+			ans = auditreject.Answer{}
+			return &ans
+		},
+		check: func(used ChainModel) (strength.Model, bool, string) {
+			if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, rejecter.Name) {
+				return strength.Model{}, true, fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model)
+			}
+			if fam := modelFamilyOf(used.CLI + "/" + used.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
+				return strength.Model{}, true, fmt.Sprintf("cross-family verification answered from the audit author's model family (%s) and doesn't count", used.Model)
+			}
+			verifierStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
+			if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
+				return verifierStrength, false, fmt.Sprintf("cross-family verification failed strength check (%s)", why)
+			}
+			return verifierStrength, false, ""
+		},
+	})
 	if err != nil {
 		// Every runChain failure — no_model_at_bar included — is a runtime
 		// failure here and fails closed (WP-6118.1): satisfiability was
 		// decided statically in prepare, so a transient cooldown answer for
 		// a satisfiable request must not bypass verification. The routing
 		// flags above still keep it from parking the shared route (WP-6097.3).
+		if lastRejectWhy != "" {
+			return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
+				fmt.Sprintf("%s (retry unavailable: %s)", lastRejectWhy, kernel.Excerpt(err.Error(), 160)))
+		}
 		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
 			fmt.Sprintf("cross-family verification is temporarily unavailable (%s; retry later)", kernel.Excerpt(err.Error(), 200)))
 	}
-	if sameModelFamily(AgentModel{CLI: used.CLI, Model: used.Model}, rejecter.Name) {
+	if used.Model == "" {
 		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
-			fmt.Sprintf("cross-family verification answered from the rejecting agent's own model family (%s) and doesn't count", used.Model))
-	}
-	if fam := modelFamilyOf(used.CLI + "/" + used.Model); fam != "" && slices.Contains(item.authorFamilies, fam) {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
-			fmt.Sprintf("cross-family verification answered from the audit author's model family (%s) and doesn't count", used.Model))
-	}
-	verifierStrength := s.resolveStrengthAt(ctx, strength.Parse(used.Model, ""), time.Time{})
-	if ok, why := auditreject.VerifierMeetsStrength(verifierStrength, item.finder, item.bar); !ok {
-		return verifiedRejection{}, "", rejectionRefusalWithVerify(rejecter, item.finder, id, item.refusalReason(),
-			fmt.Sprintf("cross-family verification failed strength check (%s)", why))
+			kernel.FirstNonEmpty(lastRejectWhy, "cross-family verification did not receive an eligible verifier model"))
 	}
 	verdict := ans.Settle(used.Model)
 	if !verdict.Accepted {

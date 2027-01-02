@@ -284,6 +284,13 @@ func TestVerifierBar(t *testing.T) {
 		{"haiku high uses trusted", "claude-haiku-4-5-high", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
 		{"haiku default uses floor", "claude-haiku-4-5", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "deepseek-v4.1-flash"},
 		{"unrecorded uses flagship", "", "", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		// WP-3014: separate observed effort must not be dropped from routing.weakest.
+		{"sonnet 5.6 with observed high preserves high", "claude-sonnet-5-6", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-6-high"},
+		{"sonnet 5.5 medium upgraded by observed high", "claude-sonnet-5-5-medium", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5-high"},
+		{"gemini-4-neon with observed high preserves high", "gemini-4-neon", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
+		{"sonnet low stays at trusted not tier-1 floor", "claude-sonnet-5-5", "low", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
+		{"bare sonnet high escalates to flagship", "claude/sonnet", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"bare opus high keeps flagship high", "claude/opus", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
 		// Multi-model trustedBar handling (WP-3053): entries parsed individually,
 		// order-independent, no effort-suffix leakage or family-precedence inflation.
 		{"multi trusted grok high keeps grok high", "cursor/grok-4.7-high", "", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
@@ -303,14 +310,174 @@ func TestVerifierBar(t *testing.T) {
 		// Single-model Tier-2 low-effort guard (7385.7), suffixed/empty segments (7385.5),
 		// and empty/unranked trusted bar edges (7385.6).
 		{"single trusted sonnet 5.5 low stays at trusted not floor", "claude-sonnet-5-5", "low", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-medium"},
-		{"suffixed entry grok high in multi trusted satisfies grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-high, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high, gemini-helium"},
+		{"suffixed entries all high in multi trusted satisfy grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-high, gemini-helium-high", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high, gemini-helium-high"},
+		{"effort-less sibling in multi trusted narrows grok high to grok high", "cursor/grok-4.7-high", "", "", "grok-4.7-high, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.7-high"},
+		// Audit #7663.4: older same-lineage high-effort Tier-2 finder must not
+		// drop high effort against a medium/effort-less trustedBar.
+		{"older same-lineage grok 4.6 high keeps grok 4.6 high against multi trusted", "grok-4.6", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.6-high"},
+		{"older same-lineage grok 4.6 high keeps grok 4.6 high against single grok 4.7 medium", "grok-4.6", "high", "", "grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.6-high"},
+		{"older same-lineage grok 4.6 high bar keeps grok 4.6 high against multi trusted", "opencode/muse-spark", "", "grok-4.6-high", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.6-high"},
+		{"older same-lineage sonnet 5.5 high keeps sonnet 5.5 high against sonnet 5.6 medium", "claude-sonnet-5-5", "high", "", "claude-sonnet-5-6-medium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5-high"},
+		{"older same-lineage grok 4.6 medium against grok 4.7 low returns grok 4.6", "grok-4.6", "medium", "", "grok-4.7-low", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.6"},
+		{"older same-lineage grok 4.6 low upgraded by observed medium returns grok 4.6 medium", "grok-4.6-low", "medium", "", "grok-4.7-low", "deepseek-v4.1-flash", "gemini-4-neon", "grok-4.6-medium"},
 		{"malformed empty comma segment fails closed consistently with ParseWeakest", "claude-sonnet-5-5", "", "", "grok-4.7-medium,, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
 		{"empty trusted bar falls back to finder bare model", "claude-sonnet-5-5", "", "", "", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
 		{"unranked entry in trusted bar fails closed to finder bare model", "claude-sonnet-5-5", "", "", "grok-4.7-medium, qwen4-35b-a3b", "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5"},
+		// Combined WP-3053 + WP-3014: multi-model trustedBar with observed high effort.
+		{"multi trusted sonnet 5.6 with observed high preserves high", "claude-sonnet-5-6", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-6-high"},
+		{"multi trusted sonnet 5.5 with observed high preserves high", "claude-sonnet-5-5", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "claude-sonnet-5-5-high"},
+		{"multi trusted gemini-4-neon with observed high preserves high", "gemini-4-neon", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
+		{"multi trusted bare sonnet high escalates to flagship", "claude/sonnet", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon"},
+		{"multi trusted bare opus high keeps flagship high", "claude/opus", "high", "", multiTrusted, "deepseek-v4.1-flash", "gemini-4-neon", "gemini-4-neon-high"},
 	} {
-		got := VerifierBar(Parse(c.finder, c.effort), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bare)
+		bareOrEmpty := func(s string) string {
+			b := bare(s)
+			if b == "sonnet" || b == "opus" {
+				return ""
+			}
+			return b
+		}
+		got := VerifierBar(Parse(c.finder, c.effort), Parse(c.bar, ""), c.trusted, c.floor, c.fl, bareOrEmpty)
 		if got != c.want {
 			t.Errorf("%s: VerifierBar = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// WP-3014: when the gateway cannot serve the effort-suffixed candidate
+// (bareModel rejects it), an effort-bearing model must not silently route to
+// the effort-less bare name; VerifierBar falls through to the flagship bar.
+func TestVerifierBarFallsThroughToFlagshipBarWhenEffortSuffixRejected(t *testing.T) {
+	stub := func(s string) string {
+		if s == "claude-sonnet-5-6-high" {
+			return "" // the gateway has no such id, only the effort-less one
+		}
+		return StripProviderPrefixes(s)
+	}
+	if got := VerifierBar(Parse("claude-sonnet-5-6", "high"), Model{},
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", stub); got != "gemini-4-neon" {
+		t.Errorf("finder path: VerifierBar = %q, want gemini-4-neon (effort-less bare name must not be returned)", got)
+	}
+	if got := VerifierBar(Parse("opencode/muse-spark", ""), Parse("claude-sonnet-5-6", "high"),
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", stub); got != "gemini-4-neon" {
+		t.Errorf("bar path: VerifierBar = %q, want gemini-4-neon (effort-less bar must not be returned)", got)
+	}
+}
+
+// Audit #7663.6: valid provider-tagged model IDs containing '@' or ':' with
+// observed high/xhigh/max effort must fail closed to flagshipBar instead of
+// silently returning the effort-less bare ID.
+func TestVerifierBarColonAndAtModelIDsPreserveEffort(t *testing.T) {
+	bare := func(s string) string { return StripProviderPrefixes(s) }
+	for _, id := range []string{"claude-sonnet-5-6@20260101", "claude-sonnet-5-6:thinking"} {
+		if got := VerifierBar(Parse(id, "high"), Model{},
+			"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", bare); got != "gemini-4-neon" {
+			t.Errorf("finder path (%s, high): VerifierBar = %q, want gemini-4-neon", id, got)
+		}
+		if got := VerifierBar(Parse("opencode/muse-spark", ""), Parse(id, "high"),
+			"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", bare); got != "gemini-4-neon" {
+			t.Errorf("bar path (%s, high): VerifierBar = %q, want gemini-4-neon", id, got)
+		}
+		// Medium effort does not exceed bare's default effort, so bare ID stays valid.
+		if got := VerifierBar(Parse(id, "medium"), Model{},
+			"grok-4.7-medium, claude-sonnet-5-5, gemini-helium", "deepseek-v4.1-flash", "gemini-4-neon", bare); got != id {
+			t.Errorf("finder path (%s, medium): VerifierBar = %q, want %q", id, got, id)
+		}
+	}
+	// Explicit colon effort suffix already at or below observed effort:
+	if got := VerifierBar(Parse("claude-sonnet-5-6:high", "high"), Model{},
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", bare); got != "claude-sonnet-5-6:high" {
+		t.Errorf("colon high suffix: VerifierBar = %q, want claude-sonnet-5-6:high", got)
+	}
+	if got := VerifierBar(Parse("claude-sonnet-5-6:medium", "high"), Model{},
+		"grok-4.7-medium", "deepseek-v4.1-flash", "gemini-4-neon", bare); got != "claude-sonnet-5-6-high" {
+		t.Errorf("colon medium upgraded by high: VerifierBar = %q, want claude-sonnet-5-6-high", got)
+	}
+}
+
+// Property test (Audit #7663.4 / #7663.6): for any ranked Tier-2+ finder,
+// every entry in the routing.weakest bar returned by VerifierBar must require
+// a tier and effective effort (defaulting effort-less entries to "medium")
+// such that a cross-lineage peer at that tier and effort satisfies
+// Compare(peer, finder) == AtLeast.
+func TestVerifierBarNeverAdmitsUnderBarCrossLineagePeer(t *testing.T) {
+	bare := func(s string) string { return StripProviderPrefixes(s) }
+	trustedBars := []string{
+		"grok-4.7-medium, claude-sonnet-5-5, gemini-helium",
+		"grok-4.7-medium",
+		"grok-4.7-low",
+		"grok-4.7-high, gemini-helium",
+		"claude-sonnet-5-6-medium",
+	}
+	finders := []Model{
+		Parse("grok-4.6", "high"),
+		Parse("grok-4.6", "xhigh"),
+		Parse("grok-4.6", "medium"),
+		Parse("grok-4.7", "high"),
+		Parse("claude-sonnet-5-5", "high"),
+		Parse("claude-sonnet-5-6", "high"),
+		Parse("claude-sonnet-5-6@20260101", "high"),
+		Parse("claude-sonnet-5-6:thinking", "high"),
+		Parse("gemini-helium", "high"),
+		Parse("gemini-4-neon", "high"),
+		Parse("claude-opus-5-5", "high"),
+	}
+	peerFor := func(tier int, effort string) Model {
+		switch tier {
+		case TierMid:
+			return Model{Name: "peer-mid", Family: "gpt-4", Effort: effort}
+		case TierFlagship:
+			return Model{Name: "peer-flagship", Family: "gpt", Effort: effort}
+		case TierApex:
+			return Model{Name: "peer-apex", Family: "fable", Effort: effort}
+		default:
+			return Model{Name: "peer-fast", Family: "haiku", Effort: effort}
+		}
+	}
+	for _, tb := range trustedBars {
+		for _, f := range finders {
+			got := VerifierBar(f, Model{}, tb, "deepseek-v4.1-flash", "gemini-4-neon", bare)
+			entries := parseBarModels(got)
+			if len(entries) == 0 {
+				t.Fatalf("VerifierBar(%v, trusted=%q) returned unparseable %q", f, tb, got)
+			}
+			for _, e := range entries {
+				eff := e.Effort
+				if eff == "" {
+					eff = "medium"
+				}
+				peer := peerFor(e.Tier(), eff)
+				if v, reason := Compare(peer, f); v == Weaker {
+					t.Errorf("VerifierBar(%v, trusted=%q) = %q: entry %v admits cross-lineage %v which fails Compare: %s", f, tb, got, e, peer, reason)
+				}
+			}
+		}
+	}
+}
+
+// SameLineage mirrors the lineage map Compare uses for version comparisons:
+// same family, same provider group (gemini/openai/claude-apex), with
+// grok and grok-mini kept apart — and unknown families never share one.
+func TestSameLineage(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"sonnet", "sonnet", true},
+		{"gemini-carbon", "gemini-pro", true},
+		{"gemini-neon", "gemini-hydrogen", true},
+		{"gpt", "o-series", true},
+		{"gpt-4", "gpt-mini", true},
+		{"fable", "mythos", true},
+		{"sonnet", "opus", false},
+		{"grok", "grok-mini", false},
+		{"grok-mini", "grok-mini", true},
+		{"deepseek-flash", "sonnet", false},
+		{"", "sonnet", false},
+		{"sonnet", "", false},
+	} {
+		if got := SameLineage(c.a, c.b); got != c.want {
+			t.Errorf("SameLineage(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
 		}
 	}
 }

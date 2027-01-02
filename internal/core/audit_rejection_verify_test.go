@@ -1,11 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,9 +15,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/auditreject"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func configureRejectionGateway(t *testing.T, re *rejectionEnv, g http.Handler) {
@@ -1160,5 +1164,548 @@ func TestCrossFamilyVerificationMissingDirectFindingReturnsNotFound(t *testing.T
 				t.Fatalf("valid finding mutated on missing-ref batch: state=%q", f.State)
 			}
 		})
+	}
+}
+
+// WP-3014: when the gateway returns an under-bar model (e.g. sonnet 5.5 medium
+// for a sonnet 5.6 high or flagship finder), cross-family rejection
+// verification excludes it and retries instead of immediately failing closed.
+func TestCrossFamilyVerificationUnderBarRetryAndEffortWP3014(t *testing.T) {
+	re := newRejectionEnv(t, "claude-sonnet-5-6-high")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "antigravity-claude/claude-sonnet-5-5-medium"
+		if attempt >= 2 {
+			mod = "gpt-5.2-codex"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wp3014-reject",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed after under-bar first reply: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v, want verified by gpt-5.2-codex", f)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2", len(bodies))
+	}
+	rt, _ := bodies[0]["routing"].(map[string]any)
+	if rt["weakest"] != "claude-sonnet-5-6-high" {
+		t.Fatalf("attempt 1 weakest = %v, want claude-sonnet-5-6-high", rt["weakest"])
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "antigravity-claude/claude-sonnet-5-5-medium") || !slices.Contains(ex2, "*sonnet-5-5*") {
+		t.Fatalf("attempt 2 excludes = %v, want rejected sonnet-5-5-medium and *sonnet-5-5*", ex2)
+	}
+}
+
+// WP-3014: when the audit's recorded bar differs from the finder, the
+// same-lineage retry exclusion must apply against the bar as well as the
+// finder — an older same-lineage model of the bar would otherwise keep being
+// served on retries. Here the finder is unranked, so the recorded bar is the
+// only usable reference.
+func TestCrossFamilyVerificationUnderBarRetryAgainstAuditBarWP3014(t *testing.T) {
+	re := newRejectionEnv(t, "opencode/muse-spark-9-ultra")
+	re.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, "claude-sonnet-5-6-high", re.audit)
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "antigravity-claude/claude-sonnet-5-5-medium"
+		if attempt >= 2 {
+			mod = "gpt-5.2-codex"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wp3014-rejbar",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed after under-bar first reply: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by gpt-5.2-codex") {
+		t.Fatalf("finding = %+v, want verified by gpt-5.2-codex", f)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2", len(bodies))
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "antigravity-claude/claude-sonnet-5-5-medium") || !slices.Contains(ex2, "*sonnet-5-5*") {
+		t.Fatalf("attempt 2 excludes = %v, want rejected sonnet-5-5-medium and *sonnet-5-5* (older same-lineage bar model)", ex2)
+	}
+}
+
+// Audit #7663.2: when item.finder is a known model older than item.bar in the
+// same lineage (e.g. finder=sonnet 5.5 high, bar=sonnet 5.6), CompareWithBar
+// ignores item.bar. An effort-only retry after sonnet 5.5 medium must NOT emit
+// *sonnet-5-5* / *sonnet-5.5* and must keep sonnet 5.5 high eligible.
+func TestCrossFamilyVerificationKnownFinderIgnoresAuditBarForRetryExcludes(t *testing.T) {
+	re := newRejectionEnv(t, "claude-sonnet-5-5-high")
+	re.exec(`UPDATE code_audits SET weakest = ? WHERE id = ?`, "claude-sonnet-5-6", re.audit)
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "antigravity-claude/claude-sonnet-5-5-medium"
+		if attempt >= 2 {
+			mod = "anthropic/claude-sonnet-5-5-high"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-7663-2",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed on effort-only retry: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by anthropic/claude-sonnet-5-5-high") {
+		t.Fatalf("finding = %+v, want verified by anthropic/claude-sonnet-5-5-high", f)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2", len(bodies))
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "antigravity-claude/claude-sonnet-5-5-medium") {
+		t.Fatalf("attempt 2 excludes = %v, want exact medium model excluded", ex2)
+	}
+	if slices.Contains(ex2, "*sonnet-5-5*") || slices.Contains(ex2, "*sonnet-5.5*") {
+		t.Fatalf("attempt 2 excludes = %v, must NOT over-exclude *sonnet-5-5*/*sonnet-5.5* when known finder is sonnet 5.5 high", ex2)
+	}
+}
+
+// Audit #7663.1: serving a -minimal effort Tier-3 model (gpt-5.2-minimal)
+// against a Tier-3 high-effort finder must NOT match any pre-emptive sub-tier
+// glob in alreadyExcluded — runQualifyingChain must exclude gpt-5.2-minimal
+// and retry for a higher-effort model.
+func TestCrossFamilyVerificationMinimalEffortModelRetriesCleanly(t *testing.T) {
+	re := newRejectionEnv(t, "gemini-4-neon-high")
+	setRejectionFile(re, "a.go", "package app\n\nfunc update() {\n\tmu.Lock()\n\tdefer mu.Unlock()\n}\n")
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	configureRejectionGateway(t, re, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		attempt := len(bodies)
+		mu.Unlock()
+
+		mod := "openai/gpt-5.2-minimal"
+		if attempt >= 2 {
+			mod = "openai/gpt-5.2-high"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, mod)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-7663-1",
+			"model": mod,
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:4 acquires mu.Lock()"); err != nil {
+		t.Fatalf("cross-family rejection failed after gpt-5.2-minimal reply: %v", err)
+	}
+	f := re.finding(1)
+	if f.State != "rejected" || !strings.HasPrefix(f.DecidedStrength, auditreject.VerdictVerifiedCrossFamily+": verified by openai/gpt-5.2-high") {
+		t.Fatalf("finding = %+v, want verified by openai/gpt-5.2-high", f)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("gateway attempts = %d, want 2 (must not abort on alreadyExcluded)", len(bodies))
+	}
+	var ex2 []string
+	for _, raw := range sliceAny(bodies[1]["exclude"]) {
+		if s, ok := raw.(string); ok {
+			ex2 = append(ex2, s)
+		}
+	}
+	if !slices.Contains(ex2, "openai/gpt-5.2-minimal") {
+		t.Fatalf("attempt 2 excludes = %v, want openai/gpt-5.2-minimal", ex2)
+	}
+}
+
+// Audit #7663.3 and #7663.5: runQualifyingChain enforces opts.overallTimeout
+// across retries and logs every eligibility rejection via slog (both action=retry
+// and action=prune).
+func TestRunQualifyingChainOverallTimeoutAndPruneLogging(t *testing.T) {
+	re := newRejectionEnv(t, "gemini-4-neon-high")
+	var logBuf bytes.Buffer
+	prevLog := re.s.log
+	re.s.log = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	t.Cleanup(func() { re.s.log = prevLog })
+
+	// 1. Overall timeout caps retry duration cleanly.
+	var slowCalls atomic.Int32
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowCalls.Add(1)
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, "claude-sonnet-5-5-medium")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-slow",
+			"model": "claude-sonnet-5-5-medium",
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+	t.Cleanup(slow.Close)
+	re.s.LLM = gatewayClient()
+	p, err := re.s.CreateAIProvider(re.ctx, re.admin, AIProviderInput{
+		Name: ptr("slow-direct"), Kind: ptr("openai"), BaseURL: ptr(slow.URL), APIKey: ptr("sk-slow"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ans auditreject.Answer
+	_, _, err = re.s.runQualifyingChain(aiContext(re.ctx, "rejection_verify"), rejectionVerifySchema, qualifyChainOpts{
+		chain: []ChainModel{
+			{ProviderID: p.ID, Model: "gpt-5.2"},
+			{ProviderID: p.ID, Model: "claude-opus-5-5"},
+		},
+		system:         auditreject.SystemPrompt,
+		prompt:         "check",
+		perCall:        time.Second,
+		overallTimeout: 80 * time.Millisecond,
+		minTier:        strength.TierFlagship,
+		logMsg:         "test verifier failed eligibility check",
+		logKey:         "finding",
+		logVal:         "1.1",
+		resetOut:       func() any { ans = auditreject.Answer{}; return &ans },
+		check: func(used ChainModel) (strength.Model, bool, string) {
+			return strength.Parse(used.Model, ""), false, "below bar"
+		},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("overallTimeout err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 2. Non-retry prune path (direct provider) emits slog with action=prune.
+	logBuf.Reset()
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, "claude-sonnet-5-5-medium")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-prune",
+			"model": "claude-sonnet-5-5-medium",
+			"choices": []map[string]any{{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": rejectionEchoAnswer},
+			}},
+		})
+	}))
+	t.Cleanup(fast.Close)
+	pf, err := re.s.CreateAIProvider(re.ctx, re.admin, AIProviderInput{
+		Name: ptr("fast-direct"), Kind: ptr("openai"), BaseURL: ptr(fast.URL), APIKey: ptr("sk-fast"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, why, err := re.s.runQualifyingChain(aiContext(re.ctx, "rejection_verify"), rejectionVerifySchema, qualifyChainOpts{
+		chain:          []ChainModel{{ProviderID: pf.ID, Model: "gpt-5.2"}},
+		system:         auditreject.SystemPrompt,
+		prompt:         "check",
+		perCall:        5 * time.Second,
+		overallTimeout: 10 * time.Second,
+		minTier:        strength.TierFlagship,
+		logMsg:         "test verifier failed eligibility check",
+		logKey:         "finding",
+		logVal:         "1.1",
+		resetOut:       func() any { ans = auditreject.Answer{}; return &ans },
+		check: func(used ChainModel) (strength.Model, bool, string) {
+			return strength.Parse(used.Model, ""), false, "below flagship tier"
+		},
+	})
+	if err != nil || why != "below flagship tier" {
+		t.Fatalf("prune result = (why=%q, err=%v), want (below flagship tier, nil)", why, err)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "test verifier failed eligibility check") ||
+		!strings.Contains(logs, "action=prune") ||
+		!strings.Contains(logs, "claude-sonnet-5-5-medium") {
+		t.Fatalf("prune slog output = %q, want eligibility rejection log with action=prune and model", logs)
+	}
+}
+
+// Audit #7331.4, #7331.7, #7331.8, #7331.10, #7663.1: verify subTierFamilyGlobs
+// and subTierGatewayExcludes stay synchronized with strength.RankedFamilyModels,
+// never emit overly broad *flash* or *mini* globs, and never exclude qualifying
+// models at >= minTier (including composite Tier-3 names and -minimal effort models).
+func TestSubTierGatewayExcludesInvariants(t *testing.T) {
+	// Families intentionally left without wildcard globs because their tokens
+	// collide under OpenLLMs substring globbing with higher-tier composite
+	// model names ("gemini-pro-orchestrator-neon") or reasoning effort suffixes
+	// ("-minimal" in gpt-5.2-minimal, o3-minimal, grok-4.7-minimal).
+	unscopedAmbiguous := map[string]bool{
+		"gemini-orchestrator": true,
+		"gemini-pro":          true,
+		"grok-mini":           true,
+		"gpt-mini":            true,
+		"o-mini":              true,
+	}
+	for _, rep := range strength.RankedFamilyModels() {
+		if rep.Tier() >= strength.TierApex {
+			continue
+		}
+		globs := subTierFamilyGlobs(rep.Family)
+		if unscopedAmbiguous[rep.Family] {
+			if len(globs) != 0 {
+				t.Errorf("ambiguous family %q must return nil from subTierFamilyGlobs, got %v", rep.Family, globs)
+			}
+			continue
+		}
+		if len(globs) == 0 {
+			t.Errorf("ranked family %q (tier %d) missing from subTierFamilyGlobs", rep.Family, rep.Tier())
+			continue
+		}
+		if rep.Family != "o-series" && !slices.ContainsFunc(globs, func(g string) bool { return gatewayGlobMatch(g, rep.Name) }) {
+			t.Errorf("subTierFamilyGlobs(%q) = %v does not match representative %q", rep.Family, globs, rep.Name)
+		}
+	}
+
+	// Tier-1 globs catch unambiguous fast families without using overly broad
+	// *flash* or *mini* globs.
+	tierMidEx := subTierGatewayExcludes(strength.TierMid, nil)
+	if slices.Contains(tierMidEx, "*flash*") {
+		t.Fatalf("subTierGatewayExcludes(TierMid) emitted overly broad *flash*: %v", tierMidEx)
+	}
+	for _, sample := range []string{"deepseek-v4.1-flash", "gemini-3-flash", "claude-haiku-5-5", "gpt-oss-120b"} {
+		if !slices.ContainsFunc(tierMidEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
+			t.Errorf("subTierGatewayExcludes(TierMid) = %v missed Tier-1 sample %q", tierMidEx, sample)
+		}
+	}
+	// At TierFlagship, *grok* and *gpt-4* exclude all grok and gpt-4 variants
+	// (including versioned grok-3-mini).
+	tierFlagEx := subTierGatewayExcludes(strength.TierFlagship, nil)
+	for _, sample := range []string{"grok-3-mini", "grok-4.7-high", "claude-sonnet-5-5-medium", "gpt-4.1"} {
+		if !slices.ContainsFunc(tierFlagEx, func(g string) bool { return gatewayGlobMatch(g, sample) }) {
+			t.Errorf("subTierGatewayExcludes(TierFlagship) = %v missed sub-flagship sample %q", tierFlagEx, sample)
+		}
+	}
+	// Every member of the expanded multi-model trustedAuditBar (WP-3053) must
+	// remain eligible under Tier-2 sub-tier excludes.
+	trustedMembers, ok := opencode.ParseWeakest(trustedAuditBar)
+	if !ok || len(trustedMembers) == 0 {
+		t.Fatalf("opencode.ParseWeakest(trustedAuditBar=%q) failed", trustedAuditBar)
+	}
+	for _, member := range trustedMembers {
+		for _, g := range tierMidEx {
+			if gatewayGlobMatch(g, member) {
+				t.Errorf("subTierGatewayExcludes(TierMid) glob %q wrongly excludes trustedAuditBar member %q", g, member)
+			}
+		}
+	}
+
+	// No sub-tier glob for minTier may exclude ANY qualifying model at >= minTier
+	// at ANY reasoning effort (including -minimal, Audit #7663.1) or composite
+	// Tier-3 names like gemini-pro-orchestrator-neon.
+	extraQualifying := []string{
+		"gemini-pro-orchestrator-neon",
+		"gemini-4-neon",
+		"gemini-4-hydrogen",
+		"claude-opus-5-5",
+		"gpt-5.2-codex",
+		"gpt-5.2-minimal",
+		"gpt-5.2-codex-minimal",
+		"o3-minimal",
+		"o4-minimal",
+		"grok-4.7-minimal",
+		"gpt-4.1-minimal",
+		"claude-sonnet-5-6-high",
+		"grok-4.7-high",
+		"claude-fable-5-2",
+	}
+	for _, minTier := range []int{strength.TierMid, strength.TierFlagship, strength.TierApex} {
+		globs := subTierGatewayExcludes(minTier, nil)
+		if _, err := cleanGatewayExclude(globs); err != nil {
+			t.Fatalf("cleanGatewayExclude(minTier=%d, %v): %v", minTier, globs, err)
+		}
+		for _, rep := range strength.RankedFamilyModels() {
+			if rep.Tier() < minTier {
+				continue
+			}
+			for _, eff := range append([]string{""}, strength.Efforts...) {
+				sample := rep.Name
+				if eff != "" {
+					sample += "-" + eff
+				}
+				for _, g := range globs {
+					if gatewayGlobMatch(g, sample) {
+						t.Errorf("minTier=%d glob %q wrongly excludes qualifying %q (tier %d)", minTier, g, sample, rep.Tier())
+					}
+				}
+			}
+		}
+		for _, sample := range extraQualifying {
+			parsed := strength.Parse(sample, "")
+			if parsed.Tier() < minTier {
+				continue
+			}
+			for _, g := range globs {
+				if gatewayGlobMatch(g, sample) {
+					t.Errorf("minTier=%d glob %q wrongly excludes qualifying model %q (tier %d)", minTier, g, sample, parsed.Tier())
+				}
+			}
+		}
+	}
+}
+
+// Audit #7331.6 and #7331.11: verify all branches of pruneWeakChainSpan,
+// including preserving untouched concrete siblings when a batched span
+// contains only concrete models and none matched used's bare name.
+func TestPruneWeakChainSpan(t *testing.T) {
+	// 1. Single-entry span deletes that entry.
+	got := pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "gpt-5.2"},
+		{ProviderID: 2, Model: "claude-opus-5-5"},
+	}, 0, 1, ChainModel{ProviderID: 1, Model: "gpt-5.2"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("single-entry prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 2. Mixed virtual + concrete span drops virtual routes and keeps untouched concrete models.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "review"},
+		{ProviderID: 1, Model: "free"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 3, ChainModel{ProviderID: 1, Model: "antigravity-claude/claude-sonnet-5-5-medium"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("mixed span prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 3. Matching concrete entry drops only the matching model.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "claude-sonnet-5-5"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 2, ChainModel{ProviderID: 1, Model: "anthropic/claude-sonnet-5.5"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("matching concrete prune = %+v, want [claude-opus-5-5]", got)
+	}
+
+	// 4. All-concrete span where gateway remapped the served id (dropped == 0)
+	// drops only chain[from] so remaining concrete siblings still get a turn.
+	got = pruneWeakChainSpan([]ChainModel{
+		{ProviderID: 1, Model: "gpt-5.2"},
+		{ProviderID: 1, Model: "claude-opus-5-5"},
+	}, 0, 2, ChainModel{ProviderID: 1, Model: "openai/gpt-5.2-2026-01-01"})
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" {
+		t.Fatalf("all-concrete remapped prune = %+v, want untouched sibling [claude-opus-5-5]", got)
+	}
+}
+
+// Audit #7331.16: verify bracket stripping in arbiterWeakestModelName and
+// stageArbiterBarWith handles context-window suffixes like [1m].
+func TestArbiterWeakestModelNameBrackets(t *testing.T) {
+	for in, want := range map[string]string{
+		"claude-sonnet-5-6[1m]":          "claude-sonnet-5-6",
+		"claude-sonnet-5-6[1m]-high":     "claude-sonnet-5-6-high",
+		"[1m]claude-sonnet-5-6":          "claude-sonnet-5-6",
+		"claude-sonnet-5-6[1m]-high[2m]": "claude-sonnet-5-6-high",
+		"claude-sonnet-5-6[1m-high":      "", // unmatched bracket: rejected, never healed
+	} {
+		if got := arbiterWeakestModelName(in); got != want {
+			t.Errorf("arbiterWeakestModelName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	bar := stageArbiterBarWith("claude-sonnet-5-6[1m]", func(m strength.Model) strength.Model {
+		m.Effort = "high"
+		return m
+	})
+	if bar != "claude-sonnet-5-6-high" {
+		t.Fatalf("stageArbiterBarWith(claude-sonnet-5-6[1m], high) = %q, want claude-sonnet-5-6-high", bar)
 	}
 }
