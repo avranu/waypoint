@@ -24,6 +24,7 @@ const (
 	maxCrossFamilyVerifyConcurrency = 4
 	maxCrossFamilyQualifyAttempts   = 4
 	rejectionVerifyPerCallTime      = 60 * time.Second
+	rejectionVerifyOverallTimeout   = rejectionVerifyPerCallTime * maxCrossFamilyQualifyAttempts
 	rejectionVerifyDiffMax          = 8 << 10
 )
 
@@ -203,12 +204,29 @@ func verifierMinTier(finder, bar strength.Model) int {
 	return max(strength.TierMid, finder.EffectiveFinderTier(bar))
 }
 
+// effectiveStrengthRef returns the single known ranked model that
+// CompareWithBar / VerifierMeetsStrength compares a verifier against: finder
+// when finder is known, bar when finder is a recorded unranked model with a
+// known audit bar, and the zero Model otherwise (tier-only).
+func effectiveStrengthRef(finder, bar strength.Model) strength.Model {
+	if finder.Known() {
+		return finder
+	}
+	if !strength.IsUnrecorded(finder.Name) && bar.Known() {
+		return bar
+	}
+	return strength.Model{}
+}
+
 // subTierFamilyGlobs returns gateway exclude globs scoped to a single ranked
 // model family (e.g. "sonnet" -> "*sonnet*"), never wider than that family.
-// Families whose tokens appear inside higher-tier composite model names
-// (gemini-orchestrator, gemini-pro inside Tier-3 gemini-pro-orchestrator-neon)
-// return nil so wildcard pre-excludes never exclude qualifying models; if
-// served, dynamic retry excludes the exact model instead.
+// Families whose tokens collide under OpenLLMs substring globbing with either
+// higher-tier composite model names (gemini-orchestrator, gemini-pro inside
+// Tier-3 gemini-pro-orchestrator-neon) or reasoning effort suffixes (grok-mini,
+// gpt-mini, o-mini where "mini" matches "-minimal" in gpt-5.2-minimal,
+// o3-minimal, grok-4.7-minimal) return nil so wildcard pre-excludes never
+// exclude qualifying models or falsely trip alreadyExcluded; if served,
+// dynamic retry excludes the exact served model via excludePatterns instead.
 func subTierFamilyGlobs(family string) []string {
 	switch family {
 	case "haiku":
@@ -231,20 +249,16 @@ func subTierFamilyGlobs(family string) []string {
 		return []string{"*gemini*neon*"}
 	case "gemini-hydrogen":
 		return []string{"*gemini*hydrogen*"}
-	case "grok-mini":
-		return []string{"*grok*mini*"}
+	case "grok-mini", "gpt-mini", "o-mini":
+		return nil
 	case "grok":
 		return []string{"*grok*"}
-	case "gpt-mini":
-		return []string{"*gpt*mini*", "*gpt*nano*"}
 	case "gpt-oss":
 		return []string{"*gpt-oss*"}
 	case "gpt-4":
 		return []string{"*gpt-4*"}
 	case "gpt":
 		return []string{"*gpt*", "*codex*"}
-	case "o-mini":
-		return []string{"*o1-mini*", "*o3-mini*", "*o4-mini*"}
 	case "o-series":
 		return []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
 	case "deepseek-flash":
@@ -285,10 +299,11 @@ func subTierGatewayExcludes(minTier int, existing []string) []string {
 // underBarRetryExcludes returns gateway exclude patterns for a model that
 // answered a cross-family verification or withdrawal assessment call but failed
 // either the family-independence check or the required strength bar (WP-3014).
-// The same-lineage version exclusion applies against every known strength
-// reference the caller passes (the finder and the audit bar), so an older
-// same-lineage model of either is excluded on retry.
-func underBarRetryExcludes(served string, servedStrength strength.Model, references []strength.Model, minTier int, familyViolation bool) []string {
+// The same-lineage version exclusion applies against ref (the single effective
+// strength reference from effectiveStrengthRef), so an older same-lineage model
+// is excluded on retry without over-excluding qualifying same-version models on
+// effort-only retries.
+func underBarRetryExcludes(served string, servedStrength, ref strength.Model, minTier int, familyViolation bool) []string {
 	served = strings.TrimSpace(served)
 	if served == "" {
 		return nil
@@ -329,28 +344,22 @@ func underBarRetryExcludes(served string, servedStrength strength.Model, referen
 		}
 		return out
 	}
-	// Same tier: if served is an older same-lineage version than a reference
-	// (the finder or the audit bar), exclude all effort/provider spellings of
-	// that older version. The lineage gate keeps cross-lineage comparisons
-	// out too, so same-tier families whose qualifying models share no
-	// lineage are never over-excluded.
-	for _, ref := range references {
-		if !ref.Known() || servedStrength.Tier() != ref.Tier() ||
-			servedStrength.Major <= 0 || ref.Major <= 0 ||
-			!strength.SameLineage(servedStrength.Family, ref.Family) {
-			continue
-		}
+	// Same tier: if served is an older same-lineage version than the effective
+	// strength reference, exclude all effort/provider spellings of that older
+	// version without touching qualifying newer versions or effort-only peers.
+	if ref.Known() && servedStrength.Tier() == ref.Tier() &&
+		servedStrength.Major > 0 && ref.Major > 0 &&
+		strength.SameLineage(servedStrength.Family, ref.Family) {
 		sNoEff, bNoEff := servedStrength, ref
 		sNoEff.Effort, bNoEff.Effort = "", ""
-		if v, _ := strength.Compare(sNoEff, bNoEff); v != strength.Weaker {
-			continue
-		}
-		dashGlob := fmt.Sprintf("*%s-%d-%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
-		dotGlob := fmt.Sprintf("*%s-%d.%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
-		if (gatewayGlobMatch(dashGlob, served) || gatewayGlobMatch(dotGlob, served)) &&
-			!gatewayGlobMatch(dashGlob, ref.Name) && !gatewayGlobMatch(dotGlob, ref.Name) {
-			add(dashGlob)
-			add(dotGlob)
+		if v, _ := strength.Compare(sNoEff, bNoEff); v == strength.Weaker {
+			dashGlob := fmt.Sprintf("*%s-%d-%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+			dotGlob := fmt.Sprintf("*%s-%d.%d*", servedStrength.Family, servedStrength.Major, servedStrength.Minor)
+			if (gatewayGlobMatch(dashGlob, served) || gatewayGlobMatch(dotGlob, served)) &&
+				!gatewayGlobMatch(dashGlob, ref.Name) && !gatewayGlobMatch(dotGlob, ref.Name) {
+				add(dashGlob)
+				add(dotGlob)
+			}
 		}
 	}
 	return out
@@ -412,17 +421,19 @@ func pruneWeakChainSpan(chain []ChainModel, from, end int, used ChainModel) []Ch
 	return out
 }
 
-// qualifyChainOpts carries the state runQualifyingChain needs. references
-// are the strength references the caller holds the served model to (the
-// finder and the audit bar for rejection verification; the filer for a
-// withdrawal assessment), used for the same-lineage retry exclusion.
+// qualifyChainOpts carries the state runQualifyingChain needs. strengthRef is
+// the single effective strength reference from effectiveStrengthRef, used for
+// same-lineage retry exclusion. overallTimeout bounds wall-clock time across
+// all attempts (and any batched fallbacks or tool loops) so synchronous RPC
+// handlers cannot hang indefinitely.
 type qualifyChainOpts struct {
 	chain          []ChainModel
 	system         string
 	prompt         string
 	perCall        time.Duration
+	overallTimeout time.Duration
 	familyExcludes []string
-	references     []strength.Model
+	strengthRef    strength.Model
 	minTier        int
 	logMsg         string
 	logKey         string
@@ -432,28 +443,33 @@ type qualifyChainOpts struct {
 }
 
 // runQualifyingChain runs chain through runChainAt up to
-// maxCrossFamilyQualifyAttempts times, excluding under-bar or wrong-family
-// gateway models and pruning ineligible chain spans until an eligible model
-// answers or all attempts/entries are exhausted (WP-3014). Every attempt
-// carries its own perCall budget (possibly extended inside runChainAt for
-// multi-turn tool verification), so there is deliberately no overall
-// wall-clock cap that could starve later attempts; attempts are bounded by
-// the loop and by the caller's context. schema is a direct parameter so
-// wplint's schemachain rule traces every caller's package-level schema.
+// maxCrossFamilyQualifyAttempts times under opts.overallTimeout (when set),
+// excluding under-bar or wrong-family gateway models and pruning ineligible
+// chain spans until an eligible model answers or all attempts/entries are
+// exhausted (WP-3014). Every eligibility rejection is logged via slog with
+// action="retry" or action="prune". schema is a direct parameter so wplint's
+// schemachain rule traces every caller's package-level schema.
 func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]any, opts qualifyChainOpts) (ChainModel, string, error) {
+	loopCtx := baseCtx
+	var cancel context.CancelFunc
+	if opts.overallTimeout > 0 {
+		loopCtx, cancel = context.WithTimeout(baseCtx, opts.overallTimeout)
+		defer cancel()
+	}
+
 	subTierExcludes := subTierGatewayExcludes(opts.minTier, opts.familyExcludes)
-	exID := s.gatewayWith(baseCtx, GatewayExclude)
+	exID := s.gatewayWith(loopCtx, GatewayExclude)
 	activeChain := slices.Clone(opts.chain)
 	var retryExcludes []string
 	var seenRejectedModels []string
 	var lastRejectWhy string
 
 	for attempt := 0; attempt < maxCrossFamilyQualifyAttempts && len(activeChain) > 0; attempt++ {
-		if err := baseCtx.Err(); err != nil {
+		if err := loopCtx.Err(); err != nil {
 			return ChainModel{}, lastRejectWhy, err
 		}
 		currentExcludes := orderedGatewayExcludes(opts.familyExcludes, retryExcludes, subTierExcludes)
-		callCtx := withGatewayExclude(baseCtx, currentExcludes)
+		callCtx := withGatewayExclude(loopCtx, currentExcludes)
 		out := opts.resetOut()
 		used, end, attempts, err := s.runChainAt(callCtx, activeChain, opts.system, opts.prompt, schema, out, opts.perCall)
 		if err != nil {
@@ -469,14 +485,19 @@ func (s *Service) runQualifyingChain(baseCtx context.Context, schema map[string]
 		alreadyExcluded := slices.ContainsFunc(gatewayExcludeOf(callCtx), func(g string) bool {
 			return gatewayGlobMatch(g, used.Model)
 		})
-		if exID != 0 && used.ProviderID == exID && normUsed != "" && !alreadyExcluded && !slices.Contains(seenRejectedModels, normUsed) {
+		shouldRetry := exID != 0 && used.ProviderID == exID && normUsed != "" && !alreadyExcluded && !slices.Contains(seenRejectedModels, normUsed)
+		action := "prune"
+		if shouldRetry {
+			action = "retry"
+		}
+		s.log.InfoContext(loopCtx, opts.logMsg, opts.logKey, opts.logVal, "model", used.Model, "why", rejectWhy, "action", action)
+		if shouldRetry {
 			seenRejectedModels = append(seenRejectedModels, normUsed)
-			for _, ex := range underBarRetryExcludes(used.Model, servedStrength, opts.references, opts.minTier, familyViolation) {
+			for _, ex := range underBarRetryExcludes(used.Model, servedStrength, opts.strengthRef, opts.minTier, familyViolation) {
 				if !slices.Contains(retryExcludes, ex) {
 					retryExcludes = append(retryExcludes, ex)
 				}
 			}
-			s.log.InfoContext(baseCtx, opts.logMsg, opts.logKey, opts.logVal, "model", used.Model, "why", rejectWhy)
 			continue
 		}
 		from := end - 1
@@ -873,10 +894,11 @@ func (s *Service) verifyFindingRejection(ctx context.Context, item rejectionVeri
 		system:         auditreject.SystemPrompt,
 		prompt:         prompt,
 		perCall:        rejectionVerifyPerCallTime,
+		overallTimeout: rejectionVerifyOverallTimeout,
 		familyExcludes: familyExcludes,
-		references:     []strength.Model{item.finder, item.bar},
+		strengthRef:    effectiveStrengthRef(item.finder, item.bar),
 		minTier:        minTier,
-		logMsg:         "cross-family rejection verifier failed eligibility check; excluding and retrying",
+		logMsg:         "cross-family rejection verifier failed eligibility check",
 		logKey:         "finding",
 		logVal:         id,
 		resetOut: func() any {

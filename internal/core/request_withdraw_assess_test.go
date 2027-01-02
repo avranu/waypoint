@@ -264,7 +264,7 @@ func TestWithdrawAssessorUnderBarRetryAndRoutingWP3014(t *testing.T) {
 		if gotSeen[0].weakest != "gemini-4-neon" {
 			t.Fatalf("attempt 1 weakest = %q, want gemini-4-neon", gotSeen[0].weakest)
 		}
-		for _, wantEx := range []string{"*gemini*", "*sonnet*", "*grok*", "*gpt-4*", "*haiku*", "*deepseek*flash*", "*grok*mini*"} {
+		for _, wantEx := range []string{"*gemini*", "*sonnet*", "*grok*", "*gpt-4*", "*haiku*", "*deepseek*flash*"} {
 			if !slices.Contains(gotSeen[0].excludes, wantEx) {
 				t.Fatalf("attempt 1 excludes = %v, missing flagship sub-tier exclude %q", gotSeen[0].excludes, wantEx)
 			}

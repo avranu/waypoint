@@ -514,11 +514,13 @@ func CompareWithBar(rejecter, finder, bar Model) (Verdict, string) {
 }
 
 // bareModelWithEffort resolves an effort-bearing model to a concrete
-// gateway-safe id that keeps the effort. When the effort-suffixed candidate is
-// rejected by bareModel (e.g. by IsValidWeakestModel) the effort-less bare name
-// would silently drop the observed effort, so report failure instead and let
-// the caller fall through to the flagship-with-effort path. An effort-less
-// model still returns the bare name as before.
+// gateway-safe id that keeps the effort. When the effort-suffixed candidate
+// cannot be constructed (e.g. provider tags/versions containing ':', '@', or
+// '[') or is rejected by bareModel (e.g. by IsValidWeakestModel), the
+// effort-less bare name would silently drop the observed effort, so report
+// failure instead and let the caller fall through to the flagship-with-effort
+// path. An effort-less model (or one whose effort does not exceed bare's
+// effective effort) still returns the bare name as before.
 func bareModelWithEffort(m Model, bareModel func(string) string) string {
 	if bareModel == nil {
 		return ""
@@ -527,12 +529,15 @@ func bareModelWithEffort(m Model, bareModel func(string) string) string {
 	if bare == "" {
 		return ""
 	}
-	if m.Effort != "" && !strings.ContainsAny(bare, "[:@") {
+	if m.Effort != "" {
 		base, suff := SplitEffort(bare)
 		mIdx := slices.Index(Efforts, m.Effort)
 		sIdx := slices.Index(Efforts, suff)
 		medIdx := slices.Index(Efforts, "medium")
 		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
+			if strings.ContainsAny(base, "[:@") {
+				return ""
+			}
 			if withEff := bareModel(base + "-" + m.Effort); withEff != "" {
 				return withEff
 			}
@@ -546,18 +551,20 @@ func flagshipBarWithEffort(flagshipBar string, m Model, bareModel func(string) s
 	if flagshipBar == "" {
 		return ""
 	}
-	if m.Tier() >= TierFlagship && m.Effort != "" && !strings.ContainsAny(flagshipBar, "[:@") {
+	if m.Tier() >= TierFlagship && m.Effort != "" {
 		base, suff := SplitEffort(flagshipBar)
 		mIdx := slices.Index(Efforts, m.Effort)
 		sIdx := slices.Index(Efforts, suff)
 		medIdx := slices.Index(Efforts, "medium")
 		if (suff != "" && sIdx < mIdx) || (suff == "" && mIdx > medIdx) {
-			cand := base + "-" + m.Effort
-			if bareModel == nil {
-				return cand
-			}
-			if valid := bareModel(cand); valid != "" {
-				return valid
+			if !strings.ContainsAny(base, "[:@") {
+				cand := base + "-" + m.Effort
+				if bareModel == nil {
+					return cand
+				}
+				if valid := bareModel(cand); valid != "" {
+					return valid
+				}
 			}
 		}
 	}
@@ -582,20 +589,55 @@ func parseBarModels(bar string) []Model {
 	return out
 }
 
-// barWeakerThan reports whether any entry in trustedModels is weaker than
-// target (meaning OpenLLMs's weakest-of-list bar could admit a verifier weaker
-// than target).
+// barEntryEffortIndex returns the effective minimum reasoning effort enforced
+// by a gateway routing.weakest bar entry: its explicit effort when named, or
+// "medium" when omitted (effort-less bar entries like "claude-sonnet-5-5" or
+// "gemini-helium" admit medium-effort models on OpenLLMs).
+func barEntryEffortIndex(e string) int {
+	if idx := slices.Index(Efforts, e); idx >= 0 {
+		return idx
+	}
+	return slices.Index(Efforts, "medium")
+}
+
+// barWeakerThan reports whether any entry in trustedModels could admit a
+// verifier that Compare(verifier, target) would reject as Weaker: either the
+// entry itself compares Weaker than target, or it sits in target's tier with a
+// lower effective effort floor than target (even if a newer same-lineage
+// version in m short-circuited Compare, because OpenLLMs can still serve a
+// cross-lineage model at m's tier and effort).
 func barWeakerThan(trustedModels []Model, target Model) bool {
 	if len(trustedModels) == 0 {
 		v, _ := Compare(Model{}, target)
 		return v == Weaker
 	}
+	targetEff := slices.Index(Efforts, target.Effort)
 	for _, m := range trustedModels {
 		if v, _ := Compare(m, target); v == Weaker {
 			return true
 		}
+		if target.Known() && m.Known() && m.Tier() == target.Tier() && targetEff >= 0 && barEntryEffortIndex(m.Effort) < targetEff {
+			return true
+		}
 	}
 	return false
+}
+
+// strongerThanTrustedBar returns a gateway weakest bar for target when
+// trustedBar is weaker than target: target's concrete effort-preserving id
+// when available, else flagshipBar (with effort when target is flagship+) so
+// VerifierBar never falls back to an under-bar trustedBar.
+func strongerThanTrustedBar(target Model, trustedBar, flagshipBar string, bareModel func(string) string) string {
+	if bare := bareModelWithEffort(target, bareModel); bare != "" {
+		return bare
+	}
+	if flagshipBar != "" {
+		if target.Tier() >= TierFlagship {
+			return flagshipBarWithEffort(flagshipBar, target, bareModel)
+		}
+		return flagshipBar
+	}
+	return trustedBar
 }
 
 // targetWeakerThanBar reports whether target is strictly weaker than every
@@ -638,16 +680,7 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 	medIdx := slices.Index(Efforts, "medium")
 	if finder.Known() {
 		if barWeakerThan(trustedModels, finder) {
-			if bare := bareModelWithEffort(finder, bareModel); bare != "" {
-				return bare
-			}
-			if finder.Tier() >= TierFlagship {
-				return flagshipBarWithEffort(flagshipBar, finder, bareModel)
-			}
-			if flagshipBar != "" && slices.Index(Efforts, finder.Effort) > medIdx {
-				return flagshipBar
-			}
-			return trustedBar
+			return strongerThanTrustedBar(finder, trustedBar, flagshipBar, bareModel)
 		}
 		if targetWeakerThanBar(finder, trustedModels) {
 			// A finder weaker than every bar entry only by effort/version while
@@ -677,18 +710,8 @@ func VerifierBar(finder, bar Model, trustedBar, floorBar, flagshipBar string, ba
 		return trustedBar
 	}
 	if IsFreeModel(finder.Name) || bar.Known() {
-		if bar.Known() {
-			if barWeakerThan(trustedModels, bar) {
-				if bare := bareModelWithEffort(bar, bareModel); bare != "" {
-					return bare
-				}
-				if bar.Tier() >= TierFlagship {
-					return flagshipBarWithEffort(flagshipBar, bar, bareModel)
-				}
-				if flagshipBar != "" && slices.Index(Efforts, bar.Effort) > medIdx {
-					return flagshipBar
-				}
-			}
+		if bar.Known() && barWeakerThan(trustedModels, bar) {
+			return strongerThanTrustedBar(bar, trustedBar, flagshipBar, bareModel)
 		}
 		return trustedBar
 	}

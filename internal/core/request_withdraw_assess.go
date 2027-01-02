@@ -19,7 +19,10 @@ import (
 // schemachain).
 var requestWithdrawAssessSchema = withdrawassess.Schema
 
-const withdrawAssessTimeout = 45 * time.Second
+const (
+	withdrawAssessTimeout        = 45 * time.Second
+	withdrawAssessOverallTimeout = withdrawAssessTimeout * maxCrossFamilyQualifyAttempts
+)
 
 // withdrawGateApproval captures the authoritative provenance produced when a
 // non-owner agent passes Waypoint's competence + safety/reason gates or
@@ -361,10 +364,11 @@ func (s *Service) assessAgentWithdrawal(ctx context.Context, actor *Actor, r *Re
 		system:         withdrawassess.SystemPrompt,
 		prompt:         prompt,
 		perCall:        withdrawAssessTimeout,
+		overallTimeout: withdrawAssessOverallTimeout,
 		familyExcludes: familyExcludes,
-		references:     []strength.Model{barFiler},
+		strengthRef:    effectiveStrengthRef(barFiler, strength.Model{}),
 		minTier:        minTier,
-		logMsg:         "cross-agent withdrawal assessor failed eligibility check; excluding and retrying",
+		logMsg:         "cross-agent withdrawal assessor failed eligibility check",
 		logKey:         "request",
 		logVal:         r.Ref,
 		resetOut: func() any {
