@@ -37,10 +37,39 @@ if ! gopath=$(go env GOPATH); then
   exit 1
 fi
 PATH="$gopath/bin:$PATH"
+
+# Share compiled Go packages across worktrees and runner checkouts (WP-2810).
+if [ "${WP_TRIMPATH:-1}" != 0 ]; then
+  if [ "${GOFLAGS+set}" = set ]; then
+    cur_goflags=$GOFLAGS
+  else
+    cur_goflags=$(go env GOFLAGS 2>/dev/null || true)
+  fi
+  norm_goflags=$(printf '%s' "$cur_goflags" | tr '\t\n\r' '   ')
+  case " $norm_goflags " in
+    *" -trimpath "*|*" -trimpath="*|*" --trimpath "*|*" --trimpath="*) ;;
+    *) export GOFLAGS="${cur_goflags:+$cur_goflags }-trimpath" ;;
+  esac
+fi
+
 status=0
 if echo "$changed" | grep -q -E '(\.go$|^go\.(mod|sum)$|^\.golangci\.yml$)'; then
   command -v golangci-lint >/dev/null || make tools || status=1
-  make prepush-go || status=1
+  # Run prepush-go under one tests slot when available (and not already held)
+  # so cross-check, go vet, golangci-lint, and wplint stay CPU/RAM bounded
+  # together instead of running unslotted on runners or local pushes (WP-2550).
+  case ",${WAYPOINT_SLOTS_HELD:-}" in
+    *,tests=*)
+      make prepush-go || status=1
+      ;;
+    *)
+      if wp slot -h >/dev/null 2>&1; then
+        wp slot run tests -- make prepush-go || status=1
+      else
+        make prepush-go || status=1
+      fi
+      ;;
+  esac
 fi
 if echo "$changed" | grep -q -E '^(\.forgejo/|\.github/|deploy/k8s/)'; then
   command -v actionlint >/dev/null || make tools || status=1

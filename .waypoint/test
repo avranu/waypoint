@@ -18,6 +18,22 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
+# Share compiled Go packages across worktrees and runner checkouts (WP-2810).
+# Runs before WP_TEST_ALL=1 so `wp test --all` (`make check-all`) gets it too.
+# Preserves any caller/saved GOFLAGS and honors WP_TRIMPATH=0 or -trimpath=false.
+if [ "${WP_TRIMPATH:-1}" != 0 ]; then
+  if [ "${GOFLAGS+set}" = set ]; then
+    cur_goflags=$GOFLAGS
+  else
+    cur_goflags=$(go env GOFLAGS 2>/dev/null || true)
+  fi
+  norm_goflags=$(printf '%s' "$cur_goflags" | tr '\t\n\r' '   ')
+  case " $norm_goflags " in
+    *" -trimpath "*|*" -trimpath="*|*" --trimpath "*|*" --trimpath="*) ;;
+    *) export GOFLAGS="${cur_goflags:+$cur_goflags }-trimpath" ;;
+  esac
+fi
+
 if [ "${WP_TEST_ALL:-}" = 1 ]; then
   exec make check-all
 fi
@@ -69,6 +85,13 @@ pkgs=$(printf '%s\n' "$changed" | grep '\.go$' | grep -v -e '^vendor/' -e '/test
     d=$(dirname "$f")
     ls "$d"/*.go >/dev/null 2>&1 && echo "./$d"
   done | sort -u)
+# Non-test Go packages: gosec ignores *_test.go by default, so test-only edits
+# don't need a multi-GiB gosec pass over unchanged production code (WP-2550).
+non_test_pkgs=$(printf '%s\n' "$changed" | grep '\.go$' | grep -v '_test\.go$' | grep -v -e '^vendor/' -e '/testdata/' -e '^testdata/' |
+  while IFS= read -r f; do
+    d=$(dirname "$f")
+    ls "$d"/*.go >/dev/null 2>&1 && echo "./$d"
+  done | sort -u)
 spaced() { printf '%s\n' "$1" | tr '\n' ' '; }
 
 golang=
@@ -100,14 +123,19 @@ if any '(\.go$|^go\.(mod|sum)$|^\.golangci\.yml$)'; then
     fi
     step lint make golint "$@"
   fi
+  if [ -n "$non_test_pkgs" ]; then
+    step sast make sast GOPKGS="$(spaced "$non_test_pkgs")"
+  fi
   if [ -n "$pkgs" ]; then
-    step sast make sast GOPKGS="$(spaced "$pkgs")"
     # wplint's analyzers cover cmd and internal, not web.
     lintpkgs=$(printf '%s\n' "$pkgs" | grep -v -x './web')
     [ -z "$lintpkgs" ] || step wplint make wplint-code WPLINTPKGS="$(spaced "$lintpkgs")"
   fi
-  # wp is built for the other systems it ships for.
-  if any '^cmd/wp/.*\.go$'; then step cross-check make cross-check; fi
+  # wp is built for the other systems it ships for; skip on test-only edits
+  # because `go build ./cmd/wp` does not compile *_test.go files (WP-2550).
+  if printf '%s\n' "$changed" | grep -E '^cmd/wp/.*\.go$' | grep -q -v '_test\.go$'; then
+    step cross-check make cross-check
+  fi
 fi
 
 if any '^(internal/db/migrations/|e2e/)'; then

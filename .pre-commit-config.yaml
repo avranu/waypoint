@@ -21,8 +21,8 @@ repos:
         language: system
         types: [go]
       - id: golangci-lint
-        name: golangci-lint run --fix
-        entry: golangci-lint run --fix
+        name: golangci-lint run --fix (slotted + memory bounded)
+        entry: sh -c 'slot=""; case ",${WAYPOINT_SLOTS_HELD:-}" in *,tests=*) ;; *) wp slot -h >/dev/null 2>&1 && slot="wp slot run tests --" ;; esac; GOMEMLIMIT="${GOMEMLIMIT-4GiB}" exec $slot golangci-lint run --allow-parallel-runners --concurrency=2 --fix "$@"' --
         language: system
         types: [go]
         require_serial: true
@@ -30,8 +30,8 @@ repos:
   - repo: local
     hooks:
       - id: prepush-go
-        name: CI lint, Go (make prepush-go)
-        entry: make prepush-go
+        name: CI lint, Go (make prepush-go, slotted + trimpath)
+        entry: sh -c 'if [ "${WP_TRIMPATH:-1}" != 0 ]; then cur=${GOFLAGS-$(go env GOFLAGS 2>/dev/null || true)}; norm=$(printf "%s" "$cur" | tr "\t\n\r" "   "); case " $norm " in *" -trimpath "*|*" -trimpath="*|*" --trimpath "*|*" --trimpath="*) ;; *) export GOFLAGS="${cur:+$cur }-trimpath" ;; esac; fi; case ",${WAYPOINT_SLOTS_HELD:-}" in *,tests=*) exec make prepush-go ;; *) if wp slot -h >/dev/null 2>&1; then exec wp slot run tests -- make prepush-go; else exec make prepush-go; fi ;; esac'
         language: system
         files: '(\.go|^go\.(mod|sum)|^\.golangci\.yml)$'
         pass_filenames: false

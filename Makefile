@@ -84,7 +84,7 @@ test: ## tests of what changed against the base (wp test); test-all is the whole
 # internal/core is one test binary here: 10-17m on 8 CPUs, and past 30m at a
 # load of 22-50 (WP-1857).
 test-all: ## the whole tree: backend tests + frontend typecheck (CI runs this on the pull request; about 20 minutes or more)
-	go vet $(GOPKGS)
+	$(SLOT) go vet $(GOPKGS)
 	$(TESTSUM) go test -count=1 -timeout 60m -cover $(GOPKGS)
 	cd web && $(WEBDEPS) && npm run typecheck
 
@@ -104,14 +104,14 @@ lint: cross-check golint ## vet + format check + full lint + wplint + wp cross-b
 	$(MAKE) wplint
 
 golint: ## go vet, gofmt check and golangci-lint over GOPKGS
-	$(if $(GOLINT_SKIP_VET),,go vet $(GOPKGS))
+	$(if $(GOLINT_SKIP_VET),,$(SLOT) go vet $(GOPKGS))
 	test -z "$$(gofmt -l $(GOFMTPATHS))"
 	$(GOLANGCI_RUN) $(GOPKGS)
 
 wplint: wplint-code wplint-repo ## Waypoint's own analyzers + the migration and e2e-wait checks against origin/main
 
 wplint-repo: ## the migration and e2e-wait checks against origin/main
-	go run ./cmd/wplint repo -base origin/main
+	$(SLOT) go run ./cmd/wplint repo -base origin/main
 
 wplint-code: ## Waypoint's own analyzers over cmd and internal (WPLINTPKGS narrows)
 	$(SLOT) go run ./cmd/wplint $(WPLINTPKGS)
@@ -125,18 +125,19 @@ coremap-upward: ## regenerate internal/coremap/upward.txt, the baseline of upwar
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
 	@# Run sequentially: cmd/wp imports internal/core (4.33 GiB RSS per compile), so
 	@# parallel cross-compiles risk OOM on CI containers (warm-cache delta +6.0s:
-	@# 16.0s sequential vs 10.0s parallel, WP-2937).
-	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp
+	@# 16.0s sequential vs 10.0s parallel, WP-2937). -trimpath shares compiled
+	@# packages across worktrees and runner checkouts (WP-2810).
+	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/wp
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -o /dev/null ./cmd/wp
 
 prepush: prepush-go prepush-ops prepush-web ## CI's lint job, as the pre-push hook runs it
 
 prepush-go: cross-check
-	go vet $(GOPKGS)
+	$(SLOT) go vet $(GOPKGS)
 	test -z "$$(gofmt -l cmd internal)"
 	$(GOLANGCI_RUN) $(GOPKGS)
-	go run ./cmd/wplint ./cmd/... ./internal/...
-	go run ./cmd/wplint repo -base origin/main
+	$(SLOT) go run ./cmd/wplint ./cmd/... ./internal/...
+	$(SLOT) go run ./cmd/wplint repo -base origin/main
 
 prepush-ops:
 	$(GOTOOLS) actionlint -config-file .forgejo/actionlint.yaml .forgejo/workflows/ci.yml .forgejo/workflows/advisories.yml
