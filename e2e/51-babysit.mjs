@@ -200,7 +200,9 @@ const wait = async (cond, what, ms = 15000) => {
 
 // ---- set up: a review model, a project with a repo, a pull request with CI passed ----
 let api, hook, forge, prID;
+let taskSafetyConfigured = false;
 const setupCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+try {
 {
   const page = await signIn(setupCtx);
   page.on("pageerror", (e) => fail(`setup pageerror: ${e.message}`));
@@ -222,6 +224,7 @@ const setupCtx = await browser.newContext({ viewport: { width: 1280, height: 900
   let screen = (await api("GET", "/ai/providers")).find((p) => p.name === "Fake babysit screen");
   if (!screen) screen = await api("POST", "/ai/providers", { kind: "openai", name: "Fake babysit screen", base_url: `${screenFake}/v1` });
   await api("PUT", "/ai/tasks/task_safety", { provider_id: screen.id, model: "fake/screen-1", fallbacks: [] });
+  taskSafetyConfigured = true;
   await api("POST", "/projects", { name: "Babysat", key: KEY });
   forge = await api("POST", "/forges", { kind: "github", name: "Fake GitHub babysit", base_url: fake, token: "tok", webhook_secret: SECRET });
   await api("PUT", `/forges/${forge.id}/people`, { people: [{ login: "robin", user: "robin" }, { login: "alice", user: "robin" }, { login: "carol", user: "robin" }, { login: "llm-review", user: "robin" }] });
@@ -354,12 +357,16 @@ for (const [w, s] of looks([
   await panel.screenshot({ path: `${out}/stopped-390.png` });
   await ctx.close();
 }
-// Leave the safety screen as it was for later suites (61-safety-drill does the same).
-await api("PUT", "/ai/tasks/task_safety", { provider_id: 0, model: "" });
-await setupCtx.close();
-await browser.close();
-srv.close();
-screenSrv.close();
+} finally {
+  // Always leave the safety screen as it was for later suites, even on mid-run exceptions (audit 7658.5).
+  if (taskSafetyConfigured) {
+    await api("PUT", "/ai/tasks/task_safety", { provider_id: 0, model: "" }).catch(() => {});
+  }
+  await setupCtx.close().catch(() => {});
+  await browser.close().catch(() => {});
+  srv.close();
+  screenSrv.close();
+}
 if (errors.length) {
   console.log(`${errors.length} failure(s)`);
   process.exit(1);

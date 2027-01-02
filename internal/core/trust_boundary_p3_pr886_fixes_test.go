@@ -305,7 +305,8 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		if !retryOwed() {
 			t.Fatal("c12655: the skipped comment left nothing to retry it by")
 		}
-		// A retry while the model is still down keeps it owed.
+		// A retry while the model is still down keeps it owed (after backoff elapses).
+		be.setClock(be.clockNow().Add(10 * time.Minute))
 		be.s.botScreens.Clear()
 		be.s.retryNitpickSweeps(be.ctx)
 		if !retryOwed() {
@@ -315,6 +316,7 @@ func TestTrustBoundaryP3_PR886ReviewFixes(t *testing.T) {
 		// 2. Recover model and expire transient cache entry: the scheduled retry,
 		// with no event on the pull request, sweeps the comment and marks swept.
 		screenErr = nil
+		be.setClock(be.clockNow().Add(20 * time.Minute))
 		be.s.botScreens.Clear()
 		be.s.retryNitpickSweeps(be.ctx)
 		var moved int

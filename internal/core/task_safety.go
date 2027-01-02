@@ -1051,6 +1051,18 @@ func (s *Service) rescheduleUnconfiguredScreens(ctx context.Context) {
 	for _, id := range ids {
 		s.queueScreenIf(id, true)
 	}
+	// Also queue unswept merged PRs with un-swept bot/relayed review comments so
+	// nitpicks held while task_safety was unconfigured are swept now (WP-2710, audit 7658.3).
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests
+		SET nitpicks_retry_at = ?, nitpicks_retry_attempts = 0
+		WHERE state = 'merged' AND outside = 0 AND nitpicks_swept_at IS NULL
+			AND EXISTS (
+				SELECT 1 FROM review_comments rc
+				WHERE rc.pr_id = pull_requests.id AND rc.audit_finding_id IS NULL
+					AND (rc.bot = 1 OR rc.kind = 'relayed')
+			)`, now); err != nil {
+		s.log.WarnContext(ctx, "reschedule nitpick sweeps after task_safety configured", "err", err)
+	}
 }
 
 // queueScreen screens an issue in the background, once at a time per
