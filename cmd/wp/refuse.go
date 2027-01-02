@@ -9,11 +9,13 @@ import (
 )
 
 // hookRefusalFor is the nudge refusals (WP-1411), judged for one PreToolUse
-// event: a Grok review that would be cut short (grok-cut-short), a
-// pgrep/pkill that matches its own shell (pgrep-self), a worktree beside the
-// main checkout (worktree-place) and a sleep on a running background task
-// (task-wait) and a command that does nothing but print (noop-poll,
-// WP-1443). kind is "" when none applies; only Bash calls are judged.
+// event: forged session-hook calls (session-hook-forge, WP-2352), unslotted
+// uncapped heavy compiles/tests/linters (unslotted-heavy, WP-1385/WP-2551),
+// a Grok review that would be cut short (grok-cut-short), a pgrep/pkill that
+// matches its own shell (pgrep-self), a worktree beside the main checkout
+// (worktree-place), a sleep on a running background task (task-wait), and a
+// command that does nothing but print (noop-poll, WP-1443). kind is "" when
+// none applies; only Bash calls are judged.
 //
 // They are emitted by the guard hook (hookClaudeGuard), not the nudge: Claude
 // Code fails open when a hook runs past its timeout, and the nudge's is 2 s
@@ -49,6 +51,9 @@ func hookRefusalWith(in hookEventInput, task func(cmd string) (kind, text string
 	}
 	if text := sessionHookForgeRefusal(ti.Command); text != "" {
 		return "session-hook-forge", text
+	}
+	if text := unslottedHeavyRefusal(ti.Command); text != "" {
+		return "unslotted-heavy", text
 	}
 	if text := grokCutShort(ti.Command, ti.Bg, ti.Timeout); text != "" {
 		return "grok-cut-short", text
@@ -158,12 +163,42 @@ func shellBodies(words []string) [][]*guardCmd {
 	name, args := path.Base(words[0]), words[1:]
 	switch {
 	case name == "eval":
-		return [][]*guardCmd{parseShell(strings.Join(args, " "))}
+		rest := args
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			return nil
+		}
+		return [][]*guardCmd{parseShell(strings.Join(rest, " "))}
 	case shellNames[name]:
-		for i, a := range args {
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
-				return [][]*guardCmd{parseShell(args[i+1])}
+		hasC := false
+		i := 0
+		for i < len(args) {
+			a := args[i]
+			if a == "--" {
+				i++
+				break
 			}
+			if a == "-o" || a == "+o" || a == "-O" || a == "+O" || a == "--rcfile" || a == "--init-file" {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(a, "--") {
+				i++
+				continue
+			}
+			if len(a) > 1 && (a[0] == '-' || a[0] == '+') {
+				if a[0] == '-' && strings.ContainsRune(a[1:], 'c') {
+					hasC = true
+				}
+				i++
+				continue
+			}
+			break
+		}
+		if hasC && i < len(args) {
+			return [][]*guardCmd{parseShell(args[i])}
 		}
 	}
 	return nil

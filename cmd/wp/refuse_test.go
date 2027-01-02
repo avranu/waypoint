@@ -17,6 +17,10 @@ func refusalCases(t *testing.T) []struct {
 	cwd             string
 } {
 	t.Helper()
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(allowUnslottedEnv, "")
+	t.Setenv("GOMAXPROCS", "")
+	t.Setenv("CARGO_BUILD_JOBS", "")
 	f := newTidyFixture(t)
 	dir := t.TempDir()
 	tasks := filepath.Join(dir, "s", "tasks")
@@ -39,6 +43,7 @@ func refusalCases(t *testing.T) []struct {
 		{"pgrep-self", "", "[g]olangci-lint run", map[string]any{"command": pgrepLoop}, dir},
 		{"worktree-place", "", ".claude/worktrees/x", map[string]any{"command": "git worktree add ../repo-x -b x"}, f.repo},
 		{"task-wait", "", "brun1 is still running", map[string]any{"command": "sleep 60; cat " + running}, dir},
+		{"unslotted-heavy", "", "wp testsum --", map[string]any{"command": "go test ./internal/core"}, dir},
 	}
 }
 
