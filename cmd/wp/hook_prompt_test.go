@@ -310,7 +310,7 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`curl -s https://wp.example/healthz | grep -c /api/v1/sessions/hook`,
 		`timeout 10 wp hook claude`,
 		`sh -c 'wp hook all'`,
-		`go test ./internal/core -run TestHumanPrompt`,
+		`wp testsum -- go test ./internal/core -run TestHumanPrompt`,
 		// The words `hook run` among another command's own arguments run
 		// nothing (c10201): only the command and its subcommand are read.
 		`wp issue comment WP-5 hook run`,

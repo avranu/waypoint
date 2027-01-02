@@ -679,7 +679,7 @@ func TestGuardHook(t *testing.T) {
 	if !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "running as root") {
 		t.Errorf("task session: %q", out)
 	}
-	if got := run("Bash", map[string]any{"command": "go test ./..."}); got != "" {
+	if got := run("Bash", map[string]any{"command": "wp testsum -- go test ./..."}); got != "" {
 		t.Errorf("ordinary command refused: %s", got)
 	}
 	if got := run("Read", map[string]any{"file_path": "/etc/passwd"}); got != "" {
