@@ -145,10 +145,21 @@ func trustedUserHome() string {
 	return ""
 }
 
-// findDoctor resolves the sysadmin-doctor binary from fixed, trusted install
-// locations only. It deliberately ignores PATH, $HOME, and env-var overrides so
-// an untrusted repository or unattended session cannot redirect the probe to an
-// attacker-controlled executable and poison the shared host-manifest cache.
+// trustedDoctorPrefixes restricts auto-discovered sysadmin-doctor binaries
+// (including symlink targets) to admin-managed system directories so an
+// unattended session cannot plant an executable in user-writable dirs such as
+// ~/.local/bin and achieve code execution on the next SessionStart refresh.
+var trustedDoctorPrefixes = []string{
+	"/usr/local/",
+	"/usr/",
+	"/opt/homebrew/",
+}
+
+// findDoctor resolves the sysadmin-doctor binary from fixed, admin-managed
+// system install locations only. It deliberately ignores PATH, $HOME,
+// ~/.local/bin, and env-var overrides so an untrusted repository or unattended
+// session cannot redirect the probe to an attacker-controlled executable and
+// poison the shared host-manifest cache.
 func findDoctor(opts CollectOpts) string {
 	// Explicit programmatic path (used by tests; never populated from env/CLI).
 	if p := strings.TrimSpace(opts.DoctorPath); p != "" {
@@ -166,19 +177,35 @@ func findDoctor(opts CollectOpts) string {
 		"/usr/bin/sysadmin-doctor",
 		"/opt/homebrew/bin/sysadmin-doctor",
 	}
-	if home := trustedUserHome(); home != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "bin", "sysadmin-doctor"))
-	}
 	for _, c := range candidates {
-		if isTrustedExecutable(c) {
+		if isTrustedSystemExecutable(c) {
 			return c
 		}
 	}
 	return ""
 }
 
+func isTrustedSystemExecutable(path string) bool {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	resolved = filepath.Clean(resolved)
+	inTrusted := false
+	for _, prefix := range trustedDoctorPrefixes {
+		if strings.HasPrefix(resolved, prefix) {
+			inTrusted = true
+			break
+		}
+	}
+	if !inTrusted {
+		return false
+	}
+	return isTrustedExecutable(resolved)
+}
+
 func isTrustedExecutable(path string) bool {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return false
 	}

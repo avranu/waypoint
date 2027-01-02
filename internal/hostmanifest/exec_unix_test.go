@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,8 +37,27 @@ func TestRunDoctorRealExecAndBoundedBuffer(t *testing.T) {
 	if isTrustedExecutable(nonExec) || isTrustedExecutable(dir) || isTrustedExecutable(worldWritable) {
 		t.Fatal("non-executable, directory, or world-writable file must fail isTrustedExecutable")
 	}
+	symlinkBin := filepath.Join(dir, "symlink-doctor")
+	if err := os.Symlink(goodScript, symlinkBin); err != nil {
+		t.Fatal(err)
+	}
+	if isTrustedExecutable(symlinkBin) {
+		t.Fatal("symlink must fail isTrustedExecutable")
+	}
+	if isTrustedSystemExecutable(goodScript) || isTrustedSystemExecutable(symlinkBin) {
+		t.Fatal("binary outside system prefixes must fail isTrustedSystemExecutable")
+	}
 
-	// Untrusted env/PATH overrides must NEVER redirect findDoctor (Audit #7583.1).
+	// Untrusted env/PATH overrides and user-writable ~/.local/bin must NEVER
+	// redirect findDoctor (Audit #7583.1 / #7635.1).
+	localBinDir := filepath.Join(dir, ".local", "bin")
+	if err := os.MkdirAll(localBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	localDoctor := filepath.Join(localBinDir, "sysadmin-doctor")
+	if err := os.WriteFile(localDoctor, []byte(body), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
 	found := findDoctor(CollectOpts{
 		HomeDir: dir,
 		Getenv: func(k string) string {
@@ -48,8 +68,8 @@ func TestRunDoctorRealExecAndBoundedBuffer(t *testing.T) {
 		},
 		LookPath: func(string) (string, error) { return goodScript, nil },
 	})
-	if found == goodScript {
-		t.Fatalf("findDoctor must ignore WP_SYSADMIN_DOCTOR and PATH overrides, got %q", found)
+	if found == goodScript || found == localDoctor || strings.Contains(found, ".local/bin") {
+		t.Fatalf("findDoctor must ignore WP_SYSADMIN_DOCTOR, PATH, and ~/.local/bin, got %q", found)
 	}
 
 	doc, src, err := Collect(context.Background(), CollectOpts{

@@ -257,7 +257,15 @@ func renderCacheLine(m *Manifest, homeDir string) string {
 
 		entry := shortenHome(cd.Path, homeDir)
 		if cd.ResolvedPath != "" && cd.ResolvedPath != cd.Path {
-			entry += " -> " + shortenHome(cd.ResolvedPath, homeDir)
+			// Summarize symlinks by their kernel-reported mount point rather
+			// than emitting arbitrary symlink target paths verbatim, preventing
+			// prompt injection via user-writable ~/.cache/* symlinks.
+			if mp := cacheMountPoint(cd.ResolvedPath, m.Mounts); mp != "" {
+				cleanPath := filepath.ToSlash(filepath.Clean(cd.Path))
+				if cleanPath != mp && !strings.HasPrefix(cleanPath, mp+"/") {
+					entry += " (on " + mp + ")"
+				}
+			}
 		}
 		items = append(items, entry)
 		if len(items) == maxRenderedCaches {
@@ -268,6 +276,23 @@ func renderCacheLine(m *Manifest, homeDir string) string {
 		return ""
 	}
 	return "- Caches: " + strings.Join(items, ", ")
+}
+
+func cacheMountPoint(resolvedPath string, mounts []MountCapability) string {
+	clean := filepath.ToSlash(filepath.Clean(resolvedPath))
+	best := ""
+	for _, mt := range mounts {
+		mp := filepath.ToSlash(filepath.Clean(mt.Path))
+		if mp == "" || mp == "/" || mp == "." {
+			continue
+		}
+		if clean == mp || strings.HasPrefix(clean, mp+"/") {
+			if len(mp) > len(best) {
+				best = mp
+			}
+		}
+	}
+	return best
 }
 
 func renderToolsLine(toolSource string, m *Manifest) string {

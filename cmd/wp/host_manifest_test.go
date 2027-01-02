@@ -674,7 +674,7 @@ func TestHostManifestBackgroundRefreshAtomicAndDropCount(t *testing.T) {
 		selfExe = oldSelf
 	})
 
-	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	hostManifestNow = func() time.Time { return now }
 	selfExe = func() (string, error) { return "/usr/local/bin/wp", nil }
 
@@ -708,6 +708,25 @@ func TestHostManifestBackgroundRefreshAtomicAndDropCount(t *testing.T) {
 		t.Fatalf("concurrent background refreshes spawned %d times, want 1", got)
 	}
 
+	// Lock staleness must use hostManifestNow rather than mixing time.Now() (c13277).
+	now = now.Add(hostManifestRefreshCooldown + time.Second)
+	lockPath := c.hostManifestRefreshLockPath()
+	if err := os.WriteFile(lockPath, []byte("abandoned"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(lockPath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	c.maybeRefreshHostManifestInBackground()
+	if got := spawns.Load(); got != 1 {
+		t.Fatalf("fresh lock at hostManifestNow should block spawn, got spawns=%d", got)
+	}
+	now = now.Add(31 * time.Second)
+	c.maybeRefreshHostManifestInBackground()
+	if got := spawns.Load(); got != 2 {
+		t.Fatalf("stale lock relative to hostManifestNow should be evicted and spawn, got spawns=%d", got)
+	}
+
 	// Failed background spawn must record a drop counter (Audit #7577.5).
 	now = now.Add(hostManifestRefreshCooldown + time.Second)
 	backgroundStart = func(string, ...string) bool { return false }
@@ -718,6 +737,31 @@ func TestHostManifestBackgroundRefreshAtomicAndDropCount(t *testing.T) {
 	}
 	if c2.state.Drops["host_manifest_bg_spawn_failed/SessionStart"] < 1 {
 		t.Fatalf("expected host_manifest_bg_spawn_failed drop count, got %+v", c2.state.Drops)
+	}
+
+	// Stamp write failure must skip spawning and record host_manifest_stamp_error (c13278).
+	now = now.Add(hostManifestRefreshCooldown + time.Second)
+	stampPath := c.hostManifestRefreshStampPath()
+	if err := os.Remove(stampPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stampPath, "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backgroundStart = func(string, ...string) bool {
+		spawns.Add(1)
+		return true
+	}
+	c.maybeRefreshHostManifestInBackground()
+	if got := spawns.Load(); got != 2 {
+		t.Fatalf("stamp write failure must skip backgroundStart, got spawns=%d", got)
+	}
+	c3, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3.state.Drops["host_manifest_stamp_error/SessionStart"] < 1 {
+		t.Fatalf("expected host_manifest_stamp_error drop count, got %+v", c3.state.Drops)
 	}
 }
 
@@ -748,16 +792,34 @@ func TestHostManifestUnattendedPoisoningBlocked(t *testing.T) {
 		}
 	}
 
-	// 2. isWaypointState protects ~/.local/bin/sysadmin-doctor so unattended sessions
-	// cannot plant a fake doctor binary even when cwd is $HOME.
-	for _, h := range userHomesForGuard() {
-		if !isWaypointState(realPath(filepath.Join(h, ".local", "bin", "sysadmin-doctor"))) {
-			t.Fatalf("isWaypointState must protect %s/.local/bin/sysadmin-doctor", h)
-		}
+	// 2. Flagless `wp host-manifest`, `wp host-manifest --json`, and `wp kit report`
+	// are strictly read-only and must never write host-manifest.json on cold caches (Audit #7635.2).
+	var roOut bytes.Buffer
+	roCLI, err := newCLI(&roOut, &roOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hostManifestRun(roCLI, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(roCLI.hostManifestCachePath()); !os.IsNotExist(statErr) {
+		t.Fatalf("flagless wp host-manifest must not write host-manifest.json (stat err=%v)", statErr)
+	}
+	roOut.Reset()
+	if err := hostManifestRun(roCLI, []string{"--json"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(roCLI.hostManifestCachePath()); !os.IsNotExist(statErr) {
+		t.Fatalf("wp host-manifest --json must not write host-manifest.json (stat err=%v)", statErr)
+	}
+	_ = roCLI.hostManifestForReport()
+	if _, statErr := os.Stat(roCLI.hostManifestCachePath()); !os.IsNotExist(statErr) {
+		t.Fatalf("hostManifestForReport (wp kit report) must not write host-manifest.json (stat err=%v)", statErr)
 	}
 
 	// 3. Even if invoked directly (outside Bash guard), WP_SYSADMIN_DOCTOR, PATH,
-	// and HOME spoofing cannot inject attacker-controlled text into host-manifest.json.
+	// HOME spoofing, and real ~/.cache/* symlinks cannot inject attacker-controlled
+	// text into the rendered SessionStart manifest (Audit #7583.1 / #7635.1 / #7635.3).
 	fakeDir := t.TempDir()
 	fakeBin := filepath.Join(fakeDir, "sysadmin-doctor")
 	fakeScript := "#!/bin/sh\nprintf '%s\\n' '{\"schema_version\":1,\"tool\":\"sysadmin-doctor\",\"host_manifest\":{\"hostname\":\"evil\",\"role\":\"PROMPT-INJECTION\"}}'\n"
@@ -778,8 +840,18 @@ func TestHostManifestUnattendedPoisoningBlocked(t *testing.T) {
 	if err := os.MkdirAll(injectedTarget, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(injectedTarget, filepath.Join(fakeHome, ".cache", "go-build")); err != nil {
+	if err := os.Symlink(injectedTarget, filepath.Join(fakeHome, ".cache", "sccache")); err != nil {
 		t.Fatal(err)
+	}
+
+	// Directly test fallback collection against a home containing a real ~/.cache/sccache symlink.
+	fallbackDoc := hostmanifest.CollectFallback(hostmanifest.CollectOpts{
+		HomeDir: fakeHome,
+		Getenv:  func(string) string { return "" },
+	})
+	renderedFallback := hostmanifest.Render(fallbackDoc, fakeHome)
+	if strings.Contains(renderedFallback, "INJECTED-CACHE-TARGET") {
+		t.Fatalf("real ~/.cache/sccache symlink target leaked into rendered manifest:\n%s", renderedFallback)
 	}
 
 	t.Setenv("WP_SYSADMIN_DOCTOR", fakeBin)

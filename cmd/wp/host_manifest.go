@@ -87,13 +87,14 @@ func hostManifestRun(c *cli, args []string) error {
 		return nil
 	}
 	var entry *cachedHostManifest
-	if !*refresh && !*quiet {
+	if *refresh || *quiet {
+		entry = c.refreshHostManifest()
+	} else {
 		if cached, fresh, _ := c.hostManifestCacheState(); fresh {
 			entry = cached
+		} else {
+			entry = c.collectHostManifest()
 		}
-	}
-	if entry == nil {
-		entry = c.refreshHostManifest()
 	}
 	if *quiet {
 		return nil
@@ -272,11 +273,11 @@ func (c *cli) writeHostManifestCache(entry *cachedHostManifest) {
 	_ = writeAtomicFile(c.hostManifestCachePath(), b)
 }
 
-func (c *cli) refreshHostManifest() *cachedHostManifest {
+func (c *cli) collectHostManifest() *cachedHostManifest {
 	home := hostManifestHomeDir()
 	// Pass context.Background() with opts.Timeout so a hanging sysadmin-doctor
 	// subprocess times out and degrades cleanly to pure-Go CollectFallback
-	// instead of canceling the parent context and aborting cache population.
+	// instead of canceling the parent context and aborting collection.
 	doc, src, err := hostManifestCollectFn(context.Background(), hostmanifest.CollectOpts{
 		Timeout: hostManifestProbeTimeout,
 		HomeDir: home,
@@ -290,13 +291,20 @@ func (c *cli) refreshHostManifest() *cachedHostManifest {
 	if rendered == "" {
 		return nil
 	}
-	entry := &cachedHostManifest{
+	return &cachedHostManifest{
 		Version:     hostManifestCacheVersion,
 		CacheHost:   currentHostManifestHostname(),
 		RefreshedAt: hostManifestNow().UTC(),
 		Source:      src,
 		Document:    *doc,
 		Rendered:    rendered,
+	}
+}
+
+func (c *cli) refreshHostManifest() *cachedHostManifest {
+	entry := c.collectHostManifest()
+	if entry == nil {
+		return nil
 	}
 	c.writeHostManifestCache(entry)
 	return entry
@@ -307,7 +315,7 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 		return
 	}
 	now := hostManifestNow()
-	unlock, ok := tryLockAt(c.hostManifestRefreshLockPath(), time.Now(), 30*time.Second)
+	unlock, ok := tryLockAt(c.hostManifestRefreshLockPath(), now, 30*time.Second)
 	if !ok {
 		return
 	}
@@ -329,12 +337,13 @@ func (c *cli) maybeRefreshHostManifestInBackground() {
 	if err != nil || throwawayBuild(exe) {
 		return
 	}
+	if err := writeAtomicFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n")); err != nil {
+		c.countDrop("host_manifest_stamp_error", "SessionStart", 1)
+		return
+	}
 	if !backgroundStart(exe, "host-manifest", "--refresh", "--quiet") {
 		c.countDrop("host_manifest_bg_spawn_failed", "SessionStart", 1)
 		return
-	}
-	if err := writeAtomicFile(stamp, []byte(now.UTC().Format(time.RFC3339Nano)+"\n")); err != nil {
-		c.countDrop("host_manifest_stamp_error", "SessionStart", 1)
 	}
 }
 
@@ -451,7 +460,7 @@ func (c *cli) hostManifestForReport() (out *hostmanifest.Document) {
 		doc.Sanitize()
 		return &doc
 	}
-	entry := c.refreshHostManifest()
+	entry := c.collectHostManifest()
 	if entry == nil {
 		return nil
 	}

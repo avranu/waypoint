@@ -4,7 +4,6 @@ import (
 	"maps"
 	"math"
 	"os"
-	"os/user"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -210,26 +209,7 @@ func isWaypointState(p string) bool {
 			return true
 		}
 	}
-	// Protect user-installed sysadmin-doctor whose output populates host-manifest.json
-	// across all harnesses (Audit #7583.1); system dirs (/usr, /opt) are already
-	// covered by isHostPath.
-	for _, h := range userHomesForGuard() {
-		if p == realPath(filepath.Join(h, ".local", "bin", "sysadmin-doctor")) {
-			return true
-		}
-	}
 	return within(realPath(filepath.Join(d, "burn")), p)
-}
-
-func userHomesForGuard() []string {
-	var out []string
-	if u, err := user.Current(); err == nil && u.HomeDir != "" {
-		out = append(out, u.HomeDir)
-	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" && (len(out) == 0 || out[0] != h) {
-		out = append(out, h)
-	}
-	return out
 }
 
 // hostDirs are where an unattended session changes the host by writing.

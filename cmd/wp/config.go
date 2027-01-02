@@ -527,6 +527,7 @@ func tryLockAt(path string, now time.Time, stale time.Duration) (unlock func(), 
 				_ = os.Remove(path)
 				return nil, false
 			}
+			_ = os.Chtimes(path, now, now)
 			return func() {
 				if b, err := os.ReadFile(path); err == nil && string(b) == nonce { // #nosec G304 -- our own lock file
 					_ = os.Remove(path)
