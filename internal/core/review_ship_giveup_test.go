@@ -25,9 +25,8 @@ func TestEndedRoundShipGivesUpFromItsFirstTry(t *testing.T) {
 	if bp == nil || bp.ShipStop == "" {
 		t.Fatalf("a ship that failed for over 24 hours was never given up: %+v", bp)
 	}
-	var n int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications n JOIN work_log w ON w.id = ? WHERE n.user_id = ? AND n.kind = ? AND n.body = w.body`, r1, e.admin.User.ID, NotifyAutopilot).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("the person was told %d times of the give-up (err=%v)", n, err)
+	if n := e.notified("gave up"); n != 1 {
+		t.Fatalf("the person was told %d times of the give-up", n)
 	}
 }
 
@@ -43,10 +42,8 @@ func TestShipEndsSaysWhatHappened(t *testing.T) {
 		if n := e.notified("gave up"); n != 0 {
 			t.Fatalf("a round whose window closed was said to have been given up on after 24 hours (%d)", n)
 		}
-		var told int
-		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, e.admin.User.ID, NotifyAutopilot).Scan(&told)
-		if told != 1 {
-			t.Fatalf("told %d times, want 1", told)
+		if n := e.notified("stopped trying"); n != 1 {
+			t.Fatalf("told %d times", n)
 		}
 	})
 	t.Run("a refusal recorded on the round stays a refusal", func(t *testing.T) {
@@ -72,9 +69,7 @@ func TestShipRoundTwoCallersShipOnce(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.shipAndCheck(r1, []string{"rejected"})
-	before := len(e.g.created)
-	var told int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&told)
+	before, told := len(e.g.created), e.noticeCount("%")
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Add(1)
@@ -87,9 +82,7 @@ func TestShipRoundTwoCallersShipOnce(t *testing.T) {
 	if n := len(e.g.created); n != before {
 		t.Fatalf("opened %d more", n-before)
 	}
-	var after int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ?`, NotifyAutopilot).Scan(&after)
-	if after != told {
-		t.Fatalf("told %d more times", after-told)
+	if n := e.noticeCount("%"); n != told {
+		t.Fatalf("told %d more times", n-told)
 	}
 }

@@ -866,12 +866,13 @@ type IssueInput struct {
 	// (WP-67). Very long titles get that without saying so.
 	TitleIsText bool `json:"title_is_text"`
 
-	madeParent     bool
-	outside        bool
-	outsideBy      string
-	outsideForge   *int64
-	template       bool
-	templateScreen *templateScreen
+	madeParent         bool
+	outside            bool
+	outsideBy          string
+	outsideForge       *int64
+	outsideRelayedFrom string
+	template           bool
+	templateScreen     *templateScreen
 }
 
 func parsePriorityAny(v any) (int, error) {
@@ -1180,13 +1181,13 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 		res, err := t.ExecContext(ctx, `INSERT INTO issues(project_id, number, type, title, description, status_id, priority, parent_id, sprint_id,
 			reporter_id, points, start_date, due_date, rank, created_at, updated_at, resolved_at,
 			agent, reporter_agent, category, workflow_id, step, text_by, text_agent, resolved_by, resolved_agent, close_review, draft,
-			outside, outside_by, outside_forge, origin_issue_id, origin_depth, session_id, session_issue_id, human_prompt_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			outside, outside_by, outside_forge, outside_relayed_from, origin_issue_id, origin_depth, session_id, session_issue_id, human_prompt_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.ID, number, in.Type, in.Title, in.Description, st.ID, prio, parentID, nullInt(sprintID),
 			reporter, nullFloat(in.Points), nullStr(start), nullStr(due), rank, now, now, resolved,
 			in.Agent, author, in.Category, nullInt(workflowID), step,
 			reporter, author, resolvedBy, resolvedAgent, resolvedAgent != "", in.Draft || in.outside,
-			in.outside, in.outsideBy, nullInt(in.outsideForge), origin[0], origin[1], sessID, sessTask, humanPrompt)
+			in.outside, in.outsideBy, nullInt(in.outsideForge), in.outsideRelayedFrom, origin[0], origin[1], sessID, sessTask, humanPrompt)
 		if err != nil {
 			return err
 		}
@@ -1762,6 +1763,9 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		}
 	}
 	if wrote {
+		if actor.ForgeSync {
+			sets = append(sets, "outside_approved = 0")
+		}
 		if author := authorAgent(ctx, t, actor); author == "" && actor.Automation != nil {
 			sets = append(sets, "reviewed_by = NULL", "reviewed_at = NULL", "human_prompt_id = NULL")
 		} else {
@@ -2282,7 +2286,7 @@ func (s *Service) workAgent(ctx context.Context, t *tx, issueID int64) (string, 
 		UNION ALL
 		SELECT coalesce(nullif(pr.agent, ''), l.created_agent), l.created_at FROM external_links l
 			LEFT JOIN pull_requests pr ON pr.url = l.url
-		WHERE l.issue_id = ? AND l.kind = 'pull' AND coalesce(nullif(pr.agent, ''), l.created_agent) != '')
+		WHERE l.issue_id = ? AND l.kind = 'pull' AND coalesce(pr.outside, 0) = 0 AND coalesce(nullif(pr.agent, ''), l.created_agent) != '')
 		ORDER BY at DESC LIMIT 1`, issueID, issueID).Scan(&agent)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("work agent: %w", err)
@@ -2411,14 +2415,26 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		}
 		now := s.nowMS()
 		for _, id := range ids {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
-				return err
+			if i.Outside && id == i.ID {
+				// Approving an outside issue records explicit outside approval
+				// and clears any stale mirror-account agent provenance left
+				// from pre-WP-2705 laundering.
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, outside_approved = 1, text_agent = '', reporter_agent = '', reviewed_by = NULL, reviewed_at = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
+			} else {
+				if _, err := t.ExecContext(ctx, `UPDATE issues SET draft = 0, outside = 0, outside_by = '', outside_forge = NULL, outside_relayed_from = '', outside_quarantined = 0, updated_at = ? WHERE id = ?`, now, id); err != nil {
+					return err
+				}
 			}
 			var key string
 			if err := t.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, id).Scan(&key); err != nil {
 				return err
 			}
 			t.emit(&Event{Kind: EvIssueUpdated, ProjectID: i.ProjectID, IssueID: id, IssueKey: key, Field: "draft", Old: "draft", New: "published"})
+			if err := s.activatePublishedIssueLinks(ctx, t, id); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -2426,6 +2442,101 @@ func (s *Service) PublishIssue(ctx context.Context, actor *Actor, ref string) (*
 		return nil, err
 	}
 	return s.GetIssue(ctx, actor, ref)
+}
+
+// activatePublishedIssueLinks links pull requests whose own-work mentions were
+// ignored while issueID was still an unpublished draft (WP-2708, R-565).
+// Approved PRs fire their link and lifecycle events; unapproved outside PRs
+// show their redacted link with side effects held until approval (R-568).
+func (s *Service) activatePublishedIssueLinks(ctx context.Context, t *tx, issueID int64) error {
+	rows, err := t.QueryContext(ctx, `SELECT fm.item_url, fm.repo, coalesce(fm.number, 0), fm.place, coalesce(f.kind, ''),
+			coalesce(p.id, 0), coalesce(p.forge_id, fm.forge_id), coalesce(p.title, ''), coalesce(p.state, fm.state), coalesce(p.outside, 0)
+		FROM forge_mentions fm
+		LEFT JOIN forges f ON f.id = fm.forge_id
+		LEFT JOIN pull_requests p ON p.url = fm.item_url
+		WHERE fm.issue_id = ? AND fm.item_kind = 'pull' AND fm.own = 1 AND fm.gone_at IS NULL
+		ORDER BY fm.id`, issueID)
+	if err != nil {
+		return err
+	}
+	type cand struct {
+		url, repo, place, provider, title, state string
+		number                                   int
+		prID, forgeID                            int64
+		outside                                  bool
+	}
+	var cands []cand
+	seen := map[string]bool{}
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.url, &c.repo, &c.number, &c.place, &c.provider, &c.prID, &c.forgeID, &c.title, &c.state, &c.outside); err != nil {
+			rows.Close()
+			return err
+		}
+		if c.url == "" || seen[c.url] {
+			continue
+		}
+		seen[c.url] = true
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(cands) == 0 {
+		return nil
+	}
+	i, err := s.issueByID(ctx, t, issueID, false)
+	if err != nil {
+		return err
+	}
+	now := s.nowMS()
+	for _, c := range cands {
+		var unlinked bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_unlinks WHERE issue_id = ? AND url = ?)`, issueID, c.url).Scan(&unlinked); err != nil {
+			return err
+		}
+		if unlinked {
+			continue
+		}
+		title := c.title
+		if c.outside {
+			title = ""
+		}
+		var num any
+		if c.number != 0 {
+			num = c.number
+		}
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO external_links(issue_id, provider, kind, url, repo, number, title, state, synced_at, created_at, via)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`, issueID, c.provider, "pull", c.url, c.repo, num, title, c.state, now, now, c.place)
+		if err != nil {
+			return err
+		}
+		added, _ := res.RowsAffected()
+		if added == 0 || c.outside {
+			continue
+		}
+		linkEv := &Event{Kind: EvIssueLinked, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, Field: "pull", New: c.url}
+		if c.number != 0 {
+			kernel.Attach(linkEv, &pullRef{forgeID: c.forgeID, repo: c.repo, number: c.number})
+		}
+		t.emit(linkEv)
+		kind := ""
+		switch c.state {
+		case "open":
+			kind = EvExternalPROpened
+		case "merged":
+			kind = EvExternalPRMerged
+		case "closed":
+			kind = EvExternalPRClosed
+		}
+		if kind != "" {
+			t.emit(&Event{Kind: kind, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key, New: c.url, Old: "",
+				Data: map[string]any{"title": c.title, "number": c.number}})
+		}
+	}
+	return nil
 }
 
 // DraftIssue takes an issue back to being a draft, with everything under

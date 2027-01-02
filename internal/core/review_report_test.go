@@ -451,7 +451,7 @@ func TestOwnReportCheckedAgainstReviewer(t *testing.T) {
 			t.Fatalf("report = %+v, %v", rep, err)
 		}
 		res, err := a.ship(key, ShipPR)
-		if err != nil || !a.heldForCheck(res) || !strings.Contains(res.Held, key) {
+		if err != nil || !a.heldForCheck(res) || !strings.Contains(res.Held, "checking your marks on 1 finding, and your report against what your reviewer said, for "+key) {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		check, most, prompt := checkOf(a, round)

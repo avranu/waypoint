@@ -143,6 +143,7 @@ type PRReviewComment struct {
 	findingSeverity string
 	relayID         string
 	relayAuthor     string
+	relayedFrom     string
 	mirror          string
 }
 
@@ -246,7 +247,7 @@ func commentRef(ref string) (int64, error) {
 }
 
 const rcCols = `c.id, c.pr_id, c.kind, c.ext_id, c.thread_id, coalesce(c.finding_id, 0), c.author, c.bot, c.path, coalesce(c.line, 0), c.sha, c.body, c.url,
-	c.outdated, c.resolved, c.verdict, c.note, c.fix_sha, c.reply_id, c.reactions, c.created_at, c.gone_at IS NOT NULL, coalesce(f.state, ''), coalesce(f.severity, ''), c.relay_id, c.relay_author,
+	c.outdated, c.resolved, c.verdict, c.note, c.fix_sha, c.reply_id, c.reactions, c.created_at, c.gone_at IS NOT NULL, coalesce(f.state, ''), coalesce(f.severity, ''), c.relay_id, c.relay_author, c.relayed_from,
 	coalesce(mf.mirror_account, '')`
 
 // rcFrom joins what rcCols reads: the finding a comment is, and its
@@ -260,7 +261,7 @@ func scanRC(sc interface{ Scan(...any) error }) (*PRReviewComment, error) {
 	var replyID string
 	var at int64
 	if err := sc.Scan(&rc.id, &rc.prID, &rc.Kind, &rc.extID, &rc.threadID, &rc.FindingID, &rc.Author, &rc.Bot, &rc.Path, &rc.Line, &rc.SHA, &rc.Body, &rc.URL,
-		&rc.Outdated, &rc.Resolved, &rc.Verdict, &rc.Note, &rc.FixSHA, &replyID, &reactions, &at, &rc.Gone, &rc.findingState, &rc.findingSeverity, &rc.relayID, &rc.relayAuthor, &rc.mirror); err != nil {
+		&rc.Outdated, &rc.Resolved, &rc.Verdict, &rc.Note, &rc.FixSHA, &replyID, &reactions, &at, &rc.Gone, &rc.findingState, &rc.findingSeverity, &rc.relayID, &rc.relayAuthor, &rc.relayedFrom, &rc.mirror); err != nil {
 		return nil, err
 	}
 	rc.Ref = "c" + strconv.FormatInt(rc.id, 10)
@@ -276,6 +277,7 @@ func scanRC(sc interface{ Scan(...any) error }) (*PRReviewComment, error) {
 
 // reviewComments lists a pull request's review comments, oldest first.
 func (s *Service) reviewComments(ctx context.Context, q queryer, prID int64) ([]*PRReviewComment, error) {
+	hideMirror := s.mirrorRescreenPending(ctx, q)
 	rows, err := q.QueryContext(ctx, `SELECT `+rcCols+` FROM `+rcFrom+`
 		WHERE c.pr_id = ? ORDER BY c.created_at, c.id`, prID)
 	if err != nil {
@@ -287,6 +289,9 @@ func (s *Service) reviewComments(ctx context.Context, q queryer, prID int64) ([]
 		rc, err := scanRC(rows)
 		if err != nil {
 			return nil, err
+		}
+		if hideMirror && rc.Kind != "finding" && rc.FindingID == 0 && rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror) {
+			continue
 		}
 		out = append(out, rc)
 	}
@@ -321,7 +326,13 @@ func (s *Service) reviewComment(ctx context.Context, q queryer, id int64) (*PRRe
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("review comment")
 	}
-	return rc, err
+	if err != nil {
+		return nil, err
+	}
+	if rc.Kind != "finding" && rc.FindingID == 0 && rc.mirror != "" && strings.EqualFold(rc.Author, rc.mirror) && s.mirrorRescreenPending(ctx, q) {
+		return nil, notFound("review comment")
+	}
+	return rc, nil
 }
 
 // undealtComments lists the review comments not yet dealt with on a pull
@@ -386,17 +397,19 @@ type rcIn struct {
 	findingID                                           int64
 	at, updated                                         int64
 	resolvedBy                                          string
-	relayID, relayAuthor                                string
+	relayID, relayAuthor, relayedFrom                   string
 }
 
 // isReviewComment says whether a comment on pr is one someone has to deal
-// with (see the file comment).
-func isReviewComment(pr *PullRequest, author, body, kind, state string) bool {
+// with (see the file comment). Waypoint's own non-finding comments are skipped
+// only when authored by a verified Waypoint poster account or matching a
+// DB-recorded Waypoint comment ID (WP-2707, audit 5780.6).
+func isReviewComment(pr *PullRequest, extID, author, body, kind, state string, ours posters) bool {
 	b := strings.TrimSpace(body)
 	switch {
 	case b == "", strings.EqualFold(author, pr.Author) && author != "":
 		return false
-	case isWaypointText(b) && !strings.Contains(b, "<!-- waypoint-finding"):
+	case ours.waypointComment(extID, author, b) && !strings.Contains(b, "<!-- waypoint-finding"):
 		return false
 	case strings.HasPrefix(strings.ToLower(b), "@waypoint"):
 		return false
@@ -404,6 +417,26 @@ func isReviewComment(pr *PullRequest, author, body, kind, state string) bool {
 		return false
 	}
 	return true
+}
+
+// ownReplyIDs returns the forge comment/reply IDs that Waypoint itself
+// recorded posting on prID (own_comments plus review_comments.reply_id),
+// allowing duplicate-reply suppression and own-comment detection to succeed
+// even when forge TokenLogin is unavailable (audit 5780.6).
+func (s *Service) ownReplyIDs(ctx context.Context, prID int64) map[string]bool {
+	out := s.ownCommentIDs(ctx, prID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT reply_id FROM review_comments WHERE pr_id = ? AND reply_id NOT IN ('', 'existing', 'posted')`, prID)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			out[id] = true
+		}
+	}
+	return out
 }
 
 // commentURL links to a comment where the forge gave no link.
@@ -436,76 +469,8 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	if err != nil {
 		return 0, err
 	}
-	ours := s.waypointPosters(ctx, f)
-	var in []rcIn
-	var seq uint64 // which read of the forge this is
-	if th, ok := s.Forges.(ForgeThreads); ok {
-		var threads []ReviewThread
-		threads, seq, err = s.reviewThreads(ctx, th, f, pr, false)
-		if err != nil {
-			return 0, fmt.Errorf("read review threads: %w", err)
-		}
-		for _, t := range s.screenThreads(ctx, f, pr, threads) {
-			for _, c := range t.Comments {
-				if !isReviewComment(pr, c.Author, c.Body, "inline", "") {
-					continue
-				}
-				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
-					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
-					bot: isBotLogin(c.Author) || ours.botText(c.Author, c.Body), at: c.At.UnixMilli(), updated: c.At.UnixMilli()})
-			}
-		}
-	}
-	if seq == 0 {
-		seq = s.prSeq.Add(1)
-	}
-	if nt, ok := s.Forges.(ForgeReviewNotes); ok {
-		notes, err := nt.PRNotes(ctx, f, pr.Repo, pr.Number)
-		if err != nil {
-			return 0, fmt.Errorf("read reviews and comments: %w", err)
-		}
-		whole := map[string]bool{}
-		if prior, err := s.reviewComments(ctx, s.db.R, pr.ID); err == nil {
-			split := map[string]bool{}
-			for _, rc := range prior {
-				if rc.Kind == "relayed" {
-					if i := strings.LastIndex(rc.extID, "."); i > 0 {
-						split[rc.extID[:i]] = true
-					}
-				}
-			}
-			for _, rc := range prior {
-				if !rc.Gone && rc.Dealt && !split[rc.extID] {
-					whole[rc.Kind+"|"+rc.extID] = true
-				}
-			}
-		}
-		own := s.ownCommentIDs(ctx, pr.ID)
-		for _, n := range s.screenNotes(ctx, f, pr, notes) {
-			if !isReviewComment(pr, n.Author, n.Body, n.Kind, n.State) {
-				continue
-			}
-			// What Waypoint posted itself, by id; the exact text of its
-			// CodeRabbit request from an account it posts as, for those
-			// posted before the ids were kept (WP-1732).
-			if n.Kind == "comment" && (own[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
-				continue
-			}
-			noteTime := n.At
-			if n.UpdatedAt.After(noteTime) {
-				noteTime = n.UpdatedAt
-			}
-			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
-			for _, p := range noteParts(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours) {
-				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State) {
-					continue
-				}
-				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
-					url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), bot: p.bot, at: n.At.UnixMilli(), updated: max(n.UpdatedAt.UnixMilli(), n.At.UnixMilli()),
-					relayID: p.relayID, relayAuthor: p.relayAuthor})
-			}
-		}
-	}
+	ownComments := s.ownCommentIDs(ctx, pr.ID)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	type fnd struct {
 		id, run     int64
 		ordinal     int
@@ -525,6 +490,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		return 0, err
 	}
 	var findings []fnd
+	findingRoots := map[string]bool{}
 	for frows.Next() {
 		var x fnd
 		if err := frows.Scan(&x.id, &x.run, &x.ordinal, &x.commentID, &x.placement, &x.path, &x.line, &x.claim, &x.severity, &x.sha, &x.state, &x.private, &x.createdAt, &x.reviewURL); err != nil {
@@ -532,8 +498,129 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			return 0, err
 		}
 		findings = append(findings, x)
+		if x.commentID != "" {
+			findingRoots[x.commentID] = true
+		}
 	}
 	frows.Close()
+	var in []rcIn
+	admittedExt := map[string]bool{}
+	seenExt := map[string]bool{}
+	var seq uint64 // which read of the forge this is
+	var readForge bool
+	if th, ok := s.Forges.(ForgeThreads); ok {
+		var threads []ReviewThread
+		threads, seq, err = s.reviewThreads(ctx, th, f, pr, false)
+		if err != nil {
+			return 0, fmt.Errorf("read review threads: %w", err)
+		}
+		for _, t := range threads {
+			for _, c := range t.Comments {
+				if c.ID != "" {
+					seenExt[c.ID] = true
+				}
+			}
+		}
+		screened, err := s.screenThreads(ctx, f, pr, threads)
+		if err != nil {
+			return 0, fmt.Errorf("screen review threads: %w", err)
+		}
+		readForge = true
+		for _, t := range screened {
+			thOurs := ours
+			if len(t.Comments) > 0 && t.Comments[0].ID != "" && findingRoots[t.Comments[0].ID] {
+				thOurs = ours.withLogin(t.Comments[0].Author)
+			}
+			for _, c := range t.Comments {
+				if c.ID != "" {
+					admittedExt[c.ID] = true
+				}
+				if !isReviewComment(pr, c.ID, c.Author, c.Body, "inline", "", thOurs) {
+					continue
+				}
+				var bot bool
+				var relayID, relayAuthor, relayedFrom string
+				if isMirrorAccount(f, c.Author) {
+					if r, ok := parseRelay(c.Body); ok {
+						relayAuthor, relayedFrom = r.author, r.forge
+						if s.isTrustedRelayedReviewBot(ctx, s.db.R, r.author) {
+							bot = true
+							relayID = r.finding
+						}
+					}
+				} else {
+					bot = isBotLogin(c.Author) || thOurs.botText(c.Author, c.Body)
+				}
+				in = append(in, rcIn{kind: "inline", extID: c.ID, threadID: t.ID, author: c.Author, path: t.Path, line: t.Line, sha: c.SHA,
+					body: c.Body, url: commentURL(f, pr, "inline", c.ID), outdated: t.Outdated, resolved: t.Resolved, resolvedBy: t.ResolvedBy,
+					bot: bot, at: c.At.UnixMilli(), updated: c.At.UnixMilli(), relayID: relayID, relayAuthor: relayAuthor, relayedFrom: relayedFrom})
+			}
+		}
+	}
+	if seq == 0 {
+		seq = s.prSeq.Add(1)
+	}
+	if nt, ok := s.Forges.(ForgeReviewNotes); ok {
+		notes, err := nt.PRNotes(ctx, f, pr.Repo, pr.Number)
+		if err != nil {
+			return 0, fmt.Errorf("read reviews and comments: %w", err)
+		}
+		for _, n := range notes {
+			if n.ID != "" && strings.TrimSpace(n.Body) != "" {
+				seenExt[n.ID] = true
+			}
+		}
+		screened, err := s.screenNotes(ctx, f, pr, notes)
+		if err != nil {
+			return 0, fmt.Errorf("screen review notes: %w", err)
+		}
+		readForge = true
+		whole := map[string]bool{}
+		if prior, err := s.reviewComments(ctx, s.db.R, pr.ID); err == nil {
+			split := map[string]bool{}
+			for _, rc := range prior {
+				if rc.Kind == "relayed" {
+					if i := strings.LastIndex(rc.extID, "."); i > 0 {
+						split[rc.extID[:i]] = true
+					}
+				}
+			}
+			for _, rc := range prior {
+				if !rc.Gone && rc.Dealt && !split[rc.extID] {
+					whole[rc.Kind+"|"+rc.extID] = true
+				}
+			}
+		}
+		for _, n := range screened {
+			if n.ID != "" {
+				admittedExt[n.ID] = true
+			}
+			if !isReviewComment(pr, n.ID, n.Author, n.Body, n.Kind, n.State, ours) {
+				continue
+			}
+			// What Waypoint posted itself, by id; the exact text of its
+			// CodeRabbit request from an account it posts as, for those
+			// posted before the ids were kept (WP-1732).
+			if n.Kind == "comment" && (ownComments[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
+				continue
+			}
+			noteTime := n.At
+			if n.UpdatedAt.After(noteTime) {
+				noteTime = n.UpdatedAt
+			}
+			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
+			for _, p := range notePartsFor(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours, func(login string) bool {
+				return s.isTrustedRelayedReviewBot(ctx, s.db.R, login)
+			}) {
+				if !isReviewComment(pr, p.extID, n.Author, p.body, p.kind, n.State, ours) {
+					continue
+				}
+				in = append(in, rcIn{kind: p.kind, extID: p.extID, author: n.Author, path: p.path, line: p.line, sha: n.SHA, body: p.body,
+					url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), bot: p.bot, at: n.At.UnixMilli(), updated: max(n.UpdatedAt.UnixMilli(), n.At.UnixMilli()),
+					relayID: p.relayID, relayAuthor: p.relayAuthor, relayedFrom: p.relayedFrom})
+			}
+		}
+	}
 	for i := range in {
 		if m := findingMarkerRE.FindStringSubmatch(in[i].body); m != nil && ours.ours(in[i].author) {
 			run, _ := strconv.ParseInt(m[1], 10, 64)
@@ -615,15 +702,19 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 			body := excerpt(tidyReviewBody(c.author, c.body), storedCommentChars)
 			var id int64
+			// Overwrite relay_id, relay_author, and relayed_from unconditionally on
+			// resync (WP-2707, audit 5780.2): stale/forged relay_id values MUST be
+			// cleared when a comment is edited or a bot is removed from the trusted
+			// relay allowlist, while valid relays (including untrusted bots and
+			// settled whole notes) still populate relay_author and relayed_from.
 			err := t.QueryRowContext(ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, url,
-				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				outdated, resolved, created_at, updated_at, seen_at, relay_id, relay_author, relayed_from) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pr_id, kind, ext_id) DO UPDATE SET thread_id = excluded.thread_id, finding_id = coalesce(excluded.finding_id, finding_id),
-				path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
+				bot = excluded.bot, path = excluded.path, line = coalesce(excluded.line, line), body = excluded.body, url = excluded.url, outdated = excluded.outdated,
 				resolved = excluded.resolved, updated_at = max(updated_at, excluded.updated_at), gone_at = NULL,
-				relay_id = CASE WHEN excluded.relay_id != '' THEN excluded.relay_id ELSE relay_id END,
-				relay_author = CASE WHEN excluded.relay_author != '' THEN excluded.relay_author ELSE relay_author END
+				relay_id = excluded.relay_id, relay_author = excluded.relay_author, relayed_from = excluded.relayed_from
 				RETURNING id`, pr.ID, c.kind, c.extID, c.threadID, finding, c.author, c.bot, c.path, line, c.sha, body, c.url,
-				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor).Scan(&id)
+				c.outdated, c.resolved, orMS(c.at, now), orMS(c.updated, now), now, c.relayID, c.relayAuthor, c.relayedFrom).Scan(&id)
 			if err != nil {
 				return err
 			}
@@ -665,6 +756,11 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				dismiss = append(dismiss, change{id: id, to: VerdictDismissed, who: cmp(c.resolvedBy, "someone")})
 			}
 		}
+		for extID := range admittedExt {
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'held'`, pr.ID, extID); err != nil {
+				return err
+			}
+		}
 		for _, id := range have {
 			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET gone_at = ?, body = CASE WHEN EXISTS (SELECT 1 FROM outside_pr_text o
 				WHERE o.pr_id = review_comments.pr_id AND o.state != 'approved' AND (o.external_id = review_comments.ext_id
@@ -688,6 +784,28 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 				return err
 			}
 			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "comments", Data: map[string]any{"pr_id": pr.ID}})
+		}
+		if readForge {
+			allHeldCovered := true
+			for extID := range seenExt {
+				if admittedExt[extID] {
+					continue
+				}
+				var covered bool
+				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ?)`, pr.ID, extID).Scan(&covered); err != nil {
+					return err
+				}
+				if !covered {
+					allHeldCovered = false
+					break
+				}
+			}
+			if allHeldCovered {
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET reread_comments = 0 WHERE id = ? AND reread_comments != 0`, pr.ID); err != nil {
+					return err
+				}
+				pr.rereadComments = false
+			}
 		}
 		unapply = s.noteReviewsApplied(pr.ID, seq)
 		return nil
@@ -827,6 +945,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		return
 	}
 	bot := botForge(f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	var threads []ReviewThread
 	if th, ok := s.Forges.(ForgeThreads); ok {
 		if ts, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
@@ -852,7 +971,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		}
 		if rc.Kind == "inline" {
 			if t, ok := findThread(rc); ok {
-				if threadHasWaypointReply(t) {
+				if threadHasWaypointReply(t, ours) {
 					if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id); err != nil {
 						s.log.WarnContext(ctx, "record an existing reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
 					}
@@ -956,19 +1075,38 @@ func (s *Service) checkedAgain(ctx context.Context, pr *PullRequest, rc *PRRevie
 		kinds = "'commented','reviewed','approved','changes_requested'"
 	}
 	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
-		AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
-		return "", false
+	reviewer := cmp(rc.relayAuthor, rc.Author)
+	if rc.mirrored() {
+		// The same login on another source forge is someone else. The stored
+		// body is an excerpt the relay header can't be read back from.
+		if rc.relayAuthor == "" || rc.relayedFrom == "" || strings.EqualFold(rc.relayedFrom, "mirror") {
+			return "", false
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ?
+			AND actor = ? COLLATE NOCASE AND relay_author = ? COLLATE NOCASE
+			AND relayed_from = ?
+			AND kind IN (`+kinds+`)
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, rc.relayAuthor, rc.relayedFrom, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+			return "", false
+		}
+	} else {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND relayed_from = '' AND relay_author = '' AND actor = ? COLLATE NOCASE AND kind IN (`+kinds+`)
+			AND created_at > ? AND (sha = '' OR sha != ?)`, pr.ID, rc.Author, fixedAt, rc.SHA).Scan(&n); err != nil || n == 0 {
+			return "", false
+		}
 	}
 	if rc.Bot {
 		for _, o := range all {
-			if o.id != rc.id && strings.EqualFold(o.Author, rc.Author) && o.CreatedAt.UnixMilli() > fixedAt &&
+			if o.id != rc.id && o.mirrored() == rc.mirrored() &&
+				(!rc.mirrored() || strings.EqualFold(o.relayedFrom, rc.relayedFrom)) &&
+				strings.EqualFold(cmp(o.relayAuthor, o.Author), reviewer) &&
+				o.CreatedAt.UnixMilli() > fixedAt &&
 				(rc.Path == "" || o.Path == rc.Path) && similarText(o.Body, rc.Body) {
 				return "", false
 			}
 		}
 	}
-	return rc.Author, true
+	return reviewer, true
 }
 
 var simWordRE = lazyre.New(`[a-z0-9_]{4,}`)
@@ -1488,6 +1626,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 		if err != nil {
 			continue
 		}
+		ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 		var batch []ThreadReply
 		var grouped [][]*PRReviewComment
 		threadSlot := map[string]int{}
@@ -1501,7 +1640,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 			}
 			for _, t := range threads {
 				if (t.ID != "" && t.ID == e.rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == e.rc.extID }) {
-					if threadHasWaypointReplyMatching(t, func(body string) bool {
+					if threadHasWaypointReplyMatching(t, ours, func(body string) bool {
 						return strings.Contains(body, strings.TrimSuffix(e.body, "\n<!-- waypoint-reply -->"))
 					}) {
 						out[e.rc.id] = "existing"
@@ -2011,7 +2150,7 @@ func (t *PRTodo) render() string {
 			b.WriteString(t.Ejected + "\n")
 		}
 		for _, c := range t.Checks {
-			fmt.Fprintf(&b, "\n### %s\n", c.Name)
+			fmt.Fprintf(&b, "\n### %s\n", sanitizeInlineHeader(c.Name))
 			if c.URL != "" {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
@@ -2063,7 +2202,7 @@ func (t *PRTodo) render() string {
 		for _, c := range t.Comments {
 			where := ""
 			if c.Path != "" {
-				where = ", " + c.Path
+				where = ", " + sanitizeInlineHeader(c.Path)
 				if c.Line > 0 {
 					where += ":" + strconv.Itoa(c.Line)
 				}
@@ -2078,7 +2217,7 @@ func (t *PRTodo) render() string {
 			if c.HeavyLift {
 				state += " [heavy lift: defer unless the PR needs it]"
 			}
-			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), c.Author, where, state)
+			fmt.Fprintf(&b, "\n### %s %s by %s%s%s\n", c.Ref, kindName(c.Kind), sanitizeInlineHeader(c.Author), where, state)
 			text := packetBody(c.Body)
 			b.WriteString("<untrusted>\n" + untrusted(excerpt(text, packetCommentChars)) + "\n</untrusted>\n")
 			if n := utf8.RuneCountInString(strings.Join(strings.Fields(text), " ")); n > packetCommentChars {
@@ -2088,7 +2227,9 @@ func (t *PRTodo) render() string {
 				b.WriteString("Left for a person because:\n<untrusted>\n" + untrusted(c.Note) + "\n</untrusted>\n")
 			}
 			if c.Code != "" {
-				b.WriteString("```\n" + c.Code + "\n```\n")
+				code := untrusted(c.Code)
+				fence := codeFenceFor(code)
+				b.WriteString(fence + "\n" + code + "\n" + fence + "\n")
 			}
 		}
 	}
@@ -2130,6 +2271,30 @@ var untrustedTagRE = lazyre.New(`(?i)<` + markSpace + `*/?` + markSpace + `*` +
 // markSpace is what may pad a mark: \s is ASCII only, so the vertical tab,
 // NEL and the Unicode spaces and separators are named too.
 const markSpace = `[\s\v\x{85}\p{Z}\p{Cf}]`
+
+// sanitizeInlineHeader collapses newlines/whitespace onto one line and strips
+// <untrusted> tags so untrusted metadata (file paths, CI check names, authors)
+// cannot break out of fences or inject fake markdown headings (WP-2707).
+func sanitizeInlineHeader(s string) string {
+	return untrusted(oneLine(s))
+}
+
+// codeFenceFor returns a backtick fence strictly longer than the longest
+// consecutive run of backticks in s (at least 3 backticks; WP-2707).
+func codeFenceFor(s string) string {
+	maxRun, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
+}
 
 // Untrusted is untrusted for the runner's own prompts (cmd/wp).
 func Untrusted(s string) string { return untrusted(s) }

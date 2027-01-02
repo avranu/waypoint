@@ -17,16 +17,16 @@ func TestGateProblems(t *testing.T) {
 	}{
 		{"worker, small context", gateFacts{agent: "sonnet-worker", context: 50_000}, nil},
 		{"fork of a big context", gateFacts{agent: "fork", context: 150_000}, []string{"150k-token context"}},
-		{"fork of a small context", gateFacts{agent: "fork", context: 20_000}, []string{"never allowed here (a fork would copy this 20k-token context onto this session's model): start a fresh sonnet-worker or haiku-worker"}},
-		{"fork of an unknown context", gateFacts{agent: "fork"}, []string{"fresh sonnet-worker"}},
+		{"fork of a small context", gateFacts{agent: "fork", context: 20_000}, []string{"never allowed here (a fork would copy this 20k-token context onto this session's model): use wp scout for parallel read-only checks or start a fresh scoped worker"}},
+		{"fork of an unknown context", gateFacts{agent: "fork"}, []string{"fresh scoped worker"}},
 		{"fork from Haiku", gateFacts{agent: "fork", context: 20_000, haiku: true}, []string{"never allowed"}},
 		{"fork from Haiku, nested", gateFacts{agent: "fork", haiku: true, nested: true}, []string{"never allowed"}},
-		{"resolves to Fable", gateFacts{context: 20_000, premium: "Fable"}, []string{"run on Fable: pass model: sonnet"}},
-		{"resolves to Mythos", gateFacts{context: 20_000, premium: "Mythos"}, []string{"run on Mythos: pass model: sonnet"}},
+		{"resolves to Fable", gateFacts{context: 20_000, premium: "Fable"}, []string{"run on Fable: use wp scout"}},
+		{"resolves to Mythos", gateFacts{context: 20_000, premium: "Mythos"}, []string{"run on Mythos: use wp scout"}},
 		{"unnamed type is general-purpose, not a fork", gateFacts{context: 150_000}, nil},
-		{"resolves to Opus", gateFacts{context: 150_000, premium: "Opus"}, []string{"run on Opus: pass model: sonnet"}},
+		{"resolves to Opus", gateFacts{context: 150_000, premium: "Opus"}, []string{"run on Opus: use wp scout for read-only checks or start a fresh scoped worker on a non-premium model"}},
 		{"nested sonnet", gateFacts{agent: "sonnet-worker", nested: true}, nil},
-		{"nested premium", gateFacts{agent: "general-purpose", nested: true, premium: "Fable"}, []string{"An agent can't start an agent on Fable here: pass model: sonnet or haiku"}},
+		{"nested premium", gateFacts{agent: "general-purpose", nested: true, premium: "Fable"}, []string{"An agent can't start an agent on Fable here: use wp scout for read-only checks or pass a non-premium worker model"}},
 		{"nested fork", gateFacts{agent: "fork", nested: true, context: 20_000}, []string{"never allowed"}},
 		{"haiku nested", gateFacts{agent: "haiku-worker", nested: true, haiku: true}, nil},
 		{"all at once", gateFacts{agent: "fork", nested: true, context: 200_000, premium: "Opus"}, []string{"fresh", "can't start an agent on Opus"}},
@@ -42,6 +42,23 @@ func TestGateProblems(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Deny text says what to do, not which worker or model, and no quota figures.
+func TestGateProblemsIntentLevel(t *testing.T) {
+	for _, f := range []gateFacts{{agent: "fork"}, {premium: "Opus"}, {agent: "fork", nested: true, premium: "Fable"}} {
+		for _, got := range gateProblems(f) {
+			if !strings.Contains(got, "wp scout") {
+				t.Errorf("%+v: no wp scout in %q", f, got)
+			}
+			lower := strings.ToLower(got)
+			for _, bad := range []string{"sonnet", "haiku", "quota", "%", "reset", "pace", "threshold"} {
+				if strings.Contains(lower, bad) {
+					t.Errorf("%+v: %q in %q", f, bad, got)
+				}
+			}
+		}
 	}
 }
 
@@ -71,7 +88,7 @@ func TestHookClaudeGateFable(t *testing.T) {
 		return out.String()
 	}
 	got := run(`{"subagent_type":"fork"}`)
-	if !strings.Contains(got, `"permissionDecision":"deny"`) || !strings.Contains(got, "sonnet-worker") || !strings.Contains(got, "haiku-worker") {
+	if !strings.Contains(got, `"permissionDecision":"deny"`) || !strings.Contains(got, "wp scout") || !strings.Contains(got, "fresh scoped worker") {
 		t.Errorf("fork: %s", got)
 	}
 	if got := run(`{"subagent_type":"general-purpose","model":"fable"}`); !strings.Contains(got, `"permissionDecision":"deny"`) || !strings.Contains(got, "Fable") {

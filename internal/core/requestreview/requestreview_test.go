@@ -170,13 +170,18 @@ func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T
 			t.Errorf("prompt leaked unescaped/unredacted %q", bad)
 		}
 	}
+	// The reviewer is told what was cut, so a partial patch isn't judged as
+	// the whole one.
+	for _, want := range []string{"diff truncated:", "diff omitted:", "Note: file diffs exceeded"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing truncation marker %q", want)
+		}
+	}
 	if strings.Contains(prompt, "+small change") {
 		t.Errorf("second file diff was not omitted after exceeding budget")
 	}
-	for _, want := range []string{"WP:R-679", "big.go", "second.go", "[diff truncated:", "[diff omitted:", "exceeded the 60 KB prompt budget"} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("prompt missing expected marker %q", want)
-		}
+	if !strings.Contains(prompt, "WP:R-679") || !strings.Contains(prompt, "big.go") || !strings.Contains(prompt, "second.go") {
+		t.Errorf("prompt missing expected ref/file identifiers")
 	}
 	if strings.Contains(prompt, bigDiff) {
 		t.Errorf("first file diff was not truncated to fit budget")

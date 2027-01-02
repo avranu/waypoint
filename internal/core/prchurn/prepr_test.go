@@ -240,7 +240,7 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 		}
 		rep := Analyze(Input{RoundCount: 4, Thresholds: PrePRThresholds(), Findings: findings})
 		rev := RenderPrePRReviewerSection(4, rep, nil)
-		for _, want := range []string{"4", rep.HotFiles[0].Path} {
+		for _, want := range []string{"round 4", rep.HotFiles[0].Path, "STOP emitting incremental low-severity", "architectural finding"} {
 			if !strings.Contains(rev, want) {
 				t.Errorf("reviewer section missing %q:\n%s", want, rev)
 			}
@@ -259,7 +259,7 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 
 		fence := func(s string) string { return strings.ReplaceAll(s, "</untrusted>", "&lt;/untrusted&gt;") }
 		diag := RenderPrePRDiagnosisSection("WP-2392", 4, rep, findings, "Rotated next reviewer to gemini family (after claude/grok).", 4000, fence)
-		for _, want := range []string{rep.HotFiles[0].Path, "Rotated next reviewer to gemini family", "&lt;/untrusted&gt;", "[round-10]", "[round-11]", "[round-12]"} {
+		for _, want := range []string{"(Round 4)", rep.HotFiles[0].Path, "Chronological finding timeline", "Rotated next reviewer to gemini family", "&lt;/untrusted&gt;", "[round-10]", "[round-11]", "[round-12]"} {
 			if !strings.Contains(diag, want) {
 				t.Errorf("diagnosis section missing %q:\n%s", want, diag)
 			}
@@ -269,7 +269,8 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 		for i := range 40 {
 			many = append(many, Finding{ID: fmt.Sprintf("9.%d", i), RoundKey: "round-12", Path: "internal/parse.go", Line: i + 1, Title: "Regex misses case " + strings.Repeat("x", 80), At: base.Add(time.Duration(i) * time.Second)})
 		}
-		if cut := RenderPrePRDiagnosisSection("WP-2392", 4, rep, many, "", 1000, fence); strings.Count(cut, "[round-12]") >= len(many) || strings.Contains(cut, "internal/parse.go:40") {
+		cut := RenderPrePRDiagnosisSection("WP-2392", 4, rep, many, "", 1000, fence)
+		if n := strings.Count(cut, "[round-12]"); n == 0 || n >= len(many) || !strings.Contains(cut, "more findings truncated") || strings.Contains(cut, "internal/parse.go:40") {
 			t.Errorf("long timeline wasn't truncated:\n%s", cut)
 		}
 	})

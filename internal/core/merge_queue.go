@@ -14,6 +14,19 @@ func reasonConflict(base string) string {
 	return "has conflicts with " + cmp(base, "its base")
 }
 
+// queueableReason reports whether one readiness reason is handled by the merge
+// line itself: being behind its base, or being a Waypoint-managed draft.
+func queueableReason(pr *PullRequest, reason string) bool {
+	switch reason {
+	case reasonBehind(pr.BaseRef):
+		return true
+	case reasonDraft:
+		return pr.WipAuto
+	default:
+		return false
+	}
+}
+
 // queueable: what keeps pr from merging is only what the line deals with:
 // being a Waypoint draft, or being behind its base. A conflict is a round's.
 func queueable(pr *PullRequest, reasons []string) bool {
@@ -21,17 +34,29 @@ func queueable(pr *PullRequest, reasons []string) bool {
 		return false
 	}
 	for _, r := range reasons {
-		switch r {
-		case reasonBehind(pr.BaseRef):
-		case reasonDraft:
-			if !pr.WipAuto {
-				return false
-			}
-		default:
+		if !queueableReason(pr, r) {
 			return false
 		}
 	}
 	return true
+}
+
+// watchingWaitReason returns the first non-queueable blocker from reasons so
+// armed wip_auto drafts surface the actual hold (for example PR overlap
+// reconciliation or a running footprint audit) instead of "still a draft" or
+// "behind <base>" (WP-2658). Falls back to reasons[0] when every reason is
+// queueable.
+func watchingWaitReason(pr *PullRequest, reasons []string) string {
+	if len(reasons) == 0 {
+		return ""
+	}
+	for _, r := range reasons {
+		if queueableReason(pr, r) {
+			continue
+		}
+		return r
+	}
+	return reasons[0]
 }
 
 // queueAhead lists the pull requests ahead of pr in its line, front first;
@@ -201,25 +226,38 @@ func lineKey(pr *PullRequest) int64 {
 }
 
 // lineAhead counts the pull requests ahead of pr in its line: armed, with a
-// babysit that moves them on, and marked ready by Waypoint or earlier in
-// the line.
+// babysit that moves them on, and earlier by the line's DB ordering
+// (queueHolder by ready_at, then ci-urgent, armed_at, number; matches lineSort
+// without a red base fixer, WP-2884).
 func (s *Service) lineAhead(ctx context.Context, pr *PullRequest) (int, error) {
+	const holder = `p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL`
+	const earlier = `(p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`
 	key := lineKey(pr)
+	args := []any{pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, queueStates[0], queueStates[1], queueStates[2], queueStates[3]}
+	orderCond := `(` + holder + `) OR ` + urgentPR + ` OR ` + earlier
+	switch {
+	case queueHolder(pr):
+		// Only an earlier holder is ahead of a holder.
+		orderCond = holder + ` AND (p.ready_at < ? OR (p.ready_at = ? AND ` + earlier + `))`
+		args = append(args, pr.ReadyAt.UnixMilli(), pr.ReadyAt.UnixMilli())
+	case pr.urgent():
+		orderCond = `(` + holder + `) OR (` + urgentPR + ` AND ` + earlier + `)`
+	}
+	args = append(args, key, key, pr.Number)
 	var n int
+	// #nosec G202 -- fixed SQL fragment; values are bound
 	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests p
 		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.id != ? AND p.state IN ('open','draft')
 		  AND p.armed_at IS NOT NULL AND p.outside = 0
 		  AND EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id AND b.ended_at IS NULL AND b.state IN (?, ?, ?, ?))
-		  AND ((p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL)
-		    OR p.armed_at < ? OR (p.armed_at = ? AND p.number < ?))`,
-		pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, queueStates[0], queueStates[1], queueStates[2], queueStates[3], key, key, pr.Number).Scan(&n)
+		  AND (`+orderCond+`)`, args...).Scan(&n)
 	return n, err
 }
 
 // lineFrontPR is SQL true for a pull_requests row of alias p that is at the
 // front of its merge line: armed, in the line, and either the holder
 // (queueHolder) or with no other pull request ahead of it by the rule
-// lineAhead counts with (WP-1618, WP-ADR149). Keep the two in agreement.
+// lineAhead counts with (WP-1618, WP-ADR149, WP-2884). Keep the two in agreement.
 var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('open','draft')
 	AND ((p.wip_auto = 1 AND p.state = 'open' AND p.ready_at IS NOT NULL)
 	  OR NOT EXISTS (SELECT 1 FROM pull_requests q
@@ -227,8 +265,9 @@ var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('op
 		  AND q.armed_at IS NOT NULL AND q.outside = 0
 		  AND EXISTS (SELECT 1 FROM babysits b2 WHERE b2.pr_id = q.id AND b2.ended_at IS NULL AND b2.state IN ('` + strings.Join(queueStates, "','") + `'))
 		  AND ((q.wip_auto = 1 AND q.state = 'open' AND q.ready_at IS NOT NULL)
-		    OR q.armed_at < p.armed_at
-		    OR (q.armed_at = p.armed_at AND q.number < p.number)))))`
+		    OR (` + urgentPRAs("q") + ` AND NOT (` + urgentPR + `))
+		    OR ((` + urgentPRAs("q") + ` OR NOT (` + urgentPR + `))
+		      AND (q.armed_at < p.armed_at OR (q.armed_at = p.armed_at AND q.number < p.number)))))))`
 
 // nudgeLine has the line look again after pr left it (merged, closed, sent to
 // a round): the next goes without waiting for the sweep. A merge also has the
@@ -237,7 +276,7 @@ var lineFrontPR = `(p.armed_at IS NOT NULL AND p.outside = 0 AND p.state IN ('op
 // shared timeout), which a step of the line takes too.
 func (s *Service) nudgeLine(ctx context.Context, pr *PullRequest) {
 	s.rereadQueue(ctx, pr)
-	s.lineChangedAsync(lineOf(pr))
+	s.lineChangedAsync(s.rootLineOf(ctx, pr))
 }
 
 // rereadQueueMax bounds the pull requests rereadQueue reads after a merge.
@@ -259,10 +298,11 @@ func (s *Service) rereadQueue(ctx context.Context, pr *PullRequest) {
 		return
 	}
 	at := s.now().Add(mergeConfirmAfter).UnixMilli()
+	// #nosec G202 -- fixed SQL fragment; values are bound
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET recheck_at = ? WHERE id IN (
 		SELECT p.id FROM pull_requests p WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ? AND p.id != ?
 		AND p.state = 'draft' AND p.wip_auto = 1 AND p.armed_at IS NOT NULL AND p.queued_at IS NOT NULL AND p.recheck_at IS NULL
-		ORDER BY p.armed_at, p.number LIMIT ?)`, at, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, rereadQueueMax); err != nil {
+		ORDER BY CASE WHEN `+urgentPR+` THEN 0 ELSE 1 END, p.armed_at, p.number LIMIT ?)`, at, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ID, rereadQueueMax); err != nil {
 		s.log.WarnContext(ctx, "read the merge line's drafts again", "pr", pr.ID, "err", err)
 	}
 }

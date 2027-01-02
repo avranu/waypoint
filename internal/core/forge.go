@@ -210,6 +210,21 @@ func mirrorAccount(in string) (string, error) {
 	return in, nil
 }
 
+// isMirrorAccount reports whether login matches f's configured mirror account
+// (case-insensitive). A forge's mirror account is a relay-only transport and is
+// never treated as an authorized content author on its own, even when listed in
+// forge_people (WP-2705).
+func isMirrorAccount(f *Forge, login string) bool {
+	if f == nil {
+		return false
+	}
+	m := strings.TrimSpace(f.MirrorAccount)
+	if m == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(login), m)
+}
+
 // mirrorPrivate checks the paths a mirror keeps private and stores them one
 // a line.
 func mirrorPrivate(in []string) (string, error) {
@@ -352,6 +367,7 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		sets, args = append(sets, "mirror_private = ?"), append(args, mirror)
 	}
+	var newMirrorAccount string
 	if in.MirrorAccount != nil {
 		account, err := mirrorAccount(*in.MirrorAccount)
 		if err != nil {
@@ -359,14 +375,25 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		}
 		if account != cur.MirrorAccount {
 			changes = append(changes, "changed the account its mirror posts as")
+			if account != "" && !strings.EqualFold(account, cur.MirrorAccount) {
+				newMirrorAccount = account
+			}
 		}
 		sets, args = append(sets, "mirror_account = ?"), append(args, account)
 	}
 	if len(sets) > 0 {
+		var recon mirrorReconcileResult
 		err := s.write(ctx, actor, func(t *tx) error {
+			recon = mirrorReconcileResult{}
 			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
 			if _, err := t.ExecContext(ctx, `UPDATE forges SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, id)...); err != nil {
 				return err
+			}
+			if newMirrorAccount != "" {
+				var qerr error
+				if recon, qerr = s.reconcileForgeMirror(ctx, t, cur, newMirrorAccount); qerr != nil {
+					return qerr
+				}
 			}
 			if len(changes) > 0 {
 				name := cur.Name
@@ -383,6 +410,14 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 		})
 		if err != nil {
 			return nil, err
+		}
+		s.rereadReviewComments(ctx, recon.rereadPRs)
+		if newMirrorAccount != "" {
+			// Re-read synced repos in the background to pick up any headerless
+			// or truncated items from the forge; mapped people's parseable
+			// issues and comments are already preserved by reconcileForgeMirror.
+			bg := context.WithoutCancel(ctx)
+			s.goBG(func() { s.syncForgeIssues(bg, id) })
 		}
 	}
 	return s.forgeByID(ctx, id)
@@ -1019,19 +1054,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 		item.Title, item.State, linkURL, item.Title, item.State); err != nil {
 		s.log.WarnContext(ctx, "apply link state", "err", err)
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.provider, el.kind, el.repo, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
 	if err != nil {
 		return
 	}
 	type row struct {
-		id, issueID        int64
-		kind, state, title string
-		syncedAt           sql.NullInt64
+		id, issueID                        int64
+		provider, kind, repo, state, title string
+		syncedAt                           sql.NullInt64
 	}
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.state, &r.title, &r.syncedAt); err != nil {
+		if err := rows.Scan(&r.id, &r.issueID, &r.provider, &r.kind, &r.repo, &r.state, &r.title, &r.syncedAt); err != nil {
 			s.log.WarnContext(ctx, "apply link state", "err", err)
 			continue
 		}
@@ -1058,8 +1093,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 			if err != nil {
 				return err
 			}
+			outsidePull := false
+			if item.IsPR {
+				outsidePull, err = s.isOutsidePullTx(ctx, t, 0, r.provider, linkURL, r.repo, item.Number)
+				if err != nil {
+					return err
+				}
+			}
 			kind := ""
 			switch {
+			case outsidePull:
+				// Hold PR lifecycle side effects (automations, notifications,
+				// status transitions) until a person approves the outside PR
+				// (WP-2708, R-568).
 			case item.IsPR && item.State == "merged":
 				kind = EvExternalPRMerged
 			case item.IsPR && item.State == "closed":
@@ -1255,6 +1301,9 @@ func parseGitHubHook(event string, body []byte) (*forgeEvent, error) {
 		Action      string `json:"action"`
 		PullRequest *apiPR `json:"pull_request"`
 		Sender      *user  `json:"sender"`
+		Label       *struct {
+			Name string `json:"name"`
+		} `json:"label"`
 		// review_requested (GitHub; Forgejo sends it as a pull_request
 		// event too): who was asked.
 		RequestedReviewer *user `json:"requested_reviewer"`
@@ -1360,6 +1409,10 @@ func parseGitHubHook(event string, body []byte) (*forgeEvent, error) {
 		}
 		pr := p.PullRequest.pr()
 		pr.actor = ev.sender
+		pr.hookAction = p.Action
+		if (p.Action == "labeled" || p.Action == "label_updated") && p.Label != nil {
+			pr.addedLabel = p.Label.Name
+		}
 		if p.Action == "review_requested" && p.RequestedReviewer != nil {
 			if who := cmp(p.RequestedReviewer.Login, p.RequestedReviewer.Username); who != "" {
 				pr.requested = []string{who}
@@ -1470,7 +1523,8 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 	rows.Close()
 	sys := &Actor{User: SystemActor().User, ReadOnly: false}
 	sys.User.DisplayName = f.Name
-	outside, agent := s.forgeWriter(ctx, s.db.R, f, item.Author)
+	screen := s.screenForgeItem(ctx, s.db.R, f, item.Author, item.Body)
+	outside, agent, effectiveAuthor := screen.Outside, screen.Agent, screen.Author
 	writer := *sys
 	writer.TextAgent = agent
 	for _, pid := range projects {
@@ -1511,7 +1565,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 			}
 			in := IssueInput{Project: itoa64(pid), Type: typ, Title: item.Title, Description: item.Body, Status: status, Labels: item.Labels}
 			if outside {
-				in.outside, in.outsideBy, in.outsideForge = true, item.Author, &f.ID
+				in.outside, in.outsideBy, in.outsideForge, in.outsideRelayedFrom = true, effectiveAuthor, &f.ID, screen.SourceKind
 			}
 			d, err := s.CreateIssue(ctx, &writer, in)
 			if err != nil {
@@ -1535,7 +1589,9 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 		if cur.Description != item.Body {
 			p.Description = &item.Body
 		}
-		if err := s.screenForgeText(ctx, f, cur, item, outside, agent, &p); err != nil {
+		screenItem := item
+		screenItem.Author = effectiveAuthor
+		if err := s.screenForgeText(ctx, f, cur, screenItem, outside, agent, screen.SourceKind, &p); err != nil {
 			return err
 		}
 		if closed && !cur.Closed() {
@@ -1727,7 +1783,7 @@ func (s *Service) SyncAllRepos(ctx context.Context) {
 	if forges, err := s.forges(ctx); err == nil {
 		for _, f := range forges {
 			if f.AutoProjects && f.token != "" {
-				if _, err := s.discoverRepos(ctx, f); err != nil {
+				if _, _, err := s.discoverRepos(ctx, f); err != nil {
 					s.log.WarnContext(ctx, "discover repos", "forge", f.Name, "err", err)
 				}
 			}

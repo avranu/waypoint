@@ -128,17 +128,23 @@ func TestHeldShipRetriesAfterATransientError(t *testing.T) {
 }
 
 // The pull request opened: the ship goes on as one that opened it, with the
-// pull request the server found.
+// pull request the server found, without re-merging or pushing onto the
+// already-reviewed head.
 func TestHeldShipContinuesWhenThePullRequestOpens(t *testing.T) {
 	c, out, _ := waitEnv(t, waitingAnswer(), say(map[string]any{"outcome": "pull", "pull": map[string]any{"repo": "a/b", "number": 5, "url": "https://git.example/a/b/pulls/5", "state": "open"}}))
 	old := reopenPR
-	reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
+	gotNoPush := false
+	reopenPR = func(_ *cli, f prOpenFlags) (*openedPR, []byte, error) {
+		gotNoPush = f.noPush != nil && *f.noPush
 		return &openedPR{Existing: true, Pull: &prDetail{Number: 5, URL: "https://git.example/a/b/pulls/5"}}, []byte(`{"pull":{}}`), nil
 	}
 	t.Cleanup(func() { reopenPR = old })
 	o, _, done, err := heldShip(t, c, false)
 	if err != nil || done || o.Held != "" || o.Pull == nil || o.Pull.Number != 5 {
 		t.Fatalf("o %+v, done %v, err %v", o, done, err)
+	}
+	if !gotNoPush {
+		t.Fatalf("expected waitHeldShip reopenPR to set noPush=true so base sync cannot move the reviewed head")
 	}
 	if !strings.Contains(out.String(), "PR 5 (open): https://git.example/a/b/pulls/5") {
 		t.Errorf("output:\n%s", out.String())
@@ -968,11 +974,20 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("opencode warns without hooks", func(t *testing.T) {
+	t.Run("opencode warns without hooks and with real installed hooks does not", func(t *testing.T) {
 		t.Setenv("OPENCODE", "1")
+		p := filepath.Join(t.TempDir(), "index.js")
+		t.Setenv("WP_OPENCODE_PLUGIN", p)
 		out := runHeldShip(t, "--no-wait")
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "omit --no-wait") {
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook opencode") {
 			t.Fatalf("expected opencode warning, got:\n%s", out)
+		}
+		if _, err := harness.ByName("opencode").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatal(err)
+		}
+		out2 := runHeldShip(t, "--no-wait")
+		if strings.Contains(out2, "wp hook opencode") || strings.Contains(out2, "idle session") {
+			t.Fatalf("unexpected opencode warning with hooks installed:\n%s", out2)
 		}
 	})
 

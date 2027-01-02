@@ -8,8 +8,10 @@ import {
   Check,
   Columns3,
   FileCog,
+  GitMerge,
   Link2,
   Repeat,
+  ScrollText,
   Server,
   Sparkles,
   TriangleAlert,
@@ -46,18 +48,32 @@ interface Form {
   settings: ProjectSettings
 }
 
-const fromProject = (p: Project): Form => ({
-  name: p.name,
-  key: p.key,
-  description: p.description,
-  icon: p.icon,
-  color: p.color,
-  background: p.background,
-  parent_id: p.parent_id ?? null,
-  settings: (({ autopilot_prompt: _p, autopilot_done: _d, stalled_jobs: _s, ...rest }) => rest)(
-    p.settings,
-  ),
-})
+const fromProject = (p: Project): Form => {
+  const { autopilot_prompt: _p, autopilot_done: _d, stalled_jobs: _s, ...rest } = p.settings
+  return {
+    name: p.name,
+    key: p.key,
+    description: p.description,
+    icon: p.icon,
+    color: p.color,
+    background: p.background,
+    parent_id: p.parent_id ?? null,
+    settings: {
+      ...rest,
+      auto_estimate: !!rest.auto_estimate,
+      auto_title: !!rest.auto_title,
+      auto_prep: !!rest.auto_prep,
+      auto_relate: !!rest.auto_relate,
+      audit_prs: !!rest.audit_prs,
+      ci_runners: !!rest.ci_runners,
+      agents_paused: !!rest.agents_paused,
+      no_shared_setup: !!rest.no_shared_setup,
+      no_agent_instructions: !!rest.no_agent_instructions,
+      no_recurring_checks: !!rest.no_recurring_checks,
+      no_pr_overlap_reconcile: !!rest.no_pr_overlap_reconcile,
+    },
+  }
+}
 
 export function GeneralTab({ project }: { project: Project }) {
   const qc = useQueryClient()
@@ -128,7 +144,9 @@ export function GeneralTab({ project }: { project: Project }) {
           ci_runners: !!s.ci_runners,
           agents_paused: !!s.agents_paused,
           no_shared_setup: !!s.no_shared_setup,
+          no_agent_instructions: !!s.no_agent_instructions,
           no_recurring_checks: !!s.no_recurring_checks,
+          no_pr_overlap_reconcile: !!s.no_pr_overlap_reconcile,
         } satisfies ProjectSettings,
       })
     },
@@ -547,6 +565,22 @@ export function GeneralTab({ project }: { project: Project }) {
             />
           </div>
           <div className="flex items-center gap-3 border-t border-line p-4">
+            <ScrollText className="size-4 shrink-0 text-muted" />
+            <div className="flex min-w-0 flex-1 items-center gap-1 text-[13px] font-medium">
+              Deliver agent instructions to sessions
+              <Tip>
+                Sessions and sub-agents working in this project’s repos receive matching global and
+                project instructions from hooks. Off, none are sent while the instructions
+                themselves are kept.
+              </Tip>
+            </div>
+            <Switch
+              label="Deliver agent instructions to sessions"
+              checked={!s.no_agent_instructions}
+              onChange={(v) => setS('no_agent_instructions', !v)}
+            />
+          </div>
+          <div className="flex items-center gap-3 border-t border-line p-4">
             <Repeat className="size-4 shrink-0 text-muted" />
             <div className="flex min-w-0 flex-1 items-center gap-1 text-[13px] font-medium">
               File recurring mistakes as checks
@@ -560,6 +594,23 @@ export function GeneralTab({ project }: { project: Project }) {
               label="File recurring mistakes as checks"
               checked={!s.no_recurring_checks}
               onChange={(v) => setS('no_recurring_checks', !v)}
+            />
+          </div>
+          <div className="flex items-center gap-3 border-t border-line p-4">
+            <GitMerge className="size-4 shrink-0 text-muted" />
+            <div className="flex min-w-0 flex-1 items-center gap-1 text-[13px] font-medium">
+              Check for PR overlap and reconcile conflicts
+              <Tip>
+                When open pull requests touch the same files or goal, Waypoint assesses the overlap
+                and reconciles them (stacking, consolidating, or keeping separate). Off, new overlap
+                checks and reconciliation dispatches stop and pre-push merge holds are released
+                (post-push safety holds remain until resolved).
+              </Tip>
+            </div>
+            <Switch
+              label="Check for PR overlap and reconcile conflicts"
+              checked={!s.no_pr_overlap_reconcile}
+              onChange={(v) => setS('no_pr_overlap_reconcile', !v)}
             />
           </div>
         </Section>

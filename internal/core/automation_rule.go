@@ -7,9 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/wql"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/wql"
 )
 
 // Rule is an automation's logic: when Trigger happens and the issue matches

@@ -193,7 +193,7 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 	if len(first.Members) != 2 {
 		t.Fatalf("expected 2 merged members, got %+v", first.Members)
 	}
-	if !strings.Contains(first.Problem, "negative balances") || !strings.Contains(first.Problem, "grok") {
+	if !strings.Contains(first.Problem, "negative balances") || !strings.Contains(first.Problem, "(grok): Concurrent requests debit balance without transaction isolation check.") {
 		t.Fatalf("expected both descriptions preserved, got %q", first.Problem)
 	}
 	for _, d := range dropped {

@@ -66,16 +66,14 @@ func TestCheckoutReport(t *testing.T) {
 	}
 	out := checkoutReport(clone, "WP-301", nil)
 	for _, want := range []string{
-		clone,
-		"main",
-		"1 behind origin/main",
-		"a.txt",
-		"new.txt",
-		"origin/main",
+		clone + " (branch main) 1 behind origin/main",
+		"2 files",
+		" M a.txt",
+		"?? new.txt",
+		"Latest on origin/main",
 		"Third commit, only on origin",
-		"wp-301-next-context",
-		filepath.Join(filepath.Dir(clone), "app-wp301"),
-		"origin/wp-301-remote-only",
+		"wp-301-next-context (worktree " + filepath.Join(filepath.Dir(clone), "app-wp301") + "), 1 behind origin/main",
+		"origin/wp-301-remote-only, 1 behind origin/main",
 		"2 worktrees",
 	} {
 		if !strings.Contains(out, want) {
@@ -86,7 +84,7 @@ func TestCheckoutReport(t *testing.T) {
 		t.Errorf("a branch for WP-3010 isn't one for WP-301:\n%s", out)
 	}
 
-	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "no answer from origin in 20s") {
+	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "fetch failed: no answer from origin in 20s") || !strings.Contains(got, "as of last fetch") {
 		t.Errorf("a failed fetch says so:\n%s", got)
 	}
 	if got := checkoutReport(t.TempDir(), "WP-301", nil); got != "" {

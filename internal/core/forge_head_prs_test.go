@@ -23,19 +23,19 @@ func TestOpenPRsFromHeadFindsItPastTheFirstPage(t *testing.T) {
 		page1 = append(page1, headPR(i, fmt.Sprintf("other-%d", i)))
 	}
 	page2 = append(page2, headPR(77, "wp-1-first"))
-	a.reply["GET /repos/me/app/pulls?state=open&limit=50&page=1"] = page1
-	a.reply["GET /repos/me/app/pulls?state=open&limit=50&page=2"] = page2
+	a.setReply("GET /repos/me/app/pulls?state=open&limit=50&page=1", page1)
+	a.setReply("GET /repos/me/app/pulls?state=open&limit=50&page=2", page2)
 	got, err := c.OpenPRsFromHead(ctx, f, "me/app", "wp-1-first")
 	if err != nil || len(got) != 1 || got[0].Number != 77 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
 	a, f, c = newAPIFake(t, "github")
-	a.reply["GET /repos/me/app/pulls?state=open&per_page=50&head=me%3Awp-1-first"] = []map[string]any{headPR(5, "wp-1-first")}
+	a.setReply("GET /repos/me/app/pulls?state=open&per_page=50&head=me%3Awp-1-first", []map[string]any{headPR(5, "wp-1-first")})
 	if got, err := c.OpenPRsFromHead(ctx, f, "me/app", "wp-1-first"); err != nil || len(got) != 1 {
 		t.Fatalf("github: %+v, %v", got, err)
 	}
 	a, f, c = newAPIFake(t, "gitlab")
-	a.reply["GET /projects/me%2Fapp/merge_requests?state=opened&per_page=50&source_branch=wp-1-first"] = []map[string]any{{"iid": 5, "state": "opened", "source_branch": "wp-1-first", "target_branch": "main"}}
+	a.setReply("GET /projects/me%2Fapp/merge_requests?state=opened&per_page=50&source_branch=wp-1-first", []map[string]any{{"iid": 5, "state": "opened", "source_branch": "wp-1-first", "target_branch": "main"}})
 	if got, err := c.OpenPRsFromHead(ctx, f, "me/app", "wp-1-first"); err != nil || len(got) != 1 {
 		t.Fatalf("gitlab: %+v, %v", got, err)
 	}

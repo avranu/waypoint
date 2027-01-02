@@ -11,6 +11,11 @@ const (
 	// directly spends its free usage limit and shares the house IP.
 	ZenProvider = "opencode"
 
+	// GoProvider is opencode's paid subscription provider, OpenCode Go.
+	// Waypoint disables it alongside ZenProvider on runner jobs unless a job's
+	// Model explicitly targets "opencode-go/<model>" (WP-2883).
+	GoProvider = "opencode-go"
+
 	// OpenLLMsPrefix prefixes an OpenLLMs-routed model or virtual route passed
 	// to `opencode run --model`.
 	OpenLLMsPrefix = "openllms/"
@@ -60,4 +65,12 @@ func DirectZen(model string) bool {
 	}
 	provider, _, named := strings.Cut(model, "/")
 	return !named || strings.EqualFold(strings.TrimSpace(provider), ZenProvider)
+}
+
+// IsGo reports whether model explicitly targets opencode's paid subscription
+// provider ("opencode-go/<model>").
+func IsGo(model string) bool {
+	model = strings.TrimSpace(model)
+	provider, rest, named := strings.Cut(model, "/")
+	return named && strings.EqualFold(provider, GoProvider) && rest != "" && strings.TrimSpace(rest) == rest
 }

@@ -40,7 +40,7 @@ func TestHookSchemaFollowsTheHooks(t *testing.T) {
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	got := hex.EncodeToString(sum[:8])
-	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4"}
+	pinned := map[int]string{1: "a73d2ceaa79a8f01", 2: "038da532b966d4bd", 3: "3e9d0008ec58eba8", 4: "7b8454b5327011ba", 5: "ef507a9b170b7aa3", 6: "05bd711d08d0dd98", 7: "05a51fa134326b6b", 8: "674cd320a2292fb2", 9: "c498858a7d602aaa", 10: "32c58ea4d401f6d7", 11: "ce86eb2f2fda25d8", 12: "58e6c0e01b516fa2", 13: "9a2ec57a8529f0a5", 14: "a6079908bfc1108d", 15: "db80b000d9ce370b", 16: "d946321be14a4944", 17: "14c91a25271b28e1", 18: "ea018f273918a683", 19: "e55b34af7abc96aa", 20: "ee0836432ecd790d", 21: "e0d490c634b2ddf4", 22: "d3bf9ead2a68a6b9"}
 	if pinned[hookSchema] != got {
 		t.Errorf("the hooks changed (fingerprint %s): bump hookSchema to %d and pin %q to it here", got, hookSchema+1, got)
 	}
@@ -661,5 +661,49 @@ func TestSetupGoesOnPastABadAntigravityHooksFile(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(agy); string(got) != "{not json" {
 		t.Errorf("agy's file changed: %s", got)
+	}
+}
+
+func TestInstallClaudeHooksHandlesNullJSON(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		uninstall bool
+		wantChg   bool
+	}{
+		{name: "top-level null install", raw: "null\n", uninstall: false, wantChg: true},
+		{name: "hooks null install", raw: `{"model":"opus","hooks":null}` + "\n", uninstall: false, wantChg: true},
+		{name: "statusLine null install", raw: `{"model":"opus","statusLine":null}` + "\n", uninstall: false, wantChg: true},
+		{name: "top-level null uninstall", raw: "null\n", uninstall: true, wantChg: false},
+		{name: "hooks null uninstall", raw: `{"hooks":null}` + "\n", uninstall: true, wantChg: false},
+		{name: "statusLine null uninstall", raw: `{"statusLine":null}` + "\n", uninstall: true, wantChg: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: "/opt/wp/bin/wp", uninstall: tc.uninstall})
+			if err != nil {
+				t.Fatalf("installClaudeHooks(%s): %v", tc.name, err)
+			}
+			if res.changed != tc.wantChg {
+				t.Fatalf("changed = %v, want %v", res.changed, tc.wantChg)
+			}
+			if !tc.uninstall {
+				got := readSettings(t, path)
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+					t.Fatalf("resulting settings.json is invalid JSON: %v\n%s", err, got)
+				}
+				if !hasOurHooks(parsed) {
+					t.Fatalf("expected Waypoint hooks to be installed:\n%s", got)
+				}
+				if strings.Contains(tc.raw, `"opus"`) && parsed["model"] != "opus" {
+					t.Errorf("existing model setting lost: %v", parsed["model"])
+				}
+			}
+		})
 	}
 }

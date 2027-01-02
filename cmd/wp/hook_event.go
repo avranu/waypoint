@@ -771,7 +771,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
-		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
+		ev.SpawnedBy = spawnedBy(os.Getenv)
 		if in.Source != "compact" {
 			ev.Checkouts = hookCheckouts(in.Cwd, nil)
 		}
@@ -784,7 +784,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		ev.ReadOnly = isReadOnlyRunnerJob()
-		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
+		ev.SpawnedBy = spawnedBy(os.Getenv)
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -1762,4 +1762,16 @@ func (c *cli) matchTyped(in hookEventInput) (id int64, kind string, answered boo
 		}
 	}
 	return 0, "", true
+}
+
+// spawnedBy is what started this session: the runner job that asked for a
+// follow-up, else the session a scout works for (WP-ADR129).
+func spawnedBy(getenv func(string) string) string {
+	if job := strings.TrimSpace(getenv("WAYPOINT_FOLLOWUP")); job != "" {
+		return job
+	}
+	if parent := strings.TrimSpace(getenv(scoutParentSessionEnv)); parent != "" {
+		return core.ScoutSpawnedByPrefix + parent
+	}
+	return ""
 }

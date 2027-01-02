@@ -24,7 +24,7 @@ import (
 )
 
 var runnerCmd = &command{
-	name: "runner", group: "Setup", args: "[install|uninstall|restart|status] [FLAGS]",
+	name: "runner", group: "Setup", args: "[install|uninstall|restart|status|escalation] [FLAGS]",
 	summary: "run Waypoint's jobs on this machine",
 	about: `Runs in the foreground, registers this machine and takes jobs from
 Waypoint. Only jobs you started (or a rule you own) run on your runners.
@@ -54,7 +54,8 @@ to 3 run beside it while memory isn't short (where it can't be measured, no
 more than --max-jobs).
 
 Needs wp auth login first, as you. wp runner install starts it at login
-(systemd user unit, launchd agent); wp setup does that and the hooks.`,
+(systemd user unit on Linux, launchd agent on macOS, Windows scheduled task
+on Windows); wp setup does that and the hooks.`,
 	examples: []string{
 		"wp runner --allow ~/projects",
 		"wp runner install --allow ~/projects --label gpu",
@@ -74,18 +75,39 @@ func init() {
 		{name: "restart", summary: "restart the installed runner service without changing its settings",
 			about: `Restarts (or starts, if stopped) the already-installed Waypoint runner
 service (systemd user unit waypoint-runner.service on Linux, launchd agent
-org.waypoint.runner on macOS). Takes no service-configuration flags and never
-modifies the unit, --allow directories, or environment.
+org.waypoint.runner on macOS, Windows scheduled task WaypointRunner on
+Windows). Takes no service-configuration flags and never modifies the unit,
+--allow directories, or environment.
 
 Restarting interrupts any jobs currently running on this machine, so wp refuses
 to run it from inside a Waypoint runner job.`,
 			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
+		{name: "_service", hidden: true, args: "--config PATH",
+			summary: "internal runner supervisor used by the Windows scheduled task",
+			run:     cmdRunnerServiceRun},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
 			summary:  "manage local machine trust for custom pre-task commands",
 			examples: []string{"wp runner trust-pretask --list", "wp runner trust-pretask --repo owner/app --digest <sha256>", "wp runner trust-pretask --repo owner/app --all-commands", "wp runner trust-pretask --revoke --repo owner/app"},
 			run:      cmdRunnerTrustPreTask},
+		{name: "escalation", args: "[--target CLI/MODEL] [--effort LEVEL] [--until RFC3339|none] [--on|--off] [--reset]",
+			summary: "show or configure runtime escalation for complex Claude runner jobs (admins)",
+			about: `Shows or changes claim-time escalation for complex Claude runner jobs
+(babysit strong rungs and high-stakes Claude audits/reviewers) without a code
+change or server restart. Off by default.
+
+Pass --target CLI/MODEL (e.g. antigravity/gemini-4-neon-high) to enable
+escalation, optionally with --effort and --until (RFC 3339 timestamp). Pass
+--off to disable while keeping the target, or --reset to clear back to default.`,
+			examples: []string{
+				"wp runner escalation",
+				"wp runner escalation --target antigravity/gemini-4-neon-high --effort high",
+				"wp runner escalation --target antigravity/gemini-4-neon-high --until 2026-12-31T17:00:00Z",
+				"wp runner escalation --off",
+				"wp runner escalation --reset",
+			},
+			run: cmdRunnerEscalation},
 	}
 }
 
@@ -254,6 +276,8 @@ type runnerProc struct {
 	noDrainingForVer                  string
 	noWantDrain                       bool // server rejected want_drain (older/rolled-back server)
 	noWantDrainVer                    string
+	noModelDiscovery                  bool // server rejected t3_models/model_rates (older/rolled-back server)
+	noModelDiscoveryVer               string
 	restartClaimed                    []*activeJob     // parked gateway jobs claimed for handoff across restart
 	now                               func() time.Time // tests swap it; nil: runnerClock
 	updating                          bool             // a download runs beside the loop
@@ -271,20 +295,25 @@ type runnerProc struct {
 	freed chan struct{}
 	gov   *governor
 	// memUnwatched: the first look couldn't measure memory (agentCeiling).
-	memUnwatched    bool
-	clis            []runnerCLI
-	clisDirty       bool
-	repoLocks       map[string]*sync.Mutex
-	ocFormat        bool
-	ocFormatKnown   bool
-	ocLogs          bool
-	ocStandalone    bool
-	ocNoDir         bool
-	ocTitle         bool
-	ocLowerLogLevel bool
-	logMu           sync.Mutex
-	sb              sandboxState
-	warmAudits      *warmAuditCache
+	memUnwatched        bool
+	clis                []runnerCLI
+	clisDirty           bool
+	serverOpenLLMsProxy bool
+	openLLMsWarned      bool
+	t3Models            []core.RunnerT3Model
+	modelRates          []core.ModelPrice
+	modelsDirty         bool
+	repoLocks           map[string]*sync.Mutex
+	ocFormat            bool
+	ocFormatKnown       bool
+	ocLogs              bool
+	ocStandalone        bool
+	ocNoDir             bool
+	ocTitle             bool
+	ocLowerLogLevel     bool
+	logMu               sync.Mutex
+	sb                  sandboxState
+	warmAudits          *warmAuditCache
 }
 
 type activeJob struct {
@@ -340,6 +369,12 @@ type pollAnswer struct {
 	// HoldDrain tells this runner to stay active because another online runner
 	// of the same owner is already draining (WP-2154).
 	HoldDrain bool `json:"hold_drain"`
+	// OpenLLMsProxy reports whether Waypoint server currently has an OpenLLMs
+	// gateway configured to proxy opencode/openllms/* runner jobs (WP-3057).
+	// Pointer distinguishes an omitted field from explicit false so polls from
+	// servers without this field don't clobber the register Features fallback
+	// (audit #7511.1).
+	OpenLLMsProxy *bool `json:"openllms_proxy"`
 }
 
 const runnerRemovedMsg = "this runner was removed in Waypoint"
@@ -430,6 +465,7 @@ var (
 	finishNotFoundLimit   = 5
 	notFoundGiveUpAfter   = 5 * time.Minute
 	registerRetryDelay    = time.Second
+	pollRetryDelay        = time.Second
 	finishRetryDelay      = 2 * time.Second
 )
 
@@ -452,27 +488,89 @@ func (r *notFoundRun) hit(limit int) bool {
 
 func (r *notFoundRun) reset() { r.n = 0 }
 
+// Model discovery (t3_models, model_rates and clis[].models) is newer than
+// some servers, which refuse unknown fields: stripDiscovery takes all of it out
+// of a register or poll body for the retry.
+func stripDiscovery(body map[string]any) {
+	delete(body, "t3_models")
+	delete(body, "model_rates")
+	if clis, ok := body["clis"].([]runnerCLI); ok {
+		out := slices.Clone(clis)
+		for i := range out {
+			out[i].Models = nil
+		}
+		body["clis"] = out
+	}
+}
+
+func clisHaveModels(v any) bool {
+	clis, _ := v.([]runnerCLI)
+	return slices.ContainsFunc(clis, func(c runnerCLI) bool { return len(c.Models) > 0 })
+}
+
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
 	if p.clis == nil {
 		p.setCLIs(detectCLIsFn(ctx))
 	}
+	p.mu.Lock()
+	if p.t3Models == nil {
+		p.t3Models = detectT3ModelsFn()
+	}
+	if p.modelRates == nil {
+		p.modelRates = detectT3ModelRatesFn()
+	}
+	t3m := slices.Clone(p.t3Models)
+	rates := slices.Clone(p.modelRates)
+	p.modelsDirty = false
+	p.mu.Unlock()
 	body := map[string]any{
 		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
 		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
+	// An empty manifest is sent too: it clears what the server holds.
+	body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+	sentDiscovery := len(t3m) > 0 || clisHaveModels(body["clis"])
+	if len(rates) > 0 {
+		body["model_rates"] = rates
+		sentDiscovery = true
+	}
 	delay := registerRetryDelay
 	var generic404s notFoundRun
 	for {
 		var r struct {
-			ID            int64  `json:"id"`
-			ServerVersion string `json:"server_version"`
+			ID            int64    `json:"id"`
+			Features      []string `json:"features"`
+			ServerVersion string   `json:"server_version"`
+			OpenLLMsProxy *bool    `json:"openllms_proxy"`
 		}
 		err := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r)
+		if _, carried := body["t3_models"]; err != nil && carried && isBadRequest(err) {
+			stripDiscovery(body)
+			if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/register", body, &r); retryErr == nil {
+				if sentDiscovery {
+					p.logf("the server refuses model discovery fields; not sending them until it changes version")
+				}
+				p.noModelDiscovery = true
+				p.noModelDiscoveryVer = r.ServerVersion
+				err = nil
+			} else {
+				err = retryErr
+			}
+		}
 		if err == nil {
 			p.id, p.serverVersion = r.ID, r.ServerVersion
+			if r.OpenLLMsProxy != nil {
+				p.setServerOpenLLMsProxy(*r.OpenLLMsProxy)
+			} else {
+				_, localErr := resolveOpenLLMsConfig()
+				p.setServerOpenLLMsProxy(localErr != nil && slices.Contains(r.Features, core.FeatureOpenLLMs))
+			}
+			if p.c != nil && p.c.dir != "" {
+				_ = p.c.loadBurnPrices(true)
+			}
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -520,6 +618,73 @@ func (p *runnerProc) snapshotCLIs() []runnerCLI {
 	defer p.mu.Unlock()
 	p.clisDirty = false
 	return slices.Clone(p.clis)
+}
+
+func (p *runnerProc) hasCLI(name string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.ContainsFunc(p.clis, func(c runnerCLI) bool { return c.Name == name })
+}
+
+func (p *runnerProc) hasServerOpenLLMsProxy() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.serverOpenLLMsProxy
+}
+
+func (p *runnerProc) setServerOpenLLMsProxy(v bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.serverOpenLLMsProxy = v
+	p.mu.Unlock()
+}
+
+// missingOpenLLMsWarning returns an explicit warning when this runner has
+// opencode installed but neither local OpenLLMs config nor Waypoint server's
+// OpenLLMs proxy is available (WP-3057).
+func (p *runnerProc) missingOpenLLMsWarning() string {
+	if !p.hasCLI("opencode") {
+		return ""
+	}
+	if _, err := resolveOpenLLMsConfig(); err == nil {
+		return ""
+	}
+	if p.hasServerOpenLLMsProxy() {
+		return ""
+	}
+	return "Warning: opencode is installed, but OpenLLMs is not available (no local openllms-url/openllms-key and Waypoint server has no OpenLLMs gateway proxy configured) — FeatureOpenLLMs is disabled and opencode/openllms/* fallback jobs will not run on this runner."
+}
+
+func (p *runnerProc) logOpenLLMsStatus(startup bool) {
+	if !p.hasCLI("opencode") {
+		return
+	}
+	if warn := p.missingOpenLLMsWarning(); warn != "" {
+		p.mu.Lock()
+		already := p.openLLMsWarned
+		p.openLLMsWarned = true
+		p.mu.Unlock()
+		if startup || !already {
+			p.logf("%s", warn)
+		}
+		return
+	}
+	p.mu.Lock()
+	p.openLLMsWarned = false
+	p.mu.Unlock()
+	if startup {
+		if _, err := resolveOpenLLMsConfig(); err != nil && p.hasServerOpenLLMsProxy() {
+			p.logf("  openllms: proxied via Waypoint server (FeatureOpenLLMs enabled; no local key required)")
+		}
+	}
 }
 
 // callInto is call that decodes the answer.
@@ -591,9 +756,32 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	p.mu.Lock()
 	dirty := p.clisDirty
+	discoveryRefused := p.noModelDiscovery && p.noModelDiscoveryVer == p.serverVersion
+	mDirty := p.modelsDirty && !discoveryRefused
+	var t3m []core.RunnerT3Model
+	var rates []core.ModelPrice
+	if mDirty {
+		t3m = slices.Clone(p.t3Models)
+		rates = slices.Clone(p.modelRates)
+		p.modelsDirty = false
+	}
 	p.mu.Unlock()
 	if dirty {
 		body["clis"] = p.snapshotCLIs()
+		if discoveryRefused {
+			stripDiscovery(body)
+		}
+	}
+	sentDiscovery := clisHaveModels(body["clis"])
+	if mDirty {
+		body["t3_models"] = append([]core.RunnerT3Model{}, t3m...)
+		if len(t3m) > 0 {
+			sentDiscovery = true
+		}
+		if len(rates) > 0 {
+			body["model_rates"] = rates
+			sentDiscovery = true
+		}
 	}
 	sb, sbFailed := p.takeSandboxReport()
 	if sb != nil {
@@ -605,6 +793,17 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+	if err != nil && (sentDiscovery || mDirty) && isBadRequest(err) {
+		stripDiscovery(body)
+		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
+			p.logf("the server refuses model discovery fields; not sending them until it changes version")
+			p.noModelDiscovery = true
+			p.noModelDiscoveryVer = p.serverVersion
+			err = nil
+		} else {
+			err = retryErr
+		}
+	}
 	if err != nil && sentWantDrain && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with
 		// DisallowUnknownFields() and reject want_drain with 400. Retry
@@ -642,9 +841,18 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 			p.clisDirty = true
 			p.mu.Unlock()
 		}
+		if mDirty {
+			p.mu.Lock()
+			p.modelsDirty = true
+			p.mu.Unlock()
+		}
 		return nil, err
 	}
 	p.applyDrainAnswer(&a, sentWantDrain)
+	if a.OpenLLMsProxy != nil {
+		p.setServerOpenLLMsProxy(*a.OpenLLMsProxy)
+	}
+	p.logOpenLLMsStatus(false)
 	return &a, nil
 }
 
@@ -685,6 +893,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		p.logf("  %s %s: %s", cl.Name, cl.Version, state)
 	}
+	p.logOpenLLMsStatus(true)
 	go p.refreshCLIs(ctx)
 	p.checkSandbox(ctx)
 	go p.watchSandbox(ctx)
@@ -710,7 +919,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	p.watchLoad(ctx)
 
 	defer p.stopUpdate()
-	delay := time.Second
+	delay := pollRetryDelay
 	var err error
 	for ctx.Err() == nil {
 		if exe := p.updateStep(ctx); exe != "" {
@@ -758,10 +967,10 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 			err = nil
 			continue
 		}
-		if delay > time.Second {
+		if delay > pollRetryDelay {
 			p.logf("Reconnected.")
 		}
-		delay = time.Second
+		delay = pollRetryDelay
 		p.serverVersion = ans.ServerVersion
 		for _, id := range ans.Cancel {
 			p.cancelJob(id)
@@ -1342,19 +1551,33 @@ func (p *runnerProc) refreshCLIs(ctx context.Context) {
 func (p *runnerProc) refreshCLIsOnce(ctx context.Context) {
 	p.mu.Lock()
 	prev := slices.Clone(p.clis)
+	prevT3 := slices.Clone(p.t3Models)
+	prevRates := slices.Clone(p.modelRates)
 	p.mu.Unlock()
 	next := keepKnownSignIn(prev, detectCLIsFn(ctx))
 	changed := !slices.EqualFunc(next, prev, func(a, b runnerCLI) bool {
 		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn) &&
-			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown
+			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown &&
+			slices.Equal(a.Models, b.Models)
 	})
-	if !changed {
-		return
+	if changed {
+		for _, line := range signInChanges(prev, next) {
+			p.logf("%s", line)
+		}
+		p.setCLIs(next)
 	}
-	for _, line := range signInChanges(prev, next) {
-		p.logf("%s", line)
+	nextT3 := detectT3ModelsFn()
+	nextRates := detectT3ModelRatesFn()
+	if !slices.Equal(nextT3, prevT3) || !slices.Equal(nextRates, prevRates) {
+		p.mu.Lock()
+		p.t3Models = nextT3
+		p.modelRates = nextRates
+		p.modelsDirty = true
+		p.mu.Unlock()
 	}
-	p.setCLIs(next)
+	if p.c != nil && p.c.dir != "" {
+		_ = p.c.loadBurnPrices(true)
+	}
 }
 
 // syncUsage uploads what Claude Code sessions used on this machine (WP-D20)
@@ -1386,6 +1609,7 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 				}
 			}
 		}
+		syncClaudeQuota(ctx, p.c, dir, 0)
 		syncAntigravityQuota(ctx, p.c, 0)
 		syncCursorQuota(ctx, p.c, 0)
 		if !sleepCtx(ctx, every) {

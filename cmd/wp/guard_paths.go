@@ -113,10 +113,7 @@ func realPath(p string) string {
 
 // within reports whether p is dir or below it.
 func within(dir, p string) bool {
-	if dir == "" {
-		return false
-	}
-	return p == dir || strings.HasPrefix(p, strings.TrimRight(dir, "/")+"/")
+	return dir != "" && inside(p, dir)
 }
 
 // originHostOf is the host of the origin remote of the repository dir is in,
@@ -1991,8 +1988,8 @@ func scratchDir(p string) string {
 	}
 	if ch := claudeHome(); ch != "" {
 		jobs := realPath(filepath.Join(ch, "jobs"))
-		if rel, ok := strings.CutPrefix(p, jobs+"/"); ok {
-			if parts := strings.SplitN(rel, "/", 3); len(parts) == 3 && parts[1] == "tmp" {
+		if rel, err := filepath.Rel(jobs, p); err == nil && within(jobs, p) {
+			if parts := strings.SplitN(filepath.ToSlash(rel), "/", 3); len(parts) == 3 && parts[1] == "tmp" {
 				return filepath.Join(jobs, parts[0], "tmp")
 			}
 		}

@@ -333,11 +333,11 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 		action string
 		parts  []string
 	}{
-		{"pipeline.save", []string{"org/a", `{"expanded_checks":true}`}},
-		{"pipeline.reset", []string{"org/a", `{"expanded_checks":true}`}},
-		{"pipeline.save", []string{"org/a", `{"checks":{"claims":{"enabled":false}}}`}},
-		{"pipeline.reset", []string{"org/a", `{"checks":{"claims":{"enabled":false}}}`}},
-		{"pipeline.defaults", []string{"expanded=false", "expanded=true"}},
+		{"pipeline.save", []string{"org/a", "which was {}", `set to {"expanded_checks":true}`}},
+		{"pipeline.reset", []string{"org/a", `which was {"expanded_checks":true}, reset`}},
+		{"pipeline.save", []string{"org/a", "which was {}", `set to {"checks":{"claims":{"enabled":false}}}`}},
+		{"pipeline.reset", []string{"org/a", `which was {"checks":{"claims":{"enabled":false}}}, reset`}},
+		{"pipeline.defaults", []string{"which were expanded=false", "set to expanded=true"}},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("audit log count = %d, want %d:\n%s", len(got), len(want), strings.Join(got, "\n"))

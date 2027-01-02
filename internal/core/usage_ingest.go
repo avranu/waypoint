@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,6 +23,7 @@ type UsageMessageRow struct {
 	Repo    string `json:"repo,omitempty"`
 	Model   string `json:"model"`
 	Kind    string `json:"kind,omitempty"` // main, or a subagent type
+	Harness string `json:"harness,omitempty"`
 	N       int64  `json:"n"`
 	Input   int64  `json:"in"`
 	Output  int64  `json:"out"`
@@ -75,6 +78,7 @@ type UsageSessionRow struct {
 	Branch      string `json:"branch,omitempty"`
 	Version     string `json:"version,omitempty"`
 	Title       string `json:"title,omitempty"`
+	Harness     string `json:"harness,omitempty"`
 	First       int64  `json:"first,omitempty"` // ms
 	Last        int64  `json:"last,omitempty"`
 	Compactions int64  `json:"compactions,omitempty"`
@@ -210,8 +214,9 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	// usageBatchRows or usageBatchChunks, so only a single large transcript
 	// chunk overshoots). Work whose size the upload does not set, the
 	// expired-marker prune, runs after the commit in its own short writes.
+	var observed []UsageMessageRow
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, landed = &UsageIngestResult{}, nil
+		res, landed, observed = &UsageIngestResult{}, nil, nil
 		var notable []UsageRisky
 		droppedOTLP := map[string]bool{}
 		for _, c := range in.Chunks {
@@ -220,10 +225,14 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				return err
 			}
 			if n, _ := r.RowsAffected(); n == 0 {
+				if err := t.backfillDuplicateChunkHarness(ctx, uid, in.Machine, c, maxHour); err != nil {
+					return err
+				}
 				res.Duplicate++
 				continue
 			}
 			res.Accepted++
+			observed = append(observed, c.Messages...)
 			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, droppedOTLP); err != nil {
 				return err
 			}
@@ -252,11 +261,31 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if err != nil {
 		return nil, err
 	}
+	if actor.IsAdmin() {
+		s.observeUsageModels(ctx, observed, maxHour)
+	}
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}
 	s.pruneUsageChunks(ctx, uid, now-usageChunkKeep.Milliseconds())
 	return res, nil
+}
+
+// observeUsageModels records the models of the rows an upload was accepted
+// with, once each at its earliest hour.
+func (s *Service) observeUsageModels(ctx context.Context, rows []UsageMessageRow, maxHour int64) {
+	earliest := map[string]int64{}
+	for _, m := range rows {
+		if m.Model == "" || rowSkip(m.Hour, maxHour, m.Session, m.Model, "model") != "" {
+			continue
+		}
+		if at, ok := earliest[m.Model]; !ok || m.Hour < at {
+			earliest[m.Model] = m.Hour
+		}
+	}
+	for _, model := range slices.Sorted(maps.Keys(earliest)) {
+		s.observeModel(ctx, model, "usage", msTime(earliest[model]))
+	}
 }
 
 // usagePruneBatch is how many expired dedup markers (usage_chunks,
@@ -321,10 +350,68 @@ type ingestSkips map[[2]string]int64
 
 func (k ingestSkips) add(reason, table string) { k[[2]string{reason, table}]++ }
 
+func (t *tx) backfillDuplicateChunkHarness(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64) error {
+	sessHarness := map[string]string{}
+	for _, r := range c.Sessions {
+		sess := clip(r.Session, 80)
+		harness := clip(strings.ToLower(r.Harness), 40)
+		if sess == "" || harness == "" {
+			continue
+		}
+		sessHarness[sess] = harness
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, harness, first_at, last_at, compactions)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,0)
+			ON CONFLICT(user_id, machine, session) DO UPDATE SET
+				cwd = CASE WHEN usage_sessions.cwd = '' THEN excluded.cwd ELSE usage_sessions.cwd END,
+				repo = CASE WHEN usage_sessions.repo = '' THEN excluded.repo ELSE usage_sessions.repo END,
+				branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE usage_sessions.branch END,
+				version = CASE WHEN excluded.version != '' THEN excluded.version ELSE usage_sessions.version END,
+				title = CASE WHEN excluded.title != '' THEN excluded.title ELSE usage_sessions.title END,
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_sessions.harness END,
+				first_at = CASE WHEN usage_sessions.first_at IS NULL OR (excluded.first_at IS NOT NULL AND excluded.first_at < usage_sessions.first_at) THEN excluded.first_at ELSE usage_sessions.first_at END,
+				last_at = CASE WHEN usage_sessions.last_at IS NULL OR (excluded.last_at IS NOT NULL AND excluded.last_at > usage_sessions.last_at) THEN excluded.last_at ELSE usage_sessions.last_at END`,
+			uid, machine, sess, clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300), harness,
+			nullPositive(r.First), nullPositive(r.Last)); err != nil {
+			return err
+		}
+	}
+	for _, m := range c.Messages {
+		if rowSkip(m.Hour, maxHour, m.Session, m.Model, "model") != "" {
+			continue
+		}
+		sess := clip(m.Session, 80)
+		harness := clip(strings.ToLower(m.Harness), 40)
+		if harness == "" {
+			harness = sessHarness[sess]
+		}
+		if harness == "" {
+			continue
+		}
+		kind := clip(m.Kind, 80)
+		if kind == "" {
+			kind = "main"
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE usage_hours SET harness = ?
+			WHERE user_id = ? AND hour = ? AND machine = ? AND session = ? AND model = ? AND kind = ? AND via = 'transcript' AND harness = ''`,
+			harness, uid, hourStart(m.Hour), machine, sess, clip(m.Model, 100), kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64, droppedOTLP map[string]bool) error {
 	skips := ingestSkips{}
 	if err := t.dropOTLPFor(ctx, uid, c, droppedOTLP); err != nil {
 		return err
+	}
+	sessHarness := map[string]string{}
+	for _, r := range c.Sessions {
+		if s := clip(r.Session, 80); s != "" {
+			if h := clip(strings.ToLower(r.Harness), 40); h != "" {
+				sessHarness[s] = h
+			}
+		}
 	}
 	for _, m := range c.Messages {
 		if why := rowSkip(m.Hour, maxHour, m.Session, m.Model, "model"); why != "" {
@@ -335,13 +422,19 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 		if kind == "" {
 			kind = "main"
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, messages, input, output, cache_write_5m, cache_write_1h, cache_read)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		sess := clip(m.Session, 80)
+		harness := clip(strings.ToLower(m.Harness), 40)
+		if harness == "" {
+			harness = sessHarness[sess]
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, harness, messages, input, output, cache_write_5m, cache_write_1h, cache_read)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, hour, machine, session, repo, model, kind, via) DO UPDATE SET
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_hours.harness END,
 				messages = messages + excluded.messages, input = input + excluded.input, output = output + excluded.output,
 				cache_write_5m = cache_write_5m + excluded.cache_write_5m, cache_write_1h = cache_write_1h + excluded.cache_write_1h,
 				cache_read = cache_read + excluded.cache_read`,
-			uid, hourStart(m.Hour), machine, clip(m.Session, 80), clip(m.Repo, 200), clip(m.Model, 100), kind,
+			uid, hourStart(m.Hour), machine, sess, clip(m.Repo, 200), clip(m.Model, 100), kind, harness,
 			m.N, m.Input, m.Output, m.CW5, m.CW1, m.CR); err != nil {
 			return err
 		}
@@ -400,18 +493,19 @@ func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c U
 			skips.add("ingest_no_session", "usage_sessions")
 			continue
 		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, first_at, last_at, compactions)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)
+		if _, err := t.ExecContext(ctx, `INSERT INTO usage_sessions(user_id, machine, session, cwd, repo, branch, version, title, harness, first_at, last_at, compactions)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, machine, session) DO UPDATE SET
 				cwd = CASE WHEN usage_sessions.cwd = '' THEN excluded.cwd ELSE usage_sessions.cwd END,
 				repo = CASE WHEN usage_sessions.repo = '' THEN excluded.repo ELSE usage_sessions.repo END,
 				branch = CASE WHEN excluded.branch != '' THEN excluded.branch ELSE usage_sessions.branch END,
 				version = CASE WHEN excluded.version != '' THEN excluded.version ELSE usage_sessions.version END,
 				title = CASE WHEN excluded.title != '' THEN excluded.title ELSE usage_sessions.title END,
+				harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE usage_sessions.harness END,
 				first_at = CASE WHEN usage_sessions.first_at IS NULL OR (excluded.first_at IS NOT NULL AND excluded.first_at < usage_sessions.first_at) THEN excluded.first_at ELSE usage_sessions.first_at END,
 				last_at = CASE WHEN usage_sessions.last_at IS NULL OR (excluded.last_at IS NOT NULL AND excluded.last_at > usage_sessions.last_at) THEN excluded.last_at ELSE usage_sessions.last_at END,
 				compactions = usage_sessions.compactions + excluded.compactions`,
-			uid, machine, clip(r.Session, 80), clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300),
+			uid, machine, clip(r.Session, 80), clip(r.Cwd, 400), clip(r.Repo, 200), clip(r.Branch, 200), clip(r.Version, 40), clip(r.Title, 300), clip(strings.ToLower(r.Harness), 40),
 			nullPositive(r.First), nullPositive(r.Last), r.Compactions); err != nil {
 			return err
 		}
@@ -502,7 +596,8 @@ type QuotaWindow struct {
 // UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
-	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Pool       string       `json:"pool,omitempty"`    // claude (default), antigravity:gemini, antigravity:3p, cursor
+	Account    string       `json:"account,omitempty"` // provider OAuth account key (e.g. Claude accountUuid)
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
@@ -534,12 +629,21 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if !knownQuotaPool(pool) {
 		return invalid("unknown quota pool %q", clip(in.Pool, 40))
 	}
+	account := clip(strings.TrimSpace(in.Account), 80)
 	now := s.nowMS()
 	at := now
-	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
-		at = in.At
+	if in.At > 0 {
+		switch {
+		case in.At <= now+60_000 && in.At > now-quota.Fresh.Milliseconds():
+			at = in.At
+		case in.At <= now-quota.Fresh.Milliseconds():
+			// Drop explicitly stale readings rather than silently re-stamping
+			// them as fresh at server now (WP-2683).
+			return nil
+		}
 	}
 	inserted := false
+	var insertedSpans []insertedQuotaSpan
 	type exhaustedHit struct {
 		span     string
 		pct      float64
@@ -550,6 +654,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	err = s.write(ctx, actor, func(t *tx) error {
 		hit = nil
 		inserted = false
+		insertedSpans = nil
 		changed := false
 		for _, item := range []struct {
 			name string
@@ -566,8 +671,8 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			session := clip(in.Session, 80)
 			var lastReset int64
 			var lastPct float64
-			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND session = ?
-				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
+			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND at <= ? AND session = ? AND account = ?
+				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), at, session, account).Scan(&lastReset, &lastPct)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
@@ -593,13 +698,16 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				continue
 			}
 			changed = true
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
-				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model, account) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100), account); err != nil {
 				return err
 			}
 			inserted = true
+			if w.ResetsAt > now {
+				insertedSpans = append(insertedSpans, insertedQuotaSpan{span: name, resetsAt: w.ResetsAt})
+			}
 			if name == "seven_day" && pool == QuotaPoolClaude {
-				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
+				if err := s.checkQuotaJump(ctx, t, uid, account, at, w.ResetsAt); err != nil {
 					return err
 				}
 			}
@@ -624,9 +732,16 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		})
 	}
 	if inserted {
+		resetWake := s.reconcileQuotaResets(ctx, uid, pool, account, insertedSpans, at, now)
+		if s.reconcileAuditSpentPool(ctx, uid, pool, msTime(now)) {
+			resetWake = true
+		}
 		s.wakeQuotaPausedSteps(ctx, uid, pool)
-		if pool == QuotaPoolClaude {
+		if pool == QuotaPoolClaude || resetWake {
 			s.wakeQuotaHeldBabysits(ctx, uid)
+			if resetWake {
+				s.wakeLimitWaitingBabysits(ctx, uid)
+			}
 			s.kickRunners()
 		}
 	}
@@ -637,7 +752,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 // fresh quota reading arrives for pool, so an early reset or lower reading wakes
 // paused steps promptly without polling every 15 minutes (WP-1380).
 func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool string) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at
+	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.owned, st.due_at, st.created_at
 		FROM autopilot_steps st
 		LEFT JOIN work_log w ON w.id = st.review_id
 		WHERE st.user_id = ? AND st.state = ? AND st.reason IN (?, ?, ?)`,
@@ -647,14 +762,15 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 		return
 	}
 	type waitingStep struct {
-		id, projectID, sessionID, reviewID, dueAt int64
-		reviewState                               string
-		asked                                     bool
+		id, projectID, sessionID, reviewID, dueAt, createdAt int64
+		reviewState                                          string
+		asked                                                bool
+		owned                                                sql.NullInt64
 	}
 	var list []waitingStep
 	for rows.Next() {
 		var w waitingStep
-		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt); err != nil {
+		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.owned, &w.dueAt, &w.createdAt); err != nil {
 			s.log.WarnContext(ctx, "quota wake: scan waiting step", "user", uid, "err", err)
 			continue
 		}
@@ -701,16 +817,18 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 		if err != nil {
 			continue
 		}
-		why, recheck := autopilotPaused(m, lim, now)
-		target := nowMS
-		if why != "" {
-			if w.reviewID != 0 && w.reviewState == RoundPending {
-				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
-				// Timed by what blocks the prompt, as the step itself is.
-				hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
-				why, recheck = hold.why, hold.until
-			}
+		var why string
+		var recheck time.Time
+		if w.reviewID != 0 && w.reviewState == RoundPending {
+			st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked, owned: w.owned, createdAt: w.createdAt}
+			// Timed by what blocks the prompt, as the step itself is (WP-2850).
+			why, recheck, _ = s.reviewAutopilotPause(ctx, st, sx, on, m, lim, now)
+			hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
+			why, recheck = hold.why, hold.until
+		} else {
+			why, recheck = autopilotPaused(m, lim, now)
 		}
+		target := nowMS
 		if why != "" {
 			if recheck.IsZero() {
 				continue

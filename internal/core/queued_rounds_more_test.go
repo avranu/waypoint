@@ -57,13 +57,15 @@ func TestLineFrontPRAgreesWithLineAhead(t *testing.T) {
 	notHolder := queued(e.armedPR(f.ID, "acme/l3", 1, 1, "[]"), 1)
 	e.setPR(notHolder.pr, `wip_auto = 1, ready_at = ?, state = 'draft'`, minute(1))
 	behindDraft := queued(e.armedPR(f.ID, "acme/l3", 2, 2, "[]"), 2)
+	behindUrgent := queued(e.armedPR(f.ID, "acme/l4", 1, 1, "[]"), 1)
+	urgentFront := queued(e.armedPR(f.ID, "acme/l4", 2, 5, `["`+CIUrgentLabel+`"]`), 5)
 
 	want := map[string]bool{
 		"front": true, "tie": false, "late": false, "draft": false, "unarmed": false, "outside": false,
-		"release": true, "other": false, "holder": true,
+		"release": true, "other": false, "holder": true, "behindUrgent": false, "urgentFront": true,
 	}
 	got := map[string]roundFixture{"front": front, "tie": tie, "late": late, "draft": draft, "unarmed": unarmed, "outside": outside,
-		"ended": ended, "parked": parked, "release": release, "other": other, "holder": holder}
+		"ended": ended, "parked": parked, "release": release, "other": other, "holder": holder, "behindUrgent": behindUrgent, "urgentFront": urgentFront}
 	for name, fx := range got {
 		if name == "ended" || name == "parked" {
 			continue

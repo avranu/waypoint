@@ -92,6 +92,10 @@ func gitExitCode(err error) int {
 	if errors.As(err, &ge) {
 		return ge.code
 	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
 	return -1
 }
 

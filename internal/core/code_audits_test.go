@@ -521,3 +521,147 @@ func TestAuditNewsWithdrawnOnceDecided(t *testing.T) {
 		t.Fatalf("news whose post failed after every finding was decided is %q", st)
 	}
 }
+
+// WP-2840 / 6536.1: Clean empty-output JSONSchema failures (tagged
+// empty_output=true by runAgentCLI) must classify as Outcome="unreadable" in
+// code audits so single-slot non-PR audits still get their one immediate retry
+// and multi-pass busy-gateway chains still enforce the cross-pass unreadable
+// cap (WP-2617).
+func TestEmptyOutputAuditClassifiedAsUnreadable(t *testing.T) {
+	t.Run("single_model_non_pr_audit_retries_once", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-empty", Base: "main",
+			Instructions: "find bugs", Models: []string{"claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		j1 := ae.take()
+		ae.finish(j1.ID, "failed", map[string]any{"answer": "", "empty_output": true}, "claude ended without an answer")
+		mid := ae.audit(a.ID)
+		if mid.Status != AuditQueued && mid.Status != AuditRunning {
+			t.Fatalf("after 1st empty-output attempt: status=%s attempts=%+v, want immediate retry", mid.Status, mid.Attempts)
+		}
+		if len(mid.Attempts) != 1 || mid.Attempts[0].Outcome != "unreadable" {
+			t.Fatalf("1st attempt = %+v, want outcome=unreadable", mid.Attempts)
+		}
+
+		// Retry attempt succeeds cleanly.
+		j2 := ae.take()
+		ae.finish(j2.ID, "done", auditResult("Clean after retry."), "")
+		done := ae.audit(a.ID)
+		if done.Status != AuditDone || len(done.Attempts) != 2 || done.Attempts[1].Outcome != "answered" {
+			t.Fatalf("after retry: status=%s attempts=%+v, want AuditDone", done.Status, done.Attempts)
+		}
+	})
+
+	t.Run("busy_gateway_chain_caps_empty_output_local_cli_across_passes", func(t *testing.T) {
+		e := newBabysitEnv(t)
+		taskGateway(t, e.s)
+		now := e.clockNow()
+		yes := true
+		box := e.runner(e.admin, "ag-empty-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+				{Name: assessorCLI, Version: "1.0", SignedIn: &yes},
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(48*time.Hour).UnixMilli(), "ag-empty-box"); err != nil {
+			t.Fatal(err)
+		}
+		e.s.auditSpent.noteUntil(now, now.Add(24*time.Hour), e.admin.User.ID, assessorCLI, antigravitySonnetAuditModel.Model)
+
+		chain := e.s.defaultAuditChain(e.ctx)
+		audit, err := e.s.RequestAudit(e.ctx, e.admin, AuditInput{
+			Project: e.p.Key, Repo: "me/app", Target: "branch", Ref: "feat-empty-cap", Base: "main",
+			Instructions: "find bugs", Models: auditModelNames(chain), owner: e.admin.User.ID,
+			authorModel: "claude-sonnet-5-5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+
+		claimJob := func() (int64, AgentJob) {
+			t.Helper()
+			w := e.env.poll(e.admin, box, RunnerPoll{})
+			if w.Job == nil {
+				t.Fatalf("expected queued runner job, got nil")
+			}
+			return w.Job.ID, agentJobOf(t, w.Job)
+		}
+
+		// Round 0: gateway/audit fails busy -> falls back to antigravity/gemini-4-neon-high.
+		gwID, gwIn := claimJob()
+		if gwIn.CLI != GatewayCLI {
+			t.Fatalf("round 0 first job CLI = %q, want %q", gwIn.CLI, GatewayCLI)
+		}
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gwID, RunnerFinish{
+			State:  "failed",
+			Error:  "The gateway didn't take the audit (unavailable): HTTP 502: no reason given",
+			Result: []byte(`{"gateway_error":"unavailable"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		e.s.Wait()
+
+		// Antigravity fails twice with clean empty_output (initial + 1 unreadable retry).
+		for i := 0; i < auditUnreadableRetries+1; i++ {
+			id, in := claimJob()
+			if in.CLI != assessorCLI || in.Model != assessorModel {
+				t.Fatalf("antigravity attempt %d = %s/%s, want %s/%s", i, in.CLI, in.Model, assessorCLI, assessorModel)
+			}
+			if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, id, RunnerFinish{
+				State:  "failed",
+				Error:  "antigravity ended without an answer",
+				Result: []byte(`{"answer":"","empty_output":true}`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e.s.Wait()
+			e.s.Wait()
+		}
+
+		got, err := e.s.GetAudit(e.ctx, e.admin, audit.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
+			t.Fatalf("after round 0 busy+empty_output: status=%s retries=%d retryAt=%v attempts=%+v", got.Status, got.Retries, got.RetryAt, got.Attempts)
+		}
+
+		// Round 1: gateway/audit fails busy again; antigravity MUST be skipped (not re-run).
+		e.setClock(got.RetryAt.Add(time.Second))
+		e.s.CheckAudits(e.ctx)
+		e.s.Wait()
+		gwID2, gwIn2 := claimJob()
+		if gwIn2.CLI != GatewayCLI {
+			t.Fatalf("round 1 first job CLI = %q, want %q", gwIn2.CLI, GatewayCLI)
+		}
+		if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, gwID2, RunnerFinish{
+			State:  "failed",
+			Error:  "The gateway didn't take the audit (unavailable): HTTP 502: no reason given",
+			Result: []byte(`{"gateway_error":"unavailable"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		e.s.Wait()
+		e.s.Wait()
+
+		if w := e.env.poll(e.admin, box, RunnerPoll{}); w.Job != nil {
+			t.Fatalf("round 1 unexpectedly queued another runner job %d after antigravity exhausted empty_output unreadable retries", w.Job.ID)
+		}
+		got, err = e.s.GetAudit(e.ctx, e.admin, audit.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditQueued || got.Retries != 2 {
+			t.Fatalf("after round 1 busy+skipped: status=%s retries=%d attempts=%+v", got.Status, got.Retries, got.Attempts)
+		}
+	})
+}

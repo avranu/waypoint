@@ -118,10 +118,10 @@ func RenderReconcilePrompt(ctx ReconcileContext, mode PromptMode, untrustedFn fu
 		p.WriteString("Both PRs' diffs, modified file lists, hunk conflict ranges, linked task prompts, permitted human prompts, PR descriptions, and project goals are provided directly below so you do not need to run git commands or search for them.\n")
 		fmt.Fprintf(&p, "1. Review both PRs' diffs and hunk conflicts below (using read-only file search/read tools on PR #%d's checked-out repository for any surrounding codebase context) against the original task prompts and the project's long-term goals.\n", ctx.CheckedOutPR)
 		p.WriteString("2. Assess which features and architectural approaches from each PR best serve the project's long-term goals, and design the cleanest combined architecture that satisfies both tasks cleanly.\n")
-		p.WriteString("3. Choose the single best action:\n")
-		p.WriteString("   - `stack`: Keep both PRs separate and stack `child_pr_number` onto `parent_pr_number`. Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests.\n")
-		p.WriteString("   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. Waypoint will run Stage 2 on `keep_pr_number` to combine both tasks cleanly and will only close/supersede `close_pr_number` after `keep_pr_number` pushes cleanly.\n")
-		p.WriteString("   - `keep_separate`: When the shared files are genuinely independent and neither stacking nor consolidation is warranted (optionally set `parent_pr_number`/`child_pr_number` if merge ordering avoids churn).\n")
+		p.WriteString("3. Choose the single best action (prefer parallel independent PRs unless coupling is genuine):\n")
+		p.WriteString("   - `keep_separate` (DEFAULT when changes are independent or git-mergeable): Keep both PRs targeting the base branch independently so they converge, review, and merge in parallel. Leave `parent_pr_number: 0` and `child_pr_number: 0` unless an explicit merge order strictly prevents a guaranteed conflict or breaking schema/migration clash — setting merge ordering unnecessarily serializes independent PRs behind multiple future review rounds. Never order a `ci-urgent` PR behind a non-urgent PR unless truly required by an explicit dependency.\n")
+		p.WriteString("   - `stack`: ONLY when `child_pr_number` genuinely depends on `parent_pr_number`'s code/API or has overlapping hunks that must be integrated on top of it. Remember that every open PR typically goes through multiple review/audit rounds before merging: stacking serializes the child behind all of the parent's remaining rounds, CI runs, quota holds, and human waits, and amplifies churn whenever the parent changes. Avoid stacking onto a PR that is failing CI, conflicted, or already stacked on another open PR (do not build chains of depth >= 2) unless the child cannot compile or test without it. When chosen, Waypoint will retarget `child_pr_number`'s base to `parent_pr_number`'s head branch and run Stage 2 on `child_pr_number` to merge `parent_pr_number`, resolve conflicts per your `architecture_plan`, and run tests. Do NOT stack a `ci-urgent` PR onto a non-urgent PR unless an explicit blocking/parent dependency truly requires the non-urgent PR to land first.\n")
+		p.WriteString("   - `consolidate`: When both PRs heavily duplicate or tightly entangle the same architectural change such that combining them into one PR is much cleaner and better aligned with project goals. Set `keep_pr_number` and `close_pr_number`. Waypoint will run Stage 2 on `keep_pr_number` to combine both tasks cleanly and will only close/supersede `close_pr_number` after `keep_pr_number` pushes cleanly. Do NOT consolidate a `ci-urgent` PR into a non-urgent PR (closing the `ci-urgent` PR) unless an explicit prerequisite requires it; keep the `ci-urgent` PR or keep them separate.\n")
 		p.WriteString("   - `escalate`: Only when the two PRs fundamentally contradict each other or project goals and a human must decide (`needs_human_reason` required).\n")
 		p.WriteString("4. Always return the structured JSON decision matching the required schema (use 0 for unused PR number fields and \"\" for unused string fields, with `implemented_on_branch: \"\"` and `conflicts_resolved: false` in read-only assessment).\n\n")
 	}
@@ -273,6 +273,9 @@ func buildPRSection(heading string, pr PRSummary, issues []IssueContext, diff, o
 	}
 	if pr.GateState != "" {
 		fmt.Fprintf(&head, ", review: %s", pr.GateState)
+	}
+	if pr.Urgent {
+		head.WriteString(", priority: ci-urgent")
 	}
 	head.WriteString(")\n")
 	writeFenced(&head, fmt.Sprintf("PR #%d Branches", pr.Number), fmt.Sprintf("head: %s\nbase: %s", cleanInline(pr.HeadRef), cleanInline(pr.BaseRef)), untrustedFn)
@@ -789,14 +792,14 @@ func splitSectionHunks(text string) (header string, hunks []diffHunk) {
 }
 
 // markConflicting sets hot and focus on a hunk using the exact same conflict
-// rule DetectHunkConflicts uses: base-file line spans when the two diffs share
-// compatible base blobs, or cross-base distinctive anchor matching when the
+// rule DetectHunkConflicts uses: base-file line spans when byLine says the two
+// diffs' line numbers are comparable (lineNumbersComparable), or cross-base distinctive anchor matching when the
 // base branch moved between their merge bases (c11098).
-func (h *diffHunk) markConflicting(selfBlob string, otherFile parsedDiffFile) {
+func (h *diffHunk) markConflicting(byLine bool, otherFile parsedDiffFile) {
 	if len(otherFile.hunks) == 0 {
 		return
 	}
-	if blobsCompatible(selfBlob, otherFile.oldBlob) {
+	if byLine {
 		var otherSpans []lineSpan
 		for _, oh := range otherFile.hunks {
 			otherSpans = append(otherSpans, oh.spans...)
@@ -804,50 +807,18 @@ func (h *diffHunk) markConflicting(selfBlob string, otherFile parsedDiffFile) {
 		h.markConflictingBySpan(otherSpans)
 		return
 	}
-	// Different base blobs: match using hunkAnchorsConflict just like
-	// detectFileHunkConflict, and focus on the first shared anchor line.
+	// Different base blobs: match using alignedSpans just like
+	// detectFileHunkConflict, which also says where in this hunk they meet.
 	selfHunk := scanHunkText(h.text)
-	if len(selfHunk.anchors) == 0 {
-		return
-	}
-	var matchedHunk *parsedHunk
-	for i := range otherFile.hunks {
-		if _, matched := hunkAnchorsConflict(selfHunk, otherFile.hunks[i]); matched {
-			matchedHunk = &otherFile.hunks[i]
-			break
-		}
-	}
-	if matchedHunk == nil {
-		return
-	}
-	h.hot = true
-	head, _, _ := strings.Cut(h.text, "\n")
-	firstAny := -1
-	for off := len(head) + 1; off < len(h.text); {
-		end := strings.IndexByte(h.text[off:], '\n')
-		if end < 0 {
-			end = len(h.text)
-		} else {
-			end += off
-		}
-		line := h.text[off:end]
-		if len(line) > 1 && (line[0] == '-' || line[0] == ' ') {
-			if key := distinctiveAnchor(line[1:]); key != "" {
-				if otherRemoved, ok := matchedHunk.anchors[key]; ok {
-					if line[0] == '-' && otherRemoved {
-						h.focus = off
-						return
-					}
-					if firstAny < 0 {
-						firstAny = off
-					}
-				}
+	for _, oh := range otherFile.hunks {
+		if _, _, offset, ok := alignedSpans(selfHunk, oh); ok {
+			shifted := make([]lineSpan, len(oh.spans))
+			for i, sp := range oh.spans {
+				shifted[i] = sp.shift(offset)
 			}
+			h.markConflictingBySpan(shifted)
+			return
 		}
-		off = end + 1
-	}
-	if firstAny >= 0 {
-		h.focus = firstAny
 	}
 }
 
@@ -931,8 +902,9 @@ func focusSection(sec diffSection, selfFile, otherFile parsedDiffFile, room int)
 	}
 	header, hunks := splitSectionHunks(sec.text)
 	var hot []int
+	byLine := lineNumbersComparable(selfFile, otherFile)
 	for i := range hunks {
-		hunks[i].markConflicting(selfFile.oldBlob, otherFile)
+		hunks[i].markConflicting(byLine, otherFile)
 		if hunks[i].hot {
 			hot = append(hot, i)
 		}

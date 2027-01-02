@@ -2468,7 +2468,8 @@ func TestPlanReviewCancelsQueuedOrUnreachableGatewaySiblingWhenReviewerWins(t *t
 		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, 0, true},
 		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, gatewayJobFlapThreshold, true},
 		{"single transient unreachable poll preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 1, false},
-		{"running hours with no tokens preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", gatewayTaskRunMax * time.Second, 0, false},
+		{"running within bound with no tokens preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunMax - 5*time.Minute, 0, false},
+		{"stalled running past GatewayRunMax cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunMax + time.Minute, 0, true},
 		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 0, false},
 		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, 0, false},
 	} {
@@ -2510,8 +2511,12 @@ func TestPlanReviewCancelsQueuedOrUnreachableGatewaySiblingWhenReviewerWins(t *t
 			}
 			if tc.taskStatus != "" {
 				taskCreated := a.clockNow().Add(-tc.taskAge).UnixMilli()
-				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?)`,
-					ra.id, jobID, tc.taskStatus, taskCreated, nowMS); err != nil {
+				var runningAt int64
+				if tc.taskStatus == "running" {
+					runningAt = taskCreated
+				}
+				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, running_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?, ?)`,
+					ra.id, jobID, tc.taskStatus, taskCreated, runningAt, nowMS); err != nil {
 					t.Fatal(err)
 				}
 			}

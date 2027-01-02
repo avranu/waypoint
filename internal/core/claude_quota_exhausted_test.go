@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // When Claude Code quota is at 100%, audits whose gateway fails skip
@@ -180,7 +182,7 @@ func TestLocalReviewFallbackSkipsExhaustedClaude(t *testing.T) {
 			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 			{Name: "opencode", Version: "1.0", SignedIn: &yes},
 		}
-		r.Features = []string{FeatureConfine}
+		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
 	})
 	ctx := context.WithValue(e.ctx, runnerScopeKey{}, &runnerScope{owner: e.admin.User.ID, projectID: p.ID})
 	pr := &PullRequest{Repo: "me/app", Number: 1}
@@ -193,8 +195,17 @@ func TestLocalReviewFallbackSkipsExhaustedClaude(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _, _ := e.s.localReviewFallback(ctx, pr, nil)
-	if len(after) != 1 || after[0].CLI != "opencode" {
-		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode", after)
+	if len(after) != 1 || after[0].CLI != "opencode" || after[0].Model != opencode.OpenLLMsFree {
+		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode/%s", after, opencode.OpenLLMsFree)
+	}
+
+	// A plain opencode runner lacking FeatureOpenLLMs must NOT be offered for openllms/free.
+	if _, err := e.s.db.W.Exec(`UPDATE runners SET features = '["confine"]' WHERE name = 'revbox'`); err != nil {
+		t.Fatal(err)
+	}
+	withoutOL, _, _ := e.s.localReviewFallback(ctx, pr, nil)
+	if len(withoutOL) != 0 {
+		t.Fatalf("opencode runner without FeatureOpenLLMs must not be offered for openllms/free: %+v", withoutOL)
 	}
 }
 
@@ -473,7 +484,7 @@ func TestClaudeExhaustedRound1AuditFixes(t *testing.T) {
 				{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
 				{Name: "opencode", Version: "1.0", SignedIn: &yes},
 			}
-			r.Features = []string{FeatureConfine}
+			r.Features = []string{FeatureConfine, FeatureOpenLLMs}
 		})
 		pr := be.open()
 		be.start(pr)

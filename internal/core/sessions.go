@@ -644,7 +644,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 					}
 					allow = !locked
 				} else {
-					allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+					allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 				}
 				if allow {
 					sets = append(sets, "model = ?")
@@ -844,7 +844,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 					allow = !locked
 				}
 			} else {
-				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+				allow = weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(model, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(existingModel, ""), at))
 			}
 			if allow {
 				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
@@ -1981,11 +1981,43 @@ func agentLabel(actor *Actor, cli string) string {
 	return cmp(harness.AgentForCLI(name), name)
 }
 
+// cleanSpawnedBy validates a session's spawned_by claim. For scout:<parent>,
+// it requires a non-empty distinct parent session belonging to actor on the
+// same machine so a caller cannot forge cross-user or self parent claims.
+func (s *Service) cleanSpawnedBy(ctx context.Context, q queryer, actor *Actor, machine, sessionID, raw string) (string, error) {
+	sp := strings.TrimSpace(raw)
+	if sp == "" || len(sp) > 220 {
+		return "", nil
+	}
+	parent, isScout := strings.CutPrefix(sp, ScoutSpawnedByPrefix)
+	if !isScout {
+		return sp, nil
+	}
+	parent = strings.TrimSpace(parent)
+	if parent == "" || parent == strings.TrimSpace(sessionID) {
+		return "", nil
+	}
+	var exists int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+		actor.ID(), machine, parent).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return ScoutSpawnedByPrefix + parent, nil
+}
+
 // touchSession registers the session (or updates its place and last-seen
 // time) for a hook event.
 func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *HookEvent) (*AgentSession, bool, error) {
 	at := s.hookTime(ev)
 	machine := cmp(strings.TrimSpace(ev.Machine), "unknown")
+	sp, err := s.cleanSpawnedBy(ctx, t, actor, machine, ev.SessionID, ev.SpawnedBy)
+	if err != nil {
+		return nil, false, err
+	}
 	x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.user_id = ? AND s.machine = ? AND s.cli_id = ?`,
 		actor.ID(), machine, ev.SessionID), at)
 	created := false
@@ -2002,7 +2034,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by, t3_thread_id, tmux_pane)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy), initT3, initPane)
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, sp, initT3, initPane)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2017,7 +2049,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// job's session takes it over.
 	sets, args := seenSets(at)
 	sets, args = append(sets, "runner_job = nullif(?, 0)"), append(args, actor.RunnerJob)
-	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+	if sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}
 	tid := cleanT3ThreadID(ev.T3ThreadID)
@@ -2128,7 +2160,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&
-			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
+			weakerRejecter(resolveStrengthAtQ(ctx, t, strength.Parse(evModel, ""), at), resolveStrengthAtQ(ctx, t, strength.Parse(x.Model, ""), x.StartedAt.UnixMilli())):
 			allowModel = true
 		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
@@ -2352,6 +2384,11 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", PromptWithheldLine, x.projectID, data); err != nil {
 				return err
 			}
+			if ev.typed != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE session_events SET typed_kind = ? WHERE id = (SELECT max(id) FROM session_events WHERE session_id = ? AND kind = 'prompt')`, ev.typed, x.ID); err != nil {
+					return err
+				}
+			}
 			if err := s.addDrop(ctx, t, actor, cmp(x.Machine, "unknown"), DropPromptTextWithheld, "UserPromptSubmit", 1, at); err != nil {
 				return err
 			}
@@ -2542,6 +2579,13 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				WHERE active_issue IS NOT NULL AND state = ? AND next_session = ?`, StepStarted, x.ID); err != nil {
 				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
+			// Release structured stage session ownership when a session ends cleanly
+			// (non-/clear; /clear migrates ownership via carryOverClear) (WP-2679).
+			if s.stages != nil {
+				if err := s.stages.UnbindSessionTx(ctx, t.Tx, 0, x.ID); err != nil {
+					return err
+				}
+			}
 		}
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))
 		return nil
@@ -2582,11 +2626,15 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 	for _, q := range []string{
 		`UPDATE babysits SET session_id = ? WHERE session_id = ? AND ended_at IS NULL`,
 		`UPDATE session_messages SET session_id = ? WHERE session_id = ? AND state = 'queued' AND (step_key LIKE 'babysit:%' OR step_key LIKE 'stage:%')`,
-		`UPDATE structured_stage_runs SET session_id = ? WHERE session_id = ? AND state IN ('working', 'reviewing', 'revising')`,
 		`UPDATE agent_runs SET session_id = ? WHERE session_id = ? AND (ended_at IS NULL OR (outcome = 'paused'
 			AND id = (SELECT max(id) FROM agent_runs r WHERE r.issue_id = agent_runs.issue_id AND r.agent = agent_runs.agent)))`,
 	} {
 		if _, err := t.ExecContext(ctx, q, to, from); err != nil {
+			return err
+		}
+	}
+	if s.stages != nil {
+		if err := s.stages.CarryOverSessionTx(ctx, t.Tx, from, to); err != nil {
 			return err
 		}
 	}
@@ -2601,8 +2649,12 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 	nudgeBabysit := false
 	for _, e := range events {
 		switch e.Kind {
-		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus:
+		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvSessionFinished, EvSessionEnded:
 			nudgeWatches = true
+		case EvIssueUpdated:
+			if e.Field == "relation" {
+				nudgeWatches = true
+			}
 		case EvBabysit, EvPRComment:
 			nudgeBabysit = true
 		case EvRunnerJobFinished:

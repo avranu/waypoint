@@ -186,8 +186,11 @@ func TestRefusalKeepsGuardHit(t *testing.T) {
 				t.Errorf("reason %q lacks the guard's %q", o.H.Reason, h.reason)
 			}
 			var e map[string]any
-			if err := json.Unmarshal(bytes.TrimSpace(b), &e); err != nil || e["rule"] != ruleRoot || e["what"] != cmd {
-				t.Errorf("guard.log %q (%v), want one line for the call", b, err)
+			if err := json.Unmarshal(bytes.TrimSpace(b), &e); err != nil || e["rule"] != ruleRoot || e["v"] != float64(guardLogSchemaVersion) {
+				t.Errorf("guard.log %q (%v), want one v%d line for the call", b, err, guardLogSchemaVersion)
+			}
+			if w, _ := e["what"].(string); !strings.Contains(w, "pgrep") || !strings.Contains(w, "sudo rm -rf") {
+				t.Errorf("guard.log projected what = %q, want pgrep and sudo rm -rf", w)
 			}
 			if st := c.loadState().Nudges["pgrep-self"]; st == nil || st.Shown != 1 {
 				t.Errorf("pgrep-self not counted: %+v", st)

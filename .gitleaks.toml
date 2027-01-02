@@ -19,3 +19,39 @@ useDefault = true
 description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
+
+# wp guard's log-redaction tests and their synthetic fixtures live on the unmerged
+# PR #876 (WP-2685) / #872 / #899 stack, not yet on main: on main today only
+# cmd/wp/guard_test.go and cmd/wp/guard_stats_test.go exist (without redaction
+# fixtures), while PR #876 adds cmd/wp/guard_redact_test.go and synthetic curl
+# commands ("curl -u admin:hunter2secret", "Authorization: Bearer ...") across
+# those three files. Because forge-sync reads this file from main when scanning
+# PR branches, the allowlist must land on main first (WP-2920). Only the two
+# curl rules are path-scoped here; every other rule still fires.
+[[allowlists]]
+description = "fake curl credentials in wp guard's redaction tests"
+targetRules = ["curl-auth-header", "curl-auth-user"]
+paths = ['''^cmd/wp/guard(_redact|_stats)?_test\.go$''']
+
+# Historical commit 733e05b97 on the unmerged PR #876 (WP-2685) / #872 / #899
+# stack trips generic-api-key on "QUOTED_FLAG_SECRET_2" at
+# cmd/wp/guard_test.go:2093, and the same stack carries synthetic high-entropy
+# fixtures "RAW_SCHEME_LESS_TOKEN_99" (cmd/wp/guard_redact_test.go:33) and
+# "JSON_LEGACY_SECRET_1" (cmd/wp/guard_stats_test.go:319,340). Because
+# forge-sync reads .gitleaks.toml from main while scanning PR branches, this
+# exemption must land on main first (WP-3055, WP:R-742). Using condition = "AND"
+# with regexTarget = "secret" restricts generic-api-key suppression to those
+# exact fixture values within the three guard test paths, so any real generic
+# API key (and all other rules: private-key, slack-app-token, GitHub, AWS,
+# Stripe, etc.) committed to those files still fires.
+[[allowlists]]
+description = "synthetic generic-api-key fixtures in wp guard's redaction tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^cmd/wp/guard(_redact|_stats)?_test\.go$''']
+regexTarget = "secret"
+regexes = [
+  '''^QUOTED_FLAG_SECRET_[0-9]+$''',
+  '''^RAW_SCHEME_LESS_TOKEN_99$''',
+  '''^JSON_LEGACY_SECRET_1$''',
+]

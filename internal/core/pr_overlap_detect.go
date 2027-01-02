@@ -8,19 +8,133 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
 )
+
+const overlapCleanCacheMax = 4096
+
+type overlapCleanFingerprint struct {
+	baseRef       string
+	lowHeadRef    string
+	highHeadRef   string
+	lowHeadSHA    string
+	highHeadSHA   string
+	lowMergeable  int8
+	highMergeable int8
+	sharedKey     string
+	relsKey       string
+}
+
+type overlapCleanCache struct {
+	mu      sync.Mutex
+	entries map[[2]int64]overlapCleanFingerprint
+}
+
+func (c *overlapCleanCache) matches(pair [2]int64, fp overlapCleanFingerprint) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	got, ok := c.entries[pair]
+	return ok && got == fp
+}
+
+func (c *overlapCleanCache) set(pair [2]int64, fp overlapCleanFingerprint) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[[2]int64]overlapCleanFingerprint)
+	} else if _, exists := c.entries[pair]; !exists && len(c.entries) >= overlapCleanCacheMax {
+		clear(c.entries)
+	}
+	c.entries[pair] = fp
+}
+
+func (c *overlapCleanCache) delete(pair [2]int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, pair)
+}
+
+func (c *overlapCleanCache) deletePR(prID int64) {
+	if prID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for pair := range c.entries {
+		if pair[0] == prID || pair[1] == prID {
+			delete(c.entries, pair)
+		}
+	}
+}
+
+type overlapDiffCacheKey struct {
+	prID    int64
+	baseRef string
+	headSHA string
+}
+
+func overlapMergeableTriState(m *bool) int8 {
+	if m == nil {
+		return -1
+	}
+	if *m {
+		return 1
+	}
+	return 0
+}
+
+func overlapCleanFingerprintFor(low, high *PullRequest, filesA, filesB []string, rels []proverlap.RelationSignal) (overlapCleanFingerprint, bool) {
+	if low == nil || high == nil || !low.filesKnown || !high.filesKnown || low.HeadSHA == "" || high.HeadSHA == "" {
+		return overlapCleanFingerprint{}, false
+	}
+	setA := make(map[string]bool, len(filesA))
+	for _, p := range filesA {
+		if p = strings.TrimSpace(p); p != "" {
+			setA[p] = true
+		}
+	}
+	var shared []string
+	seen := map[string]bool{}
+	for _, p := range filesB {
+		p = strings.TrimSpace(p)
+		if p != "" && setA[p] && !seen[p] {
+			seen[p] = true
+			shared = append(shared, p)
+		}
+	}
+	slices.Sort(shared)
+	var relKeys []string
+	if len(rels) > 0 {
+		relKeys = make([]string, 0, len(rels))
+		for _, r := range rels {
+			relKeys = append(relKeys, overlapRelationKey(r))
+		}
+		slices.Sort(relKeys)
+	}
+	return overlapCleanFingerprint{
+		baseRef:       low.BaseRef,
+		lowHeadRef:    low.HeadRef,
+		highHeadRef:   high.HeadRef,
+		lowHeadSHA:    strings.ToLower(strings.TrimSpace(low.HeadSHA)),
+		highHeadSHA:   strings.ToLower(strings.TrimSpace(high.HeadSHA)),
+		lowMergeable:  overlapMergeableTriState(low.Mergeable),
+		highMergeable: overlapMergeableTriState(high.Mergeable),
+		sharedKey:     strings.Join(shared, "\x00"),
+		relsKey:       strings.Join(relKeys, "\n"),
+	}, true
+}
 
 // DetectPROverlaps checks prID against every other open/draft non-fork PR in
 // the same repo targeting the same base branch unstacked, clears stale overlap
 // records that no longer apply, records detected overlaps, and proactively
 // triggers goal-aware reconciliation.
 func (s *Service) DetectPROverlaps(ctx context.Context, prID int64) ([]*PROverlap, error) {
-	return s.detectPROverlaps(ctx, prID, nil, false)
+	return s.detectPROverlaps(ctx, prID, nil, nil, false)
 }
 
-func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs map[[2]int64]bool, forceRecheck bool) ([]*PROverlap, error) {
+func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs map[[2]int64]bool, diffCache map[overlapDiffCacheKey]string, forceRecheck bool) ([]*PROverlap, error) {
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
@@ -40,6 +154,7 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 	s.resolveStaleOverlapsForPR(ctx, pr)
 
 	if !prEligibleForOverlap(pr) {
+		s.overlapClean.deletePR(pr.ID)
 		return nil, nil
 	}
 
@@ -73,6 +188,9 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 	}
 
 	s.loadPRFiles(ctx, pr)
+	if diffCache == nil {
+		diffCache = map[overlapDiffCacheKey]string{}
+	}
 
 	var detected []*PROverlap
 	now := s.now()
@@ -103,15 +221,24 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		// how many) and is active, terminal (StatusResolved only when decided by
 		// keep_separate — stale-resolved rows re-open if the pair becomes
 		// eligible again), or cooling down.
-		if !forceRecheck {
-			if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
+		hasActiveRow := false
+		if cur, err := scanPROverlap(s.db.R.QueryRowContext(ctx, `SELECT `+prOverlapCols+` FROM pr_overlaps WHERE low_pr_id = ? AND high_pr_id = ?`, low.ID, high.ID)); err == nil {
+			hasActiveRow = !proverlap.IsTerminal(cur.Status)
+			if !forceRecheck {
 				sameHeads := sameSHA(cur.LowHeadSHA, low.HeadSHA) && sameSHA(cur.HighHeadSHA, high.HeadSHA)
 				sameRels := sameOverlapRelations(rels, cur.Relations)
-				if sameHeads && sameRels && cur.BaseRef == low.BaseRef {
+				sugChanged := false
+				if cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusQueued {
+					if sugParent, _, _ := proverlap.SuggestStackOrder(prToSummary(low), prToSummary(high), rels); sugParent != 0 && sugParent != cur.SuggestedParentPRID {
+						sugChanged = true
+					}
+				}
+				if sameHeads && sameRels && !sugChanged && cur.BaseRef == low.BaseRef {
 					activeJob := proverlap.IsActive(cur.Status) && cur.RunnerJobID != 0
 					terminal := proverlap.IsTerminal(cur.Status) &&
 						(cur.Status != proverlap.StatusResolved || cur.Action == proverlap.ActionKeepSeparate)
 					cooling := (cur.Status == proverlap.StatusDetected || cur.Status == proverlap.StatusApplying) &&
+						!overlapDeferralExpired(cur, now) &&
 						(cur.Attempts >= maxAttemptsForStage(cur.Stage) || (cur.NextRetryAt != nil && cur.NextRetryAt.After(now)))
 					if activeJob || terminal || cooling {
 						s.populateOverlapNumbers(ctx, &cur.Record)
@@ -127,24 +254,22 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		sumB := prToSummary(high)
 
 		prelim := proverlap.DetectOverlap(sumA, sumB, rels, "", "")
-		if prelim == nil {
+		needsDiff := proverlap.HasCandidateSharedFiles(sumA.Files, sumB.Files)
+		if prelim == nil && !needsDiff {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
 			}
 			continue
 		}
-		var diffA, diffB string
-		needsDiff := false
-		for _, p := range prelim.SharedFiles {
-			if !proverlap.IsLockfile(p) {
-				needsDiff = true
-				break
-			}
+		cleanFP, cacheable := overlapCleanFingerprintFor(low, high, sumA.Files, sumB.Files, rels)
+		if !forceRecheck && prelim == nil && cacheable && !hasActiveRow && s.overlapClean.matches(pairKey, cleanFP) {
+			continue
 		}
+		var diffA, diffB string
 		if needsDiff {
 			var okA, okB bool
-			diffA, okA = s.readPRDiffForOverlap(ctx, low)
-			diffB, okB = s.readPRDiffForOverlap(ctx, high)
+			diffA, okA = s.readPRDiffForOverlapCached(ctx, low, diffCache)
+			diffB, okB = s.readPRDiffForOverlapCached(ctx, high, diffCache)
 			if !okA || !okB {
 				// Never treat a transient forge diff error as "confirmed zero hunk
 				// conflicts": doing so would downgrade an existing conflict record
@@ -157,9 +282,13 @@ func (s *Service) detectPROverlaps(ctx context.Context, prID int64, seenPairs ma
 		if sig == nil {
 			if low.filesKnown && high.filesKnown {
 				s.resolveOverlapPairIfNoLongerOverlapping(ctx, low.ID, high.ID, "overlap/conflict signals are no longer present")
+				if cacheable {
+					s.overlapClean.set(pairKey, cleanFP)
+				}
 			}
 			continue
 		}
+		s.overlapClean.delete(pairKey)
 
 		rec, shouldDispatch, err := s.recordDetectedOverlap(ctx, projectID, low, high, sig, forceRecheck)
 		if err != nil {
@@ -213,10 +342,26 @@ func prToSummary(pr *PullRequest) proverlap.PRSummary {
 		Agent:     pr.Agent,
 		CIState:   pr.CIState,
 		GateState: pr.GateState,
+		Urgent:    pr.urgent(),
 		Mergeable: pr.Mergeable,
 		OpenedAt:  pr.OpenedAt,
 		Files:     slices.Clone(pr.files),
 	}
+}
+
+func (s *Service) readPRDiffForOverlapCached(ctx context.Context, pr *PullRequest, cache map[overlapDiffCacheKey]string) (string, bool) {
+	if cache != nil && pr != nil && pr.HeadSHA != "" {
+		k := overlapDiffCacheKey{prID: pr.ID, baseRef: pr.BaseRef, headSHA: strings.ToLower(strings.TrimSpace(pr.HeadSHA))}
+		if diff, ok := cache[k]; ok {
+			return diff, true
+		}
+		diff, ok := s.readPRDiffForOverlap(ctx, pr)
+		if ok {
+			cache[k] = diff
+		}
+		return diff, ok
+	}
+	return s.readPRDiffForOverlap(ctx, pr)
 }
 
 func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (string, bool) {
@@ -230,6 +375,14 @@ func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (st
 	}
 	dctx, cancel := context.WithTimeout(ctx, prReconcileDiffTimeout)
 	defer cancel()
+	// Forgejo serves the previous head's diff for a moment after a push
+	// (WP-2567). Read as this head's, it could be remembered as "no overlap".
+	if dh, ok := cl.(prDiffHeadChecker); ok {
+		sha, herr := dh.PRDiffHead(dctx, f, pr.Repo, pr.Number)
+		if (herr != nil && !errors.Is(herr, ErrUnsupported)) || (herr == nil && !sameSHA(sha, pr.HeadSHA)) {
+			return "", false
+		}
+	}
 	diff, err := cl.PRDiff(dctx, f, pr.Repo, &ForgePR{
 		Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef,
 	})
@@ -243,11 +396,33 @@ func (s *Service) readPRDiffForOverlap(ctx context.Context, pr *PullRequest) (st
 // parent, duplicates, supersedes, relates) between issues linked to low and
 // issues linked to high.
 func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullRequest) []proverlap.RelationSignal {
+	rels, err := s.issueRelationsBetweenPRsErr(ctx, low, high)
+	if err != nil {
+		s.log.WarnContext(ctx, "read issue relations between overlapping PRs", "low", low.ID, "high", high.ID, "err", err)
+	}
+	return rels
+}
+
+// issueRelationsBetweenPRsErr is issueRelationsBetweenPRs returning database
+// read errors so fail-closed policy guards can distinguish a transient DB error
+// from an absence of explicit relations (WP-2906). Relations it did read come
+// back alongside the error.
+func (s *Service) issueRelationsBetweenPRsErr(ctx context.Context, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
+	return s.issueRelationsBetweenPRsErrQ(ctx, s.db.R, low, high)
+}
+
+func (s *Service) issueRelationsBetweenPRsErrQ(ctx context.Context, dbq queryer, low, high *PullRequest) ([]proverlap.RelationSignal, error) {
 	sys := SystemActor()
-	linksA, errA := s.prLinks(ctx, sys, []any{low.ID})
-	linksB, errB := s.prLinks(ctx, sys, []any{high.ID})
-	if errA != nil || errB != nil || len(linksA) == 0 || len(linksB) == 0 {
-		return nil
+	linksA, errA := s.prLinksQ(ctx, dbq, sys, []any{low.ID})
+	if errA != nil {
+		return nil, errA
+	}
+	linksB, errB := s.prLinksQ(ctx, dbq, sys, []any{high.ID})
+	if errB != nil {
+		return nil, errB
+	}
+	if len(linksA) == 0 || len(linksB) == 0 {
+		return nil, nil
 	}
 	aIssues := map[int64]string{}
 	for _, l := range linksA {
@@ -273,7 +448,7 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 		}
 	}
 	if len(allIDs) < 2 {
-		return nil
+		return nil, nil
 	}
 
 	var out []proverlap.RelationSignal
@@ -293,80 +468,91 @@ func (s *Service) issueRelationsBetweenPRs(ctx context.Context, low, high *PullR
 		  AND target_id IN (` + idList(len(allIDs)) + `)
 		  AND (kind != 'follows' OR (coalesce(basis, '') != 'inferred' AND coalesce(found, '') NOT IN ('session', 'files')))`
 	args := append(slices.Clone(allIDs), allIDs...)
-	rows, err := s.db.R.QueryContext(ctx, q, args...)
-	if err == nil {
-		for rows.Next() {
-			var srcID, dstID int64
-			var kind, subkind string
-			if rows.Scan(&srcID, &dstID, &kind, &subkind) != nil {
-				continue
-			}
-			srcKeyA, srcInA := aIssues[srcID]
-			dstKeyB, dstInB := bIssues[dstID]
-			if srcInA && dstInB {
-				addSig(proverlap.RelationSignal{
-					Kind:        kind,
-					Subkind:     subkind,
-					SourcePRID:  low.ID,
-					TargetPRID:  high.ID,
-					SourceIssue: srcKeyA,
-					TargetIssue: dstKeyB,
-					Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyA, low.Number, kind, dstKeyB, high.Number),
-				})
-			}
-			srcKeyB, srcInB := bIssues[srcID]
-			dstKeyA, dstInA := aIssues[dstID]
-			if srcInB && dstInA {
-				addSig(proverlap.RelationSignal{
-					Kind:        kind,
-					Subkind:     subkind,
-					SourcePRID:  high.ID,
-					TargetPRID:  low.ID,
-					SourceIssue: srcKeyB,
-					TargetIssue: dstKeyA,
-					Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyB, high.Number, kind, dstKeyA, low.Number),
-				})
-			}
+	var readErrs []error
+	rows, err := dbq.QueryContext(ctx, q, args...)
+	if err != nil {
+		readErrs = append(readErrs, err)
+	}
+	for err == nil && rows.Next() {
+		var srcID, dstID int64
+		var kind, subkind string
+		if scanErr := rows.Scan(&srcID, &dstID, &kind, &subkind); scanErr != nil {
+			readErrs = append(readErrs, scanErr)
+			continue
 		}
+		srcKeyA, srcInA := aIssues[srcID]
+		dstKeyB, dstInB := bIssues[dstID]
+		if srcInA && dstInB {
+			addSig(proverlap.RelationSignal{
+				Kind:        kind,
+				Subkind:     subkind,
+				SourcePRID:  low.ID,
+				TargetPRID:  high.ID,
+				SourceIssue: srcKeyA,
+				TargetIssue: dstKeyB,
+				Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyA, low.Number, kind, dstKeyB, high.Number),
+			})
+		}
+		srcKeyB, srcInB := bIssues[srcID]
+		dstKeyA, dstInA := aIssues[dstID]
+		if srcInB && dstInA {
+			addSig(proverlap.RelationSignal{
+				Kind:        kind,
+				Subkind:     subkind,
+				SourcePRID:  high.ID,
+				TargetPRID:  low.ID,
+				SourceIssue: srcKeyB,
+				TargetIssue: dstKeyA,
+				Summary:     fmt.Sprintf("%s (PR #%d) %s %s (PR #%d)", srcKeyB, high.Number, kind, dstKeyA, low.Number),
+			})
+		}
+	}
+	if err == nil {
+		readErrs = append(readErrs, rows.Err())
 		_ = rows.Close()
 	}
 
 	// #nosec G202 -- idList builds fixed ? placeholders; values are bound
-	pRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
-	if err == nil {
-		for pRows.Next() {
-			var childID, parentID int64
-			if pRows.Scan(&childID, &parentID) != nil {
-				continue
-			}
-			if cKey, okC := aIssues[childID]; okC {
-				if pKey, okP := bIssues[parentID]; okP {
-					addSig(proverlap.RelationSignal{
-						Kind:        "parent",
-						SourcePRID:  low.ID,
-						TargetPRID:  high.ID,
-						SourceIssue: cKey,
-						TargetIssue: pKey,
-						Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, low.Number, pKey, high.Number),
-					})
-				}
-			}
-			if cKey, okC := bIssues[childID]; okC {
-				if pKey, okP := aIssues[parentID]; okP {
-					addSig(proverlap.RelationSignal{
-						Kind:        "parent",
-						SourcePRID:  high.ID,
-						TargetPRID:  low.ID,
-						SourceIssue: cKey,
-						TargetIssue: pKey,
-						Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, high.Number, pKey, low.Number),
-					})
-				}
+	pRows, err := dbq.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+idList(len(allIDs))+`) AND parent_id IS NOT NULL`, allIDs...)
+	if err != nil {
+		readErrs = append(readErrs, err)
+	}
+	for err == nil && pRows.Next() {
+		var childID, parentID int64
+		if scanErr := pRows.Scan(&childID, &parentID); scanErr != nil {
+			readErrs = append(readErrs, scanErr)
+			continue
+		}
+		if cKey, okC := aIssues[childID]; okC {
+			if pKey, okP := bIssues[parentID]; okP {
+				addSig(proverlap.RelationSignal{
+					Kind:        "parent",
+					SourcePRID:  low.ID,
+					TargetPRID:  high.ID,
+					SourceIssue: cKey,
+					TargetIssue: pKey,
+					Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, low.Number, pKey, high.Number),
+				})
 			}
 		}
+		if cKey, okC := bIssues[childID]; okC {
+			if pKey, okP := aIssues[parentID]; okP {
+				addSig(proverlap.RelationSignal{
+					Kind:        "parent",
+					SourcePRID:  high.ID,
+					TargetPRID:  low.ID,
+					SourceIssue: cKey,
+					TargetIssue: pKey,
+					Summary:     fmt.Sprintf("%s (PR #%d) is a child of %s (PR #%d)", cKey, high.Number, pKey, low.Number),
+				})
+			}
+		}
+	}
+	if err == nil {
+		readErrs = append(readErrs, pRows.Err())
 		_ = pRows.Close()
 	}
-	return out
+	return out, errors.Join(readErrs...)
 }
 
 func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, low, high *PullRequest, sig *proverlap.OverlapSignal, forceRecheck bool) (*proverlap.Record, bool, error) {
@@ -391,12 +577,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			res, err := t.ExecContext(ctx, `INSERT INTO pr_overlaps(
 				forge_id, repo, base_ref, low_pr_id, high_pr_id, low_head_sha, high_head_sha,
 				status, stage, severity, reasons_json, shared_files_json, conflict_files_json,
-				relations_json, suggested_parent_pr_id, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				relations_json, suggested_parent_pr_id, created_at, updated_at, stage_started_at, defer_count
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 				low.ForgeID, low.Repo, low.BaseRef, low.ID, high.ID, low.HeadSHA, high.HeadSHA,
 				proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 				string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-				sugParent, now, now)
+				sugParent, now, now, now)
 			if err != nil {
 				return err
 			}
@@ -480,11 +666,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 					SET base_ref = ?, status = ?, stage = ?, action = '', severity = ?, reasons_json = ?,
 					    shared_files_json = ?, conflict_files_json = ?, relations_json = ?,
 					    suggested_parent_pr_id = ?, runner_job_id = NULL, target_pr_id = NULL,
-					    attempts = 0, next_retry_at = NULL, resolved_at = NULL, updated_at = ?
+					    attempts = 0, next_retry_at = NULL, resolved_at = NULL,
+					    stage_started_at = ?, defer_count = 0, updated_at = ?
 					WHERE id = ?`,
 					low.BaseRef, proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 					string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-					sugParent, now, cur.ID)
+					sugParent, now, now, cur.ID)
 				if err != nil {
 					return err
 				}
@@ -517,6 +704,32 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 		// Heads (or the shared base) changed since last recorded overlap.
 		switch cur.Status {
 		case proverlap.StatusRunning, proverlap.StatusApplying:
+			// A Stage-2 apply no runner has claimed (queued, or deferred with
+			// no job) keeps its plan, attempts and place in the runner queue
+			// when heads move on the same base: babysit fixes CI there, and
+			// starting over at Stage-1 after each push would never let the
+			// apply run (5961.1). The run clones the branches when claimed.
+			if cur.Status == proverlap.StatusApplying && cur.Stage == proverlap.StageApply && cur.BaseRef == low.BaseRef {
+				unclaimed := cur.RunnerJobID == 0
+				if !unclaimed {
+					var jState string
+					unclaimed = t.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, cur.RunnerJobID).Scan(&jState) == nil && jState == "queued"
+				}
+				if unclaimed {
+					_, err := t.ExecContext(ctx, `UPDATE pr_overlaps
+						SET low_head_sha = ?, high_head_sha = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
+						    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?, updated_at = ?
+						WHERE id = ?`,
+						low.HeadSHA, high.HeadSHA, sig.Severity, string(reasonsJSON), string(sharedJSON),
+						string(conflictJSON), string(relsJSON), sugParent, now, cur.ID)
+					if err != nil {
+						return err
+					}
+					shouldDispatch = cur.RunnerJobID == 0 && cur.Attempts < maxAttemptsForStage(cur.Stage) &&
+						(cur.NextRetryAt == nil || !cur.NextRetryAt.After(s.now()))
+					return nil
+				}
+			}
 			if cur.RunnerJobID != 0 {
 				// If a StageApply job is still queued (not yet claimed by a runner),
 				// withdraw it atomically inside this write transaction so no runner
@@ -566,12 +779,12 @@ func (s *Service) recordDetectedOverlap(ctx context.Context, projectID int64, lo
 			    status = ?, stage = ?, severity = ?, reasons_json = ?, shared_files_json = ?,
 			    conflict_files_json = ?, relations_json = ?, suggested_parent_pr_id = ?,
 			    runner_job_id = NULL, target_pr_id = NULL, next_retry_at = NULL,
-			    attempts = 0, resolved_at = NULL, updated_at = ?
+			    attempts = 0, resolved_at = NULL, stage_started_at = ?, defer_count = 0, updated_at = ?
 			WHERE id = ?`,
 			low.BaseRef, low.HeadSHA, high.HeadSHA,
 			proverlap.StatusDetected, proverlap.StageAssess, sig.Severity,
 			string(reasonsJSON), string(sharedJSON), string(conflictJSON), string(relsJSON),
-			sugParent, now, cur.ID)
+			sugParent, now, now, cur.ID)
 		if err != nil {
 			return err
 		}
@@ -672,14 +885,14 @@ func (s *Service) buildPROverlapContext(ctx context.Context, row *prOverlapRow, 
 		hunkConflicts = proverlap.DetectHunkConflicts(diffA, diffB)
 	}
 	visibleRels := s.filterOverlapRelationsForActor(ctx, ownerActor, projectID, row.Relations)
-	_, _, orderNote := proverlap.SuggestStackOrder(sumA, sumB, visibleRels)
-	sugParent := row.SuggestedParentPRID
-	sugChild := prB.ID
-	switch sugParent {
-	case prB.ID:
-		sugChild = prA.ID
-	case 0:
-		sugParent = prA.ID
+	sugParent, sugChild, orderNote := proverlap.SuggestStackOrder(sumA, sumB, visibleRels)
+	if row.Stage != "" && row.Stage != proverlap.StageAssess && row.ParentPRID != 0 && row.ChildPRID != 0 {
+		// In Stage 2, keep the approved Stage-1 stack order so the evidence
+		// section never disagrees with PriorDecision (c12893).
+		if sugParent != row.ParentPRID {
+			orderNote = ""
+		}
+		sugParent, sugChild = row.ParentPRID, row.ChildPRID
 	}
 
 	sig := proverlap.OverlapSignal{

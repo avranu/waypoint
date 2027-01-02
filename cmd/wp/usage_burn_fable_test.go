@@ -37,27 +37,37 @@ func TestBurnPriceForTopModels(t *testing.T) {
 	if p, known := burnPriceKnown(nil, "claude/haiku"); !known || p.Model != "claude-haiku-5-5" || p.Output != 0.5 {
 		t.Errorf("haiku alias fallback: %+v (known=%v)", p, known)
 	}
-	// Unknown and unseeded versioned models must remain unpriced ($0), matching
-	// core.priceBook.find: never defaulting to Fable, never matching another
-	// generation's row, and never matching Gemini "flash".
+	// Unknown and unranked models must remain unpriced ($0), matching
+	// core.priceBook.find: never defaulting to Fable and never matching Gemini
+	// "flash". Known-family new/unlisted versions inherit their closest prior
+	// same-family row (WP-2677).
 	for _, model := range []string{
 		"some-future-model",
 		"deepseek-v4.1-flash",
 		"opencode/deepseek-v4.1-flash",
 		"llama-4-scout-high",
-		"claude-3-5-haiku-20241022",
-		"claude-opus-6",
-		"claude-haiku-5-1",
-		// Not seeded on the server, so not priced by the CLI either.
-		"claude-mythos-5",
-		"claude-opus-4-1-20250805",
-		"claude-opus-4-20250514",
-		"claude-sonnet-4-20250514",
-		"claude-haiku-4-0",
 		"",
 	} {
 		if p, known := burnPriceKnown(nil, model); known || p != (burnPrice{}) {
 			t.Errorf("burnPriceKnown(nil, %q) = %+v (known=%v), want zero unpriced", model, p, known)
+		}
+	}
+	for _, tc := range []struct {
+		model, wantRow string
+		wantOut        float64
+	}{
+		{"claude-opus-5-6", "claude-opus-5-5", 20},
+		{"claude-opus-6", "claude-opus-5-5", 20},
+		{"claude-sonnet-5-6", "claude-sonnet-5-5", 10},
+		{"claude-haiku-5-6", "claude-haiku-5-5", 0.5},
+		{"claude-haiku-5-1", "claude-haiku-4-5", 5},
+		{"claude-3-5-haiku-20241022", "claude-haiku-4-5", 5},
+		{"claude-mythos-5", "claude-mythos-5-1", 50},
+		{"claude-opus-4-1-20250805", "claude-opus-4-5", 25},
+	} {
+		if p, exact, known := burnPriceMatch(nil, tc.model); !known || exact || p.Model != tc.wantRow || p.Output != tc.wantOut {
+			t.Errorf("burnPriceMatch(nil, %q) = (%+v, exact=%v, known=%v), want row=%q out=%v exact=false",
+				tc.model, p, exact, known, tc.wantRow, tc.wantOut)
 		}
 	}
 	// Mixed-case table rows, empty Model entries, and zero-priced overrides.
@@ -248,16 +258,16 @@ func TestBurnUnlistedClaudeModelCountsAtFamily(t *testing.T) {
 	tree.update(burnFiles(main), nil)
 	// claude-newname-6-0 names no family: the dearest Claude row, claude-fable-5
 	// (10/50, cache read 1): (100000*10 + 1500000*50 + 500000*1)/1e6 = 76.5.
-	// claude-opus-6 is an Opus: the dearest Opus row, claude-opus-5 (output 25),
-	// 1000000*25/1e6 = 25.
-	if got := tree.totals().Cost; math.Abs(got-101.5) > 1e-9 {
-		t.Fatalf("unlisted Claude ids cost $%.4f, want $101.5", got)
+	// claude-opus-6 is an Opus: inherits the newest prior Opus row,
+	// claude-opus-5-5 (output 20), 1000000*20/1e6 = 20 (WP-2677).
+	if got := tree.totals().Cost; math.Abs(got-96.5) > 1e-9 {
+		t.Fatalf("unlisted Claude ids cost $%.4f, want $96.5", got)
 	}
 	rep := tree.report(main)
-	if got := strings.Join(rep.AssumedPrices, ", "); got != "anthropic/claude-opus-6 as claude-opus-5, claude-newname-6-0 as claude-fable-5" {
+	if got := strings.Join(rep.AssumedPrices, ", "); got != "anthropic/claude-opus-6 as claude-opus-5-5, claude-newname-6-0 as claude-fable-5" {
 		t.Fatalf("assumed prices = %q", got)
 	}
-	if !strings.Contains(rep.text(), "no price is listed for anthropic/claude-opus-6 as claude-opus-5, claude-newname-6-0 as claude-fable-5") {
+	if !strings.Contains(rep.text(), "no price is listed for anthropic/claude-opus-6 as claude-opus-5-5, claude-newname-6-0 as claude-fable-5") {
 		t.Fatalf("burn text does not name the assumed models:\n%s", rep.text())
 	}
 	c := &cli{dir: t.TempDir()}
@@ -291,14 +301,14 @@ func TestBurnGuardPriceUnlistedIDsByFamily(t *testing.T) {
 		{"us.anthropic.claude-haiku-5-5-v1:0", "claude-haiku-5-5", 0.1, 0.5, burnListed},
 		{"bedrock/us.anthropic.claude-sonnet-5-5-v1:0", "claude-sonnet-5-5", 2, 10, burnListed},
 		{"openrouter/google/gemini-3.8-flash", "gemini-3.8-flash", 0.3, 2.5, burnListed},
-		{"openrouter/anthropic/claude-opus-4-1", "claude-opus-5", 5, 25, burnFamily},
+		{"openrouter/anthropic/claude-opus-4-1", "claude-opus-4-5", 5, 25, burnFamily},
 		{"openrouter/meta/llama-4-maverick", "", 0, 0, burnUnpriced},
 		{"claude-3-5-haiku-20241022", "claude-haiku-4-5", 1, 5, burnFamily},
 		{"claude-haiku-4-0", "claude-haiku-4-5", 1, 5, burnFamily},
-		{"claude-opus-4-1-20250805", "claude-opus-5", 5, 25, burnFamily},
-		{"claude-opus-4-20250514", "claude-opus-5", 5, 25, burnFamily},
-		{"claude-sonnet-4-20250514", "claude-sonnet-4-6", 3, 15, burnFamily},
-		{"us.anthropic.claude-sonnet-4-20250514-v1:0", "claude-sonnet-4-6", 3, 15, burnFamily},
+		{"claude-opus-4-1-20250805", "claude-opus-4-5", 5, 25, burnFamily},
+		{"claude-opus-4-20250514", "claude-opus-4-5", 5, 25, burnFamily},
+		{"claude-sonnet-4-20250514", "claude-sonnet-4-5", 3, 15, burnFamily},
+		{"us.anthropic.claude-sonnet-4-20250514-v1:0", "claude-sonnet-4-5", 3, 15, burnFamily},
 		{"claude-mythos-5", "claude-mythos-5-1", 10, 50, burnFamily},
 		{"claude-newname-6-0", "claude-fable-5", 10, 50, burnBlind},
 		{"gemini-5-hydrogen", "gemini-4-hydrogen", 2.5, 15, burnFamily},
@@ -308,26 +318,36 @@ func TestBurnGuardPriceUnlistedIDsByFamily(t *testing.T) {
 		{"gpt-oss-20b", "gpt-oss-120b", 0.2, 0.8, burnFamily},
 		{"deepseek-v4.1-flash", "", 0, 0, burnUnpriced},
 		{"llama-4-maverick", "", 0, 0, burnUnpriced},
+		// A free id never takes its paid parent's row (audit 5956.1).
+		{"claude-sonnet-5-5-free", "", 0, 0, burnUnpriced},
 	} {
 		p, basis := burnGuardPrice(nil, tc.model)
 		if p.Model != tc.as || p.Input != tc.in || p.Output != tc.out || basis != tc.basis {
 			t.Errorf("burnGuardPrice(%q) = %s %v/%v basis %d, want %s %v/%v basis %d",
 				tc.model, p.Model, p.Input, p.Output, basis, tc.as, tc.in, tc.out, tc.basis)
 		}
-		// Reports leave every unlisted id unpriced.
-		if _, known := burnPriceKnown(nil, tc.model); known != (tc.basis == burnListed) {
-			t.Errorf("burnPriceKnown(%q) known = %v", tc.model, known)
+		// Exact listed matches have exact=true; unlisted known-family models
+		// inherit via version-aware family fallback (exact=false, known=true);
+		// unknown families/vendors remain unpriced (known=false).
+		_, exact, known := burnPriceMatch(nil, tc.model)
+		if exact != (tc.basis == burnListed) {
+			t.Errorf("burnPriceMatch(%q) exact = %v, want %v", tc.model, exact, tc.basis == burnListed)
+		}
+		if tc.basis == burnBlind || tc.basis == burnUnpriced {
+			if known {
+				t.Errorf("burnPriceMatch(%q) known = true for basis %d", tc.model, tc.basis)
+			}
 		}
 	}
-	// A fetched table's own family row wins over the fallbacks',
-	// and a fetched row replaces the fallback of the same id.
-	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-opus-5", Input: 3, Output: 9}}, "claude-opus-6"); p.Model != "claude-opus-4-8" || basis != burnFamily {
-		t.Errorf("repriced row still counted at its fallback: %+v basis %d", p, basis)
+	// A fetched table's own versioned row wins over older rows when inheriting
+	// a newer version in the same family.
+	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-opus-5-6", Input: 3, Output: 15}}, "claude-opus-6"); p.Model != "claude-opus-5-6" || p.Output != 15 || basis != burnFamily {
+		t.Errorf("newer fetched family row should govern claude-opus-6: %+v basis %d", p, basis)
 	}
 	if p, basis := burnGuardPrice([]burnPrice{{Model: "gpt-oss-120b"}}, "gpt-oss-20b"); p != (burnPrice{}) || basis != burnUnpriced {
 		t.Errorf("vendor with every row at zero: %+v basis %d", p, basis)
 	}
-	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-haiku-9", Input: 2, Output: 9}}, "claude-3-5-haiku-x"); p.Model != "claude-haiku-9" || basis != burnFamily {
+	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-haiku-5-6", Input: 0.2, Output: 1}}, "claude-haiku-5-7"); p.Model != "claude-haiku-5-6" || basis != burnFamily {
 		t.Errorf("family from fetched table: %+v basis %d", p, basis)
 	}
 }

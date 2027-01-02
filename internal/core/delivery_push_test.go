@@ -1,7 +1,9 @@
 package core
 
 import (
+	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -687,5 +689,426 @@ func TestTellAgentStandaloneTmuxSkipsEndedIdleSession(t *testing.T) {
 				t.Fatalf("tmux message job: %+v %v", in, err)
 			}
 		})
+	}
+}
+
+// WP-2866: RegisterRunner must preserve FeatureT3Message and FeatureTmuxMessage
+// (previously silently dropped by runnerFeatures, stalling every T3/Antigravity
+// review and mark-check wakeup in production), and PollRunner must enforce
+// FeatureT3Message / FeatureTmuxMessage at claim time via jobFeatureCol.
+func TestRegisterRunnerPreservesDeliveryFeaturesAndClaimsT3Wakeup(t *testing.T) {
+	a, held, round := shipNewsEnv(t)
+	// Use real EnqueueRunnerJob instead of apEnv's stub so RegisterRunner,
+	// EnqueueRunnerJob, and PollRunner are all exercised end-to-end.
+	a.s.enqueueJobFn = nil
+	a.s.lookupJobFn = nil
+
+	// Register a real runner on "box" via Service.RegisterRunner (no SQL hack).
+	box, err := a.s.RegisterRunner(a.ctx, a.admin, RunnerRegistration{
+		Name:     "box",
+		Hostname: "box",
+		OS:       "linux",
+		Arch:     "amd64",
+		Version:  "test",
+		Features: []string{
+			FeatureAutopilot, FeatureAutopilotReview, FeatureAutopilotT3,
+			FeatureT3Message, FeatureTmuxMessage, FeatureMessageLane, FeatureAudit,
+		},
+		AllowedDirs: []string{"/work"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRunner(box): %v", err)
+	}
+	if !slices.Contains(box.Features, FeatureT3Message) || !slices.Contains(box.Features, FeatureTmuxMessage) {
+		t.Fatalf("RegisterRunner dropped delivery features: got %v, want %q and %q", box.Features, FeatureT3Message, FeatureTmuxMessage)
+	}
+
+	// Register a second runner lacking FeatureT3Message; it must NOT claim a
+	// non-Claude T3 MessageJob even if untargeted (jobFeatureCol enforcement).
+	noT3, err := a.s.RegisterRunner(a.ctx, a.admin, RunnerRegistration{
+		Name:        "old-box",
+		Hostname:    "old-box",
+		OS:          "linux",
+		Arch:        "amd64",
+		Version:     "test",
+		Features:    []string{FeatureAutopilot, FeatureMessageLane},
+		AllowedDirs: []string{"/work"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRunner(old-box): %v", err)
+	}
+
+	// Put the originating Antigravity session in a completed/idle T3 thread.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', machine = 'box', t3_thread_id = '7b424380-c7b9-4d46-94e6-d3001db8f88b', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	st, err := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ?`, round))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, a.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := roundByID(a.ctx, a.s.db.R, round)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// External audit findings transition step to waiting-for-session and enqueue
+	// a real JobMessage for box with T3ThreadID.
+	if err := a.s.deliverCLIReview(a.ctx, st, x, rev, "1 high finding: nil pointer in handler", now); err != nil {
+		t.Fatalf("deliverCLIReview: %v", err)
+	}
+	var stepDetail string
+	if err := a.s.db.R.QueryRow(`SELECT detail FROM autopilot_steps WHERE id = ?`, st.id).Scan(&stepDetail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stepDetail, "waiting for antigravity session to address") {
+		t.Fatalf("step detail = %q, want waiting for antigravity session to address", stepDetail)
+	}
+
+	// Verify claim-time jobFeatureCol rejects a runner without FeatureT3Message:
+	// clear target_runner_id to test feature filtering directly against old-box.
+	var jobID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM runner_jobs WHERE kind = ? AND source = ? ORDER BY id DESC LIMIT 1`, JobMessage, sessionBatchSource).Scan(&jobID); err != nil {
+		t.Fatalf("expected queued JobMessage after deliverCLIReview: %v", err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET target_runner_id = NULL WHERE id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	oldPoll := a.poll(a.admin, noT3, RunnerPoll{})
+	if oldPoll.Job != nil {
+		t.Fatalf("runner without FeatureT3Message claimed T3 JobMessage: %+v", oldPoll.Job)
+	}
+	// Verify jobFeatureColJ (GetRunnerJob / queuedWhy) agrees with claim-time
+	// jobFeatureCol when only old-box (lacking t3_message) is targeted.
+	if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET target_runner_id = ? WHERE id = ?`, noT3.ID, jobID); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := a.s.GetRunnerJob(a.ctx, a.admin, jobID, -1); err != nil {
+		t.Fatalf("GetRunnerJob: %v", err)
+	} else if !strings.Contains(info.Waiting, "No runner can take this job") {
+		t.Fatalf("GetRunnerJob.Waiting for runner lacking t3_message = %q, want 'No runner can take this job.'", info.Waiting)
+	}
+	// Restore target_runner_id and verify box claims the JobMessage with T3ThreadID.
+	if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET target_runner_id = ? WHERE id = ?`, box.ID, jobID); err != nil {
+		t.Fatal(err)
+	}
+	boxPoll := a.poll(a.admin, box, RunnerPoll{})
+	if boxPoll.Job == nil || boxPoll.Job.ID != jobID || boxPoll.Job.Kind != JobMessage {
+		t.Fatalf("box PollRunner = %+v, want JobMessage #%d", boxPoll.Job, jobID)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(boxPoll.Job.Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.T3ThreadID != "7b424380-c7b9-4d46-94e6-d3001db8f88b" || mj.CLI != "antigravity" || !strings.Contains(mj.Body, "nil pointer in handler") {
+		t.Fatalf("claimed MessageJob = %+v, want T3ThreadID + findings body", mj)
+	}
+
+	// Finish the job with via:"t3" -> session_messages becomes delivered/t3 and
+	// a subsequent repostQueuedNews does not double-wake.
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, jobID, RunnerFinish{
+		State:  "done",
+		Result: json.RawMessage(`{"delivered":true,"via":"t3","thread_id":"7b424380-c7b9-4d46-94e6-d3001db8f88b"}`),
+	}); err != nil {
+		t.Fatalf("FinishRunnerJob: %v", err)
+	}
+	a.s.Wait()
+	reviewKey := "review:" + itoa64(round)
+	if state, via := a.messageState(reviewKey); state != MessageDelivered || via != "t3" {
+		t.Fatalf("after FinishRunnerJob: state=%q via=%q, want delivered/t3", state, via)
+	}
+	a.setClock(a.clockNow().Add(repostNewsAfter + time.Minute))
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), box.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.repostQueuedNews(a.ctx)
+	if again := a.poll(a.admin, box, RunnerPoll{}); again.Job != nil {
+		t.Fatalf("repostQueuedNews double-woke already-delivered review: %+v", again.Job)
+	}
+
+	// Silence unused held warning while verifying the round belonged to held.
+	if held == nil || held.ID == 0 {
+		t.Fatal("expected held issue")
+	}
+}
+
+// WP-2866: When wp ship transitions a step to waiting on a completed T3/Antigravity
+// session via fallback self-review (external audit failed and no Claude reviewer
+// can run), Waypoint must automatically enqueue a T3 wakeup for that thread.
+func TestT3AutoWakeOnFallbackSelfReview(t *testing.T) {
+	a, _, g := firstEnv(t)
+	a.s.enqueueJobFn = nil
+	a.s.lookupJobFn = nil
+
+	// Replace the default runner with one registered through Service.RegisterRunner
+	// that has audit + t3_message (no Claude CLI so external audit fails over to
+	// in-session self-review).
+	if _, err := a.s.db.W.Exec(`DELETE FROM runners`); err != nil {
+		t.Fatal(err)
+	}
+	box, err := a.s.RegisterRunner(a.ctx, a.admin, RunnerRegistration{
+		Name:        "box",
+		Hostname:    "box",
+		OS:          "linux",
+		Arch:        "amd64",
+		Version:     "test",
+		CLIs:        []RunnerCLI{{Name: "antigravity"}},
+		Features:    []string{FeatureAudit, FeatureAutopilotT3, FeatureT3Message, FeatureMessageLane},
+		AllowedDirs: []string{"/work"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRunner: %v", err)
+	}
+
+	const branch = "wp-2866-fallback"
+	g.heads[branch] = shippedHead
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISessionWithDelivery(a.ctx, ag, "agy-fallback-1", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "thr-fallback-self-review", "")
+	if sid == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery failed: %s", ag.SessionErr)
+	}
+	ag.Session = sid
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Fallback self-review wakeup", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Issue: task.Key, For: task.Key,
+		Head: branch, Title: task.Title, Body: "Changes.",
+		Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" || res.Pull != nil {
+		t.Fatalf("OpenPullRequest = %+v, err=%v; want held pre-PR review", res, err)
+	}
+	var roundID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate the T3 turn ending without holding AwaitShipNews (--no-wait / timeout),
+	// and tick autopilot: no external reviewer can run, so planReview falls back to
+	// in-session self-review and deliverCLIReview auto-wakes the T3 thread.
+	a.tick(time.Second)
+
+	var roundState, stepDetail string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+		t.Fatal(err)
+	}
+	if roundState != RoundRunning {
+		t.Fatalf("round state = %q, want %q after fallback self-review delivery", roundState, RoundRunning)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepDetail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stepDetail, "waiting for antigravity session to address") {
+		t.Fatalf("step detail = %q, want waiting for antigravity session to address", stepDetail)
+	}
+
+	// box claims the auto-wakeup JobMessage with T3ThreadID and self-review prompt.
+	w := a.poll(a.admin, box, RunnerPoll{})
+	if w.Job == nil || w.Job.Kind != JobMessage {
+		t.Fatalf("PollRunner = %+v, want JobMessage for fallback self-review", w.Job)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(w.Job.Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.T3ThreadID != "thr-fallback-self-review" || mj.CLI != "antigravity" || !strings.Contains(mj.Body, "wp ship") {
+		t.Fatalf("fallback self-review MessageJob = %+v, want T3ThreadID=thr-fallback-self-review and self-review instructions", mj)
+	}
+}
+
+// WP-2866: When a round's mark check finishes and disagrees with marks,
+// Waypoint must auto-wake the completed T3/Antigravity thread immediately
+// (even when the session has a moving sibling PR babysit), never double-wake
+// while AwaitShipNews is open, and be idempotent across duplicate calls.
+func TestT3AutoWakeOnDisagreedMarkCheck(t *testing.T) {
+	a, held, round := shipNewsEnv(t)
+	a.s.enqueueJobFn = nil
+	a.s.lookupJobFn = nil
+
+	box, err := a.s.RegisterRunner(a.ctx, a.admin, RunnerRegistration{
+		Name:     "box",
+		Hostname: "box",
+		OS:       "linux",
+		Arch:     "amd64",
+		Version:  "test",
+		Features: []string{
+			FeatureAutopilot, FeatureAutopilotReview, FeatureAutopilotT3,
+			FeatureT3Message, FeatureTmuxMessage, FeatureMessageLane, FeatureAudit,
+		},
+		AllowedDirs: []string{"/work"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterRunner: %v", err)
+	}
+
+	const threadID = "thr-check-disagreed-1"
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', machine = 'box', t3_thread_id = ?, state = 'idle' WHERE id = ?`, threadID, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert an unrelated moving sibling PR babysit on the same session to prove
+	// tellCheck wakes the session immediately instead of holding for 5m in batchOrTell.
+	now := a.clockNow().UnixMilli()
+	var forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges ORDER BY id LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	prRes, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, created_at, updated_at)
+		VALUES (?, 'acme/app', 77, 'Sibling PR', 'https://forge/acme/app/pulls/77', 'open', 'other-branch', 'main', ?, ?)`, forgeID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	siblingPRID, _ := prRes.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO babysits(pr_id, owner_id, session_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		siblingPRID, a.admin.ID(), a.session, BabysitWatching, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a finished AuditCheck with 1 disagreed finding.
+	chkRes, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, title, instructions, models, status, purpose, request_key, session_id, blocking, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'main', 'check marks', 'check marks', '[]', ?, ?, ?, ?, 1, ?, ?, ?)`,
+		a.p.ID, forgeID, AuditDone, AuditCheck, "review-round:"+itoa64(round)+":check", a.session, a.admin.ID(), now-10_000, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkID, _ := chkRes.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+		VALUES (?, 1, 'Rejection contradicted by handler.go', 'internal/handler.go', 88, 'high', 'Nil check is still missing.', 'open')`, checkID); err != nil {
+		t.Fatal(err)
+	}
+	chk, err := a.s.auditRow(a.ctx, checkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Also insert an unrelated non-blocking batched notice (batch_until IS NOT NULL)
+	// to prove tellCheck while AwaitShipNews is open does not prematurely unbatch
+	// and push unrelated queued notices via T3.
+	batchedUntil := now + time.Hour.Milliseconds()
+	if _, err := a.s.db.W.Exec(`INSERT INTO session_messages(session_id, body, step_key, state, created_at, passive, blocking, batch_until)
+		VALUES (?, 'Sibling PR merged', 'babysit:77:merged', 'queued', ?, 0, 0, ?)`, a.session, now, batchedUntil); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. While AwaitShipNews is actively open, tellCheck queues check:<id>:done
+	//    without enqueuing a duplicate T3 JobMessage or flushing unrelated batched news.
+	endWait := a.s.openShipWait(a.session, held.ID)
+	a.s.tellCheck(a.ctx, chk)
+	if w := a.poll(a.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("tellCheck pushed JobMessage while AwaitShipNews was open: %+v", w.Job)
+	}
+	var siblingBatch sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT batch_until FROM session_messages WHERE step_key = 'babysit:77:merged'`).Scan(&siblingBatch); err != nil {
+		t.Fatal(err)
+	}
+	if !siblingBatch.Valid || siblingBatch.Int64 != batchedUntil {
+		t.Fatalf("unrelated batched notice lost batch_until during active ship wait: got %v, want %d", siblingBatch, batchedUntil)
+	}
+	checkKey := "check:" + itoa64(checkID) + ":" + AuditDone
+	if st, _ := a.messageState(checkKey); st != MessageQueued {
+		t.Fatalf("check message state while ship wait active = %q, want queued", st)
+	}
+	// Verify batch_until is NOT set (no 5m sibling babysit delay).
+	var batchUntil any
+	if err := a.s.db.R.QueryRow(`SELECT batch_until FROM session_messages WHERE step_key = ?`, checkKey).Scan(&batchUntil); err != nil {
+		t.Fatal(err)
+	}
+	if batchUntil != nil {
+		t.Fatalf("check message had batch_until = %v despite active ship disagreement, want NULL", batchUntil)
+	}
+
+	// 2. When AwaitShipNews lapses (e.g. --no-wait or wait timeout) without ack,
+	//    the completed T3 thread is woken immediately with the disagreed mark.
+	endWait()
+	a.setClock(a.clockNow().Add(shipWaitLinger + 2*time.Second))
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), box.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.shipWaitLapsed(a.ctx, a.session)
+
+	w := a.poll(a.admin, box, RunnerPoll{})
+	if w.Job == nil || w.Job.Kind != JobMessage {
+		t.Fatalf("expected box to claim T3 JobMessage for disagreed mark check, got %+v", w.Job)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(w.Job.Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.T3ThreadID != threadID || mj.CLI != "antigravity" || !strings.Contains(mj.Body, "disagrees with 1 mark") || !strings.Contains(mj.Body, "Rejection contradicted by handler.go") {
+		t.Fatalf("disagreed check MessageJob = %+v, want T3ThreadID + disagreed mark text", mj)
+	}
+
+	// 3. Idempotency: calling tellCheck again while the job is in flight (or
+	//    after completion) must NOT enqueue a second JobMessage.
+	a.s.tellCheck(a.ctx, chk)
+	if w2 := a.poll(a.admin, box, RunnerPoll{}); w2.Job != nil {
+		t.Fatalf("duplicate tellCheck while in flight enqueued second job: %+v", w2.Job)
+	}
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{
+		State:  "done",
+		Result: json.RawMessage(`{"delivered":true,"via":"t3","thread_id":"` + threadID + `"}`),
+	}); err != nil {
+		t.Fatalf("FinishRunnerJob: %v", err)
+	}
+	a.s.Wait()
+	if st, via := a.messageState(checkKey); st != MessageDelivered || via != "t3" {
+		t.Fatalf("after check wakeup done: state=%q via=%q, want delivered/t3", st, via)
+	}
+	a.s.tellCheck(a.ctx, chk)
+	if w3 := a.poll(a.admin, box, RunnerPoll{}); w3.Job != nil {
+		t.Fatalf("duplicate tellCheck after delivery enqueued second job: %+v", w3.Job)
+	}
+
+	// 4. Direct immediate wake (no AwaitShipNews open, e.g. --no-wait or already
+	//    completed T3 turn) even with a moving sibling PR babysit and an unrelated
+	//    batched notice: tellCheck -> deliverCheckMessage -> postToSession pushes
+	//    immediately without waiting for shipWaitLapsed or batchBlockingWait.
+	chkRes2, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, title, instructions, models, status, purpose, request_key, session_id, blocking, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'main', 'check marks 2', 'check marks 2', '[]', ?, ?, ?, ?, 1, ?, ?, ?)`,
+		a.p.ID, forgeID, AuditDone, AuditCheck, "review-round:"+itoa64(round)+":check:abc1234", a.session, a.admin.ID(), now-5_000, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkID2, _ := chkRes2.LastInsertId()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+		VALUES (?, 1, 'Fix missing guard in auth.go', 'internal/auth.go', 55, 'high', 'Guard was not added.', 'open')`, checkID2); err != nil {
+		t.Fatal(err)
+	}
+	chk2, err := a.s.auditRow(a.ctx, checkID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchedUntil2 := a.clockNow().Add(time.Hour).UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO session_messages(session_id, body, step_key, state, created_at, passive, blocking, batch_until)
+		VALUES (?, 'Another sibling notice', 'babysit:77:ready', 'queued', ?, 0, 0, ?)`, a.session, a.clockNow().UnixMilli(), batchedUntil2); err != nil {
+		t.Fatal(err)
+	}
+	a.s.tellCheck(a.ctx, chk2)
+	wDirect := a.poll(a.admin, box, RunnerPoll{})
+	if wDirect.Job == nil || wDirect.Job.Kind != JobMessage {
+		t.Fatalf("direct tellCheck without open AwaitShipNews did not immediately enqueue JobMessage: %+v", wDirect.Job)
+	}
+	var mjDirect MessageJob
+	if err := json.Unmarshal(wDirect.Job.Input, &mjDirect); err != nil {
+		t.Fatal(err)
+	}
+	if mjDirect.T3ThreadID != threadID || mjDirect.CLI != "antigravity" || !strings.Contains(mjDirect.Body, "Fix missing guard in auth.go") {
+		t.Fatalf("direct check MessageJob = %+v, want T3ThreadID + disagreed mark text", mjDirect)
+	}
+	var siblingBatch2 sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT batch_until FROM session_messages WHERE step_key = 'babysit:77:ready'`).Scan(&siblingBatch2); err != nil {
+		t.Fatal(err)
+	}
+	if !siblingBatch2.Valid || siblingBatch2.Int64 != batchedUntil2 {
+		t.Fatalf("unrelated batched notice lost batch_until on direct tellCheck: got %v, want %d", siblingBatch2, batchedUntil2)
 	}
 }

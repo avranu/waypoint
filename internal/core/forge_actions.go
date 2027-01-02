@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,19 +14,82 @@ import (
 
 // ActionRun is one workflow run.
 type ActionRun struct {
-	ID         int64     `json:"id"`
-	Index      int64     `json:"index_in_repo"`
-	Title      string    `json:"title"`
-	WorkflowID string    `json:"workflow_id"`
-	PrettyRef  string    `json:"prettyref"`
-	CommitSHA  string    `json:"commit_sha"`
-	Event      string    `json:"trigger_event"`
-	Status     string    `json:"status"`
-	Created    time.Time `json:"created"`
-	Started    time.Time `json:"started"`
-	Stopped    time.Time `json:"stopped"`
-	HTMLURL    string    `json:"html_url"`
-	Draft      runDraft  `json:"event_payload"`
+	ID          int64     `json:"id"`
+	Index       int64     `json:"index_in_repo"`
+	Title       string    `json:"title"`
+	WorkflowID  string    `json:"workflow_id"`
+	PrettyRef   string    `json:"prettyref"`
+	CommitSHA   string    `json:"commit_sha"`
+	Event       string    `json:"trigger_event"`
+	Status      string    `json:"status"`
+	Created     time.Time `json:"created"`
+	Started     time.Time `json:"started"`
+	Stopped     time.Time `json:"stopped"`
+	HTMLURL     string    `json:"html_url"`
+	Draft       runDraft  `json:"event_payload"`
+	EventHasPR  bool      `json:"-"` // event_payload carried a pull_request object
+	EventUrgent bool      `json:"-"` // pull_request.labels in event_payload had ci-urgent (WP-2851)
+}
+
+// UnmarshalJSON decodes an ActionRun and extracts both Draft and EventUrgent
+// from Forgejo's event_payload field so callers know the exact pull_request
+// title and labels the run started with (WP-849, WP-2851). Non-string values
+// (null, booleans from marshaled ActionRun values, inline objects, or
+// unreadable payloads) are tolerated rather than failing the decode.
+func (r *ActionRun) UnmarshalJSON(b []byte) error {
+	type alias ActionRun
+	var raw struct {
+		alias
+		Payload json.RawMessage `json:"event_payload"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*r = ActionRun(raw.alias)
+	trimmed := bytes.TrimSpace(raw.Payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var payloadBytes []byte
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(trimmed, &s) == nil {
+			payloadBytes = []byte(s)
+		}
+	case '{':
+		payloadBytes = trimmed
+	case 't', 'f':
+		var draft bool
+		if json.Unmarshal(trimmed, &draft) == nil {
+			r.Draft = runDraft(draft)
+		}
+		return nil
+	default:
+		return nil
+	}
+	if len(payloadBytes) == 0 {
+		return nil
+	}
+	var p struct {
+		PullRequest *struct {
+			Title  string `json:"title"`
+			Labels []struct {
+				Name string `json:"name"`
+			} `json:"labels"`
+		} `json:"pull_request"`
+	}
+	if json.Unmarshal(payloadBytes, &p) == nil && p.PullRequest != nil {
+		r.Draft = runDraft(strings.HasPrefix(p.PullRequest.Title, "WIP:"))
+		r.EventHasPR = true
+		for _, l := range p.PullRequest.Labels {
+			if strings.EqualFold(l.Name, CIUrgentLabel) {
+				r.EventUrgent = true
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // runDraft says a run was started for a draft pull request (WP-849). A run's

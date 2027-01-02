@@ -362,8 +362,11 @@ its pull request when that opens, by `wp ship` or on the forge; tagging a task
 later changes nothing already open, and a push or another ship doesn't bring
 back a label taken off. Waypoint
 makes the label in a repo that lacks it. Any other label added to a pull request runs nothing and cancels
-nothing (its checks skip as "label added, nothing to run"). Pushes, to main
-and the merge line's candidates, carry no labels and keep their usual runners.
+nothing (its checks skip as "label added, nothing to run"). Merge line
+candidates for a `ci-urgent` pull request or a confirmed base-recovery fixer
+push to `wp-queue/<base>/<number>-<id>-urgent` (WP-2851) so the workflow
+routes their push runs to `forgejo-ci-urgent` too; pushes to `main` and
+non-urgent candidates keep their usual runners.
 `wp pr show` and `wp pr ls` say when a pull request is urgent. The label also
 puts it ahead in its merge line and its babysit rounds ahead of the line
 (WP design note 357, "An urgent pull request cuts the line", WP-686).

@@ -266,6 +266,18 @@ function PoolCard({
                   Pauses at {pct(pauseAt)}
                 </div>
               )}
+              {pool.week_reset_at && (
+                <div
+                  title={`Allowance reset early from ${pool.week_reset_was !== undefined ? pct(pool.week_reset_was) : 'a higher level'} at ${new Date(pool.week_reset_at).toLocaleString()}; even pace measures from then`}
+                  className="mt-0.5 cursor-help text-xs text-subtle"
+                >
+                  Reset early
+                  {pool.week_reset_was !== undefined
+                    ? ` from ${pct(pool.week_reset_was)}`
+                    : ''}{' '}
+                  {relativeTime(pool.week_reset_at)}
+                </div>
+              )}
             </>
           ) : (
             <div title={poolSourceHint(pool.pool)} className="mt-1 cursor-help">
@@ -321,7 +333,15 @@ function PoolCard({
   )
 }
 
-export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: AutopilotLimits }) {
+export function Readings({
+  meter,
+  limits,
+  anyEnabled = true,
+}: {
+  meter: AutopilotMeter
+  limits: AutopilotLimits
+  anyEnabled?: boolean
+}) {
   const hourly = limits.max_hourly_usd ?? 0
   const quotaOff = !!meter.quota_off_until
   const spendOver = hourly > 0 && meter.hourly_usd >= hourly
@@ -346,12 +366,12 @@ export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: Aut
 
   return (
     <section aria-label="Readings" className="space-y-2">
-      <PauseBanner meter={meter} />
+      <PauseBanner meter={meter} anyEnabled={anyEnabled} />
       <div className="grid gap-2 sm:grid-cols-2">
         <Card
           icon={<Wallet />}
           title="Last hour"
-          tip="Spend at list price across all your sessions (Claude Code and Antigravity/Gemini) over the last 60 minutes"
+          tip="Claude Code spend at list price over the last 60 minutes (excludes flat-rate Antigravity, OpenCode, Codex, and Cursor sessions, which are governed by their own quota pools)"
         >
           <div className="mt-0.5 flex items-baseline gap-2">
             <Value>{usd(meter.hourly_usd)}</Value>
@@ -440,7 +460,13 @@ const quotaPause = (why: string) => !why.startsWith('the last hour')
  * Why autopilot is paused, with a way to turn the quota limits off for a
  * while; or, while they are off, until when, and a way to turn them back on.
  */
-function PauseBanner({ meter }: { meter: AutopilotMeter }) {
+function PauseBanner({
+  meter,
+  anyEnabled = true,
+}: {
+  meter: AutopilotMeter
+  anyEnabled?: boolean
+}) {
   const set = useSetAutopilot()
   const pop = usePopover()
   const setOff = (until: Date) =>
@@ -475,13 +501,18 @@ function PauseBanner({ meter }: { meter: AutopilotMeter }) {
         className="min-w-0 flex-1 basis-60"
         title={
           meter.paused_because
-            ? 'It resumes by itself when the reading drops back.'
+            ? anyEnabled
+              ? 'It resumes by itself when the reading drops back.'
+              : 'Autopilot is off in every project; your default limits would pause it if turned on (projects with custom limits may differ).'
             : 'Autopilot goes on whatever the quota reads; the hourly limit still holds.'
         }
       >
         {meter.paused_because ? (
           <>
-            <b className="font-medium">Autopilot is paused:</b> {meter.paused_because}
+            <b className="font-medium">
+              {anyEnabled ? 'Autopilot is paused:' : 'Would pause by your defaults if on:'}
+            </b>{' '}
+            {meter.paused_because}
           </>
         ) : (
           <>

@@ -249,3 +249,25 @@ func TestEffectiveBriefProjectEmptyOverride(t *testing.T) {
 		t.Errorf("the session's own review brief = %q", p)
 	}
 }
+
+func TestDefaultReviewTextAndAuditPromptReadOnlyToolGuidance(t *testing.T) {
+	for _, want := range []string{
+		"Read, Grep, Glob",
+		"do not attempt shell commands",
+		"parallel subagents",
+		"give each one slice of the change or one claim to check, and report only what survives the check",
+	} {
+		if !strings.Contains(DefaultReviewText, want) {
+			t.Errorf("DefaultReviewText missing %q", want)
+		}
+	}
+	if strings.Contains(DefaultReviewText, "and run the read-only command where you can run commands") {
+		t.Errorf("DefaultReviewText still contains unconditional read-only command instruction")
+	}
+	prompt := codeAuditPrompt(&CodeAudit{Target: "repo", Instructions: "Check."}, "")
+	for _, want := range []string{"Use only the read/search tools provided", "do not attempt shell commands if no shell tool is available"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("codeAuditPrompt missing %q", want)
+		}
+	}
+}

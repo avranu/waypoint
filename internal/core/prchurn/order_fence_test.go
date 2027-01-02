@@ -94,7 +94,11 @@ func TestChurnTextFromForgeIsInert(t *testing.T) {
 			t.Errorf("assessor reason %q is not inside the untrusted fence:\n%s", rep.Reasons[0], a)
 		}
 	}
-	if mandate := strings.Index(a, "Architectural diagnosis mandate"); mandate < closeIdx {
-		t.Errorf("assessor mandate must stay outside the untrusted fence:\n%s", a)
+	// Waypoint's own instructions follow the fence: inside it the model would
+	// read them as data.
+	for _, trusted := range []string{"Architectural diagnosis mandate", "Do NOT apply another incremental symptom patch", "wp pr diagnose 1 "} {
+		if i := strings.Index(a, trusted); i < closeIdx {
+			t.Errorf("assessor instruction %q is missing or inside the untrusted fence:\n%s", trusted, a)
+		}
 	}
 }

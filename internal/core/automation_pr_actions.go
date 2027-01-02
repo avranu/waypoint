@@ -178,8 +178,11 @@ func (c *StepCtx) freshPR(pr *PullRequest, checks bool) *PullRequest {
 // round that settles a conflict there must be able to push (WP-505). Source
 // code in a package called secrets is code, not a secret (WP-750).
 var protectedPaths = []string{
-	".github/**", ".forgejo/**", ".gitea/**", ".gitlab/**", ".waypoint/pre-push", ".circleci/**", ".woodpecker/**", ".gitlab-ci.yml", ".woodpecker.yml", ".drone.yml",
+	".github/**", ".forgejo/**", ".gitea/**", ".gitlab/**", "**/.waypoint/**", "**/.claude/**",
+	".circleci/**", ".woodpecker/**", ".gitlab-ci.yml", ".woodpecker.yml", ".drone.yml",
 	"Jenkinsfile", "azure-pipelines.yml",
+	"**/AGENTS.md", "**/CLAUDE.md", "**/REVIEW.md",
+	"**/.gitleaks.toml", "**/.gitleaksignore", "**/.coderabbit.yaml", "**/.coderabbit.yml",
 	"**/package-lock.json", "**/yarn.lock", "**/pnpm-lock.yaml", "**/bun.lock", "**/bun.lockb", "**/go.sum", "**/Cargo.lock", "**/poetry.lock",
 	"**/uv.lock", "**/Pipfile.lock", "**/Gemfile.lock", "**/composer.lock",
 	"**/.env", "**/.env.*", "!**/.env.example", "!**/.env.sample", "!**/.env.template", "!**/.env.dist",
@@ -783,14 +786,33 @@ func (c *StepCtx) fixCIGate(pr *PullRequest) string {
 	if err != nil {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it"
 	}
-	if pr.Agent != "" {
-		headRepo := headRepoOf(fp, pr.Repo)
-		if fp.fromFork || headRepo == "" || !strings.EqualFold(headRepo, pr.Repo) {
-			return "this pull request comes from a fork, and fixing CI pushes to a branch of the repository itself"
-		}
-		return ""
+	if pr.Outside {
+		return "this pull request is from outside and must be approved by a person before fixing CI"
 	}
-	return c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp)
+	if why := c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp); why != "" {
+		headRepo := headRepoOf(fp, pr.Repo)
+		inRepo := !fp.fromFork && headRepo != "" && strings.EqualFold(headRepo, pr.Repo)
+		if inRepo && optInAuthorAllowed(f, pr, fp) {
+			if pr.sessionID != 0 {
+				if ok, err := c.S.isVerifiedOpenerSession(c.Ctx, c.Automation.ProjectID, pr.sessionID); err == nil && ok {
+					return ""
+				}
+			}
+			if pr.ID != 0 {
+				if ok, err := c.S.isVerifiedWaypointOpenedPR(c.Ctx, c.Automation.ProjectID, pr.ID); err == nil && ok {
+					return ""
+				}
+			}
+			if botLogin := c.S.forgeBotLogin(c.Ctx, f); botLogin != "" && strings.EqualFold(fp.Author, botLogin) {
+				return ""
+			}
+			if ownLogin := c.S.forgeOwnLogin(c.Ctx, f); ownLogin != "" && strings.EqualFold(fp.Author, ownLogin) {
+				return ""
+			}
+		}
+		return why
+	}
+	return ""
 }
 
 func fixCI(c *StepCtx) error {
@@ -860,7 +882,7 @@ func fixCI(c *StepCtx) error {
 	for _, f := range failed {
 		names = append(names, f.Name)
 	}
-	out, err := c.RunAgent(agentSpec{Chain: chain, Prompt: ciFixPrompt(pr, failed, focus), Repo: repo, Base: pr.HeadRef, Branch: pr.HeadRef, Push: true,
+	out, err := c.RunAgent(agentSpec{Chain: chain, Prompt: ciFixPrompt(pr, failed, focus), Repo: repo, Base: pr.HeadRef, Branch: pr.HeadRef, Target: pr.BaseRef, Push: true,
 		Permission: AgentEditRun, Message: excerpt("Fix failing CI: "+strings.Join(names, ", "), 200), Label: c.Str("label"), Timeout: timeout, Protect: protectedPaths})
 	if err != nil {
 		return err
@@ -944,8 +966,13 @@ func init() {
 		Run: requestReviewers})
 
 	registerAction(ActionDef{Name: "retry_ci", Label: "Run the failed checks again", Group: "Pull request", Phrase: "run the failed checks again",
-		Doc:    "Ask the forge to run the pull request's failed checks again (GitHub, GitLab, and Forgejo from 17 on). Outputs Retried, how many runs (Forgejo: jobs) were asked to run again",
-		Params: []ParamDef{prParam}, Outputs: []OutputDef{{Name: "Retried", Type: "number"}},
+		Doc:    "Ask the forge to run the pull request's failed checks again (GitHub, GitLab, and Forgejo from 17 on). When the branch is behind its base and merges cleanly, updates the branch instead so CI runs on up-to-date code. Outputs Retried (how many runs/jobs were re-run), Updated (the branch was updated with its base), and Landed (its work was already on its base).",
+		Params: []ParamDef{prParam},
+		Outputs: []OutputDef{
+			{Name: "Retried", Type: "number", Doc: "how many runs (Forgejo: jobs) were asked to run again"},
+			{Name: "Updated", Type: "bool", Doc: "the branch was updated with its base instead of re-running the stale head"},
+			{Name: "Landed", Type: "bool", Doc: "its work was already on its base and is being finished"},
+		},
 		Run: func(c *StepCtx) error {
 			pr, err := c.PullRequest("pr")
 			if err != nil {
@@ -956,12 +983,36 @@ func init() {
 			if !ok || ferr != nil || f.token == "" {
 				return invalid("the forge has no API token, so Waypoint can't run checks again")
 			}
+			switch c.S.syncBranchBeforeRerun(c.Ctx, nil, pr, true) {
+			case syncUpdated:
+				c.Set("Retried", 0)
+				c.Set("Updated", true)
+				c.Set("Landed", false)
+				c.setPROutputs(pr)
+				return nil
+			case syncWaiting:
+				c.Set("Retried", 0)
+				c.Set("Updated", false)
+				c.Set("Landed", false)
+				c.setPROutputs(pr)
+				return nil
+			case syncLanded:
+				c.Set("Retried", 0)
+				c.Set("Updated", false)
+				c.Set("Landed", true)
+				c.setPROutputs(pr)
+				return nil
+			case syncConflict:
+				return invalid("%s#%d %s: resolve conflicts before re-running CI", pr.Repo, pr.Number, reasonConflict(pr.BaseRef))
+			}
 			c.S.noteCIActive(f.ID, pr.Repo) // a re-run sends no webhook
 			n, err := cl.RetryChecks(c.Ctx, f, pr.Repo, pr.HeadSHA)
 			if err != nil {
 				return err
 			}
 			c.Set("Retried", n)
+			c.Set("Updated", false)
+			c.Set("Landed", false)
 			c.setPROutputs(pr)
 			return nil
 		}})

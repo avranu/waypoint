@@ -7,6 +7,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const auditModelsSettingKey = "audit_models"
@@ -16,6 +18,35 @@ var (
 	antigravitySonnetAuditModel = AgentModel{CLI: assessorCLI, Model: "claude-sonnet-5-5-high"}
 	antigravityAuditModel       = AgentModel{CLI: assessorCLI, Model: assessorModel}
 )
+
+// isAntigravitySonnetModel reports whether m is an Antigravity Claude Sonnet
+// audit/fallback model (any version, e.g. claude-sonnet-5-5-high or 5-6-high).
+func isAntigravitySonnetModel(m AgentModel) bool {
+	return m.CLI == assessorCLI && strength.Parse(m.Model, "").Family == "sonnet"
+}
+
+// antigravitySonnetAuditModelFor returns the latest Claude Sonnet model
+// discovered on ownerID's Antigravity runners at high effort, falling back to antigravitySonnetAuditModel
+// when no runner has reported one (WP-2677).
+func (s *Service) antigravitySonnetAuditModelFor(ctx context.Context, ownerID int64) AgentModel {
+	return s.latestAntigravityModelFor(ctx, ownerID, "sonnet", antigravitySonnetAuditModel)
+}
+
+// latestAntigravityModelFor is the newest model of family that ownerID's online
+// Antigravity runners report, at high effort, or fallback when they report none.
+func (s *Service) latestAntigravityModelFor(ctx context.Context, ownerID int64, family string, fallback AgentModel) AgentModel {
+	if s == nil || ownerID <= 0 {
+		return fallback
+	}
+	id := s.latestDiscoveredModelForProvider(ctx, ownerID, "cli", assessorCLI, family)
+	if id == "" {
+		id = s.latestDiscoveredModelForProvider(ctx, ownerID, "t3", assessorCLI, family)
+	}
+	if id == "" {
+		return fallback
+	}
+	return AgentModel{CLI: assessorCLI, Model: id + "-high"}
+}
 
 // AuditModelSettings controls which models Waypoint tries for adversarial
 // audits (PR audits, footprint checks, pre-PR review rounds in auto mode, and

@@ -427,12 +427,120 @@ func (s *Service) withStackWait(ctx context.Context, q queryer, pr *PullRequest,
 	return append(out, w), nil
 }
 
+// stackRootChain resolves pr's open/draft stack ancestry (WP-ADR153, WP-ADR179).
+// It walks stackParent upward until reaching a kept/root branch or a non-open
+// parent, returning the root base branch name and the chain of open/draft
+// ancestors from root-most parent to direct parent. Cycle-safe and bounded.
+func (s *Service) stackRootChain(ctx context.Context, q queryer, pr *PullRequest) (rootBase string, ancestors []*PullRequest, err error) {
+	if pr == nil || pr.BaseRef == "" {
+		return "", nil, nil
+	}
+	cur := pr
+	seen := map[int64]bool{pr.ID: true}
+	var rev []*PullRequest
+	for range 16 {
+		kept, kerr := s.branchKept(ctx, q, cur.ForgeID, cur.Repo, cur.BaseRef)
+		if kerr != nil {
+			return cur.BaseRef, nil, kerr
+		}
+		if kept {
+			break
+		}
+		parent, perr := s.stackParent(ctx, q, cur)
+		if perr != nil {
+			return cur.BaseRef, nil, perr
+		}
+		if parent == nil || seen[parent.ID] {
+			break
+		}
+		if parent.State == "merged" {
+			// A historical PR that merged before cur even opened is not an
+			// active stack parent (matches withStackWait; 7319.5).
+			if endedBefore(parent, cur) {
+				break
+			}
+			// Parent already merged after cur opened (e.g., outside Waypoint or
+			// pending retarget); continue walking through its base so the child
+			// still resolves to the true root base instead of the stale parent
+			// head branch.
+			seen[parent.ID] = true
+			cur = parent
+			continue
+		}
+		if parent.State != "open" && parent.State != "draft" {
+			break
+		}
+		seen[parent.ID] = true
+		rev = append(rev, parent)
+		cur = parent
+	}
+	slices.Reverse(rev)
+	return cur.BaseRef, rev, nil
+}
+
+// rootLineOf returns the root base's merge line for pr, walking open stack
+// parents when pr is stacked on another open/draft pull request (WP-ADR153).
+func (s *Service) rootLineOf(ctx context.Context, pr *PullRequest) lineRef {
+	if pr == nil {
+		return lineRef{}
+	}
+	rootBase, _, err := s.stackRootChain(ctx, s.db.R, pr)
+	if err != nil || rootBase == "" {
+		return lineOf(pr)
+	}
+	return lineRef{forge: pr.ForgeID, repo: pr.Repo, base: rootBase}
+}
+
+// isEphemeralStackBranch reports whether ref.base is the head branch of an
+// open/draft non-fork pull request in the same repo and is not a kept/long-lived
+// branch (WP-ADR153, WP-ADR179).
+func (s *Service) isEphemeralStackBranch(ctx context.Context, ref lineRef) bool {
+	if ref.base == "" {
+		return false
+	}
+	if kept, err := s.branchKept(ctx, s.db.R, ref.forge, ref.repo, ref.base); err != nil || kept {
+		return false
+	}
+	var n int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ?
+		  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+		  AND state IN ('open','draft')`,
+		ref.forge, ref.repo, ref.base).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+// hasNonStackBlockingReason reports whether reasons contains any readiness hold
+// other than queueable holds (behind/auto-draft) or an open-parent stack wait.
+func (s *Service) hasNonStackBlockingReason(pr *PullRequest, reasons []string) bool {
+	for _, r := range reasons {
+		if queueableReason(pr, r) || isStackWait(r) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // mergeAfterUnread is mergeWaitReasons' answer when it couldn't read them.
 const mergeAfterUnread = "the pull requests it merges after couldn't be read"
 
 // mergeWaitReasons are pr's merge check reasons for the pull requests it
 // still waits for, and a note for a pair that waits both ways.
 func (s *Service) mergeWaitReasons(ctx context.Context, pr *PullRequest) (reasons, notes []string) {
+	return s.mergeWaitReasonsForLine(ctx, pr, nil)
+}
+
+// mergeWaitReasonsForLine is mergeWaitReasons that treats open stack-parent
+// waits whose parent PR is already settled in inLine as satisfied for root
+// merge-line candidate testing (WP-ADR153 pt 3, WP-ADR179). Non-stack explicit
+// merge_after waits are NOT waived because lineTopoExpand only guarantees
+// topological ordering for stack edges; direct merging (mergeNow /
+// withoutMergeWaits) still calls mergeWaitReasons(nil) so a child never merges
+// before its parent actually merges and retargets onto the root base.
+func (s *Service) mergeWaitReasonsForLine(ctx context.Context, pr *PullRequest, inLine map[int64]bool) (reasons, notes []string) {
 	waits, err := s.mergeAfter(ctx, s.db.R, pr)
 	if err != nil {
 		return []string{mergeAfterUnread}, nil
@@ -444,6 +552,9 @@ func (s *Service) mergeWaitReasons(ctx context.Context, pr *PullRequest) (reason
 		case w.Stack && w.State == "merged":
 			reasons = append(reasons, stackMergedReason(pr, w))
 		case !w.open():
+		case w.Stack && len(inLine) > 0 && inLine[w.PRID]:
+			// Stack parent is settled in the same root merge line and placed
+			// strictly ahead of pr by lineTopoExpand.
 		case w.Mutual && !w.Stack:
 			other := "a pull request in another project"
 			if !w.apart {

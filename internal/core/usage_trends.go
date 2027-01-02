@@ -228,6 +228,10 @@ func (s *Service) trendBuckets(ctx context.Context, sc *usageScope, book *priceB
 	return out, rows.Err()
 }
 
+// ScoutSpawnedByPrefix starts the spawned_by of a session wp scout launched;
+// the CLI id of the session it works for follows (WP-ADR129).
+const ScoutSpawnedByPrefix = "scout:"
+
 type runSpan struct {
 	issue      int64
 	start, end int64
@@ -254,7 +258,10 @@ const (
 
 // taskOf is the task an hour of a session was for, 0 for none.
 func (a *taskAttribution) taskOf(k sessKeyAt, hour int64) int64 {
-	spans := a.runs[k]
+	return taskOfSpans(a.runs[k], hour)
+}
+
+func taskOfSpans(spans []runSpan, hour int64) int64 {
 	if len(spans) == 0 {
 		return 0
 	}
@@ -275,6 +282,11 @@ func (a *taskAttribution) taskOf(k sessKeyAt, hour int64) int64 {
 	return spans[i].issue
 }
 
+type userSessKey struct {
+	userID           int64
+	machine, session string
+}
+
 // sessWhere is the person (and machine) condition on agent_sessions as col.
 func sessWhere(sc *usageScope, col string) (string, []any) {
 	where, args := "0", []any(nil)
@@ -292,9 +304,10 @@ func sessWhere(sc *usageScope, col string) (string, []any) {
 
 func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageScope) (*taskAttribution, error) {
 	a := &taskAttribution{runs: map[sessKeyAt][]runSpan{}, tasks: map[int64]trendTaskInfo{}}
+	byUser := map[userSessKey][]runSpan{}
 	where, args := sessWhere(sc, "s")
 	// #nosec G202 -- where is built from fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT s.machine, s.cli_id, r.issue_id, r.started_at, coalesce(r.ended_at, 0) FROM agent_runs r
+	rows, err := s.db.R.QueryContext(ctx, `SELECT s.user_id, s.machine, s.cli_id, r.issue_id, r.started_at, coalesce(r.ended_at, 0) FROM agent_runs r
 		JOIN agent_sessions s ON s.id = r.session_id
 		WHERE `+where+` AND r.started_at < ? AND coalesce(r.ended_at, ?) >= ? ORDER BY r.started_at, r.id`,
 		append(args, sc.to+runLead, sc.to, sc.from-runGrace)...)
@@ -303,9 +316,10 @@ func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageSc
 	}
 	ids := map[int64]bool{}
 	for rows.Next() {
+		var uid int64
 		var k sessKeyAt
 		var r runSpan
-		if err := rows.Scan(&k.machine, &k.session, &r.issue, &r.start, &r.end); err != nil {
+		if err := rows.Scan(&uid, &k.machine, &k.session, &r.issue, &r.start, &r.end); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -313,6 +327,8 @@ func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageSc
 			r.start = 1
 		}
 		a.runs[k] = append(a.runs[k], r)
+		uk := userSessKey{uid, k.machine, k.session}
+		byUser[uk] = append(byUser[uk], r)
 		ids[r.issue] = true
 	}
 	rows.Close()
@@ -323,16 +339,17 @@ func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageSc
 	// One with a run is read by its runs: that its run is older than the
 	// window does not make today's hours the task's (they are carry-over).
 	// #nosec G202 -- as above
-	rows, err = s.db.R.QueryContext(ctx, `SELECT s.machine, s.cli_id, s.issue_id FROM agent_sessions s
+	rows, err = s.db.R.QueryContext(ctx, `SELECT s.user_id, s.machine, s.cli_id, s.issue_id FROM agent_sessions s
 		WHERE `+where+` AND s.issue_id IS NOT NULL AND s.last_seen_at >= ?
 		AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = s.id)`, append(args, sc.from)...)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
+		var uid int64
 		var k sessKeyAt
 		var id int64
-		if err := rows.Scan(&k.machine, &k.session, &id); err != nil {
+		if err := rows.Scan(&uid, &k.machine, &k.session, &id); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -340,9 +357,16 @@ func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageSc
 			a.runs[k] = []runSpan{{issue: id}}
 			ids[id] = true
 		}
+		uk := userSessKey{uid, k.machine, k.session}
+		if len(byUser[uk]) == 0 {
+			byUser[uk] = []runSpan{{issue: id}}
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.attributeScouts(ctx, sc, a, byUser, ids); err != nil {
 		return nil, err
 	}
 	if err := s.loadTaskInfo(ctx, actor, ids, a.tasks); err != nil {
@@ -360,6 +384,65 @@ func (s *Service) taskAttribution(ctx context.Context, actor *Actor, sc *usageSc
 		a.runs[k] = kept
 	}
 	return a, nil
+}
+
+// attributeScouts gives a scout's session, which claims no task of its own,
+// the task its parent session was on when it started. Both sessions must belong
+// to the same user on the same machine, and the parent must be a real distinct
+// session owned by that user (preventing cross-user spawned_by claims in admin
+// who=all queries). a.runs holds the sessions with tasks of their own already.
+func (s *Service) attributeScouts(ctx context.Context, sc *usageScope, a *taskAttribution, byUser map[userSessKey][]runSpan, ids map[int64]bool) error {
+	where, args := sessWhere(sc, "s")
+	prefixPos := len(ScoutSpawnedByPrefix) + 1 // SQLite substr is 1-based
+	qargs := make([]any, 0, len(args)+4)
+	qargs = append(qargs, prefixPos)
+	qargs = append(qargs, args...)
+	qargs = append(qargs, ScoutSpawnedByPrefix+"%", ScoutSpawnedByPrefix, sc.from)
+	// #nosec G202 -- where is built from fixed conditions; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT s.user_id, s.machine, s.cli_id, p.cli_id, s.started_at
+		FROM agent_sessions s
+		JOIN agent_sessions p ON p.user_id = s.user_id AND p.machine = s.machine AND p.cli_id = substr(s.spawned_by, ?)
+		WHERE `+where+` AND s.spawned_by LIKE ? AND s.spawned_by != ? AND s.id != p.id
+		AND s.issue_id IS NULL AND s.last_seen_at >= ?
+		AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = s.id)`,
+		qargs...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var uid int64
+		var k sessKeyAt
+		var parentCLI string
+		var started int64
+		if err := rows.Scan(&uid, &k.machine, &k.session, &parentCLI, &started); err != nil {
+			return err
+		}
+		if id := taskAtSpans(byUser[userSessKey{uid, k.machine, parentCLI}], started); id != 0 && len(a.runs[k]) == 0 {
+			a.runs[k] = []runSpan{{issue: id}}
+			ids[id] = true
+		}
+	}
+	return rows.Err()
+}
+
+// taskAtSpans returns the task in spans active at exact timestamp at (ms),
+// falling back to the containing hour bucket when the run started slightly after.
+func taskAtSpans(spans []runSpan, at int64) int64 {
+	if len(spans) == 0 {
+		return 0
+	}
+	if spans[0].start == 0 {
+		return spans[0].issue
+	}
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].start > at }) - 1
+	if i >= 0 {
+		if r := spans[i]; r.end == 0 || r.end+runGrace >= at {
+			return r.issue
+		}
+		return 0
+	}
+	return taskOfSpans(spans, at-at%hourMillis)
 }
 
 // loadTaskInfo reads the tasks of ids the actor can see into into.

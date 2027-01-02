@@ -368,6 +368,14 @@ func TestAuditShowListsThePanelOfAnAuditThatDidNotEndDone(t *testing.T) {
 	if out := (&auditView{Status: "failed"}).unansweredPanel(); out != "" {
 		t.Errorf("an audit with no runs listed %q", out)
 	}
+	// Confirmed lead omitting ReadLine on the same file preserves the check's original line.
+	samePathRuns := []core.AuditHelperRun{{Check: "goals", State: "done", Leads: []core.PanelLead{
+		{ID: "goals.1", Title: "Check's title", Severity: "low", Path: "a.go", Line: 12, Problem: "check's problem", Confirmed: true,
+			ReadTitle: "Read title", ReadPath: "a.go", ReadLine: 0, ReadSeverity: "high", ReadProblem: "read problem", Evidence: "a.go:12 shows it"},
+	}}}
+	if out := (&auditView{Status: "failed", HelperRuns: samePathRuns}).unansweredPanel(); !strings.Contains(out, "a.go:12: Read title") {
+		t.Errorf("same-path omitted ReadLine lost original line:\n%s", out)
+	}
 }
 
 // An audit that left the gateway for its size says so where it is read, and
