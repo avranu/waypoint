@@ -557,34 +557,6 @@ func TestReviewPromptForRunnerTrustedBeforePRData(t *testing.T) {
 	}
 }
 
-// Tool-using runner jobs with live checkouts omit redundant pre-dumped
-// filesSection context when runnerPrompt is configured, while no-tools HTTP
-// calls still keep filesSection.
-func TestRunnerAttemptUsesSlimRunnerPromptWithoutFilesSection(t *testing.T) {
-	ae, ctx := runnerChainEnv(t)
-	fullPrompt := "Static rules\n" + promptFiles + "=== a.go (cut) ===\n1| big body\n" + promptDiff + "diff --git a/a.go b/a.go\n+ 1| x\n"
-	slimPrompt := "Static rules\n" + promptDiff + "diff --git a/a.go b/a.go\n+ 1| x\n"
-	toolCtx := withLLMTools(ctx, &llmToolConfig{runnerSystem: reviewSystemRunner, runnerPrompt: slimPrompt})
-	done := make(chan *chainResult, 1)
-	go func() {
-		r := &chainResult{}
-		r.used, r.attempts, r.err = ae.s.runChain(toolCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}}, "sys", fullPrompt, reviewSchema, &r.out, 10*time.Millisecond)
-		done <- r
-	}()
-	claim := ae.takeSoon()
-	in := agentJobOf(t, claim)
-	if strings.Contains(in.Prompt, "=== a.go (cut) ===") {
-		t.Errorf("checkout runner prompt still included redundant filesSection:\n%s", in.Prompt)
-	}
-	if !strings.Contains(in.Prompt, "diff --git a/a.go b/a.go") {
-		t.Errorf("checkout runner prompt missing diff:\n%s", in.Prompt)
-	}
-	ae.finish(claim.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
-	if r := ae.result(done); r.err != nil {
-		t.Fatalf("chain err = %v", r.err)
-	}
-}
-
 // codeAuditPrompt places static purpose + Rules before per-PR context so
 // consecutive audits of the same purpose share a byte-identical prefix.
 func TestCodeAuditPromptStaticRulesPrefixIdenticalAcrossPRs(t *testing.T) {

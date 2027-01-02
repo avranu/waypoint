@@ -94,7 +94,7 @@ func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompt
 	out[0] = s.reviewOnce(ctx, chains[0], prompts[0])
 	rest := ctx
 	if out[0].err == nil {
-		rest = withGatewayExclude(ctx, []string{out[0].model})
+		rest = mergeGatewayExclude(ctx, []string{out[0].model})
 	}
 	var wg sync.WaitGroup
 	for n := 1; n < len(chains); n++ {
