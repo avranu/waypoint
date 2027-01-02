@@ -8,7 +8,7 @@ import (
 
 func TestStructuredStageAuthorSessionMigration(t *testing.T) {
 	ctx := context.Background()
-	const mig = "0423_structured_stage_author_session.sql"
+	const mig = "0439_structured_stage_author_session.sql"
 	w, body := migrateBefore(ctx, t, mig)
 
 	exec := func(q string, args ...any) {
