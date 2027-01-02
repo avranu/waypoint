@@ -752,7 +752,7 @@ func (c *cli) codeqlPRLangs(dir string) (langs []string, why string) {
 	}
 	var report string
 	var rerr error
-	if _, logs, lerr := c.prLogs(d.ID, check.Name, true); lerr == nil && logs != nil && len(logs.Checks) == 1 && logs.Checks[0].Log != "" {
+	if _, logs, lerr := c.prLogs(d.ID, check.Name, true); lerr == nil && logs != nil && len(logs.Checks) == 1 && logs.Checks[0].From == "report" && logs.Checks[0].Error == "" && logs.Checks[0].Log != "" {
 		report = logs.Checks[0].Log
 	} else {
 		report, rerr = codeqlFetchReport(context.Background(), check.URL)

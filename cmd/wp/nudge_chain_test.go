@@ -283,9 +283,9 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 	}
 
 	// 6. The hook entry the installer writes for hookNudge (claudeHooks →
-	// addHookOpts → settings JSON) installs a matcher covering the expected
-	// Claude Code tools and matching nudgeTools — checked against the settings
-	// the installer actually produces, not against nudgeToolMatcher itself.
+	// addHookOpts → settings JSON) installs a matcher whose tools are exactly
+	// the ones isNudgeTool evaluates — checked against the settings the
+	// installer actually produces, not against nudgeToolMatcher itself.
 	var nudgeEntry *claudeHook
 	for i := range claudeHooks {
 		if claudeHooks[i].command == hookNudge {
@@ -313,12 +313,13 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 		t.Fatal("installed hookNudge group has no matcher")
 	}
 	tools := strings.Split(matcher, "|")
-	wantTools := []string{"Bash", "Read", "Monitor", "Grep", "Glob"}
-	if !slices.Equal(tools, wantTools) {
-		t.Errorf("installed matcher %q splits to %v, want %v", matcher, tools, wantTools)
-	}
 	if !slices.Equal(tools, nudgeTools) {
-		t.Errorf("installed matcher %q splits to %v, want nudgeTools %v", matcher, tools, nudgeTools)
+		t.Errorf("installed matcher %q splits to %v, want %v", matcher, tools, nudgeTools)
+	}
+	for _, tool := range tools {
+		if !isNudgeTool(tool) {
+			t.Errorf("installed matcher includes %q which isNudgeTool rejects", tool)
+		}
 	}
 }
 

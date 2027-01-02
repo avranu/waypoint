@@ -355,7 +355,6 @@ func TestStatusTransitionsAndDebounce(t *testing.T) {
 	if ev := hasEvent(x.events(), EvEnvStatus); ev == nil || ev.Data["status"] != EnvDegraded {
 		t.Errorf("degraded event: %+v", ev)
 	}
-	envSlow = old
 	f.delay.Store(0)
 	f.code.Store(302)
 	x.s.UpdateEnvironment(x.ctx, x.editor, d.ID, EnvironmentInput{ExpectedStatus: ptr(302)})

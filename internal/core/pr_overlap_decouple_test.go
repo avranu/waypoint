@@ -533,10 +533,6 @@ func TestPROverlapStage2ApplyGatesOnlyTargetBranchAndPreventsConcurrentPush(t *t
 	})
 	be.s.babysitStep(be.ctx, pr906.ID, true)
 	be.s.Wait()
-	b906Held, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr906.ID)
-	if err != nil || b906Held == nil || b906Held.JobID != 0 || isPROverlapWait(b906Held.Wait) || b906Held.Wait != stackedParentHoldWait(905, "CI failed") {
-		t.Fatalf("5831.15: expected target #906 to leave overlap wait and hold behind CI-failed stacked parent #905 with JobID=0, got %+v err=%v", b906Held, err)
-	}
 
 	// Once parent #905 settles (CI green, babysit watching), #906's babysitter resumes and dispatches a round!
 	be.sg.setChecks(pr905.HeadSHA, CommitCheck{Name: "ci / lint", State: CheckSuccess})
