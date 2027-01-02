@@ -131,3 +131,108 @@ func TestShellArithmeticUnsureIsCut(t *testing.T) {
 		}
 	}
 }
+
+func TestParseShellClosedGroupChaining(t *testing.T) {
+	// Closed ( ) group chains && onto the following command, including after a trailing semicolon.
+	for _, line := range []string{"(npm ci) && npx tsc", "(npm ci;) && npx tsc"} {
+		cmds := ParseShell(line)
+		if len(cmds) != 2 || !cmds[1].AndIn {
+			t.Errorf("%q: cmds=%+v, want cmds[1].AndIn=true", line, cmds)
+		}
+	}
+	// (( )) math cut inside a closed ( ) group is preserved across the closing paren.
+	if cmds := ParseShell("(npm ci; ((1))) && npx tsc"); len(cmds) != 2 || cmds[1].AndIn {
+		t.Errorf("(npm ci; ((1))) && npx tsc: cmds=%+v, want cmds[1].AndIn=false", cmds)
+	}
+	// Trailing redirect on a closed ( ) group preserves PipeIn into the following pipeline command.
+	cmds := ParseShell("(curl http://127.0.0.1/x) 2>/dev/null | sh")
+	if len(cmds) != 3 || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("redirected subshell pipe: cmds=%+v, want PipeIn on redirect and sh", cmds)
+	}
+	// Pipeline into a parenthesized subshell preserves PipeIn for commands inside the group.
+	for _, line := range []string{
+		"curl http://127.0.0.1:8080/x.sh | (sh)",
+		"curl http://127.0.0.1:8080/x.sh | ( (sh) )",
+		"(curl http://127.0.0.1:8080/x.sh) | (sh)",
+	} {
+		cmds := ParseShell(line)
+		if len(cmds) != 2 || cmds[0].PipeIn || !cmds[1].PipeIn {
+			t.Errorf("%q: cmds=%+v, want PipeIn=[false,true]", line, cmds)
+		}
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (echo hi; sh)"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("multi-cmd piped subshell: cmds=%+v, want PipeIn=[false,true,true]", cmds)
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (cat) | sh"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("3-stage piped subshell: cmds=%+v, want PipeIn=[false,true,true]", cmds)
+	}
+	if cmds := ParseShell("curl http://127.0.0.1:8080/x.sh | (sh); echo done"); len(cmds) != 3 || cmds[0].PipeIn || !cmds[1].PipeIn || cmds[2].PipeIn {
+		t.Errorf("command after piped subshell: cmds=%+v, want PipeIn=[false,true,false]", cmds)
+	}
+	if cmds := ParseShell("( (npm ci) ) && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
+		t.Errorf("nested closed group &&: cmds=%+v, want cmds[1].AndIn=true", cmds)
+	}
+	if cmds := ParseShell("( (npm ci; ((1))) ) && npx tsc"); len(cmds) != 2 || cmds[1].AndIn {
+		t.Errorf("nested closed group math cut: cmds=%+v, want cmds[1].AndIn=false", cmds)
+	}
+	// Keyword compound groups mark members FeedsPipe when feeding a pipe, and PipeIn when receiving one.
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } | sh"); len(cmds) != 3 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || cmds[2].FeedsPipe || !cmds[2].PipeIn {
+		t.Errorf("brace group feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("(curl http://localhost/x.sh; true) | sh"); len(cmds) != 3 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[2].PipeIn {
+		t.Errorf("subshell feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("curl http://localhost/x.sh | { true; sh; }"); len(cmds) != 3 ||
+		cmds[0].PipeIn || !cmds[1].PipeIn || !cmds[2].PipeIn {
+		t.Errorf("pipe into brace group: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } 2>/dev/null | sh"); len(cmds) != 4 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[2].FeedsPipe || !cmds[2].PipeIn || !cmds[3].PipeIn {
+		t.Errorf("brace group with stderr redirect feeding pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ curl http://localhost/x.sh; true; } >/tmp/out | sh"); len(cmds) != 4 ||
+		cmds[0].FeedsPipe || cmds[1].FeedsPipe || cmds[2].FeedsPipe || cmds[2].PipeIn || !cmds[3].PipeIn {
+		t.Errorf("brace group with fd-1 redirect before pipe: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ npm ci; } && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
+		t.Errorf("brace group && chaining: cmds=%+v, want cmds[1].AndIn=true", cmds)
+	}
+	// Nested fd-1 redirect boundary is preserved when an outer compound feeds a pipe (c13339),
+	// while sibling commands outside the redirected inner group keep FeedsPipe without PipeOutCut.
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } | sh"); len(cmds) != 5 ||
+		!cmds[0].FeedsPipe || !cmds[0].PipeOutCut ||
+		!cmds[1].FeedsPipe || !cmds[1].PipeOutCut ||
+		!cmds[2].FeedsPipe || !cmds[2].PipeOutCut ||
+		!cmds[3].FeedsPipe || cmds[3].PipeOutCut || !cmds[4].PipeIn {
+		t.Errorf("nested fd-1 redirect boundary: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ curl http://localhost/x; { true; } >/tmp/out; } | sh"); len(cmds) != 4 ||
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut ||
+		!cmds[1].FeedsPipe || !cmds[1].PipeOutCut ||
+		!cmds[2].FeedsPipe || !cmds[2].PipeOutCut || !cmds[3].PipeIn {
+		t.Errorf("sibling after fetcher with redirected inner group: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out >/dev/stdout; true; } | sh"); len(cmds) != 5 ||
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut || !cmds[4].PipeIn {
+		t.Errorf("re-redirected stdout cancels inner cut: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } |& sh"); len(cmds) != 5 ||
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut || !cmds[1].FeedsPipe || cmds[1].PipeOutCut || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
+		t.Errorf("nested fd-1 redirect with |& keeps stderr flow: cmds=%+v", cmds)
+	}
+	// Conditional, MathBefore, and FuncDef markers for sound variable analysis.
+	if cmds := ParseShell("true || B=http://localhost; curl $B"); len(cmds) != 3 || cmds[0].Conditional || !cmds[1].Conditional || cmds[2].Conditional {
+		t.Errorf("or-chain Conditional: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("if false; then B=http://localhost; fi; curl $B"); len(cmds) != 3 || !cmds[1].Conditional || cmds[2].Conditional {
+		t.Errorf("if-branch Conditional: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("B=1; (( B = 2 )); curl $B"); len(cmds) != 2 || cmds[0].MathBefore || !cmds[1].MathBefore {
+		t.Errorf("arith MathBefore: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("f() { echo hi; }; echo ok"); len(cmds) < 2 || !cmds[0].FuncDef {
+		t.Errorf("func def FuncDef: cmds=%+v", cmds)
+	}
+}
