@@ -124,7 +124,7 @@ const followUpTaskRule = "When filing a follow-up task, run `wp new` without `--
 // babysitters must verify locally with bounded commands, commit, and exit
 // cleanly rather than sitting in internal polling/Monitor loops waiting on
 // remote CI or background jobs (WP-2456).
-const noPollLoopRule = "Never poll or wait on remote CI/PR checks (`Monitor`, `ScheduleWakeup`, `sleep`, `while`/`until`, `wp pr wait`, `wp ci wait`); verify locally, commit, and exit cleanly—Waypoint watches CI on the server."
+const noPollLoopRule = "Never poll or wait on remote CI, PR checks, or background jobs (`Monitor`, `ScheduleWakeup`, `sleep`, `while`/`until` loops, `gh run watch`, `gh pr checks --watch`, `wp pr wait`, `wp ci wait`). Verify locally with bounded commands, commit, and exit cleanly: Waypoint pushes and watches CI/reviews on the server, and stops rounds that enter polling loops."
 
 // targetedReadRule reminds babysitter and assessor rounds to inspect diffs
 // and files selectively rather than dumping whole large files or unbounded

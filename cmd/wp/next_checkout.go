@@ -136,7 +136,7 @@ func (c *cli) collectCheckout(key string, wait func() error) nextCheckout {
 		if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
 			n := fmt.Sprintf("Warning: git is off (--no-git/WP_NO_GIT); verify this checkout is based on origin/%s (%s).", plan.RecommendedBase, plan.StackReason)
 			if hasBlockingStackBase(plan) {
-				n += fmt.Sprintf(" Blocking: confirm branch is based on origin/%s before editing.", plan.RecommendedBase)
+				n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
 			}
 			out.criticalNotes = append(out.criticalNotes, n)
 		}

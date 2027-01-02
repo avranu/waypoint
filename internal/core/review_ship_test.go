@@ -124,6 +124,9 @@ func TestShipReviewedCheckDisagrees(t *testing.T) {
 	if i, j, k := strings.Index(body, "<untrusted>"), strings.Index(body, "Problem of [x.1] Merge loses an update"), strings.Index(body, "</untrusted>"); i < 0 || i >= j || j >= k {
 		t.Errorf("the check's claims aren't inside the untrusted wrapping:\n%s", body)
 	}
+	if !regexp.MustCompile("`wp audit mark [0-9]+\\.[0-9]+ fixed -m ").MatchString(body) || !regexp.MustCompile("`wp audit mark [0-9]+\\.[0-9]+ rejected -m ").MatchString(body) {
+		t.Errorf("the message must give runnable wp audit mark commands for both fixed and rejected:\n%s", body)
+	}
 	if !regexp.MustCompile(`/audits/\d+`).MatchString(body) {
 		t.Errorf("the message has no link to the check:\n%s", body)
 	}

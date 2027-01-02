@@ -32,7 +32,7 @@ func TestReviewStartsOverWhenMoreWasCommitted(t *testing.T) {
 	if err != nil || res.Held == "" || res.Pull != nil {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
-	if res.Notice == "" || res.HeldNeedsAgent {
+	if !strings.Contains(res.Notice, "More was committed") || res.HeldNeedsAgent {
 		t.Errorf("notice = %q, held = %q (needsAgent=%v)", res.Notice, res.Held, res.HeldNeedsAgent)
 	}
 	if r := a.round(first); r.state != RoundInterrupted || a.reason(first) != roundRestarted {

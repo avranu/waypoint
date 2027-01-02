@@ -766,7 +766,7 @@ func TestFallbackStageAndAutoRecoveredBatchCounts(t *testing.T) {
 	if !strings.Contains(blindPrompt, "Focus on fixing the lock ordering") {
 		t.Fatalf("expected arbiter guidance note in blind prompt:\n%s", blindPrompt)
 	}
-	if strings.Contains(strings.ToLower(blindPrompt), "arbiter") || strings.Contains(strings.ToLower(blindPrompt), "gemini-4-neon") {
+	if strings.Contains(strings.ToLower(blindPrompt), "arbiter") || strings.Contains(strings.ToLower(blindPrompt), "gemini") {
 		t.Fatalf("blind prompt leaked arbiter identity or model:\n%s", blindPrompt)
 	}
 	if strings.Count(blindPrompt, "</untrusted>") != 1 {

@@ -178,7 +178,7 @@ func TestBabysitAndAssessorPromptsForbidInternalPollingLoops(t *testing.T) {
 		{"babysitPrompt", bp},
 		{"assessorPrompt", ap},
 	} {
-		for _, want := range []string{"Monitor", "sleep", "while`/`until", "verify locally", "exit cleanly", noPollLoopRule} {
+		for _, want := range []string{"Monitor", "sleep", "while`/`until", "background jobs", "gh run watch", "gh pr checks --watch", "Verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
 			if !strings.Contains(tc.prompt, want) {
 				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
 			}
