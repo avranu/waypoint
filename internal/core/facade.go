@@ -148,6 +148,21 @@ const (
 	EvStructuredStage  = stages.EvStageUpdated
 )
 
+// Kernel error sentinels and validation error helpers, re-exported so
+// internal/api and cmd/wp import only internal/core (WP-ADR151).
+var (
+	ErrNotFound     = kernel.ErrNotFound
+	ErrForbidden    = kernel.ErrForbidden
+	ErrUnauthorized = kernel.ErrUnauthorized
+	ErrConflict     = kernel.ErrConflict
+	ErrUnavailable  = kernel.ErrUnavailable
+)
+
+type InvalidError = kernel.InvalidError
+
+// IsInvalid reports whether err is a validation error.
+func IsInvalid(err error) bool { return kernel.IsInvalid(err) }
+
 type (
 	Actor           = kernel.Actor
 	AutomationRef   = kernel.AutomationRef

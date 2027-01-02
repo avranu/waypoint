@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -33,7 +34,60 @@ type Kernel struct {
 	stamps    []func(t *Tx, e *Event)
 	stages    []*Stage
 	batch     []BatchHandler
+	bg        bgGroup
 }
+
+// bgGroup tracks background goroutines for Kernel. Unlike sync.WaitGroup,
+// add(1) from zero is safe concurrently with wait so background work can start
+// while Wait is already blocking without a WaitGroup Add/Wait data race.
+type bgGroup struct {
+	mu sync.Mutex
+	n  int
+	ch chan struct{} // non-nil while n > 0; closed when n returns to 0
+}
+
+func (g *bgGroup) add(delta int) {
+	g.mu.Lock()
+	if g.n == 0 && delta > 0 {
+		g.ch = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		g.mu.Unlock()
+		panic("kernel: negative bgGroup counter")
+	}
+	if g.n == 0 && g.ch != nil {
+		close(g.ch)
+		g.ch = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *bgGroup) done() { g.add(-1) }
+
+func (g *bgGroup) wait() {
+	for {
+		g.mu.Lock()
+		ch := g.ch
+		g.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		<-ch
+	}
+}
+
+// Go starts f in a tracked background goroutine waited on by Wait (WP-ADR151).
+func (k *Kernel) Go(f func()) {
+	k.bg.add(1)
+	go func() {
+		defer k.bg.done()
+		f()
+	}()
+}
+
+// Wait blocks until all goroutines started with Go have returned (WP-ADR151).
+func (k *Kernel) Wait() { k.bg.wait() }
 
 // New returns a Kernel over d, on the real clock.
 func New(d *db.DB, log *slog.Logger) *Kernel {

@@ -5,6 +5,7 @@ import (
 	"go/token"
 	"go/types"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -493,14 +494,75 @@ func singleAssignments(pass *analysis.Pass, fd *ast.FuncDecl) map[types.Object]a
 	return out
 }
 
+// schemaSinkFact records the parameter indices of an exported function or
+// method under internal/core whose argument flows into runChain/runChainAt's
+// schema parameter, so SchemaChain follows cross-package callers once
+// internal/core/ai moves out (WP-2042).
+type schemaSinkFact struct {
+	Indices []int
+}
+
+func (*schemaSinkFact) AFact() {}
+func (f *schemaSinkFact) String() string {
+	parts := make([]string, len(f.Indices))
+	for i, idx := range f.Indices {
+		parts[i] = strconv.Itoa(idx)
+	}
+	return "schema_sink(" + strings.Join(parts, ",") + ")"
+}
+
 // SchemaChain: a model's strict mode rejects a JSON schema that leaves a
 // property out of required, and the answer fails only when the call is made
 // (WP-662, 10 days in production). schema_strict_test.go checks every schema
 // in llmSchemas; this checks that every schema sent to a model is in that map.
 var SchemaChain = &analysis.Analyzer{
-	Name: "schemachain",
-	Doc:  "every JSON schema passed to runChain must be in llmSchemas so the strict-mode test walks it (WP-662)",
-	Run:  runSchemaChain,
+	Name:      "schemachain",
+	Doc:       "every JSON schema passed to runChain must be in llmSchemas so the strict-mode test walks it (WP-662)",
+	Run:       runSchemaChain,
+	FactTypes: []analysis.Fact{new(schemaSinkFact)},
+}
+
+func isChainSeed(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || !underPkg(fn.Pkg().Path(), "internal/core") {
+		return false
+	}
+	switch fn.Name() {
+	case "runChain", "runChainAt", "RunChain", "RunChainAt":
+		return true
+	}
+	return false
+}
+
+func signatureParamIndex(fn *types.Func, name string) int {
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok {
+		return -1
+	}
+	params := sig.Params()
+	for i := 0; i < params.Len(); i++ {
+		if params.At(i).Name() == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func importedSchemaSinks(pass *analysis.Pass, fn *types.Func) []int {
+	if fn == nil || fn.Pkg() == nil || fn.Pkg() == pass.Pkg {
+		return nil
+	}
+	if pass.ImportObjectFact != nil {
+		var f schemaSinkFact
+		if pass.ImportObjectFact(fn, &f) && len(f.Indices) > 0 {
+			return f.Indices
+		}
+	}
+	if isChainSeed(fn) {
+		if i := signatureParamIndex(fn, "schema"); i >= 0 {
+			return []int{i}
+		}
+	}
+	return nil
 }
 
 func runSchemaChain(pass *analysis.Pass) (any, error) {
@@ -532,23 +594,6 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 			}
 		}
 	}
-	listed := map[types.Object]bool{}
-	if !hasTests && fastTestScanEnabled() {
-		hasTests = scanTestFilesForSchemaChain(pass, listed)
-	}
-	if !hasTests {
-		return nil, nil
-	}
-	if mapDecl != nil {
-		ast.Inspect(mapDecl.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				if obj := pass.TypesInfo.Uses[id]; pkgLevel(obj) {
-					listed[obj] = true
-				}
-			}
-			return true
-		})
-	}
 
 	type slot struct {
 		fn  *types.Func
@@ -565,7 +610,7 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 		return true
 	}
 	for fn, fd := range nonTest {
-		if fn.Name() == "runChain" || fn.Name() == "runChainAt" {
+		if isChainSeed(fn) {
 			if i := paramIndex(fd, "schema"); i >= 0 {
 				addSink(slot{fn, i})
 			}
@@ -584,7 +629,18 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 			if !ok {
 				return true
 			}
-			if c := callee(pass, call); c != nil && nonTest[c] != nil {
+			c := callee(pass, call)
+			if c == nil {
+				return true
+			}
+			if nonTest[c] != nil {
+				allCalls = append(allCalls, callSite{caller: fn, fd: fd, callee: c, call: call})
+				return true
+			}
+			if idxs := importedSchemaSinks(pass, c); len(idxs) > 0 {
+				for _, idx := range idxs {
+					addSink(slot{c, idx})
+				}
 				allCalls = append(allCalls, callSite{caller: fn, fd: fd, callee: c, call: call})
 			}
 			return true
@@ -618,6 +674,37 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 				}
 			}
 		}
+	}
+
+	// Export sink facts before checking hasTests so plain (non-test) dependency
+	// passes propagate schema sinks to importing packages.
+	if pass.ExportObjectFact != nil {
+		for fn := range nonTest {
+			if !fn.Exported() || len(sinkIdxs[fn]) == 0 {
+				continue
+			}
+			idxs := append([]int(nil), sinkIdxs[fn]...)
+			sort.Ints(idxs)
+			pass.ExportObjectFact(fn, &schemaSinkFact{Indices: idxs})
+		}
+	}
+
+	listed := map[types.Object]bool{}
+	if !hasTests && fastTestScanEnabled() {
+		hasTests = scanTestFilesForSchemaChain(pass, listed)
+	}
+	if !hasTests {
+		return nil, nil
+	}
+	if mapDecl != nil {
+		ast.Inspect(mapDecl.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				if obj := pass.TypesInfo.Uses[id]; pkgLevel(obj) {
+					listed[obj] = true
+				}
+			}
+			return true
+		})
 	}
 
 	r := newReporter(pass)
@@ -665,18 +752,38 @@ func paramObjectIndex(pass *analysis.Pass, fd *ast.FuncDecl, obj types.Object) i
 	return -1
 }
 
+// pkgLevelObject resolves a package-level identifier or qualified package
+// selector (pkg.Schema) to its package-level types.Object.
+func pkgLevelObject(pass *analysis.Pass, e ast.Expr) types.Object {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if obj := pass.TypesInfo.Uses[e]; pkgLevel(obj) {
+			return obj
+		}
+	case *ast.SelectorExpr:
+		if id, ok := ast.Unparen(e.X).(*ast.Ident); ok {
+			if _, isPkg := pass.TypesInfo.Uses[id].(*types.PkgName); isPkg {
+				if obj := pass.TypesInfo.Uses[e.Sel]; pkgLevel(obj) {
+					return obj
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // schemaObjects resolves a schema expression to the package-level schemas it
-// can be: a name, or a local assigned only from names. nil when it can be
-// anything else.
+// can be: a name (local or pkg.Name), or a local assigned only from names. nil
+// when it can be anything else.
 func schemaObjects(pass *analysis.Pass, fd *ast.FuncDecl, e ast.Expr) []types.Object {
+	if obj := pkgLevelObject(pass, e); obj != nil {
+		return []types.Object{obj}
+	}
 	id, ok := ast.Unparen(e).(*ast.Ident)
 	if !ok {
 		return nil
 	}
 	obj := pass.TypesInfo.Uses[id]
-	if pkgLevel(obj) {
-		return []types.Object{obj}
-	}
 	var out []types.Object
 	valid := true
 	found := false
@@ -698,12 +805,12 @@ func schemaObjects(pass *analysis.Pass, fd *ast.FuncDecl, e ast.Expr) []types.Ob
 				valid = false
 				continue
 			}
-			rhs, ok := ast.Unparen(as.Rhs[i]).(*ast.Ident)
-			if !ok || !pkgLevel(pass.TypesInfo.Uses[rhs]) {
+			rhsObj := pkgLevelObject(pass, as.Rhs[i])
+			if rhsObj == nil {
 				valid = false
 				continue
 			}
-			out = append(out, pass.TypesInfo.Uses[rhs])
+			out = append(out, rhsObj)
 		}
 		return true
 	})

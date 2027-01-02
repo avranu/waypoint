@@ -1282,18 +1282,6 @@ func (s *Service) UpdateUser(ctx context.Context, actor *kernel.Actor, id int64,
 	}
 	if len(sets) > 0 {
 		sets, args = append(sets, "updated_at = ?"), append(args, s.st.k.NowMS(), u.ID)
-		// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
-		if _, err := s.st.k.DB.W.ExecContext(ctx, `UPDATE users SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
-			if strings.Contains(err.Error(), "UNIQUE") {
-				return nil, kernel.Invalid("that username or email is already taken")
-			}
-			return nil, err
-		}
-		if p.Disabled != nil && *p.Disabled {
-			if _, err := s.st.k.DB.W.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, u.ID); err != nil {
-				return nil, err
-			}
-		}
 		var changes []string
 		if p.IsAdmin != nil && *p.IsAdmin != u.IsAdmin {
 			changes = append(changes, map[bool]string{true: "made " + u.Name() + " an admin", false: "removed " + u.Name() + "'s admin access"}[*p.IsAdmin])
@@ -1304,9 +1292,27 @@ func (s *Service) UpdateUser(ctx context.Context, actor *kernel.Actor, id int64,
 		if p.Username != nil && *p.Username != u.Username && actor.ID() != u.ID {
 			changes = append(changes, "renamed "+u.Username+" to "+*p.Username)
 		}
-		if len(changes) > 0 {
-			s.st.k.Audit(ctx, actor, kernel.AuditEntry{Action: "user.update", Category: kernel.AuditAccess, TargetType: "user", TargetID: u.ID, Target: u.Name(),
-				Detail: strings.Join(changes, ", ")})
+		err := s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+			// #nosec G202 -- only fixed column names and ? placeholders are joined in; values are bound
+			if _, err := t.ExecContext(ctx, `UPDATE users SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
+				if strings.Contains(err.Error(), "UNIQUE") {
+					return kernel.Invalid("that username or email is already taken")
+				}
+				return err
+			}
+			if p.Disabled != nil && *p.Disabled {
+				if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, u.ID); err != nil {
+					return err
+				}
+			}
+			if len(changes) > 0 {
+				t.Audit(kernel.AuditEntry{Action: "user.update", Category: kernel.AuditAccess, TargetType: "user", TargetID: u.ID, Target: u.Name(),
+					Detail: strings.Join(changes, ", ")})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	return s.st.ByID(ctx, s.st.k.DB.W, id)
@@ -1423,6 +1429,9 @@ func (s *Store) BootstrapInvite(ctx context.Context) (*UserLink, error) {
 
 // CalendarToken returns (creating if needed) the secret for the user's ICS feed.
 func (s *Service) CalendarToken(ctx context.Context, actor *kernel.Actor, rotate bool) (string, error) {
+	if actor == nil || actor.User == nil {
+		return "", kernel.ErrUnauthorized
+	}
 	var tok string
 	if err := s.st.k.DB.R.QueryRowContext(ctx, `SELECT calendar_token FROM users WHERE id = ?`, actor.ID()).Scan(&tok); err != nil {
 		return "", err

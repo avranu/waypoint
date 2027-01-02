@@ -621,6 +621,10 @@ func scanTestFilesForSchemaChain(pass *analysis.Pass, listed map[types.Object]bo
 	scope := pass.Pkg.Scope()
 	pkgPath := pass.Pkg.Path()
 	pkgName := pass.Pkg.Name()
+	importedPkgs := map[string]*types.Package{}
+	for _, imp := range pass.Pkg.Imports() {
+		importedPkgs[imp.Path()] = imp
+	}
 	for _, p := range files {
 		src, err := os.ReadFile(p) // #nosec G304 -- path comes from os.ReadDir on the package directory
 		if err != nil || !bytes.Contains(src, []byte("llmSchemas")) {
@@ -646,11 +650,19 @@ func scanTestFilesForSchemaChain(pass *analysis.Pass, listed map[types.Object]bo
 					switch m := n.(type) {
 					case *ast.SelectorExpr:
 						if id, ok := ast.Unparen(m.X).(*ast.Ident); ok {
-							if b, found := sc.lookup(id.Name); found && b.kind == bindImport && b.importPath == pkgPath {
-								if obj := scope.Lookup(m.Sel.Name); pkgLevel(obj) && obj.Exported() {
-									listed[obj] = true
+							if b, found := sc.lookup(id.Name); found && b.kind == bindImport {
+								if b.importPath == pkgPath {
+									if obj := scope.Lookup(m.Sel.Name); pkgLevel(obj) && obj.Exported() {
+										listed[obj] = true
+									}
+									return false
 								}
-								return false
+								if impPkg := importedPkgs[b.importPath]; impPkg != nil {
+									if obj := impPkg.Scope().Lookup(m.Sel.Name); pkgLevel(obj) && obj.Exported() {
+										listed[obj] = true
+									}
+									return false
+								}
 							}
 						}
 						// Walk X only; Sel is a field/method name, not a package-level identifier.

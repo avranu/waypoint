@@ -1,6 +1,7 @@
 package wplint
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -85,16 +86,63 @@ var serviceSideEffects = map[string]string{
 	"dispatch":        "event dispatch",
 }
 
-// WriteClosure keeps side effects out of a write transaction: a webhook,
-// notification, forge, HTTP or model call belongs in event dispatch after
-// t.emit (AGENTS.md, REVIEW.md). Inside Service.write it would run before the
-// commit, for a change that can still roll back, and hold SQLite's only
-// writer for the length of a network call. Helpers in internal/core are
-// followed.
+// writeEffectFact records that an exported function or method under
+// internal/core reaches a side effect that must not run inside a write
+// transaction (WP-2042).
+type writeEffectFact struct {
+	What string
+	Via  []string
+}
+
+func (*writeEffectFact) AFact() {}
+func (f *writeEffectFact) String() string {
+	return fmt.Sprintf("effect:%s(%s)", f.What, strings.Join(f.Via, "->"))
+}
+
+// writeNestedFact records that an exported function or method under
+// internal/core synchronously opens a write transaction (Kernel.Write,
+// Kernel.WriteSkip, Kernel.Audit, Service.write, or Service.audit), which
+// would deadlock SQLite's single-writer lock if called inside an outer write
+// transaction (WP-2042). GuardParam >= 0 means the nested write is skipped
+// when the GuardParam-th argument is already a *tx / *kernel.Tx.
+type writeNestedFact struct {
+	Via        []string
+	GuardParam int
+}
+
+func (*writeNestedFact) AFact() {}
+func (f *writeNestedFact) String() string {
+	if f.GuardParam >= 0 {
+		return fmt.Sprintf("nested_write(%s;guard=%d)", strings.Join(f.Via, "->"), f.GuardParam)
+	}
+	return fmt.Sprintf("nested_write(%s)", strings.Join(f.Via, "->"))
+}
+
+// writeSinkFact records that an exported function or method forwards its
+// ParamIdx-th parameter directly as a write-transaction closure.
+type writeSinkFact struct {
+	ParamIdx int
+}
+
+func (*writeSinkFact) AFact() {}
+func (f *writeSinkFact) String() string {
+	return fmt.Sprintf("write_sink(%d)", f.ParamIdx)
+}
+
+// WriteClosure keeps side effects and nested write transactions out of a write
+// transaction: a webhook, notification, forge, HTTP, SMTP, network dial or
+// model call belongs in event dispatch after t.emit (AGENTS.md, REVIEW.md),
+// and a nested Kernel.Write/WriteSkip/Audit or Service.write/audit deadlocks
+// SQLite's single-writer lock (WP-2042). Inside Service.write or Kernel.Write
+// a side effect would run before the commit, for a change that can still roll
+// back, and hold SQLite's only writer for the length of a network call.
+// Helpers in internal/core and packages under it are followed across package
+// boundaries via analysis facts.
 var WriteClosure = &analysis.Analyzer{
-	Name: "writeclosure",
-	Doc:  "no forge, notify, webhook, HTTP or model calls inside a Service.write closure; use t.emit and dispatch (REVIEW.md)",
-	Run:  runWriteClosure,
+	Name:      "writeclosure",
+	Doc:       "no forge, notify, webhook, HTTP, SMTP, network dial, model or nested write/audit calls inside a Service.write or Kernel.Write closure; use t.emit and dispatch (REVIEW.md)",
+	Run:       runWriteClosure,
+	FactTypes: []analysis.Fact{new(writeEffectFact), new(writeNestedFact), new(writeSinkFact)},
 }
 
 func directEffect(fn *types.Func) string {
@@ -112,6 +160,24 @@ func directEffect(fn *types.Func) string {
 			return "a process"
 		}
 		return ""
+	case p == "net/smtp":
+		recv := recvName(fn)
+		if recv == "Client" || (recv == "" && (fn.Name() == "Dial" || fn.Name() == "NewClient" || fn.Name() == "SendMail")) {
+			return "an SMTP call"
+		}
+		return ""
+	case p == "net":
+		recv := recvName(fn)
+		if (recv == "" || recv == "Dialer") && strings.HasPrefix(fn.Name(), "Dial") {
+			return "a network dial"
+		}
+		return ""
+	case p == "crypto/tls":
+		recv := recvName(fn)
+		if (recv == "" || recv == "Dialer") && strings.HasPrefix(fn.Name(), "Dial") {
+			return "a TLS dial"
+		}
+		return ""
 	case underPkg(p, "internal/core"):
 		if inPkg(p, "internal/core/email") && recvName(fn) == "Mailer" && fn.Name() == "Send" {
 			return "an email"
@@ -126,6 +192,19 @@ func directEffect(fn *types.Func) string {
 	return ""
 }
 
+// isKernelAudit says whether fn is (*kernel.Kernel).Audit, which opens its own
+// write transaction (unlike (*kernel.Tx).Audit, which writes inside the current
+// transaction).
+func isKernelAudit(fn *types.Func) bool {
+	return fn != nil && fn.Pkg() != nil && inKernel(fn.Pkg().Path()) && recvName(fn) == "Kernel" && fn.Name() == "Audit"
+}
+
+// isServiceAudit says whether fn is (*Service).audit, which delegates to
+// (*kernel.Kernel).Audit and opens its own write transaction.
+func isServiceAudit(fn *types.Func) bool {
+	return fn != nil && fn.Pkg() != nil && underPkg(fn.Pkg().Path(), "internal/core") && recvName(fn) == "Service" && fn.Name() == "audit"
+}
+
 // isWriteSink says whether fn runs a closure in a write transaction: a
 // Service's write (core's or a domain's) or (*kernel.Kernel).Write/WriteSkip.
 func isWriteSink(fn *types.Func) bool {
@@ -135,16 +214,187 @@ func isWriteSink(fn *types.Func) bool {
 	return fn.Name() == "write" && recvName(fn) == "Service" || isKernelWrite(fn)
 }
 
+// directNestedWrite names the SQLite write-transaction opener if calling fn
+// directly inside a write closure opens a second write transaction.
+func directNestedWrite(fn *types.Func) string {
+	switch {
+	case isKernelWrite(fn):
+		return "Kernel." + fn.Name()
+	case isKernelAudit(fn):
+		return "Kernel.Audit"
+	case fn != nil && fn.Name() == "write" && recvName(fn) == "Service":
+		return "Service.write"
+	case isServiceAudit(fn):
+		return "Service.audit"
+	}
+	return ""
+}
+
 func sinkName(fn *types.Func) string {
 	if recvName(fn) == "Kernel" {
 		return "Kernel." + fn.Name()
 	}
-	return "Service.write"
+	if fn.Name() == "write" && recvName(fn) == "Service" {
+		return "Service.write"
+	}
+	return fn.Name()
 }
 
 func isInterfaceMethod(fn *types.Func) bool {
 	sig, ok := fn.Type().(*types.Signature)
 	return ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type())
+}
+
+// isBackgroundSpawn says whether call runs its argument asynchronously on a
+// separate goroutine (Service.goBG, Kernel.Go), so a nested write inside it
+// will not deadlock the caller's transaction (though side effects still fire
+// before commit).
+func isBackgroundSpawn(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || !underPkg(fn.Pkg().Path(), "internal/core") {
+		return false
+	}
+	return (recvName(fn) == "Service" && fn.Name() == "goBG") ||
+		(inKernel(fn.Pkg().Path()) && recvName(fn) == "Kernel" && fn.Name() == "Go")
+}
+
+// isCallbackRunner says whether call synchronously invokes a callback argument
+// inside the transaction (Tx.Part, Tx.Defer, tx.Part, tx.Defer).
+func isCallbackRunner(fn *types.Func) bool {
+	if fn == nil || fn.Pkg() == nil || !underPkg(fn.Pkg().Path(), "internal/core") {
+		return false
+	}
+	recv := recvName(fn)
+	if recv != "Tx" && recv != "tx" {
+		return false
+	}
+	return fn.Name() == "Part" || fn.Name() == "Defer"
+}
+
+// funcValue returns the statically known *types.Func referenced by e as a
+// function or method value (e.g. f, pkg.F, s.m, (*S).M).
+func funcValue(pass *analysis.Pass, e ast.Expr) *types.Func {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		fn, _ := pass.TypesInfo.Uses[e].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		fn, _ := pass.TypesInfo.Uses[e.Sel].(*types.Func)
+		return fn
+	}
+	return nil
+}
+
+// localFuncTargets finds every *ast.FuncLit or *types.Func assigned to local
+// variable obj inside body (including transitive assignments between locals).
+func localFuncTargets(pass *analysis.Pass, body *ast.BlockStmt, obj types.Object) (lits []*ast.FuncLit, funcs []*types.Func) {
+	if body == nil || obj == nil || pkgLevel(obj) {
+		return nil, nil
+	}
+	visited := map[types.Object]bool{}
+	var collect func(target types.Object)
+	collect = func(target types.Object) {
+		if target == nil || visited[target] || pkgLevel(target) {
+			return
+		}
+		visited[target] = true
+		addExpr := func(rhs ast.Expr) {
+			rhs = ast.Unparen(rhs)
+			if lit, ok := rhs.(*ast.FuncLit); ok {
+				lits = append(lits, lit)
+				return
+			}
+			if fn := funcValue(pass, rhs); fn != nil {
+				funcs = append(funcs, fn)
+				return
+			}
+			if id, ok := rhs.(*ast.Ident); ok {
+				collect(pass.TypesInfo.Uses[id])
+			}
+		}
+		ast.Inspect(body, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.AssignStmt:
+				if len(n.Lhs) != len(n.Rhs) {
+					return true
+				}
+				for i, lhs := range n.Lhs {
+					id, ok := ast.Unparen(lhs).(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if pass.TypesInfo.Defs[id] == target || pass.TypesInfo.Uses[id] == target {
+						addExpr(n.Rhs[i])
+					}
+				}
+			case *ast.ValueSpec:
+				if len(n.Names) != len(n.Values) {
+					return true
+				}
+				for i, name := range n.Names {
+					if pass.TypesInfo.Defs[name] == target {
+						addExpr(n.Values[i])
+					}
+				}
+			}
+			return true
+		})
+	}
+	collect(obj)
+	return lits, funcs
+}
+
+// isTxType says whether t is a transaction pointer (*core.tx or *kernel.Tx),
+// i.e., a queryer that is already inside an open write transaction.
+func isTxType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if kernelNamed(t, "Tx") {
+		return true
+	}
+	if p, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Name() == "tx" && n.Obj().Pkg() != nil && underPkg(n.Obj().Pkg().Path(), "internal/core")
+}
+
+// txGuardParam returns the parameter index of a queryer parameter q that fd
+// guards with an early-return type assertion `if _, ok := q.(*tx); ok { ... return }`
+// (or `*kernel.Tx`), along with the end position of that guard statement, or
+// (-1, token.NoPos) if none.
+func txGuardParam(pass *analysis.Pass, fd *ast.FuncDecl) (int, token.Pos) {
+	if fd == nil || fd.Body == nil {
+		return -1, token.NoPos
+	}
+	for _, stmt := range fd.Body.List {
+		ifs, ok := stmt.(*ast.IfStmt)
+		if !ok || ifs.Init == nil || ifs.Else != nil || ifs.Body == nil || len(ifs.Body.List) == 0 {
+			continue
+		}
+		if _, isRet := ifs.Body.List[len(ifs.Body.List)-1].(*ast.ReturnStmt); !isRet {
+			continue
+		}
+		as, ok := ifs.Init.(*ast.AssignStmt)
+		if !ok || len(as.Rhs) != 1 || len(as.Lhs) != 2 {
+			continue
+		}
+		ta, ok := ast.Unparen(as.Rhs[0]).(*ast.TypeAssertExpr)
+		if !ok || ta.Type == nil || !isTxType(pass.TypesInfo.TypeOf(ta.Type)) {
+			continue
+		}
+		okIdent, ok1 := ast.Unparen(as.Lhs[1]).(*ast.Ident)
+		condIdent, ok2 := ast.Unparen(ifs.Cond).(*ast.Ident)
+		if !ok1 || !ok2 || okIdent.Name == "_" || okIdent.Name != condIdent.Name {
+			continue
+		}
+		if id, ok := ast.Unparen(ta.X).(*ast.Ident); ok {
+			if pi := paramObjectIndex(pass, fd, pass.TypesInfo.Uses[id]); pi >= 0 {
+				return pi, ifs.End()
+			}
+		}
+	}
+	return -1, token.NoPos
 }
 
 func runWriteClosure(pass *analysis.Pass) (any, error) {
@@ -154,32 +404,260 @@ func runWriteClosure(pass *analysis.Pass) (any, error) {
 	r := newReporter(pass)
 	decls := nonTestFuncDecls(pass)
 
+	// Step 1: discover write sinks (built-in, imported via fact, and local
+	// wrappers that forward a callback parameter to a write sink).
+	sinkIdx := map[*types.Func]int{}
+	for fn := range decls {
+		if isWriteSink(fn) {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Params().Len() > 0 {
+				sinkIdx[fn] = sig.Params().Len() - 1
+			}
+		}
+	}
+	lookupSink := func(fn *types.Func) (int, bool) {
+		if fn == nil {
+			return -1, false
+		}
+		if idx, ok := sinkIdx[fn]; ok {
+			return idx, true
+		}
+		if isWriteSink(fn) {
+			if sig, ok := fn.Type().(*types.Signature); ok && sig.Params().Len() > 0 {
+				return sig.Params().Len() - 1, true
+			}
+		}
+		if fn.Pkg() != nil && fn.Pkg() != pass.Pkg && pass.ImportObjectFact != nil {
+			var f writeSinkFact
+			if pass.ImportObjectFact(fn, &f) {
+				return f.ParamIdx, true
+			}
+		}
+		return -1, false
+	}
+	for changed := true; changed; {
+		changed = false
+		for fn, fd := range decls {
+			if _, ok := sinkIdx[fn]; ok {
+				continue
+			}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				c := callee(pass, call)
+				idx, ok := lookupSink(c)
+				if !ok || idx < 0 || idx >= len(call.Args) {
+					return true
+				}
+				arg := ast.Unparen(call.Args[idx])
+				if id, ok := arg.(*ast.Ident); ok {
+					if pi := paramObjectIndex(pass, fd, pass.TypesInfo.Uses[id]); pi >= 0 {
+						sinkIdx[fn] = pi
+						changed = true
+						return false
+					}
+				}
+				return true
+			})
+		}
+	}
+	if pass.ExportObjectFact != nil {
+		for fn, idx := range sinkIdx {
+			if fn.Exported() && !isKernelWrite(fn) {
+				pass.ExportObjectFact(fn, &writeSinkFact{ParamIdx: idx})
+			}
+		}
+	}
+
+	// Step 2: compute transitive side effects and nested-write reachability
+	// across the current package and imported packages under internal/core.
 	type reach struct {
 		what string
 		via  []string
 	}
+	type nestedReach struct {
+		via        []string
+		guardParam int // -1 if unconditional; >= 0 if skipped when that arg is *tx / *kernel.Tx
+	}
+	type nestedEdge struct {
+		callee *types.Func
+		call   *ast.CallExpr // nil for callback-value references
+		pos    token.Pos
+	}
+
 	effect := map[*types.Func]reach{}
-	calls := map[*types.Func][]*types.Func{}
+	effectCalls := map[*types.Func][]*types.Func{}
+
+	nested := map[*types.Func]nestedReach{}
+	nestedCalls := map[*types.Func][]nestedEdge{}
+
+	fnGuard := map[*types.Func]int{}
+	fnGuardEnd := map[*types.Func]token.Pos{}
 	for fn, fd := range decls {
-		if isWriteSink(fn) {
-			continue
+		gp, end := txGuardParam(pass, fd)
+		fnGuard[fn] = gp
+		fnGuardEnd[fn] = end
+	}
+
+	lookupEffect := func(fn *types.Func) (reach, bool) {
+		if fn == nil {
+			return reach{}, false
 		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			switch n := n.(type) {
-			case *ast.CallExpr:
-				c := callee(pass, n)
-				if what := directEffect(c); what != "" {
-					effect[fn] = reach{what: what, via: []string{fn.Name(), c.Name()}}
-				} else if c != nil && decls[c] != nil {
-					calls[fn] = append(calls[fn], c)
+		if e, ok := effect[fn]; ok {
+			return e, true
+		}
+		if fn.Pkg() != nil && fn.Pkg() != pass.Pkg && pass.ImportObjectFact != nil {
+			var f writeEffectFact
+			if pass.ImportObjectFact(fn, &f) {
+				return reach{what: f.What, via: f.Via}, true
+			}
+		}
+		return reach{}, false
+	}
+	lookupNested := func(fn *types.Func) (nestedReach, bool) {
+		if fn == nil {
+			return nestedReach{}, false
+		}
+		if nr, ok := nested[fn]; ok {
+			return nr, true
+		}
+		if fn.Pkg() != nil && fn.Pkg() != pass.Pkg && pass.ImportObjectFact != nil {
+			var f writeNestedFact
+			if pass.ImportObjectFact(fn, &f) {
+				return nestedReach{via: f.Via, guardParam: f.GuardParam}, true
+			}
+		}
+		return nestedReach{}, false
+	}
+
+	// setNested records a nested-write reach for fn. An unconditional reach
+	// (guardParam < 0) always wins over a guarded one.
+	setNested := func(fn *types.Func, nr nestedReach) bool {
+		if prev, ok := nested[fn]; ok {
+			if prev.guardParam < 0 || nr.guardParam >= 0 {
+				return false
+			}
+		}
+		nested[fn] = nr
+		return true
+	}
+
+	// guardForSite computes the guardParam for fn given a nested write at pos
+	// (after fn's own txGuardParam if any).
+	guardForSite := func(fn *types.Func, pos token.Pos) int {
+		if gp := fnGuard[fn]; gp >= 0 && pos > fnGuardEnd[fn] {
+			return gp
+		}
+		return -1
+	}
+
+	// propagateGuard computes whether a call from fn to a callee with
+	// calleeNR.guardParam is satisfied by a *tx argument, forwarded from a
+	// parameter of fn, or unconditional.
+	propagateGuard := func(fn *types.Func, fd *ast.FuncDecl, call *ast.CallExpr, pos token.Pos, calleeNR nestedReach) (int, bool) {
+		if calleeNR.guardParam < 0 {
+			return guardForSite(fn, pos), true
+		}
+		if call != nil && calleeNR.guardParam < len(call.Args) {
+			arg := ast.Unparen(call.Args[calleeNR.guardParam])
+			if isTxType(pass.TypesInfo.TypeOf(arg)) {
+				return -1, false // caller already passed a *tx / *kernel.Tx
+			}
+			if id, ok := arg.(*ast.Ident); ok {
+				if pi := paramObjectIndex(pass, fd, pass.TypesInfo.Uses[id]); pi >= 0 {
+					return pi, true
 				}
 			}
-			return true
-		})
+		}
+		return guardForSite(fn, pos), true
 	}
+
+	recordEffectTarget := func(fn, target *types.Func) {
+		if target == nil {
+			return
+		}
+		if _, done := effect[fn]; done {
+			return
+		}
+		if what := directEffect(target); what != "" {
+			effect[fn] = reach{what: what, via: []string{fn.Name(), target.Name()}}
+		} else if decls[target] != nil {
+			effectCalls[fn] = append(effectCalls[fn], target)
+		} else if e, ok := lookupEffect(target); ok {
+			effect[fn] = reach{what: e.what, via: append([]string{fn.Name()}, e.via...)}
+		}
+	}
+	recordNestedTarget := func(fn *types.Func, fd *ast.FuncDecl, target *types.Func, call *ast.CallExpr, pos token.Pos) {
+		if target == nil {
+			return
+		}
+		if name := directNestedWrite(target); name != "" {
+			setNested(fn, nestedReach{via: []string{fn.Name(), name}, guardParam: guardForSite(fn, pos)})
+		} else if _, isSink := lookupSink(target); isSink {
+			setNested(fn, nestedReach{via: []string{fn.Name(), target.Name()}, guardParam: guardForSite(fn, pos)})
+		} else if decls[target] != nil {
+			nestedCalls[fn] = append(nestedCalls[fn], nestedEdge{callee: target, call: call, pos: pos})
+		} else if nr, ok := lookupNested(target); ok {
+			if gp, reaches := propagateGuard(fn, fd, call, pos, nr); reaches {
+				setNested(fn, nestedReach{via: append([]string{fn.Name()}, nr.via...), guardParam: gp})
+			}
+		}
+	}
+
+	for fn, fd := range decls {
+		_, fnIsSink := sinkIdx[fn]
+		if !fnIsSink {
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				c := callee(pass, call)
+				recordEffectTarget(fn, c)
+				if isBackgroundSpawn(c) || isCallbackRunner(c) {
+					for _, arg := range call.Args {
+						if fv := funcValue(pass, arg); fv != nil {
+							recordEffectTarget(fn, fv)
+						}
+					}
+				}
+				return true
+			})
+		}
+		// Collect synchronous nested-write reachability (skipping go
+		// statements and background spawns, which run on another goroutine
+		// and cannot deadlock SQLite's single-writer lock).
+		if !fnIsSink && !isKernelAudit(fn) && !isServiceAudit(fn) {
+			ast.Inspect(fd.Body, func(m ast.Node) bool {
+				switch m := m.(type) {
+				case *ast.GoStmt:
+					return false
+				case *ast.CallExpr:
+					c := callee(pass, m)
+					if isBackgroundSpawn(c) {
+						return false
+					}
+					recordNestedTarget(fn, fd, c, m, m.Pos())
+					if isCallbackRunner(c) {
+						for _, arg := range m.Args {
+							if fv := funcValue(pass, arg); fv != nil {
+								recordNestedTarget(fn, fd, fv, nil, m.Pos())
+							}
+						}
+					}
+					if _, isSink := lookupSink(c); isSink {
+						return false
+					}
+				}
+				return true
+			})
+		}
+	}
+
 	for changed := true; changed; {
 		changed = false
-		for fn, callees := range calls {
+		for fn, callees := range effectCalls {
 			if _, done := effect[fn]; done {
 				continue
 			}
@@ -192,40 +670,136 @@ func runWriteClosure(pass *analysis.Pass) (any, error) {
 			}
 		}
 	}
-
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
-			continue
+	for changed := true; changed; {
+		changed = false
+		for fn, edges := range nestedCalls {
+			fd := decls[fn]
+			for _, edge := range edges {
+				nr, ok := nested[edge.callee]
+				if !ok {
+					continue
+				}
+				gp, reaches := propagateGuard(fn, fd, edge.call, edge.pos, nr)
+				if !reaches {
+					continue
+				}
+				if setNested(fn, nestedReach{via: append([]string{fn.Name()}, nr.via...), guardParam: gp}) {
+					changed = true
+				}
+			}
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
+	}
+
+	if pass.ExportObjectFact != nil {
+		for fn, e := range effect {
+			if fn.Exported() {
+				pass.ExportObjectFact(fn, &writeEffectFact{What: e.what, Via: e.via})
 			}
-			c := callee(pass, call)
-			if !isWriteSink(c) || len(call.Args) == 0 {
-				return true
+		}
+		for fn, nr := range nested {
+			if fn.Exported() {
+				pass.ExportObjectFact(fn, &writeNestedFact{Via: nr.via, GuardParam: nr.guardParam})
 			}
-			closure, ok := ast.Unparen(call.Args[len(call.Args)-1]).(*ast.FuncLit)
-			if !ok {
-				return true
+		}
+	}
+
+	// Step 3: inspect every write-sink call site in non-test files.
+	reportFuncTarget := func(pos token.Pos, call *ast.CallExpr, target *types.Func, sink string, checkNested bool) {
+		if target == nil {
+			return
+		}
+		if what := directEffect(target); what != "" {
+			r.report(pos, "%s (%s) inside %s runs before the commit: use t.emit and dispatch (events.go)", what, target.Name(), sink)
+		} else if e, ok := lookupEffect(target); ok {
+			r.report(pos, "%s reaches %s (%s) inside %s, before the commit: use t.emit and dispatch (events.go)", target.Name(), e.what, strings.Join(e.via, " → "), sink)
+		}
+		if !checkNested {
+			return
+		}
+		if name := directNestedWrite(target); name != "" {
+			r.report(pos, "nested write (%s) inside %s deadlocks SQLite's single-writer lock: pass the existing *Tx (or use t.Audit)", name, sink)
+		} else if _, isSink := lookupSink(target); isSink {
+			r.report(pos, "nested write (%s) inside %s deadlocks SQLite's single-writer lock: pass the existing *Tx (or use t.Audit)", target.Name(), sink)
+		} else if nr, ok := lookupNested(target); ok {
+			if nr.guardParam >= 0 && call != nil && nr.guardParam < len(call.Args) && isTxType(pass.TypesInfo.TypeOf(call.Args[nr.guardParam])) {
+				return
 			}
-			ast.Inspect(closure.Body, func(m ast.Node) bool {
-				if call, ok := m.(*ast.CallExpr); ok {
-					inner := callee(pass, call)
-					if what := directEffect(inner); what != "" {
-						r.report(call.Pos(), "%s (%s) inside %s runs before the commit: use t.emit and dispatch (events.go)", what, inner.Name(), sinkName(c))
-						return true
+			r.report(pos, "%s opens a nested write (%s) inside %s, deadlocking SQLite's single-writer lock: pass the existing *Tx (or use t.Audit)", target.Name(), strings.Join(nr.via, " → "), sink)
+		}
+	}
+
+	inspectClosureBody := func(body *ast.BlockStmt, sink string) {
+		var walk func(n ast.Node, inBG bool)
+		walk = func(n ast.Node, inBG bool) {
+			if n == nil {
+				return
+			}
+			ast.Inspect(n, func(m ast.Node) bool {
+				switch m := m.(type) {
+				case *ast.GoStmt:
+					walk(m.Call, true)
+					return false
+				case *ast.CallExpr:
+					inner := callee(pass, m)
+					if isBackgroundSpawn(inner) {
+						for _, arg := range m.Args {
+							if fv := funcValue(pass, arg); fv != nil {
+								reportFuncTarget(m.Pos(), nil, fv, sink, false)
+							} else {
+								walk(arg, true)
+							}
+						}
+						return false
 					}
-					if inner != nil {
-						if e, ok := effect[inner]; ok {
-							r.report(call.Pos(), "%s reaches %s (%s) inside %s, before the commit: use t.emit and dispatch (events.go)", inner.Name(), e.what, strings.Join(e.via, " → "), sinkName(c))
+					reportFuncTarget(m.Pos(), m, inner, sink, !inBG)
+					if isCallbackRunner(inner) {
+						for _, arg := range m.Args {
+							if fv := funcValue(pass, arg); fv != nil {
+								reportFuncTarget(m.Pos(), nil, fv, sink, !inBG)
+							}
 						}
 					}
 				}
 				return true
 			})
-			return false
+		}
+		walk(body, false)
+	}
+
+	for _, fd := range decls {
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			c := callee(pass, call)
+			idx, ok := lookupSink(c)
+			if !ok || idx < 0 || idx >= len(call.Args) {
+				return true
+			}
+			arg := ast.Unparen(call.Args[idx])
+			sname := sinkName(c)
+			switch a := arg.(type) {
+			case *ast.FuncLit:
+				inspectClosureBody(a.Body, sname)
+				return false
+			default:
+				if fv := funcValue(pass, a); fv != nil {
+					reportFuncTarget(call.Pos(), nil, fv, sname, true)
+					return true
+				}
+				if id, ok := a.(*ast.Ident); ok {
+					obj := pass.TypesInfo.Uses[id]
+					lits, funcs := localFuncTargets(pass, fd.Body, obj)
+					for _, lit := range lits {
+						inspectClosureBody(lit.Body, sname)
+					}
+					for _, fv := range funcs {
+						reportFuncTarget(call.Pos(), nil, fv, sname, true)
+					}
+				}
+			}
+			return true
 		})
 	}
 	return nil, nil

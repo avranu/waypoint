@@ -1,6 +1,17 @@
 package email
 
 import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -130,4 +141,248 @@ func TestConfiguredIsFalseWhenTheReadFails(t *testing.T) {
 	if m.Configured(e.Ctx) {
 		t.Error("configured with the database closed")
 	}
+}
+
+func TestParseRecipients(t *testing.T) {
+	if got, err := ParseRecipients("   "); err != nil || got != nil {
+		t.Errorf("empty: %v, %v; want nil, nil", got, err)
+	}
+	got, err := ParseRecipients("Alice <alice@example.com>, bob@example.com, \"Carol, Jr.\" <carol@example.com>")
+	if err != nil {
+		t.Fatalf("valid list: %v", err)
+	}
+	want := []string{"alice@example.com", "bob@example.com", "carol@example.com"}
+	if !slices.Equal(got, want) {
+		t.Errorf("ParseRecipients = %v, want %v", got, want)
+	}
+	for _, bad := range []string{"not-an-address", "a@example.com, bad", "<>"} {
+		if _, err := ParseRecipients(bad); !kernel.IsInvalid(err) {
+			t.Errorf("ParseRecipients(%q) = %v, want invalid", bad, err)
+		}
+	}
+}
+
+// selfSignedCert generates an ephemeral self-signed TLS cert for 127.0.0.1.
+func selfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// customSMTP starts a minimal fake SMTP server whose command replies can be
+// customized per test case.
+func customSMTP(t *testing.T, handler func(conn net.Conn)) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				handler(conn)
+			}(c)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestMailerSendTLSErrorAndProtocolPaths(t *testing.T) {
+	e := kerneltest.New(t)
+	m := NewMailer(e.K)
+
+	t.Run("invalid sender and recipient", func(t *testing.T) {
+		if err := m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: 25, Security: None, From: "not an address"}, "to@example.com", "s", "b", ""); !kernel.IsInvalid(err) {
+			t.Errorf("invalid From: %v, want invalid", err)
+		}
+		if err := m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: 25, Security: None, From: "wp@example.com"}, "bad\r\n@example.com", "s", "b", ""); !kernel.IsInvalid(err) {
+			t.Errorf("header injection To: %v, want invalid", err)
+		}
+		srv := emailtest.NewSMTP(t)
+		if err := m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: srv.Port(), Security: None, From: "wp@example.com"}, "not an address", "s", "b", ""); !kernel.IsInvalid(err) {
+			t.Errorf("invalid To: %v, want invalid", err)
+		}
+	})
+
+	t.Run("dial failure and canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(e.Ctx)
+		cancel()
+		err := m.Send(ctx, &Settings{Host: "127.0.0.1", Port: 1, Security: None, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp:") {
+			t.Errorf("canceled dial: %v, want smtp error", err)
+		}
+	})
+
+	t.Run("implicit TLS verifies certificate and rejects plain server", func(t *testing.T) {
+		cert := selfSignedCert(t)
+		ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					_, _ = conn.Write([]byte("220 tls-fake\r\n"))
+				}(c)
+			}
+		}()
+		tlsPort := ln.Addr().(*net.TCPAddr).Port
+		err = m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: tlsPort, Security: TLS, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp:") {
+			t.Errorf("self-signed implicit TLS: %v, want smtp TLS verification error", err)
+		}
+
+		// Plain TCP server with Security: TLS must fail TLS handshake.
+		plainSrv := emailtest.NewSMTP(t)
+		err = m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: plainSrv.Port(), Security: TLS, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp:") {
+			t.Errorf("plain server with TLS: %v, want smtp error", err)
+		}
+	})
+
+	t.Run("starttls unsupported and untrusted cert", func(t *testing.T) {
+		// emailtest.NewSMTP does not advertise STARTTLS.
+		plainSrv := emailtest.NewSMTP(t)
+		err := m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: plainSrv.Port(), Security: StartTLS, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp starttls:") {
+			t.Errorf("unsupported starttls: %v, want smtp starttls error", err)
+		}
+
+		// Server advertises STARTTLS and completes handshake with an untrusted self-signed cert.
+		cert := selfSignedCert(t)
+		port := customSMTP(t, func(conn net.Conn) {
+			r := bufio.NewReader(conn)
+			_, _ = conn.Write([]byte("220 fake\r\n"))
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmd := strings.ToUpper(strings.TrimSpace(line))
+				switch {
+				case strings.HasPrefix(cmd, "EHLO"):
+					_, _ = conn.Write([]byte("250-fake\r\n250 STARTTLS\r\n"))
+				case cmd == "STARTTLS":
+					_, _ = conn.Write([]byte("220 ready\r\n"))
+					tc := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+					_ = tc.Handshake()
+					return
+				default:
+					_, _ = conn.Write([]byte("250 ok\r\n"))
+				}
+			}
+		})
+		err = m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: port, Security: StartTLS, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp starttls:") {
+			t.Errorf("untrusted starttls cert: %v, want smtp starttls error", err)
+		}
+	})
+
+	t.Run("auth, rcpt, and data errors", func(t *testing.T) {
+		// Auth refused (note: smtp.PlainAuth requires TLS or localhost; 127.0.0.1 is localhost).
+		authPort := customSMTP(t, func(conn net.Conn) {
+			r := bufio.NewReader(conn)
+			_, _ = conn.Write([]byte("220 fake\r\n"))
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmd := strings.ToUpper(strings.TrimSpace(line))
+				switch {
+				case strings.HasPrefix(cmd, "EHLO"):
+					_, _ = conn.Write([]byte("250-fake\r\n250 AUTH PLAIN\r\n"))
+				case strings.HasPrefix(cmd, "AUTH"):
+					_, _ = conn.Write([]byte("535 5.7.8 authentication failed\r\n"))
+					return
+				default:
+					_, _ = conn.Write([]byte("250 ok\r\n"))
+				}
+			}
+		})
+		err := m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: authPort, Security: None, Username: "wp", Password: "bad", From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp login:") {
+			t.Errorf("auth failure: %v, want smtp login error", err)
+		}
+
+		// RCPT refused.
+		rcptPort := customSMTP(t, func(conn net.Conn) {
+			r := bufio.NewReader(conn)
+			_, _ = conn.Write([]byte("220 fake\r\n"))
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmd := strings.ToUpper(strings.TrimSpace(line))
+				switch {
+				case strings.HasPrefix(cmd, "EHLO"):
+					_, _ = conn.Write([]byte("250 fake\r\n"))
+				case strings.HasPrefix(cmd, "RCPT TO:"):
+					_, _ = conn.Write([]byte("550 5.1.1 user unknown\r\n"))
+					return
+				default:
+					_, _ = conn.Write([]byte("250 ok\r\n"))
+				}
+			}
+		})
+		err = m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: rcptPort, Security: None, From: "wp@example.com"}, "ghost@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "refused") {
+			t.Errorf("rcpt refusal: %v, want refused error", err)
+		}
+
+		// DATA refused.
+		dataPort := customSMTP(t, func(conn net.Conn) {
+			r := bufio.NewReader(conn)
+			_, _ = conn.Write([]byte("220 fake\r\n"))
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				cmd := strings.ToUpper(strings.TrimSpace(line))
+				switch {
+				case strings.HasPrefix(cmd, "EHLO"):
+					_, _ = conn.Write([]byte("250 fake\r\n"))
+				case cmd == "DATA":
+					_, _ = conn.Write([]byte("554 5.5.0 transaction failed\r\n"))
+					return
+				default:
+					_, _ = conn.Write([]byte("250 ok\r\n"))
+				}
+			}
+		})
+		err = m.Send(e.Ctx, &Settings{Host: "127.0.0.1", Port: dataPort, Security: None, From: "wp@example.com"}, "to@example.com", "s", "b", "")
+		if err == nil || !strings.Contains(err.Error(), "smtp:") {
+			t.Errorf("data refusal: %v, want smtp error", err)
+		}
+	})
 }

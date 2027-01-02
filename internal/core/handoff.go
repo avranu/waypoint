@@ -231,16 +231,16 @@ func finishedUnreturned(ctx context.Context, q queryer, i *Issue) (bool, error) 
 // reserveRelated reserves what wp batch would add to the task (up to 10).
 func (s *Service) reserveRelated(ctx context.Context, t *tx, actor *Actor, i *Issue, agent string) ([]*Issue, error) {
 	var ids []int64
-	task, err := s.agentTaskWith(ctx, actor, i.ID, false, "")
-	if err != nil || task == nil {
+	detail, err := s.GetIssue(ctx, actor, itoa64(i.ID))
+	if err != nil || detail == nil {
 		return nil, err
 	}
-	for _, r := range task.Issue.Relations {
+	for _, r := range detail.Relations {
 		if r.Kind != "blocks" && !r.Named && r.State != CatDone && r.State != CatCanceled {
 			ids = append(ids, r.Issue.ID)
 		}
 	}
-	for _, c := range task.Issue.Children {
+	for _, c := range detail.Children {
 		if !c.Closed() {
 			ids = append(ids, c.ID)
 		}
