@@ -124,10 +124,29 @@ function scanJsonCandidates(text, startIndex, parseBudgetRef) {
   };
 }
 
+function extractFencedBlocks(text) {
+  const blocks = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const open = text.indexOf('```', pos);
+    if (open === -1) break;
+    let bodyStart = open + 3;
+    if (text.slice(bodyStart, bodyStart + 4).toLowerCase() === 'json') {
+      bodyStart += 4;
+    }
+    const close = text.indexOf('```', bodyStart);
+    if (close === -1) break;
+    const block = text.slice(bodyStart, close).trim();
+    if (block) blocks.push(block);
+    pos = close + 3;
+  }
+  return blocks;
+}
+
 /**
  * Extracts a plain JSON object from a file (preferred) or trailing stdout text.
  * Rejects symlinks, arrays, primitives, and malformed JSON.
- * Strictly bounded to O(n) time even on adversarial/malformed brace input.
+ * Strictly bounded to O(n) time even on adversarial/malformed brace or fence input.
  */
 export function readOrExtractJsonObject(filePath, stdoutTail = '') {
   if (filePath) {
@@ -151,10 +170,8 @@ export function readOrExtractJsonObject(filePath, stdoutTail = '') {
 
   const parseBudgetRef = { remaining: Math.max(256 * 1024, text.length * 4) };
 
-  const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse();
-  for (const m of fenced) {
-    const block = m[1].trim();
-    if (!block) continue;
+  const fenced = extractFencedBlocks(text).reverse();
+  for (const block of fenced) {
     if (parseBudgetRef.remaining < block.length) break;
     parseBudgetRef.remaining -= block.length;
     try {

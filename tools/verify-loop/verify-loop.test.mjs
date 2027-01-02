@@ -3624,6 +3624,26 @@ test('c13126 config: relative --state-dir and rubric file resolve to absolute (i
       assert.ok(dstM && path.isAbsolute(dstM[1]), `mount dst must be absolute: ${spec}`);
     }
     cleanupSandboxHome(inv.sandboxHome);
+
+    // Relative prepareSandboxHome baseDir or omitted stateDir also resolves to absolute HOME/XDG env paths.
+    const relSb = prepareSandboxHome('rel-sb-base', '/tmp/c13126-home', { includeOpencodeAuth: false });
+    try {
+      assert.ok(path.isAbsolute(relSb.sbHome), `sbHome must be absolute, got ${relSb.sbHome}`);
+      assert.ok(path.isAbsolute(relSb.xdgConfig), `xdgConfig must be absolute, got ${relSb.xdgConfig}`);
+    } finally {
+      cleanupSandboxHome(relSb);
+    }
+    const invNoState = buildSandboxInvocation({
+      image: 'ubuntu:24.04',
+      containerName: 'c13126-nostate',
+      innerCmd: 'true',
+      innerArgs: [],
+      stepDir: 'rel-step-nostate',
+      hostHome: '/tmp/c13126-home',
+    });
+    const homeEnv = invNoState.args.find((a) => typeof a === 'string' && a.startsWith('HOME='));
+    assert.ok(homeEnv && path.isAbsolute(homeEnv.slice(5)), `HOME env must be absolute, got ${homeEnv}`);
+    cleanupSandboxHome(invNoState.sandboxHome);
   } finally {
     process.chdir(cwd);
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -3673,12 +3693,36 @@ test('c13128 contracts: brace scanning is bounded O(n) on pathological inputs, h
     ['unmatched open braces', '{'.repeat(16_000)],
     ['nested malformed braces', '{'.repeat(20_000) + 'x' + '}'.repeat(20_000)],
     ['deeply nested malformed JSON', '{"a":'.repeat(10_000) + 'BAD' + '}'.repeat(10_000)],
+    ['unclosed code fence with trailing spaces', '```' + ' '.repeat(80_000)],
   ]) {
     const started = Date.now();
     const res = readOrExtractJsonObject('', payload);
     const elapsed = Date.now() - started;
     assert.equal(res.ok, false, `${label} must fail closed`);
     assert.ok(elapsed < 500, `${label} must scan in bounded O(n) time, took ${elapsed}ms`);
+  }
+  {
+    const started = Date.now();
+    const res = readOrExtractJsonObject('', '```json\n{"final":true,"verdict":"FIRST"}\n```\n```JSON\n{"final":true,"verdict":"LAST"}\n```');
+    const elapsed = Date.now() - started;
+    assert.equal(res.ok, true);
+    assert.equal(res.source, 'stdout_fence');
+    assert.equal(res.value.verdict, 'LAST');
+    assert.ok(elapsed < 200);
+  }
+  {
+    // Sibling ReDoS guard: repeated `"after "` in a large request body must stay O(n).
+    const started = Date.now();
+    const det = evaluateDeterministicRequestRules({
+      request: {
+        title: 'Long body check',
+        body: 'after '.repeat(20_000),
+        safety: { verdict: 'clear', current: true },
+      },
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(det.shortCircuit, false);
+    assert.ok(elapsed < 500, `NON_PR_BLOCKER_OPS_RE must stay O(n), took ${elapsed}ms`);
   }
   {
     const started = Date.now();

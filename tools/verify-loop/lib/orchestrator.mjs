@@ -654,7 +654,11 @@ export async function runVerifyLoop({
         // Ignore secondary save failure.
       }
     }
-    saveHeartbeatAtomic(config.stateDir, null);
+    try {
+      saveHeartbeatAtomic(config.stateDir, null);
+    } catch {
+      // Ignore secondary cleanup failure so the original error propagates.
+    }
     throw err;
   } finally {
     unlock();

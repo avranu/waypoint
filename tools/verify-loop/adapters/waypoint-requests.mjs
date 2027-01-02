@@ -95,8 +95,9 @@ const BARE_PR_RE = /\b(?:PR|pull request)\s*#?(\d{1,6})\b/gi;
 const ISSUE_KEY_RE = /\b([A-Z]{2,8})-(\d{1,6})\b/g;
 const ADR_CODE_RE = /\b(?:[A-Z]{2,8}-)?ADR-?(\d{1,4})\b/gi;
 
+// Bound the span between `after` and `merges`/`deploys` so repeated `"after "` on a long line stays O(n).
 const NON_PR_BLOCKER_OPS_RE =
-  /\b(after\s+(?:pr\s*)?#?\d+|after\s+[A-Z]{2,8}-\d+|once\s+(?:pr\s*)?#?\d+|post-merge|after\s+.*\bmerges?\b|after\s+.*\bdeploys?\b|ready\s+to\s+deploy|deploy\s+(?:on|to|in)\b|provision\b|roll\s*out|rotate\b|delete\s+(?:obsolete|old|the)|configure\b|set\s*up\b|mail\s*gate|dns\b|secret\b|credential\b|api\s*key|token\b)/i;
+  /\b(after\s+(?:pr\s*)?#?\d+|after\s+[A-Z]{2,8}-\d+|once\s+(?:pr\s*)?#?\d+|post-merge|after\s+[^\n]{0,160}\b(?:merges?|deploys?)\b|ready\s+to\s+deploy|deploy\s+(?:on|to|in)\b|provision\b|roll\s*out|rotate\b|delete\s+(?:obsolete|old|the)|configure\b|set\s*up\b|mail\s*gate|dns\b|secret\b|credential\b|api\s*key|token\b)/i;
 
 const PR_LIFECYCLE_PHRASE_RE =
   /\b(merge|review\s+and\s+merge|close\s+pr|squash|re-?run|codeql|gitleaks|ci\s+(?:job|check|report|log)|paste\s+the\s+failed|audit\s+waiver|can't\s+merge\s+until|babysit|superseded)\b/i;

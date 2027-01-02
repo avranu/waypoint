@@ -176,8 +176,10 @@ export function prepareSandboxHome(baseDir, hostHome = os.homedir(), options = {
   const includeOpencodeAuth =
     typeof options === 'boolean' ? options : (options?.includeOpencodeAuth ?? true);
   const forHostMode = typeof options === 'boolean' ? false : Boolean(options?.forHostMode ?? false);
-  fs.mkdirSync(baseDir, { recursive: true });
-  const sbHome = fs.mkdtempSync(path.join(baseDir, 'sb-'));
+  const resolvedBaseDir = path.resolve(baseDir);
+  const resolvedHostHome = path.resolve(hostHome);
+  fs.mkdirSync(resolvedBaseDir, { recursive: true });
+  const sbHome = fs.mkdtempSync(path.join(resolvedBaseDir, 'sb-'));
   const xdgConfig = path.join(sbHome, 'xdg-config');
   const xdgData = path.join(sbHome, 'xdg-data');
   const xdgCache = path.join(sbHome, 'xdg-cache');
@@ -204,7 +206,7 @@ export function prepareSandboxHome(baseDir, hostHome = os.homedir(), options = {
   // auth.json directly at xdgData/opencode/auth.json (0400) — never a stub.
   if (forHostMode) {
     try {
-      const hostOpencodeConfig = path.join(hostHome, '.config', 'opencode');
+      const hostOpencodeConfig = path.join(resolvedHostHome, '.config', 'opencode');
       if (fs.existsSync(hostOpencodeConfig)) {
         copyDirRecursive(hostOpencodeConfig, path.join(xdgConfig, 'opencode'));
       }
@@ -212,7 +214,7 @@ export function prepareSandboxHome(baseDir, hostHome = os.homedir(), options = {
       // Best-effort copy.
     }
     if (includeOpencodeAuth) {
-      const hostAuth = path.join(hostHome, '.local', 'share', 'opencode', 'auth.json');
+      const hostAuth = path.join(resolvedHostHome, '.local', 'share', 'opencode', 'auth.json');
       if (fs.existsSync(hostAuth)) {
         try {
           const target = path.join(xdgData, 'opencode', 'auth.json');
@@ -232,10 +234,10 @@ export function prepareSandboxHome(baseDir, hostHome = os.homedir(), options = {
   // is not copied at all.
   let authFile = null;
   if (includeOpencodeAuth) {
-    const hostAuth = path.join(hostHome, '.local', 'share', 'opencode', 'auth.json');
+    const hostAuth = path.join(resolvedHostHome, '.local', 'share', 'opencode', 'auth.json');
     if (fs.existsSync(hostAuth)) {
       try {
-        authFile = path.join(baseDir, `${path.basename(sbHome)}-auth.json`);
+        authFile = path.join(resolvedBaseDir, `${path.basename(sbHome)}-auth.json`);
         fs.copyFileSync(hostAuth, authFile);
         fs.chmodSync(authFile, 0o400);
         const authStub = path.join(xdgData, 'opencode', 'auth.json');
@@ -318,7 +320,7 @@ export function buildSandboxInvocation({
   }
   const validatedNetworkMode = validateNetworkMode(networkMode);
   const resolvedStepDir = path.resolve(stepDir);
-  const resolvedStateDir = stateDir ? path.resolve(stateDir) : '';
+  const resolvedStateDir = stateDir ? path.resolve(stateDir) : path.dirname(resolvedStepDir);
   const resolvedHostHome = path.resolve(hostHome);
   const resolvedWorkdir = workdir ? path.resolve(workdir) : resolvedStepDir;
   const resolvedRubricFile = rubricExtensionsFile ? path.resolve(rubricExtensionsFile) : '';
