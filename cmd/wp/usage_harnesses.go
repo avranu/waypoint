@@ -258,6 +258,10 @@ func discoverReportUsageFiles(dir string, since time.Duration) ([]usageFile, err
 		all = append(all, gem...)
 		otherFound = true
 	}
+	if piFiles := discoverPiUsageFiles(home, since); len(piFiles) > 0 {
+		all = append(all, piFiles...)
+		otherFound = true
+	}
 	if dbPath := openCodeDBPath(); dbPath != "" {
 		if fi, err := os.Stat(dbPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- local OpenCode DB path
 			all = append(all, usageFile{
@@ -298,6 +302,11 @@ func hasNonClaudeHarnessRoot(home string) bool {
 	}
 	if p := openCodeDBPath(); p != "" {
 		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- local OpenCode DB
+			return true
+		}
+	}
+	if pdir := piSessionRoot(home); pdir != "" {
+		if fi, err := os.Stat(pdir); err == nil && fi.IsDir() { // #nosec G703 -- local Pi sessions dir
 			return true
 		}
 	}
@@ -836,6 +845,17 @@ func newestHarnessSessionAtCwd(cwd string) string {
 			}
 		}
 	}
+
+	// 6. Pi coding agent
+	if piFiles := discoverPiUsageFiles(home, 0); len(piFiles) > 0 {
+		for _, f := range piFiles {
+			if pCwd := piCwdOfFile(f.Path); pCwd != "" && filepath.Clean(pCwd) == cleanCwd {
+				if fi, err := os.Lstat(f.Path); err == nil { // #nosec G703 -- local Pi session file
+					consider(f.Path, fi.ModTime())
+				}
+			}
+		}
+	}
 	return best
 }
 
@@ -972,6 +992,8 @@ func harnessOfTranscriptPath(p string) string {
 			return "codex"
 		case "opencode":
 			return "opencode"
+		case "pi":
+			return "pi"
 		}
 	}
 	slash := filepath.ToSlash(p)
@@ -1009,6 +1031,8 @@ func harnessOfTranscriptPath(p string) string {
 					return "codex"
 				case env.Type == "opencode_session" || env.Type == "opencode_message" || env.Type == "opencode_part":
 					return "opencode"
+				case env.Type == "session":
+					return "pi"
 				case env.Type == "gemini" || env.Tokens != nil || (env.SessionID != "" && len(env.Messages) > 0):
 					return "gemini-cli"
 				case env.Type == "summary" || env.Type == "progress" || env.Type == "file-history-snapshot" || env.UUID != "":
@@ -2611,6 +2635,8 @@ func (t *burnTree) readHarnessSessionFile(path, harnessName string, prices []bur
 		return parseGeminiCLIHarnessFile(f, emit)
 	case "opencode":
 		return parseOpenCodeJSONLFile(f, emit)
+	case "pi":
+		return parsePiHarnessFile(f, emit)
 	}
 	return nil
 }

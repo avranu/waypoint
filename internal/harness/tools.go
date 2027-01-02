@@ -23,6 +23,8 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return normalizeCodexTool(rawTool, rawArgs)
 	case "opencode":
 		return normalizeOpenCodeTool(rawTool, rawArgs)
+	case "pi":
+		return normalizePiTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
@@ -1100,4 +1102,88 @@ func appendUniquePaths(dst []string, more ...string) []string {
 		}
 	}
 	return dst
+}
+
+func normalizePiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "bash", "powershell":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "CommandLine"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "cwd"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "run_in_background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read":
+		out := map[string]any{}
+		if p := firstString(args, "path", "file_path"); p != "" {
+			out["file_path"] = p
+		}
+		if offset, ok := firstInt(args, "offset"); ok && offset > 0 {
+			out["offset"] = offset
+		}
+		if limit, ok := firstInt(args, "limit"); ok && limit > 0 {
+			out["limit"] = limit
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "write":
+		out := map[string]any{}
+		if p := firstString(args, "path", "file_path"); p != "" {
+			out["file_path"] = p
+		}
+		if c, ok := lookupString(args, "content"); ok {
+			out["content"] = c
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "edit":
+		out := map[string]any{}
+		if p := firstString(args, "path", "file_path"); p != "" {
+			out["file_path"] = p
+		}
+		if oldStr, ok := lookupString(args, "oldText", "old_string"); ok {
+			out["old_string"] = oldStr
+		}
+		if newStr, ok := lookupString(args, "newText", "new_string"); ok {
+			out["new_string"] = newStr
+		}
+		if rawEdits, ok := args["edits"].([]any); ok && len(rawEdits) > 0 {
+			normEdits := make([]map[string]any, 0, len(rawEdits))
+			for _, item := range rawEdits {
+				cm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				ne := map[string]any{}
+				if p := firstString(cm, "path", "file_path"); p != "" {
+					ne["file_path"] = p
+				} else if topPath, ok := out["file_path"].(string); ok {
+					ne["file_path"] = topPath
+				}
+				if oldStr, ok := lookupString(cm, "oldText", "old_string"); ok {
+					ne["old_string"] = oldStr
+				}
+				if newStr, ok := lookupString(cm, "newText", "new_string"); ok {
+					ne["new_string"] = newStr
+				}
+				normEdits = append(normEdits, ne)
+			}
+			if len(normEdits) > 0 {
+				out["edits"] = normEdits
+			}
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "grep", "wp_code":
+		return ToolGrep, rawArgs
+	case "find", "ls":
+		return ToolGlob, rawArgs
+	case "subagent", "independent_verify":
+		return ToolAgent, rawArgs
+	default:
+		return rawTool, rawArgs
+	}
 }

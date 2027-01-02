@@ -578,6 +578,7 @@ var (
 		geminiAdapter{},
 		codexAdapter{},
 		opencodeAdapter{},
+		piAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -615,6 +616,14 @@ var (
 				return g("CODEX_SANDBOX") != "" || g("CODEX_SANDBOX_NETWORK_DISABLED") != ""
 			},
 		},
+		{
+			Name:          "pi",
+			Label:         "Pi",
+			AgentIdentity: "pi",
+			Detect: func(g func(string) string) bool {
+				return g("PI_CODING_AGENT") != "" || g("PI_HARNESS") != "" || g("PI_SESSION_ID") != ""
+			},
+		},
 	}
 
 	agentByCLI = map[string]string{
@@ -625,6 +634,7 @@ var (
 		"codex":       "openai/codex",
 		"opencode":    "opencode",
 		"cursor":      "cursor",
+		"pi":          "pi",
 	}
 )
 
@@ -725,7 +735,12 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 			return raw, cliName
 		}
 	}
-	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
+	if cliName == "pi" {
+		if raw := sanitizeSessionToken(getenv("PI_SESSION_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
+	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "PI_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
 		if s := sanitizeSessionToken(getenv(k)); s != "" {
 			out := cliName + "-" + s
 			if len(out) > 96 {
@@ -808,7 +823,7 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		}
 	}
 	if getenv != nil {
-		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN", "WP_PERMISSION_CLASSIFIER"} {
+		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN", "WP_PI_EXTENSION", "WP_PERMISSION_CLASSIFIER"} {
 			if s := strings.TrimSpace(getenv(envKey)); s != "" && p == filepath.Clean(s) {
 				return true
 			}
@@ -881,6 +896,21 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		if withinDir(filepath.Join(home, ".config", "opencode"), p) {
 			return true
 		}
+		piDir := piAgentDir(home, getenv)
+		if piDir != "" {
+			if p == filepath.Join(piDir, "auth.json") ||
+				p == filepath.Join(piDir, "settings.json") ||
+				p == filepath.Join(piDir, "models.json") ||
+				withinDir(filepath.Join(piDir, "extensions"), p) {
+				return true
+			}
+		}
+	}
+	if (base == "settings.json" || base == "mcp.json" || base == "harness.json") && dirBase == ".pi" {
+		return true
+	}
+	if strings.Contains(filepath.ToSlash(p), "/.pi/extensions/") {
+		return true
 	}
 	return false
 }

@@ -29,9 +29,9 @@ type runnerCLI struct {
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
-var cliBinaries = map[string]string{"claude": "claude", "codex": "codex", "opencode": "opencode", "cursor": "cursor-agent", "antigravity": "agy"}
+var cliBinaries = map[string]string{"claude": "claude", "codex": "codex", "opencode": "opencode", "cursor": "cursor-agent", "antigravity": "agy", "pi": "pi"}
 
-var cliOrder = []string{"claude", "codex", "opencode", "cursor", "antigravity"}
+var cliOrder = []string{"claude", "codex", "opencode", "cursor", "antigravity", "pi"}
 
 var (
 	ansiRE    = lazyre.New(`\x1b\[[0-9;?]*[A-Za-z]`)
@@ -199,6 +199,8 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 			}
 		case "antigravity":
 			c.SignedIn, c.Detail, c.Models = antigravityStatusModels(ctx, path)
+		case "pi":
+			c.SignedIn, c.Detail, c.Models = piStatusModels(ctx, path)
 		}
 		out = append(out, c)
 	}

@@ -48,6 +48,8 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 		return cursorDriver(in, prompt, work)
 	case "antigravity":
 		return antigravityDriver(in, prompt, work)
+	case "pi":
+		return piDriver(in, prompt, work)
 	}
 	return nil, fmt.Errorf("unknown CLI %q", in.CLI)
 }
