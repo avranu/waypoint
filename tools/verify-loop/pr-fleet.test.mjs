@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -642,6 +642,7 @@ test('validatePrStage1Output rejects ci_tier hallucination, missing draft_green 
       unblock_impact: 'Unblocks front of merge line',
       nudge_kind: 'none',
       recommended_action: 'Manually merge PR #868',
+      acknowledged_cautions: ['draft_ci'],
       risks_and_caveats: ['Draft-tier CI only; e2e has not run yet'],
       summary: 'PR #868 appears clean on main with draft-tier CI passing and zero open comments.',
       evidence: [{ source: 'evidence.json', detail: 'Zero open comments and draft-tier CI green' }],
@@ -841,6 +842,9 @@ test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs
     fs.writeFileSync(path.join(tmpState, 'state.json'), '{}');
     fs.writeFileSync(path.join(tmpState, 'REPORT.md'), '# stale');
     fs.writeFileSync(path.join(tmpState, 'fleet-snapshot.json'), '{}');
+    fs.writeFileSync(path.join(tmpState, 'apply-actions.sh'), '#!/bin/sh\necho stale\n');
+    fs.writeFileSync(path.join(tmpState, 'worker.log'), 'stale log\n');
+    fs.writeFileSync(path.join(tmpState, 'worker.pid'), '99999\n');
     fs.mkdirSync(path.join(tmpState, 'items', 'a'), { recursive: true });
     fs.writeFileSync(path.join(tmpState, 'items', 'a', 'evidence.json'), '{}');
     // Must refuse to wipe while another worker holds the state lock!
@@ -851,6 +855,9 @@ test('CLI parseArgs, scoped stateDir, resetStateDirForFreshRun, and pr-fleet.mjs
     assert.equal(fs.existsSync(path.join(tmpState, 'state.json')), false);
     assert.equal(fs.existsSync(path.join(tmpState, 'REPORT.md')), false);
     assert.equal(fs.existsSync(path.join(tmpState, 'fleet-snapshot.json')), false);
+    assert.equal(fs.existsSync(path.join(tmpState, 'apply-actions.sh')), false);
+    assert.equal(fs.existsSync(path.join(tmpState, 'worker.log')), false);
+    assert.equal(fs.existsSync(path.join(tmpState, 'worker.pid')), false);
     assert.equal(fs.existsSync(path.join(tmpState, 'items')), false);
   } finally {
     fs.rmSync(tmpState, { recursive: true, force: true });
@@ -1090,6 +1097,7 @@ test('end-to-end runVerifyLoop with pr-fleet adapter produces fleet-snapshot.jso
           nudge_kind: 'none',
           recommended_action: 'Manually merge PR #868 via wp pr merge 868',
           suggested_command: 'wp pr merge 868 --repo Robin/waypoint',
+          acknowledged_cautions: ['readiness_hold'],
           risks_and_caveats: ['Waypoint readiness hold: waiting for PR overlap reconciliation'],
           summary: 'PR #868 has full-tier CI green, 0 open comments/findings, and unblocks #869 and the merge line.',
           evidence: [
@@ -1460,7 +1468,7 @@ test('7603.9 subsystem-prefixed citations ground embedded file paths', () => {
       [
         { source: 'evidence.json', detail: 'Root evidence citation remains valid' },
         { source: 'evidence.json: checks.ciTier', detail: 'Evidence field citation remains valid' },
-        { source: 'ci_doctor: bottleneck', detail: 'Known subsystem descriptor remains valid' },
+        { source: 'ci_doctor', detail: 'Known subsystem key remains valid' },
         { source: 'git_diff: internal/real.go', detail: 'Existing repo file path is valid' },
         { source: 'git_diff: Robin/waypoint#868', detail: 'Repo slug citation is not treated as a file path' },
       ],
@@ -2246,10 +2254,10 @@ test('c13210 citation grounding supports repo-qualified external parents everywh
     validatePrFleetGrounding([{ source: 'Robin/waypoint#1', detail: 'Current PR in same repo' }], stage0).ok,
     true
   );
-  // Subsystem-prefixed source embedding valid external parent succeeds.
+  // Subsystem-prefixed source with valid structured external parent ref succeeds.
   assert.equal(
     validatePrFleetGrounding(
-      [{ source: 'stack_graph: waiting on Robin/other#2', detail: 'Blocked by cross-repo parent' }],
+      [{ source: 'stack_graph: Robin/other#2', detail: 'Blocked by cross-repo parent' }],
       stage0
     ).ok,
     true
@@ -2858,4 +2866,452 @@ test('7602.22/23/24/26/27 coverage: Rule 2 own-failure terms, mergeability branc
     assert.equal(r.value.verdict, 'REJECT_ESCALATE');
     assert.equal(r.value.downgraded_from_low_confidence, true);
   }
+});
+
+test('7660.1 reconcileState refreshes cached stage0 on pending items before --run promotes them', async () => {
+  const tmp = makeTmpDir('pr-fleet-7660-1-');
+  const stateDir = path.join(tmp, 'state');
+  const bareDir = path.join(tmp, 'origin.git');
+  const projectsDir = path.join(tmp, 'projects');
+  const repoDir = path.join(projectsDir, 'Robin', 'app');
+  const git = (cwd, args) =>
+    execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 't@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 't@example.com',
+      },
+    }).trim();
+  try {
+    fs.mkdirSync(bareDir, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+    git(bareDir, ['init', '--bare', '-b', 'main']);
+    git(repoDir, ['init', '-b', 'main']);
+    git(repoDir, ['remote', 'add', 'origin', bareDir]);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), 'base\n');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'init']);
+    git(repoDir, ['push', '-u', 'origin', 'main']);
+    git(repoDir, ['checkout', '-b', 'feat/p1']);
+    fs.writeFileSync(path.join(repoDir, 'p1.txt'), 'p1\n');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'p1']);
+    git(repoDir, ['push', 'origin', 'feat/p1']);
+    const p1Sha = git(repoDir, ['rev-parse', 'HEAD']);
+    git(repoDir, ['checkout', 'main']);
+    git(repoDir, ['fetch', 'origin']);
+    git(repoDir, ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main']);
+    git(repoDir, ['remote', 'set-url', 'origin', 'git@git.example.net:Robin/app.git']);
+
+    let policyBlocker = false;
+    let readinessCalls = 0;
+    const pullSummary = {
+      id: 101,
+      repo: 'Robin/app',
+      number: 1,
+      title: 'Clean PR #1',
+      url: 'https://git.example.test/Robin/app/pulls/1',
+      state: 'open',
+      armed: true,
+      ci: 'passed',
+      base_ref: 'main',
+      head_ref: 'feat/p1',
+      head_sha: p1Sha,
+      pushes: 1,
+      hours_open: 2,
+      last_activity: new Date().toISOString(),
+    };
+    const mockFetch = async (url) => {
+      const u = new URL(url);
+      const respond = (obj) => ({
+        ok: true,
+        status: 200,
+        json: async () => obj,
+        text: async () => JSON.stringify(obj),
+      });
+      if (u.pathname === '/api/v1/pulls') return respond({ pulls: [pullSummary] });
+      if (u.pathname === '/api/v1/ci/doctor') return respond({ verdict: 'ok', lines: [] });
+      if (u.pathname === '/api/v1/ci') return respond({ hosts: [], queued: [] });
+      if (u.pathname === '/api/v1/ci/line') return respond({ lines: [] });
+      if (u.pathname === '/api/v1/babysit/rounds') return respond({ days: 7, classed: 0, class: {} });
+      if (u.pathname === '/api/v1/pulls/101') {
+        return respond({
+          ...pullSummary,
+          shipping: {
+            mergeable: true,
+            checks: [{ name: 'ci / test', state: 'success', description: 'ok' }],
+            findings: [],
+            gate: { enabled: true, state: 'success', sha: p1Sha, open: 0 },
+            holds: [],
+          },
+        });
+      }
+      if (u.pathname === '/api/v1/pulls/101/readiness') {
+        readinessCalls++;
+        return respond(
+          policyBlocker
+            ? { ready: false, reasons: ['required check "ci / security" has not run'], notes: [] }
+            : { ready: true, reasons: [], notes: [] }
+        );
+      }
+      if (u.pathname === '/api/v1/pulls/101/todo') return respond({ checks: [], conflict: false, comments: [], findings: [] });
+      if (u.pathname === '/api/v1/pulls/101/babysit') return respond({ babysit: { active: false, state: 'stopped', round: 0, rounds: [] } });
+      if (u.pathname === '/api/v1/pulls/101/overlaps') return respond([]);
+      if (u.pathname === '/api/v1/pulls/101/churn') return respond({ hold_active: false, report: { tripped: false } });
+      return respond({});
+    };
+
+    const mkCfg = () => {
+      const c = buildConfig({
+        adapter: 'pr-fleet',
+        adapterOpts: { repos: ['Robin/app'], noFetch: true, includeCwdRepo: false },
+        stateDir,
+        projectsRoot: projectsDir,
+      });
+      c.env = { WAYPOINT_SERVER: 'https://waypoint.test', WAYPOINT_TOKEN: 'test-tok' };
+      c.fetchImpl = mockFetch;
+      return c;
+    };
+
+    // Step 1: --stage0-only leaves PR #1 in pending with eligible=true.
+    const r1 = await runVerifyLoop({ config: mkCfg(), adapter: createPrFleetAdapter(), stage0Only: true, log: () => {} });
+    assert.equal(r1.state.items['Robin/app#1'].bucket, PR_FLEET_BUCKETS.PENDING);
+    assert.equal(r1.state.items['Robin/app#1'].stage0.manualMergeEligibility.eligible, true);
+    const callsAfterStep1 = readinessCalls;
+
+    // Step 2: Repo policy adds a required check while /api/v1/pulls stays unchanged; --run runs next.
+    policyBlocker = true;
+    const mockStageRunner = async ({ title, validate }) => {
+      const stage = String(title || '').split('-')[0];
+      if (stage === 'stage1') {
+        const raw = {
+          final: true,
+          verdict: 'manual_merge_candidate',
+          confidence: 'high',
+          ci_tier: 'full_green',
+          root_cause: 'Attempting promotion against potentially stale stage0.',
+          unblock_impact: 'Standalone clean PR ready to merge.',
+          recommended_action: 'Merge #1',
+          suggested_command: 'wp pr merge 1 --repo Robin/app',
+          summary: 'Proposing manual_merge_candidate to verify Stage 0 refresh blocks promotion.',
+          evidence: [{ source: 'evidence.json', detail: 'Checking refreshed readiness state' }],
+        };
+        return { ok: true, value: validate(raw).value, model: 'mock/s1', durationMs: 5 };
+      }
+      throw new Error(`Unexpected stage ${stage} on blocked PR`);
+    };
+    const r2 = await runVerifyLoop({
+      config: mkCfg(),
+      adapter: createPrFleetAdapter(),
+      stage0Only: false,
+      runStageFn: mockStageRunner,
+      log: () => {},
+    });
+    assert.ok(readinessCalls > callsAfterStep1, '--run must refresh /readiness for pending items with cached stage0');
+    assert.equal(r2.state.items['Robin/app#1'].stage0.manualMergeEligibility.eligible, false);
+    assert.notEqual(r2.state.items['Robin/app#1'].bucket, PR_FLEET_BUCKETS.VERIFIED_MANUAL_MERGE);
+    assert.equal(r2.state.items['Robin/app#1'].bucket, PR_FLEET_BUCKETS.ESCALATED);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('7660.2/7602.1 critical front-of-line and ciUrgent PRs ALWAYS require Stage 3 cross-family verification', () => {
+  for (const [label, stage0Over] of [
+    ['front-of-line', { mergeLine: { isFrontOfLine: true }, pr: { ciUrgent: false } }],
+    ['ciUrgent', { mergeLine: { isFrontOfLine: false }, pr: { ciUrgent: true } }],
+  ]) {
+    const rec = {
+      key: 'Robin/waypoint#868',
+      stage0: makeCleanEligibleEvidence(stage0Over),
+      stages: {
+        stage1: {
+          ok: true,
+          value: {
+            verdict: 'blocked_waiting_external',
+            summary: 'Waiting on external check or quota.',
+            recommended_action: 'Wait for external blocker',
+            suggested_command: '',
+          },
+        },
+      },
+      meta: {},
+    };
+    const res = resolvePrPostStage2(rec, {
+      ok: true,
+      value: {
+        verdict: 'APPROVE',
+        hard_gates_verified: true,
+        critique: 'Confirmed waiting on external check.',
+      },
+    });
+    assert.equal(res.done, false, `${label}: critical PR must not skip Stage 3`);
+    assert.equal(res.bucket, PR_FLEET_BUCKETS.PENDING_CROSS_VERIFY, `${label}: must enter pending_cross_verify`);
+    assert.equal(res.meta.effectiveVerdict, 'blocked_waiting_external');
+  }
+});
+
+test('7660.3/7602.2 strict structured grounding rejects subsystem suffix/prose/fabricated-token bypasses', () => {
+  const tmpRepo = makeTmpDir('pr-fleet-7660-3-');
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'internal'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'internal', 'real.go'), 'package internal\n');
+    const stage0 = makeCleanEligibleEvidence({
+      readOnlyRepos: [tmpRepo],
+      openItems: {
+        todoComments: [{ id: 'c101', author: 'rev', path: 'internal/real.go', line: 1, excerpt: 'note' }],
+        todoFindings: [{ id: '7601.1', severity: 'high', path: 'internal/real.go', line: 1, title: 'issue' }],
+      },
+      stack: {
+        defaultBranch: 'main',
+        baseRef: 'main',
+        baseIsDefault: true,
+        allParents: [],
+        externalParents: ['Robin/other#2'],
+        blocksPRs: [],
+      },
+    });
+
+    // Valid strictly structured sources MUST pass.
+    const validSources = [
+      'evidence.json',
+      'evidence.json: checks.ciTier',
+      'checks',
+      'checks: ci / backend',
+      'todo: c101',
+      'todo: 7601.1',
+      'git_diff: internal/real.go',
+      'git_diff: Robin/waypoint#868',
+      'stack_graph: Robin/other#2',
+      'Robin/other#2',
+      'ci_doctor',
+      '72e1f67',
+    ];
+    for (const src of validSources) {
+      const r = validatePrFleetGrounding([{ source: src, detail: 'Valid structured citation' }], stage0);
+      assert.equal(r.ok, true, `expected valid source "${src}" to pass, got: ${r.error}`);
+    }
+
+    // Fabricated paths, suffix bypasses, unvalidated prose, and invented tokens MUST fail.
+    const invalidSources = [
+      'fake/nonexistent/checks',
+      '/bogus/readiness',
+      '../../x/checks',
+      'internal/guard',
+      'guard.go',
+      'checks.yml',
+      'guard: invented claim',
+      'checks: fabricated review',
+      'todo: c999999',
+      'todo: c999999 fake.go',
+      'checks: 9999.1',
+      'git_diff: deadbeef',
+      'git_diff: fake.go',
+      'checks.fake_gate',
+      'evidence.json: checks.fake_gate',
+      'evidence.json: __proto__.toString',
+    ];
+    for (const src of invalidSources) {
+      const r = validatePrFleetGrounding([{ source: src, detail: 'Fabricated citation must fail' }], stage0);
+      assert.equal(r.ok, false, `fabricated source "${src}" MUST be rejected`);
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('7660.4 SupersededRef objects format cleanly in hard blockers and ground external/same-repo refs', () => {
+  const stage0 = makeCleanEligibleEvidence({
+    pr: {
+      repo: 'Robin/waypoint',
+      number: 1,
+      supersededAt: '2027-01-01T00:00:00Z',
+      supersededBy: [
+        { pr_id: 42, repo: 'Robin/other', number: 9 },
+        { pr_id: 43, repo: 'Robin/waypoint', number: 12 },
+        { pr_id: 44, repo: 'Secret/hidden', number: 7, apart: true },
+      ],
+    },
+  });
+  const elig = evaluateManualMergeEligibility(stage0);
+  assert.equal(elig.eligible, false);
+  const supBlocker = elig.hardBlockers.find((b) => /superseded/i.test(b));
+  assert.ok(supBlocker, 'expected superseded hard blocker');
+  assert.doesNotMatch(supBlocker, /\[object Object\]/);
+  assert.doesNotMatch(supBlocker, /Secret\/hidden#7/);
+  assert.match(supBlocker, /Robin\/other#9/);
+  assert.match(supBlocker, /#12/);
+  assert.match(supBlocker, /another pull request/);
+
+  assert.equal(
+    validatePrFleetGrounding([{ source: 'Robin/other#9', detail: 'Cross-repo superseding PR' }], stage0).ok,
+    true
+  );
+  assert.equal(
+    validatePrFleetGrounding([{ source: '#12', detail: 'Same-repo superseding PR' }], stage0).ok,
+    true
+  );
+  assert.equal(
+    validatePrFleetGrounding([{ source: 'Secret/hidden#7', detail: 'Redacted apart PR must not leak' }], stage0).ok,
+    false
+  );
+});
+
+test('7660.6/7602.8/c13307 classifyOpenFindings filters todo findings by severity/footprint/unchecked and deduplicates with shipping.findings', () => {
+  const res = classifyOpenFindings(
+    {
+      head_sha: 'abc1234',
+      shipping: {
+        findings: [
+          { id: '12.1', state: 'open', severity: 'high', head_sha: 'abc1234', path: 'a.go', line: 10 },
+          { id: '12.5', state: 'open', severity: 'low', head_sha: 'abc1234', path: 'b.go', line: 2 },
+        ],
+      },
+    },
+    {
+      findings: [
+        { id: '12.1', severity: 'high', title: 'Duplicate high finding' },
+        { id: '12.2', severity: 'low', title: 'Non-blocking low finding' },
+        { id: '12.3', severity: 'low', footprint: true, title: 'Footprint finding always blocks' },
+        { id: '12.4', severity: 'high', unchecked: true, title: 'Unchecked rejection holds nothing' },
+      ],
+    }
+  );
+  assert.equal(res.blockingOpenFindingsCount, 2, '12.1 deduplicated + 12.3 footprint = 2 (low 12.2 and unchecked 12.4 excluded)');
+
+  // Sole low-severity todo finding must NOT block manual merge eligibility.
+  const lowOnly = classifyOpenFindings(
+    { head_sha: 'abc1234', shipping: { findings: [] } },
+    { findings: [{ id: '12.2', severity: 'low', title: 'Minor nit' }] }
+  );
+  assert.equal(lowOnly.blockingOpenFindingsCount, 0);
+});
+
+test('7660.7/7602.7 parseMergeTreeResult honors blank-line section delimiter and rejects non-conflict warnings', () => {
+  const withWarning = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 1,
+    stdout: `${'a'.repeat(40)}\nfoo.go\n\nAuto-merging foo.go\nwarning: cannot merge binary files\nCONFLICT (content): Merge conflict in foo.go\n`,
+    stderr: '',
+  });
+  assert.equal(withWarning.status, 'conflict');
+  assert.deepEqual(withWarning.conflictFiles, ['foo.go']);
+
+  const warningOnly = prFleetAdapter.parseMergeTreeResult({
+    ok: false,
+    status: 1,
+    stdout: `${'a'.repeat(40)}\n\nwarning: cannot merge binary files\n`,
+    stderr: '',
+  });
+  assert.equal(warningOnly.status, 'unknown');
+  assert.deepEqual(warningOnly.conflictFiles, []);
+});
+
+test('7660.5/7660.9/c13306/c13308/c13310 wrapper scope+dashboard, config project hash, and cli --fresh guard', () => {
+  // 7660.5: --state-dir must NOT drop checkout-repo scope on run/stage0/cross-verify modes.
+  assert.deepEqual(
+    buildPrFleetCliArgs(['--run', '--state-dir', '/tmp/s'], { detectRepo: () => 'Robin/waypoint' }),
+    ['--adapter', 'pr-fleet', '--repo', 'Robin/waypoint', '--run', '--state-dir', '/tmp/s']
+  );
+  assert.deepEqual(
+    buildPrFleetCliArgs(['--state-dir', '/tmp/s'], { detectRepo: () => 'Robin/waypoint' }),
+    ['--adapter', 'pr-fleet', '--stage0-only', '--repo', 'Robin/waypoint', '--state-dir', '/tmp/s']
+  );
+
+  // 7660.9 / c13306: standalone --dashboard maps to --dashboard-only (no --stage0-only injected).
+  assert.deepEqual(
+    buildPrFleetCliArgs(['--dashboard'], { detectRepo: () => 'Robin/waypoint' }),
+    ['--adapter', 'pr-fleet', '--repo', 'Robin/waypoint', '--dashboard-only']
+  );
+  assert.deepEqual(
+    buildPrFleetCliArgs(['--dashboard', '--state-dir', '/tmp/s'], { detectRepo: () => 'Robin/waypoint' }),
+    ['--adapter', 'pr-fleet', '--dashboard-only', '--state-dir', '/tmp/s']
+  );
+  assert.deepEqual(
+    buildPrFleetCliArgs(['--run', '--dashboard'], { detectRepo: () => 'Robin/waypoint' }),
+    ['--adapter', 'pr-fleet', '--repo', 'Robin/waypoint', '--run', '--dashboard']
+  );
+
+  // c13308: defaultStateDirForAdapter distinguishes --repo + --project combinations.
+  const dRepoOnly = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['Robin/waypoint'] });
+  const dRepoProjA = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['Robin/waypoint'], project: 'A' });
+  const dRepoProjB = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['Robin/waypoint'], project: 'B' });
+  const dRepoAll = defaultStateDirForAdapter('/tmp/home', 'pr-fleet', { repos: ['Robin/waypoint'], allRepos: true });
+  assert.notEqual(dRepoProjA, dRepoProjB, 'same repo with distinct --project must not share stateDir');
+  assert.notEqual(dRepoOnly, dRepoProjA, 'repo+project must not collide with repo-only');
+  assert.notEqual(dRepoOnly, dRepoAll, 'repo+allRepos must not collide with repo-only');
+
+  // c13310: cli.mjs rejects --fresh on non-resetting modes (dashboard-only, status).
+  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'cli.mjs');
+  for (const mode of ['--dashboard-only', '--status', '--report']) {
+    const res = spawnSync(process.execPath, [cliPath, '--adapter', 'pr-fleet', mode, '--fresh'], {
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 2, `--fresh with ${mode} must exit 2, got ${res.status} (${res.stderr})`);
+    assert.match(res.stderr, /--fresh/i);
+  }
+});
+
+test('7602.3/7602.6 pairwise cap metadata and structured Stage 1 cautionCodes verification', () => {
+  const draftStage0 = makeCleanEligibleEvidence({
+    pr: { state: 'draft' },
+    checks: { ciTier: 'draft_green', fullTierSkipped: true },
+    git: { behindDefault: 3 },
+  });
+  draftStage0.manualMergeEligibility = evaluateManualMergeEligibility(draftStage0);
+  assert.ok(Array.isArray(draftStage0.manualMergeEligibility.cautionCodes));
+  assert.ok(draftStage0.manualMergeEligibility.cautionCodes.includes('draft_ci'));
+  assert.ok(draftStage0.manualMergeEligibility.cautionCodes.includes('behind_default'));
+
+  // Unrelated prose like 'looks fine' without acknowledging Stage 0 cautionCodes MUST fail!
+  const bogusRisks = validatePrStage1Output(
+    {
+      final: true,
+      verdict: 'manual_merge_candidate',
+      confidence: 'high',
+      ci_tier: 'draft_green',
+      root_cause: 'PR is clean and waiting only on overlap hold.',
+      unblock_impact: 'Unblocks front of merge line and stacked PRs.',
+      nudge_kind: 'none',
+      recommended_action: 'Manually merge PR #868',
+      risks_and_caveats: ['looks fine'],
+      summary: 'PR #868 is clean with draft_green checks and ready to merge.',
+      evidence: [{ source: 'evidence.json', detail: 'Zero open comments and clean merge-tree' }],
+    },
+    draftStage0
+  );
+  assert.equal(bogusRisks.ok, false, 'unrelated risk text without acknowledged_cautions must be rejected');
+
+  // Explicitly acknowledging all Stage 0 cautionCodes passes!
+  const acked = validatePrStage1Output(
+    {
+      final: true,
+      verdict: 'manual_merge_candidate',
+      confidence: 'high',
+      ci_tier: 'draft_green',
+      root_cause: 'PR is clean and waiting only on overlap hold.',
+      unblock_impact: 'Unblocks front of merge line and stacked PRs.',
+      nudge_kind: 'none',
+      recommended_action: 'Manually merge PR #868',
+      acknowledged_cautions: ['draft_ci', 'behind_default'],
+      risks_and_caveats: ['Draft-tier CI only; 3 commits behind main'],
+      summary: 'PR #868 is clean with draft_green checks and ready to merge.',
+      evidence: [{ source: 'evidence.json', detail: 'Zero open comments and clean merge-tree' }],
+    },
+    draftStage0
+  );
+  assert.equal(acked.ok, true, acked.error);
+
+  // 7602.3: pairwise overlap cap metadata + unchecked sibling cautionCode.
+  const uncheckedEv = makeCleanEligibleEvidence({
+    siblingOverlaps: [{ otherPr: 99, sharedFiles: ['a.go'], sharedCount: 1, mergeStatus: 'unchecked' }],
+  });
+  const uncheckedElig = evaluateManualMergeEligibility(uncheckedEv);
+  assert.equal(uncheckedElig.eligible, true);
+  assert.ok(uncheckedElig.cautionCodes.includes('unchecked_sibling_overlaps'));
+  assert.ok(uncheckedElig.cautions.some((c) => /pairwise cap reached/i.test(c)));
 });

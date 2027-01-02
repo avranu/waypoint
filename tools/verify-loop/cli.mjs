@@ -203,8 +203,8 @@ async function main() {
     dashboardHost: opts.dashboardHost,
   });
 
-  if (opts.fresh && opts.mode === 'cross-verify-only') {
-    console.error('Error: --fresh cannot be combined with --cross-verify-only (would wipe deferred Stage 3 items).');
+  if (opts.fresh && !['run', 'stage0-only'].includes(opts.mode)) {
+    console.error(`Error: --fresh is only valid with --run or --stage0-only (got --${opts.mode}).`);
     process.exit(2);
   }
 

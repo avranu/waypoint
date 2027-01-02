@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,8 @@ func TestCIInvestigateValidationErrors(t *testing.T) {
 	for name, args := range map[string][]string{
 		"conflicting modes":        {"ci", "investigate", "--run", "--status"},
 		"fresh with cross-verify":  {"ci", "investigate", "--cross-verify-only", "--fresh"},
+		"fresh with dashboard":     {"ci", "investigate", "--dashboard", "--fresh"},
+		"fresh with status":        {"ci", "investigate", "--status", "--fresh"},
 		"negative limit":           {"ci", "investigate", "--limit", "-1"},
 		"invalid sandbox":          {"ci", "investigate", "--sandbox", "podman"},
 		"host without unsafe flag": {"ci", "investigate", "--sandbox", "host"},
@@ -151,6 +154,40 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 		t.Fatalf("dashboard argv=%v, want %v", gotArgv, wantDash)
 	}
 
+	// c13304/7660.5: --state-dir MUST preserve checkout-repo scope on execution modes (--stage0-only, --run),
+	// while read-only --status --state-dir does not inject --repo.
+	ciInvestigateOrigin = func(string) string { return "Robin/waypoint" }
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"ci", "investigate", "--state-dir", "/tmp/custom-state"}, &out, &errOut); code != 0 {
+		t.Fatalf("state-dir stage0 exit=%d stderr=%q", code, errOut.String())
+	}
+	wantStateDirStage0 := []string{
+		filepath.Join(fakeRuntime, "cli.mjs"),
+		"--adapter", "pr-fleet",
+		"--stage0-only",
+		"--repo", "Robin/waypoint",
+		"--state-dir", "/tmp/custom-state",
+	}
+	if !slices.Equal(gotArgv, wantStateDirStage0) {
+		t.Fatalf("state-dir stage0 argv=%v, want %v", gotArgv, wantStateDirStage0)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"ci", "investigate", "--status", "--state-dir", "/tmp/custom-state"}, &out, &errOut); code != 0 {
+		t.Fatalf("state-dir status exit=%d stderr=%q", code, errOut.String())
+	}
+	wantStateDirStatus := []string{
+		filepath.Join(fakeRuntime, "cli.mjs"),
+		"--adapter", "pr-fleet",
+		"--status",
+		"--state-dir", "/tmp/custom-state",
+	}
+	if !slices.Equal(gotArgv, wantStateDirStatus) {
+		t.Fatalf("state-dir status argv=%v, want %v", gotArgv, wantStateDirStatus)
+	}
+
 	// Missing node binary returns a crisp error.
 	ciInvestigateLookPath = func(string) (string, error) { return "", errors.New("not found") }
 	out.Reset()
@@ -204,6 +241,10 @@ func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
 	cacheHome := t.TempDir()
 	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", "")
 	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	wantCacheBase, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatalf("os.UserCacheDir: %v", err)
+	}
 	resolved, err := resolveVerifyLoopDir()
 	if err != nil {
 		t.Fatalf("resolveVerifyLoopDir: %v", err)
@@ -211,8 +252,9 @@ func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
 	if !hasVerifyLoopRuntime(resolved) {
 		t.Fatalf("resolved embedded runtime %q incomplete", resolved)
 	}
-	if resolved == rogueRuntime || !strings.HasPrefix(resolved, cacheHome) {
-		t.Fatalf("resolveVerifyLoopDir(%q) displaced embedded runtime with ancestor %q", resolved, rogueRuntime)
+	relToCache, relErr := filepath.Rel(wantCacheBase, resolved)
+	if resolved == rogueRuntime || relErr != nil || strings.HasPrefix(relToCache, "..") || filepath.IsAbs(relToCache) {
+		t.Fatalf("resolveVerifyLoopDir(%q) displaced embedded runtime with ancestor %q (want under %q)", resolved, rogueRuntime, wantCacheBase)
 	}
 
 	// Real Node end-to-end execution of `wp ci investigate --status --state-dir <tmp>`
@@ -236,5 +278,24 @@ func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
 	}
 	if parsed.Adapter != "pr-fleet" {
 		t.Fatalf("adapter=%q, want pr-fleet", parsed.Adapter)
+	}
+}
+
+func TestCIInvestigateSignalExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX signals not supported on windows")
+	}
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not on PATH")
+	}
+	var out, errOut bytes.Buffer
+	err = runCIInvestigateCmd(nodeBin, []string{"-e", "process.kill(process.pid, 'SIGTERM')"}, os.Environ(), &out, &errOut)
+	var ec exitCode
+	if !errors.As(err, &ec) {
+		t.Fatalf("expected exitCode error for SIGTERM child, got %T (%v)", err, err)
+	}
+	if int(ec) != 143 {
+		t.Fatalf("got exitCode %d, want 143 (128+SIGTERM)", int(ec))
 	}
 }

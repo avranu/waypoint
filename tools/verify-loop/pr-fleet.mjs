@@ -37,19 +37,23 @@ export function buildPrFleetCliArgs(rawArgs = [], { cwd = process.cwd(), detectR
   const args = [...rawArgs];
   const hasHelp = args.includes('-h') || args.includes('--help');
   const hasAdapter = args.includes('--adapter');
-  const hasScope =
-    args.includes('--repo') ||
-    args.includes('--project') ||
-    args.includes('--all') ||
-    args.includes('--state-dir');
-  const hasMode = args.some((a) =>
-    ['--run', '--stage0-only', '--cross-verify-only', '--status', '--report', '--dashboard-only'].includes(a)
-  );
+  const EXPLICIT_MODES = ['--run', '--stage0-only', '--cross-verify-only', '--status', '--report', '--dashboard-only'];
+  const READ_ONLY_MODES = new Set(['--status', '--report', '--dashboard-only']);
+  const explicitMode = args.find((a) => EXPLICIT_MODES.includes(a)) || '';
+  const standaloneDashboard = !explicitMode && args.includes('--dashboard');
+
+  const effectiveMode = explicitMode || (standaloneDashboard ? '--dashboard-only' : '--stage0-only');
+  const forwardedArgs = standaloneDashboard
+    ? args.map((a) => (a === '--dashboard' ? '--dashboard-only' : a))
+    : args;
+
+  const hasExplicitScope = args.includes('--repo') || args.includes('--project') || args.includes('--all');
+  const skipDefaultScope = hasExplicitScope || (READ_ONLY_MODES.has(effectiveMode) && args.includes('--state-dir'));
 
   const out = [];
   if (!hasAdapter) out.push('--adapter', 'pr-fleet');
-  if (!hasHelp && !hasMode) out.push('--stage0-only');
-  if (!hasHelp && !hasScope) {
+  if (!hasHelp && !explicitMode && !standaloneDashboard) out.push('--stage0-only');
+  if (!hasHelp && !skipDefaultScope) {
     const repo = detectRepo(cwd);
     if (repo) {
       out.push('--repo', repo);
@@ -57,7 +61,7 @@ export function buildPrFleetCliArgs(rawArgs = [], { cwd = process.cwd(), detectR
       out.push('--all');
     }
   }
-  out.push(...args);
+  out.push(...forwardedArgs);
   return out;
 }
 

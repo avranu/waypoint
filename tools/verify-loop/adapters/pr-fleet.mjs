@@ -272,19 +272,22 @@ export function isRawManualMergeCommand(cmd) {
   return /\bwp\s+pr\s+merge\b/i.test(s) && !/--when-ready\b/i.test(s);
 }
 
+const MERGE_TREE_DIAGNOSTIC_RE =
+  /^(?:CONFLICT\b|Auto-merging\b|warning:|fatal:|error:|hint:|Command failed:)/i;
+
 export function parseMergeTreeResult(res) {
   if (res?.ok) {
     return { status: 'clean', conflictFiles: [] };
   }
-  const stdoutLines = String(res?.stdout || '')
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
+  const rawStdoutLines = String(res?.stdout || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim());
+  const nonEmptyStdout = rawStdoutLines.filter(Boolean);
   const stderrLines = String(res?.stderr || '')
-    .split('\n')
+    .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => Boolean(l) && !/^Command failed:/i.test(l));
-  const lines = [...stdoutLines, ...stderrLines];
+  const lines = [...nonEmptyStdout, ...stderrLines];
   const usageLine = lines.find(
     (l) => /^usage:/i.test(l) || /^git:\s/i.test(l) || /^unknown option\b/i.test(l)
   );
@@ -295,34 +298,36 @@ export function parseMergeTreeResult(res) {
       error: (usageLine || lines[0] || 'git merge-tree usage error').slice(0, 200),
     };
   }
+
+  // Honor `git merge-tree --write-tree --name-only` wire format:
+  //   <tree-oid>
+  //   <conflicted-path-1>
+  //   ...
+  //   <blank line delimiter>
+  //   <informational messages / warnings / CONFLICT lines>
   const files = new Set();
-  for (const line of lines) {
-    // `git merge-tree --write-tree --name-only` outputs:
-    //   <tree-oid>
-    //   <conflicted-path>
-    //   CONFLICT (content): Merge conflict in <path>
-    const m = line.match(/Merge conflict in\s+(.+)$/i) || line.match(/CONFLICT\s*\([^)]*\):\s*.*?\s+in\s+(.+)$/i);
-    if (m) {
-      files.add(m[1].trim());
-    }
-  }
-  const hasTreeHeader = /^[0-9a-f]{40}$/i.test(stdoutLines[0] || '');
+  const headerIdx = rawStdoutLines.findIndex(Boolean);
+  const hasTreeHeader =
+    headerIdx >= 0 && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(rawStdoutLines[headerIdx]);
   if (hasTreeHeader) {
-    for (const line of stdoutLines.slice(1)) {
-      if (
-        !/^[0-9a-f]{40}$/i.test(line) &&
-        !line.startsWith('CONFLICT') &&
-        !line.startsWith('Auto-merging') &&
-        !line.startsWith('fatal:') &&
-        !line.startsWith('error:') &&
-        !line.startsWith('hint:') &&
-        !/^Command failed:/i.test(line)
-      ) {
+    for (let i = headerIdx + 1; i < rawStdoutLines.length; i++) {
+      const line = rawStdoutLines[i];
+      if (!line) break; // Section 1 ends at the blank-line delimiter.
+      if (MERGE_TREE_DIAGNOSTIC_RE.test(line)) break;
+      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(line)) {
         files.add(line);
       }
     }
   }
-  if (files.size > 0 || lines.some((l) => /CONFLICT/i.test(l))) {
+  for (const line of lines) {
+    const m =
+      line.match(/Merge conflict in\s+(.+)$/i) ||
+      line.match(/CONFLICT\s*\([^)]*\):\s*.*?\s+in\s+(.+)$/i);
+    if (m) {
+      files.add(m[1].trim());
+    }
+  }
+  if (files.size > 0 || lines.some((l) => /^CONFLICT\b|Merge conflict in\b/i.test(l))) {
     return { status: 'conflict', conflictFiles: [...files].slice(0, 30) };
   }
   return { status: 'unknown', conflictFiles: [], error: lines.slice(0, 3).join(' | ').slice(0, 200) };
@@ -685,6 +690,11 @@ export function collectRepoGitPlumbing(
     gitFetchError,
     byPrNumber,
     pairwiseOverlaps,
+    pairwiseMergeChecksRun: mergeChecksRun,
+    pairwiseMergeChecksCap: maxPairwiseMergeChecks,
+    pairwiseMergeCapReached:
+      mergeChecksRun >= maxPairwiseMergeChecks &&
+      pairwiseOverlaps.some((p) => p.mergeStatus === 'unchecked'),
   };
 }
 
@@ -862,6 +872,8 @@ export function classifyOpenFindings(prDetail = {}, todo = {}) {
     path: String(f.path || ''),
     line: Number(f.line) || 0,
     severity: String(f.severity || '').toLowerCase(),
+    footprint: Boolean(f.footprint),
+    unchecked: Boolean(f.unchecked),
     problem: String(f.problem || '').replace(/\s+/g, ' ').trim().slice(0, 280),
   }));
 
@@ -887,14 +899,24 @@ export function classifyOpenFindings(prDetail = {}, todo = {}) {
     }
   }
 
-  // Deduplicate blocking findings across `todo.findings` and current-head `shipping.findings` (medium+).
+  // Deduplicate blocking findings across `todo.findings` and current-head `shipping.findings`
+  // using ONE canonical key and shared severity/footprint/unchecked predicate (7660.6 / c13307).
+  const canonicalFindingKey = (f) => {
+    const id = String(f.id || '').trim().toLowerCase();
+    if (id) return `id:${id}`;
+    const loc = `${String(f.path || '').trim()}:${Number(f.line) || 0}`;
+    const desc = String(f.title || f.claim || '').trim().toLowerCase().slice(0, 80);
+    return `loc:${loc}:${desc}`;
+  };
   const blockingIds = new Set();
   for (const f of todoFindings) {
-    blockingIds.add(`todo:${f.id || f.title}`);
+    if (!f.unchecked && (f.footprint || BLOCKING_SEVERITIES.has(f.severity))) {
+      blockingIds.add(canonicalFindingKey(f));
+    }
   }
   for (const f of currentHeadOpenFindings) {
     if (BLOCKING_SEVERITIES.has(f.severity)) {
-      blockingIds.add(`ship:${f.id || f.path + ':' + f.line}`);
+      blockingIds.add(canonicalFindingKey(f));
     }
   }
 
@@ -1157,6 +1179,68 @@ export function hasOwnPrFailure(ev = {}, { allowStackWait = false } = {}) {
 }
 
 /**
+ * Normalizes a Waypoint SupersededRef object ({ pr_id, repo, number, apart }) or legacy string
+ * into display text and structured PR reference (matching internal/core/pulls.go:formatSupersededBy).
+ */
+function parseSupersededRef(rawRef, ownRepo = '') {
+  const ownLower = String(ownRepo || '').trim().toLowerCase();
+  if (rawRef && typeof rawRef === 'object') {
+    if (rawRef.apart) {
+      return { text: 'another pull request', apart: true, repo: '', number: 0 };
+    }
+    const num = Number(rawRef.number);
+    const repo = String(rawRef.repo || '').trim();
+    if (!Number.isInteger(num) || num <= 0) return null;
+    const isSameRepo = !repo || (ownLower && repo.toLowerCase() === ownLower);
+    return {
+      text: isSameRepo ? `#${num}` : `${repo}#${num}`,
+      apart: false,
+      repo: isSameRepo ? ownRepo || repo : repo,
+      number: num,
+    };
+  }
+  const s = String(rawRef || '').trim();
+  if (!s) return null;
+  const rq = s.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/i);
+  if (rq) {
+    const repo = rq[1];
+    const num = Number.parseInt(rq[2], 10);
+    const isSameRepo = Boolean(ownLower && repo.toLowerCase() === ownLower);
+    return {
+      text: isSameRepo ? `#${num}` : `${repo}#${num}`,
+      apart: false,
+      repo,
+      number: num,
+    };
+  }
+  const bare = s.match(/^#?(\d+)$/);
+  if (bare) {
+    const num = Number.parseInt(bare[1], 10);
+    return { text: `#${num}`, apart: false, repo: ownRepo, number: num };
+  }
+  return { text: s, apart: false, repo: '', number: 0 };
+}
+
+function formatSupersededByText(refs = [], ownRepo = '') {
+  if (!Array.isArray(refs) || refs.length === 0) return '';
+  const parts = [];
+  let apartAdded = false;
+  for (const r of refs) {
+    const parsed = parseSupersededRef(r, ownRepo);
+    if (!parsed) continue;
+    if (parsed.apart) {
+      if (!apartAdded) {
+        parts.push('another pull request');
+        apartAdded = true;
+      }
+      continue;
+    }
+    parts.push(parsed.text);
+  }
+  return parts.join(', ');
+}
+
+/**
  * FAIL-CLOSED deterministic hard gate for manual merge eligibility.
  * No LLM stage is permitted to promote a PR to `verified_manual_merge` when `eligible !== true`.
  */
@@ -1170,6 +1254,7 @@ export function evaluateManualMergeEligibility(ev = {}) {
   const line = ev.mergeLine || {};
   const hardBlockers = [];
   const cautions = [];
+  const cautionCodes = [];
   const impactSignals = [];
   let impactScore = 0;
 
@@ -1179,7 +1264,8 @@ export function evaluateManualMergeEligibility(ev = {}) {
   }
 
   if (pr.supersededAt) {
-    const by = Array.isArray(pr.supersededBy) && pr.supersededBy.length > 0 ? ` by ${pr.supersededBy.join(', ')}` : '';
+    const formatted = formatSupersededByText(pr.supersededBy, pr.repo);
+    const by = formatted ? ` by ${formatted}` : '';
     hardBlockers.push(`PR is superseded${by}`);
   }
 
@@ -1269,22 +1355,27 @@ export function evaluateManualMergeEligibility(ev = {}) {
     hardBlockers.push('Active PR churn hold requires architectural diagnosis before merging');
   }
 
-  // Cautions (allowed ONLY when zero hardBlockers; MUST be disclosed in report & verified by LLM stages).
+  // Cautions (allowed ONLY when zero hardBlockers; structured cautionCodes verified deterministically
+  // in Stage 1 and always merged verbatim into final caveats).
   if (ciTier === 'draft_green') {
+    cautionCodes.push('draft_ci');
     cautions.push(
       'Draft-tier CI only: full-tier checks (e.g. e2e/full) have not run yet; manual merge will run full CI on main.'
     );
   }
   if ((git.behindDefault || 0) > 0) {
+    cautionCodes.push('behind_default');
     cautions.push(`${git.behindDefault} commit(s) behind origin/${stack.defaultBranch || 'main'} (git merge-tree verified clean).`);
   }
   if ((openItems.stalePreHeadOpenFindingsCount || 0) > 0) {
+    cautionCodes.push('stale_pre_head_findings');
     cautions.push(
       `${openItems.stalePreHeadOpenFindingsCount} stale pre-head open finding row(s) in wp pr show (not on current head; confirm superseded).`
     );
   }
   const siblingConflicts = (ev.siblingOverlaps || []).filter((o) => o.mergeStatus === 'conflict');
   if (siblingConflicts.length > 0) {
+    cautionCodes.push('sibling_conflict');
     cautions.push(
       `Hunk conflict with open sibling PR(s): ${siblingConflicts.map((o) => `#${o.otherPr}`).join(', ')} (merging this PR will require those siblings to rebase).`
     );
@@ -1293,6 +1384,7 @@ export function evaluateManualMergeEligibility(ev = {}) {
     (o) => o.mergeStatus === 'unchecked' || o.mergeStatus === 'unknown'
   );
   if (uncheckedSiblings.length > 0) {
+    cautionCodes.push('unchecked_sibling_overlaps');
     cautions.push(
       `${uncheckedSiblings.length} shared-file sibling pair(s) were not merge-tree checked (pairwise cap reached).`
     );
@@ -1302,6 +1394,7 @@ export function evaluateManualMergeEligibility(ev = {}) {
     return rs && !/^still a draft$/i.test(rs) && ALLOWLISTED_MANUAL_MERGE_READINESS_RE.test(rs);
   });
   if (allowlistedNonDraftHolds.length > 0) {
+    cautionCodes.push('readiness_hold');
     cautions.push(`Waypoint readiness holds: ${allowlistedNonDraftHolds.slice(0, 4).join('; ')}`);
   }
 
@@ -1339,6 +1432,7 @@ export function evaluateManualMergeEligibility(ev = {}) {
     ciTier,
     hardBlockers,
     cautions,
+    cautionCodes,
     impactScore,
     impactSignals,
   };
@@ -1497,21 +1591,14 @@ export function validatePrFleetGrounding(evidenceList, stage0 = {}) {
     if (Number.isInteger(v) && v > 0) knownPrNums.add(v);
   };
   const addPrRef = (rawRef) => {
-    const s = String(rawRef || '').trim();
-    if (!s) return;
-    const rq = s.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/i);
-    if (rq) {
-      const refRepo = rq[1].toLowerCase();
-      const refNum = Number.parseInt(rq[2], 10);
-      if (repoSlugLower && refRepo === repoSlugLower) {
-        addNum(refNum);
-      } else if (Number.isInteger(refNum) && refNum > 0) {
-        knownExternalPrRefs.add(`${refRepo}#${refNum}`);
-      }
-      return;
+    const parsed = parseSupersededRef(rawRef, stage0?.pr?.repo || '');
+    if (!parsed || parsed.apart || !(parsed.number > 0)) return;
+    const refRepo = String(parsed.repo || '').trim().toLowerCase();
+    if (!refRepo || (repoSlugLower && refRepo === repoSlugLower)) {
+      addNum(parsed.number);
+    } else {
+      knownExternalPrRefs.add(`${refRepo}#${parsed.number}`);
     }
-    const bare = s.match(/^#?(\d+)$/);
-    if (bare) addNum(Number.parseInt(bare[1], 10));
   };
   addNum(stage0?.pr?.number);
   for (const n of stage0?.stack?.allParents || []) addNum(n);
@@ -1636,91 +1723,85 @@ export function validatePrFleetGrounding(evidenceList, stage0 = {}) {
     return knownExternalPrRefs.has(`${refRepo}#${refNum}`);
   };
 
-  const isKnownSource = (rawSource) => {
-    const s = String(rawSource || '').trim();
-    if (s.length < 2) return false;
-    const lower = s.toLowerCase();
-
-    // Reject fabricated PR/external-PR/audit/issue tokens embedded inside any subsystem-prefixed source string.
-    const checkEmbeddedRefs = (str) => {
-      for (const m of str.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g)) {
-        if (!isKnownRepoQualifiedPrRef(m[1], Number.parseInt(m[2], 10))) {
-          return false;
-        }
-      }
-      for (const m of str.matchAll(/(?:^|[\s(:])(?:PR\s*)?#(\d+)\b/gi)) {
-        const n = Number.parseInt(m[1], 10);
-        if (!knownPrNums.has(n) && !knownIds.has(`audit #${n}`) && !knownIds.has(`overlap #${n}`) && !knownIds.has(`job #${n}`) && !knownIds.has(String(n))) {
-          return false;
-        }
-      }
-      for (const m of str.matchAll(/\b([A-Z]{2,8}-\d{1,6})\b/g)) {
-        if (!knownIssues.has(m[1].toUpperCase())) return false;
-      }
-      return true;
-    };
-
-    const checkSubsystemFilePaths = (str, prefixLen) => {
-      const rest = str
-        .slice(prefixLen)
-        .replace(/\bhttps?:\/\/[^\s)"'`,;]+/gi, ' ')
-        .replace(/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+/g, ' ');
-      const fileTokenRe = /(?:^|[\s(`'"])((?:\.\.?\/)?[A-Za-z0-9_.@-]+\/[A-Za-z0-9_./@-]+)/g;
-      for (const m of rest.matchAll(fileTokenRe)) {
-        const token = m[1].replace(/[.,;:)\]]+$/, '');
-        if (!token || token.includes('://')) continue;
-        const tokLower = token.toLowerCase();
-        if (tokLower === 'evidence.json') continue;
-        if (repoSlugLower && tokLower === repoSlugLower) continue;
-        if (!fileExistsInKnownOrRepos(token)) return false;
-      }
-      return true;
-    };
-
-    if (KNOWN_SUBSYSTEM_SOURCES.has(lower)) return true;
-    for (const k of KNOWN_SUBSYSTEM_SOURCES) {
-      const isPrefixMatch =
-        lower.startsWith(`${k}:`) ||
-        lower.startsWith(`${k}.`) ||
-        lower.startsWith(`${k} `);
-      if (isPrefixMatch || lower.endsWith(`/${k}`)) {
-        if (!checkEmbeddedRefs(s)) return false;
-        if (isPrefixMatch && !checkSubsystemFilePaths(s, k.length)) return false;
-        return true;
-      }
+  const hasOwnStage0Path = (dotPath) => {
+    const cleaned = String(dotPath || '').trim();
+    if (!cleaned || !/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(cleaned)) {
+      return false;
     }
+    const parts = cleaned.split('.');
+    let cur = stage0;
+    for (const part of parts) {
+      if (part === '__proto__' || part === 'constructor' || part === 'prototype') return false;
+      if (!cur || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, part)) {
+        return false;
+      }
+      cur = cur[part];
+    }
+    return cur !== undefined;
+  };
+
+  const isVerifiedAtomicRef = (rawTarget) => {
+    const t = String(rawTarget || '').trim();
+    if (t.length < 2) return false;
+    const tLower = t.toLowerCase();
 
     // Known check name
-    if (checkNames.has(lower)) return true;
+    if (checkNames.has(tLower)) return true;
 
     // Known comment / finding / audit / overlap / round / job ID (ONLY IDs actually present in evidence.json!)
-    if (knownIds.has(lower) || knownIds.has(lower.replace(/^#/, ''))) return true;
+    if (knownIds.has(tLower) || knownIds.has(tLower.replace(/^#/, ''))) return true;
 
     // Known repo-qualified PR ref (owner/repo#N) — validate full repo+number identity (c13210).
-    const repoQualifiedPrMatch = s.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/i);
+    const repoQualifiedPrMatch = t.match(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/i);
     if (repoQualifiedPrMatch) {
       return isKnownRepoQualifiedPrRef(repoQualifiedPrMatch[1], Number.parseInt(repoQualifiedPrMatch[2], 10));
     }
 
     // Known same-repo bare PR ref (#N, PR #N)
-    const prMatch = s.match(/^(?:#|PR\s*#?)(\d+)$/i);
+    const prMatch = t.match(/^(?:#|PR\s*#?)(\d+)$/i);
     if (prMatch) {
       return knownPrNums.has(Number.parseInt(prMatch[1], 10));
     }
 
     // Known issue key
-    const issMatch = s.match(/^([A-Z]{2,8}-\d{1,6})$/);
+    const issMatch = t.match(/^([A-Z]{2,8}-\d{1,6})$/);
     if (issMatch) {
       return knownIssues.has(issMatch[1].toUpperCase());
     }
 
     // Known commit SHA prefix (7..40 hex chars)
-    if (/^[0-9a-f]{7,40}$/i.test(s)) {
-      return knownShas.some((sha) => sha.startsWith(lower));
+    if (/^[0-9a-f]{7,40}$/i.test(t)) {
+      return knownShas.some((sha) => sha.startsWith(tLower));
     }
 
     // Strip optional :L123 or :123-456 line suffix for file path checks.
-    return fileExistsInKnownOrRepos(s);
+    return fileExistsInKnownOrRepos(t);
+  };
+
+  // Strict typed structured citation check (7660.3 / 7602.2):
+  // NO suffix matching (`endsWith('/'+k)`), NO free-form prose after subsystem prefixes.
+  const isKnownSource = (rawSource) => {
+    const s = String(rawSource || '').trim();
+    if (s.length < 2) return false;
+    const lower = s.toLowerCase();
+
+    // 1. Exact canonical subsystem source key.
+    if (KNOWN_SUBSYSTEM_SOURCES.has(lower)) return true;
+
+    // 2. Structured `<subsystem>: <target>` (colon-delimited ONLY; target must itself verify).
+    const colonIdx = s.indexOf(':');
+    if (colonIdx > 0) {
+      const prefixLower = s.slice(0, colonIdx).trim().toLowerCase();
+      const target = s.slice(colonIdx + 1).trim();
+      if (KNOWN_SUBSYSTEM_SOURCES.has(prefixLower) && target.length > 0) {
+        if (prefixLower === 'evidence.json' && hasOwnStage0Path(target)) return true;
+        if (isVerifiedAtomicRef(target)) return true;
+        return false;
+      }
+    }
+
+    // 3. Standalone verified atomic reference (check, ID, PR ref, issue key, SHA, or real file path).
+    return isVerifiedAtomicRef(s);
   };
 
   const ungrounded = [];
@@ -1754,11 +1835,28 @@ export function validatePrStage1Grounding(val, recOrStage0 = {}) {
   const effectiveVerdict = val.original_verdict || val.verdict;
   const risks = Array.isArray(val.risks_and_caveats) ? val.risks_and_caveats : [];
   const stage0Cautions = stage0?.manualMergeEligibility?.cautions || [];
+  const expectedCautionCodes = Array.isArray(stage0?.manualMergeEligibility?.cautionCodes)
+    ? stage0.manualMergeEligibility.cautionCodes.map((c) => String(c || '').trim().toLowerCase()).filter(Boolean)
+    : [];
+  const ackedCodes = new Set(
+    (Array.isArray(val.acknowledged_cautions) ? val.acknowledged_cautions : [])
+      .map((c) => String(c || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
   if (effectiveVerdict === 'manual_merge_candidate' && expectedCiTier === 'draft_green' && risks.length === 0) {
     return {
       ok: false,
       error: 'manual_merge_candidate with draft_green CI MUST include at least one explicit caveat in risks_and_caveats',
     };
+  }
+  if (effectiveVerdict === 'manual_merge_candidate' && expectedCautionCodes.length > 0) {
+    const missing = expectedCautionCodes.filter((code) => !ackedCodes.has(code));
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        error: `manual_merge_candidate MUST acknowledge all Stage 0 caution codes in acknowledged_cautions (missing: ${missing.join(', ')})`,
+      };
+    }
   }
   if (effectiveVerdict === 'manual_merge_candidate' && stage0Cautions.length > 0 && risks.length === 0) {
     return {
@@ -1825,6 +1923,9 @@ export function validatePrStage1Output(obj, stage0 = null) {
       const risks = Array.isArray(raw.risks_and_caveats)
         ? raw.risks_and_caveats.map((x) => String(x || '').trim()).filter(Boolean)
         : [];
+      const ackedCautions = Array.isArray(raw.acknowledged_cautions)
+        ? [...new Set(raw.acknowledged_cautions.map((x) => String(x || '').trim().toLowerCase()).filter(Boolean))]
+        : [];
 
       const unblockImpact = String(raw.unblock_impact || '').trim();
       if (verdict === 'manual_merge_candidate' && unblockImpact.length < 8) {
@@ -1840,6 +1941,7 @@ export function validatePrStage1Output(obj, stage0 = null) {
           nudge_kind: nudgeKind,
           recommended_action: recommendedAction || 'none',
           suggested_command: String(raw.suggested_command || '').trim().slice(0, 240),
+          acknowledged_cautions: ackedCautions.slice(0, 10),
           risks_and_caveats: risks.slice(0, 10),
         },
       };
@@ -2016,6 +2118,15 @@ function checkVerdictStage0Consistency(verdict, stage0 = {}, stageLabel = 'Stage
   return null;
 }
 
+/**
+ * Shared elevated-verification predicate used across Stage 1, Stage 2, and Stage 3
+ * so critical PRs (front-of-line or ciUrgent) NEVER skip Stage 2 or Stage 3 (7660.2 / 7602.1).
+ */
+function requiresElevatedVerification(stage0 = {}, verdict = '') {
+  const isCriticalPr = Boolean(stage0?.mergeLine?.isFrontOfLine || stage0?.pr?.ciUrgent);
+  return HIGH_IMPACT_STAGE1_VERDICTS.has(verdict) || isCriticalPr;
+}
+
 export function resolvePrPostStage1(rec, s1, { maxStageRetries = 2 } = {}) {
   if (!s1.ok) {
     const retries = stageRetryCount(rec, 'stage1');
@@ -2053,9 +2164,15 @@ export function resolvePrPostStage1(rec, s1, { maxStageRetries = 2 } = {}) {
     };
   }
 
-  const isCriticalPr = Boolean(rec?.stage0?.mergeLine?.isFrontOfLine || rec?.stage0?.pr?.ciUrgent);
-  if (HIGH_IMPACT_STAGE1_VERDICTS.has(v1.verdict) || isCriticalPr) {
-    // Proceed to Stage 2 Adversarial Review.
+  const mergedStage1Caveats = [
+    ...new Set([
+      ...(rec?.stage0?.manualMergeEligibility?.cautions || []),
+      ...(v1.risks_and_caveats || []),
+    ]),
+  ].slice(0, 10);
+
+  if (requiresElevatedVerification(rec?.stage0, v1.verdict)) {
+    // Proceed to Stage 2 Adversarial Review (and Stage 3 Cross-Family Verification on APPROVE).
     return {
       done: false,
       meta: {
@@ -2066,7 +2183,7 @@ export function resolvePrPostStage1(rec, s1, { maxStageRetries = 2 } = {}) {
         nudgeKind: v1.nudge_kind,
         recommendedAction: v1.recommended_action,
         suggestedCommand: v1.suggested_command,
-        caveats: v1.risks_and_caveats,
+        caveats: mergedStage1Caveats,
       },
     };
   }
@@ -2080,7 +2197,7 @@ export function resolvePrPostStage1(rec, s1, { maxStageRetries = 2 } = {}) {
       rootCause: v1.root_cause,
       recommendedAction: v1.recommended_action,
       suggestedCommand: v1.suggested_command,
-      caveats: v1.risks_and_caveats,
+      caveats: mergedStage1Caveats,
     },
   };
 }
@@ -2121,7 +2238,7 @@ export function resolvePrPostStage2(rec, s2, { maxStageRetries = 2 } = {}) {
   if (v2.verdict === 'APPROVE') {
     const consistencyFail = checkVerdictStage0Consistency(s1Val.verdict, rec?.stage0 || {}, 'Stage 2');
     if (consistencyFail) return consistencyFail;
-    if (HIGH_IMPACT_STAGE1_VERDICTS.has(s1Val.verdict)) {
+    if (requiresElevatedVerification(rec?.stage0, s1Val.verdict)) {
       return {
         done: false,
         bucket: PR_FLEET_BUCKETS.PENDING_CROSS_VERIFY,
@@ -2133,7 +2250,6 @@ export function resolvePrPostStage2(rec, s2, { maxStageRetries = 2 } = {}) {
         },
       };
     }
-    // Non-high-impact verdict on front-of-line/urgent PR confirmed by Stage 2.
     return {
       done: true,
       bucket: bucketForApprovedVerdict(s1Val.verdict),
@@ -2425,7 +2541,12 @@ export function buildFleetSummaryJson(state, fleetSnapshot, summary, config) {
         impactSignals: imp.impactSignals,
         blocksPRs: imp.blocksPRs,
         unblockImpact: it.meta?.unblockImpact || '',
-        caveats: it.meta?.caveats || it.stage0?.manualMergeEligibility?.cautions || [],
+        caveats: [
+          ...new Set([
+            ...(it.stage0?.manualMergeEligibility?.cautions || []),
+            ...(it.meta?.caveats || []),
+          ]),
+        ],
         reason: it.finalReason,
         suggestedCommand: it.meta?.suggestedCommand || `wp pr merge ${it.stage0?.pr?.number || it.id} --repo ${it.stage0?.pr?.repo || ''}`,
       };
@@ -2626,7 +2747,12 @@ export function formatPrFleetReport(state, summary, config, fleetSnapshot = null
       const pr = it.stage0?.pr || {};
       const git = it.stage0?.git || {};
       const ciTier = it.meta?.ciTier || it.stage0?.checks?.ciTier || 'unknown';
-      const caveats = it.meta?.caveats || it.stage0?.manualMergeEligibility?.cautions || [];
+      const caveats = [
+        ...new Set([
+          ...(it.stage0?.manualMergeEligibility?.cautions || []),
+          ...(it.meta?.caveats || []),
+        ]),
+      ];
       const imp = adjustedImpactFor(it, reverseBlocksByKey);
       const impact = imp.impactSignals.join('; ') || it.meta?.unblockImpact || 'Clean standalone PR';
       const cmd = it.meta?.suggestedCommand || `wp pr merge ${pr.number} --repo ${pr.repo}`;
@@ -2839,12 +2965,17 @@ export function createPrFleetAdapter() {
       `- Stage 0 observed ci_tier: "${stage0.checks?.ciTier || 'none'}" (your output ci_tier MUST match this exact value).`,
       `- Stage 0 manual_merge_eligibility.eligible: ${Boolean(elig.eligible)}`,
       ...(elig.hardBlockers?.length ? [`- Stage 0 HARD BLOCKERS (forbid manual_merge_candidate): ${elig.hardBlockers.join(' | ')}`] : []),
-      ...(elig.cautions?.length ? [`- Stage 0 CAUTIONS (MUST be disclosed in risks_and_caveats if manual_merge_candidate): ${elig.cautions.join(' | ')}`] : []),
+      ...(elig.cautions?.length
+        ? [
+            `- Stage 0 CAUTIONS (MUST be disclosed in risks_and_caveats if manual_merge_candidate): ${elig.cautions.join(' | ')}`,
+            `- Stage 0 CAUTION CODES (MUST ALL be listed in acknowledged_cautions if manual_merge_candidate): ${JSON.stringify(elig.cautionCodes || [])}`,
+          ]
+        : []),
       '',
       '## Efficiency & Grounding Rules (CRITICAL FOR LOCAL MODEL SPEED)',
       '- Keep internal reasoning **brief and direct (<150 words)** — do not over-analyze or re-summarize `evidence.json`.',
       '- Read `evidence.json` FIRST. If `evidence.json` already settles the verdict (which it does for almost every PR), write `outputFile` IMMEDIATELY on your next turn without reading extra repository files.',
-      '- Every entry in `evidence[]` MUST be `{"source": "...", "detail": "..."}` citing `evidence.json`, a known subsystem (`ci_doctor`, `ci_line`, `readiness`, `todo`, `babysit`, `churn`, `git_merge_tree`, `overlaps`, `checks`), a real PR/issue/comment/finding ID from `evidence.json`, or an existing file path in the PR diff / mounted `:ro` repo.',
+      '- Every entry in `evidence[]` MUST be `{"source": "<structured-key>", "detail": "<verified prose fact>"}`. Put prose ONLY in `detail`. `source` MUST be an exact subsystem key (`evidence.json`, `ci_doctor`, `ci_line`, `readiness`, `todo`, `babysit`, `churn`, `git_merge_tree`, `overlaps`, `checks`), `evidence.json: <dot.path>`, `<subsystem>: <exact PR/ID/check/SHA/file>`, or a standalone PR ref / issue key / ID / check / SHA / existing file path.',
       '- NEVER fabricate PR numbers, check statuses, or file paths. NEVER inspect `.git/` internals.',
       '- Only read at most 1-2 targeted source snippets if `evidence.json` has a concrete ambiguity that source code resolves.',
       '',
@@ -2870,6 +3001,7 @@ export function createPrFleetAdapter() {
       `  "nudge_kind": "${NUDGE_KINDS.join('" | "')}",`,
       '  "recommended_action": "exact concrete next step or none",',
       '  "suggested_command": "exact read-only or human-executable wp command (e.g. wp pr merge N, wp pr babysit N, wp pr diagnose N) or empty string",',
+      `  "acknowledged_cautions": ${JSON.stringify(elig.cautionCodes || [])},`,
       '  "risks_and_caveats": ["explicit caveats, e.g. draft-tier CI only, sibling overlaps, stale pre-head rows"],',
       '  "summary": "2-4 sentence grounded factual summary (>=20 chars)",',
       '  "evidence": [{"source": "evidence.json or known ref/file", "detail": "exact verified fact (>=8 chars)"}]',
@@ -3038,12 +3170,14 @@ export function createPrFleetAdapter() {
       const projectFilter = String(opts.project || '').trim();
       const allRepos = Boolean(opts.allRepos);
 
-      // Build pulls query.
+      // Build pulls query (preserve --project alongside --repo when both are specified).
       const pulls = [];
       if (reposFilter.length > 0) {
         const seen = new Set();
         for (const repo of reposFilter) {
-          const data = await wpApiGet(wpCfg, `/api/v1/pulls?state=open&repo=${encodeURIComponent(repo)}`);
+          const qs = new URLSearchParams({ state: 'open', repo });
+          if (projectFilter && !allRepos) qs.set('project', projectFilter);
+          const data = await wpApiGet(wpCfg, `/api/v1/pulls?${qs.toString()}`);
           for (const p of Array.isArray(data?.pulls) ? data.pulls : []) {
             const k = `${p.repo}#${p.number}`;
             if (!seen.has(k)) {
@@ -3726,9 +3860,10 @@ export function createPrFleetAdapter() {
           continue;
         }
 
-        // c13212: Refresh live readiness/todo/churn/overlaps/policy evidence before
-        // retaining any persisted Stage 0 or verified recommendation across runs.
-        if (!rec.stage0 || rec.bucket === CORE_BUCKETS.PENDING) continue;
+        // c13212 / 7660.1: Refresh live readiness/todo/churn/overlaps/policy evidence before
+        // retaining ANY persisted Stage 0 (including pending items from prior --stage0-only or
+        // interrupted runs, as well as verified terminal recommendations).
+        if (!rec.stage0) continue;
 
         let freshStage0;
         try {
@@ -3777,6 +3912,8 @@ export function createPrFleetAdapter() {
             }
           }
           log(`[reconcile] ${key}: live readiness/policy/evidence changed -> reset to ${rec.bucket}`);
+        } else {
+          rec.stage0 = freshStage0;
         }
       }
     },
@@ -3809,10 +3946,8 @@ export function createPrFleetAdapter() {
           const s1 = rec.stages?.stage1;
           if (!s1?.ok) return false;
           if (rec.stages?.stage2?.ok) return false;
-          const isCritical = Boolean(rec.stage0?.mergeLine?.isFrontOfLine || rec.stage0?.pr?.ciUrgent);
-          const needsStage2 = HIGH_IMPACT_STAGE1_VERDICTS.has(s1.value?.verdict) || isCritical;
           return (
-            needsStage2 &&
+            requiresElevatedVerification(rec.stage0, s1.value?.verdict) &&
             (rec.bucket === CORE_BUCKETS.PENDING || rec.bucket === CORE_BUCKETS.DEFERRED)
           );
         },

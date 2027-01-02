@@ -31,8 +31,13 @@ func runCIInvestigateCmd(nodeBin string, argv, env []string, stdout, stderr io.W
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() > 0 {
-			return exitCode(ee.ExitCode())
+		if errors.As(err, &ee) {
+			if ee.ExitCode() > 0 {
+				return exitCode(ee.ExitCode())
+			}
+			if sigCode, ok := ciInvestigateSignalExitCode(ee); ok {
+				return exitCode(sigCode)
+			}
 		}
 		return err
 	}
@@ -93,8 +98,8 @@ func cmdCIInvestigate(c *cli, args []string) error {
 	if *dashPort < 0 || *dashPort > 65535 {
 		return c.usage("--dashboard-port must be between 0 and 65535")
 	}
-	if *fresh && modeFlag == "--cross-verify-only" {
-		return c.usage("--fresh cannot be combined with --cross-verify-only (would wipe deferred Stage 3 items)")
+	if *fresh && modeFlag != "--run" && modeFlag != "--stage0-only" {
+		return c.usage("--fresh is only valid with --run or --stage0-only (got %s)", modeFlag)
 	}
 	if *sandbox != "" && *sandbox != "docker" && *sandbox != "host" {
 		return c.usage("--sandbox must be \"docker\" or \"host\", got %q", *sandbox)
@@ -193,6 +198,7 @@ func pickCIInvestigateMode(c *cli, runMode, stage0Only, crossVerifyOnly, statusM
 
 func buildCIInvestigateArgv(cliScript string, o ciInvestigateOpts) []string {
 	argv := []string{cliScript, "--adapter", "pr-fleet", o.modeFlag}
+	readOnlyInspect := o.modeFlag == "--status" || o.modeFlag == "--report" || o.modeFlag == "--dashboard-only"
 	switch {
 	case len(o.repos) > 0:
 		argv = append(argv, "--repo", strings.Join(o.repos, ","))
@@ -200,7 +206,7 @@ func buildCIInvestigateArgv(cliScript string, o ciInvestigateOpts) []string {
 		argv = append(argv, "--all")
 	case o.project != "":
 		argv = append(argv, "--project", o.project)
-	case o.stateDir == "":
+	case !readOnlyInspect || o.stateDir == "":
 		if o.cwdRepo != "" {
 			argv = append(argv, "--repo", o.cwdRepo)
 		} else {
