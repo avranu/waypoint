@@ -265,6 +265,14 @@ type helperCallResult struct {
 	model     string
 }
 
+type helperBackend int32
+
+const (
+	helperBackendClaude helperBackend = iota
+	helperBackendGateway
+	helperBackendLocalOpenLLMs
+)
+
 // helperEnv runs one job's helpers.
 type helperEnv struct {
 	run        *jobRun
@@ -289,13 +297,13 @@ type helperEnv struct {
 	gatewayProxyReady    bool
 	gatewayUnavailable   atomic.Bool
 	gatewayBudgetHit     atomic.Bool
-	useGatewayProxy      atomic.Bool
-	useOpenLLMs          atomic.Bool
+	backend              atomic.Int32 // helperBackend
 	claudeExhausted      atomic.Bool
 	openLLMsBarMu        sync.Mutex
 	openLLMsBarHits      map[string]int
 	openLLMsBarBlocked   map[string]bool
 	openLLMsFailoverOnce sync.Once
+	gatewayToLocalOnce   sync.Once
 }
 
 // noteSession records one Claude CLI session id spawned by a helper call so
@@ -337,35 +345,71 @@ func (e *helperEnv) restoreSessions(ids []string) {
 	}
 }
 
-func (e *helperEnv) canFallbackToGateway() bool {
-	return e.h != nil && e.h.FallbackCLI == core.GatewayCLI && e.gatewayProxyReady && !e.gatewayUnavailable.Load()
+func (e *helperEnv) activeBackend() helperBackend {
+	return helperBackend(e.backend.Load())
 }
 
-func (e *helperEnv) canFallbackToOpenLLMs() bool {
-	return e.h != nil && e.h.FallbackCLI == "opencode" && e.openLLMsBin != "" && e.openLLMsConfigured
+func (e *helperEnv) setBackend(b helperBackend) {
+	e.backend.Store(int32(b))
+}
+
+func (e *helperEnv) usingGateway() bool {
+	return e.activeBackend() == helperBackendGateway
+}
+
+func (e *helperEnv) usingLocalOpenLLMs() bool {
+	return e.activeBackend() == helperBackendLocalOpenLLMs
+}
+
+func (e *helperEnv) usingOpenLLMs() bool {
+	b := e.activeBackend()
+	return b == helperBackendGateway || b == helperBackendLocalOpenLLMs
+}
+
+func (e *helperEnv) canFallbackToGateway() bool {
+	return e.h != nil && e.h.FallbackCLI == core.GatewayCLI &&
+		e.gatewayProxyReady && !e.gatewayUnavailable.Load() && !e.gatewayBudgetHit.Load()
+}
+
+// canFallbackToLocalOpenLLMs reports whether local opencode/openllms can serve
+// as the OpenLLMs fallback — both when FallbackCLI is "opencode" and as the
+// secondary tier when FallbackCLI is "gateway" (which the server rewrites from
+// "opencode" for FeatureGatewayHelpers runners) and the server gateway is
+// unavailable, unready, or out of proxy call budget (Audit 7638.3).
+func (e *helperEnv) canFallbackToLocalOpenLLMs() bool {
+	return e.h != nil && (e.h.FallbackCLI == "opencode" || e.h.FallbackCLI == core.GatewayCLI) && e.hasLocalOpenLLMs()
 }
 
 func (e *helperEnv) hasLocalOpenLLMs() bool {
 	return e.openLLMsBin != "" && e.openLLMsConfigured
 }
 
-func (e *helperEnv) usingOpenLLMs() bool {
-	return e.useGatewayProxy.Load() || e.useOpenLLMs.Load()
-}
-
-// activateOpenLLMsFallback switches the helper backend from Claude to the
-// best configured OpenLLMs failover backend (server gateway proxy first, then
-// local opencode/openllms), returning the human label if switched (5837.16).
+// activateOpenLLMsFallback atomically switches the helper backend from Claude
+// to the best available OpenLLMs failover backend (server gateway proxy first,
+// then local opencode/openllms), returning the human label if switched
+// (5837.16, Audit 7638.3).
 func (e *helperEnv) activateOpenLLMsFallback() (string, bool) {
 	if e.canFallbackToGateway() {
-		e.useGatewayProxy.Store(true)
+		e.setBackend(helperBackendGateway)
 		return "Waypoint server OpenLLMs proxy", true
 	}
-	if e.canFallbackToOpenLLMs() {
-		e.useOpenLLMs.Store(true)
+	if e.canFallbackToLocalOpenLLMs() {
+		e.setBackend(helperBackendLocalOpenLLMs)
 		return "opencode/openllms", true
 	}
 	return "", false
+}
+
+// noteClaudeExhausted records that Claude hit a usage limit in this job and
+// preserves the first limit message without tripping the global limitHit stop
+// while an OpenLLMs backend is active (Audit 7638.2).
+func (e *helperEnv) noteClaudeExhausted(msg string) {
+	e.claudeExhausted.Store(true)
+	e.mu.Lock()
+	if e.limitMsg == "" && msg != "" {
+		e.limitMsg = msg
+	}
+	e.mu.Unlock()
 }
 
 // snapshotLimit returns whether the helper usage-limit circuit breaker or
@@ -381,19 +425,18 @@ func (e *helperEnv) snapshotLimit() (bool, string) {
 	return true, msg
 }
 
-// restoreLimit re-arms the helper usage-limit circuit breaker (or switches to
-// OpenLLMs failover when configured) after a gateway restart handoff so resumed
-// helper stages short-circuit without spawning Claude.
+// restoreLimit re-arms Claude exhaustion (and switches Claude-primary jobs to
+// OpenLLMs failover when available, or trips limitHit if no non-Claude backend
+// can run) after a gateway restart handoff so resumed helper stages never
+// re-invoke an exhausted Claude backend (Audit 7638.2, 7638.3).
 func (e *helperEnv) restoreLimit(hit bool, msg string) {
 	if e == nil || !hit {
 		return
 	}
-	e.claudeExhausted.Store(true)
-	e.mu.Lock()
-	if e.limitMsg == "" {
-		e.limitMsg = msg
+	e.noteClaudeExhausted(msg)
+	if e.usingOpenLLMs() {
+		return
 	}
-	e.mu.Unlock()
 	if _, ok := e.activateOpenLLMsFallback(); ok {
 		return
 	}
@@ -473,7 +516,10 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 	switch h.CLI {
 	case core.GatewayCLI:
 		if e.gatewayProxyReady {
-			e.useGatewayProxy.Store(true)
+			e.setBackend(helperBackendGateway)
+		} else if e.hasLocalOpenLLMs() {
+			e.setBackend(helperBackendLocalOpenLLMs)
+			e.logWarning("Helpers: Waypoint server gateway proxy isn't available on this runner; routing through local opencode/openllms\n")
 		} else if e.bin != "" {
 			e.applyStartupClaudeFallback()
 			e.logWarning("Helpers: Waypoint server gateway proxy isn't available on this runner; using claude fallback\n")
@@ -497,7 +543,7 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 				e.skip = "OpenLLMs isn't configured on this runner"
 			}
 		default:
-			e.useOpenLLMs.Store(true)
+			e.setBackend(helperBackendLocalOpenLLMs)
 		}
 	case "claude":
 		path, claudeSkip := resolveClaude()
@@ -558,12 +604,7 @@ func (e *helperEnv) callHelperOpt(ctx context.Context, model, prompt, schema str
 		res, err = e.runHelperModel(ctx, model, prompt, schema, limit, noTools)
 	}
 	if err != nil && !e.usingOpenLLMs() && isHelperUsageLimitError(err) {
-		e.claudeExhausted.Store(true)
-		e.mu.Lock()
-		if e.limitMsg == "" {
-			e.limitMsg = excerpt(err.Error(), 240)
-		}
-		e.mu.Unlock()
+		e.noteClaudeExhausted(excerpt(err.Error(), 240))
 		e.limitHit.Store(true)
 		return res, fmt.Errorf("%w: %v", errHelperLimit, err)
 	}
@@ -2290,13 +2331,7 @@ func (e *helperEnv) noteClaudeFallbackLimit(err error) {
 	if err == nil || !isHelperUsageLimitError(err) {
 		return
 	}
-	e.claudeExhausted.Store(true)
-	e.mu.Lock()
-	if e.limitMsg == "" {
-		e.limitMsg = excerpt(err.Error(), 240)
-	}
-	e.mu.Unlock()
-	e.limitHit.Store(true)
+	e.noteClaudeExhausted(excerpt(err.Error(), 240))
 }
 
 func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, schema string, deadline time.Time, origLimit time.Duration, noTools bool) (helperCallResult, error) {
@@ -2311,7 +2346,7 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 	triedClaude := false
 	// Never downgrade Sonnet/Opus-tier judgment checks or stage-2 judges onto
 	// Haiku-floor free models while healthy Claude fallback is available.
-	if (e.useGatewayProxy.Load() || e.useOpenLLMs.Load()) && e.canFallbackToClaude() && isSonnetTierHelperCall(model, schema) {
+	if e.usingOpenLLMs() && e.canFallbackToClaude() && isSonnetTierHelperCall(model, schema) {
 		triedClaude = true
 		res, err := e.claudeRunModelMetrics(parent, e.claudeFallbackModelFor(model), prompt, schema, remaining, noTools)
 		if err == nil || errors.Is(err, errHelperTimedOut) || errors.Is(err, errHelperStopped) || parent.Err() != nil {
@@ -2355,16 +2390,20 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 		}
 		return fbRes, fbErr
 	}
-	if e.useGatewayProxy.Load() {
+	switch e.activeBackend() {
+	case helperBackendGateway:
 		res, err := e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
 		if (errors.Is(err, errGatewayNoGateway) || errors.Is(err, errGatewayCallLimit)) && e.hasLocalOpenLLMs() {
-			e.useGatewayProxy.Store(false)
-			e.useOpenLLMs.Store(true)
-			why := "reported no LLM gateway"
-			if errors.Is(err, errGatewayCallLimit) {
-				why = "reached the helper proxy call limit"
-			}
-			e.logWarning(fmt.Sprintf("Helpers: Waypoint server %s; falling back to local opencode/openllms\n", why))
+			// Single atomic backend transition so concurrent helper goroutines
+			// never observe !usingOpenLLMs() mid-failover (Audit 7638.2).
+			e.setBackend(helperBackendLocalOpenLLMs)
+			e.gatewayToLocalOnce.Do(func() {
+				why := "reported no LLM gateway"
+				if errors.Is(err, errGatewayCallLimit) {
+					why = "reached the helper proxy call limit"
+				}
+				e.logWarning(fmt.Sprintf("Helpers: Waypoint server %s; falling back to local opencode/openllms\n", why))
+			})
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				res.tokens.add(priorTok)
@@ -2378,8 +2417,7 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 			return tryClaudeFallback(fbRes, fbErr)
 		}
 		return tryClaudeFallback(res, err)
-	}
-	if e.useOpenLLMs.Load() {
+	case helperBackendLocalOpenLLMs:
 		res, err := e.openLLMsRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
 		return tryClaudeFallback(res, err)
 	}
@@ -2392,12 +2430,7 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 	res, err := e.claudeRunModelMetrics(parent, model, prompt, schema, remaining, noTools)
 	if err != nil && !errors.Is(err, errHelperTimedOut) && !errors.Is(err, errHelperStopped) && parent.Err() == nil {
 		if isHelperUsageLimitError(err) {
-			e.claudeExhausted.Store(true)
-			e.mu.Lock()
-			if e.limitMsg == "" {
-				e.limitMsg = excerpt(err.Error(), 240)
-			}
-			e.mu.Unlock()
+			e.noteClaudeExhausted(excerpt(err.Error(), 240))
 			if backend, ok := e.activateOpenLLMsFallback(); ok {
 				e.openLLMsFailoverOnce.Do(func() {
 					e.logWarning(fmt.Sprintf("Helpers: claude hit a usage limit (%s); switching remaining helpers to %s (bar: %s)\n",
@@ -2423,15 +2456,17 @@ func (e *helperEnv) runHelperModelUntil(parent context.Context, model, prompt, s
 
 // tryTransientOpenLLMsFallback retries a single non-limit, Haiku-tier Claude
 // helper failure on the configured OpenLLMs fallback without marking Claude
-// exhausted. Always returns the fallback call's result so its token/cost spend
-// is preserved even when the rescue also fails (Audit 6989.8, 6989.18, 6989.26).
+// exhausted. Uses the same gateway-then-local failover predicates as
+// activateOpenLLMsFallback and always returns the fallback call's result so its
+// token/cost spend is preserved even when the rescue also fails (Audit 6989.8,
+// 6989.18, 6989.26, 7638.3).
 func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, prompt, schema string, rem time.Duration, noTools bool, origErr error) (helperCallResult, bool) {
 	var (
 		backend string
 		fbRes   helperCallResult
 		fbErr   error
 	)
-	localReady := e.canFallbackToOpenLLMs()
+	dl := time.Now().Add(rem)
 	if e.canFallbackToGateway() {
 		backend = "gateway/openllms"
 		fbRes, fbErr = e.gatewayProxyRunModelMetrics(parent, model, prompt, schema, rem, noTools)
@@ -2440,19 +2475,20 @@ func (e *helperEnv) tryTransientOpenLLMsFallback(parent context.Context, model, 
 				excerpt(origErr.Error(), 120), backend))
 			return fbRes, true
 		}
-		if (!errors.Is(fbErr, errGatewayNoGateway) && !errors.Is(fbErr, errGatewayCallLimit)) || !e.hasLocalOpenLLMs() {
+		if (!errors.Is(fbErr, errGatewayNoGateway) && !errors.Is(fbErr, errGatewayCallLimit)) || !e.canFallbackToLocalOpenLLMs() {
 			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescue via %s also failed (%s)\n",
 				excerpt(origErr.Error(), 100), backend, excerpt(fbErr.Error(), 100)))
 			return fbRes, false
 		}
 		// Server reported no gateway or hit proxy call limit: fall through to local opencode/openllms.
-		localReady = true
-	} else if e.h != nil && e.h.FallbackCLI == core.GatewayCLI && e.gatewayUnavailable.Load() && e.hasLocalOpenLLMs() {
-		localReady = true
 	}
-	if localReady {
+	if e.canFallbackToLocalOpenLLMs() {
+		left := time.Until(dl)
+		if left <= 0 {
+			return fbRes, false
+		}
 		backend = "opencode/openllms"
-		localRes, localErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, rem, noTools)
+		localRes, localErr := e.openLLMsRunModelMetrics(parent, model, prompt, schema, left, noTools)
 		localRes.tokens.add(fbRes.tokens)
 		if localErr == nil {
 			e.logWarning(fmt.Sprintf("Helpers: claude transient error (%s); rescued single call via %s\n",

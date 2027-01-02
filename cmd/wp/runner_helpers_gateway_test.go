@@ -172,8 +172,8 @@ func TestHelpersGatewayProxyToolLoopWithoutOpencodeOrLocalOpenLLMs(t *testing.T)
 	if e.skip != "" {
 		t.Fatalf("newHelpers skipped: %q", e.skip)
 	}
-	if !e.useGatewayProxy.Load() {
-		t.Fatal("expected useGatewayProxy=true for CLI=gateway")
+	if !e.usingGateway() {
+		t.Fatal("expected usingGateway()=true for CLI=gateway")
 	}
 
 	ctx := context.Background()
@@ -296,8 +296,8 @@ exit 1
 		Verify:        true,
 	}
 	e := p.newHelpers(run, h, t.TempDir())
-	if e.skip != "" || e.useGatewayProxy.Load() {
-		t.Fatalf("newHelpers = skip=%q useGatewayProxy=%v, want primary claude", e.skip, e.useGatewayProxy.Load())
+	if e.skip != "" || e.usingGateway() {
+		t.Fatalf("newHelpers = skip=%q usingGateway=%v, want primary claude", e.skip, e.usingGateway())
 	}
 
 	// Wrap claude count indirectly: verify two sequential calls only invoke Claude once,
@@ -306,8 +306,8 @@ exit 1
 	if err != nil {
 		t.Fatalf("call 1 after failover: %v", err)
 	}
-	if !e.useGatewayProxy.Load() || res1.model != "openllms/deepseek/deepseek-v4.1-flash" {
-		t.Fatalf("call 1 did not fail over to gateway proxy: useGateway=%v res=%+v", e.useGatewayProxy.Load(), res1)
+	if !e.usingGateway() || res1.model != "openllms/deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("call 1 did not fail over to gateway proxy: usingGateway=%v res=%+v", e.usingGateway(), res1)
 	}
 	res2, err := e.callHelper(context.Background(), "haiku", "verify 2", verifySchema, time.Minute)
 	if err != nil {
@@ -590,8 +590,8 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 			gatewayProxyReady: true,
 		}
 		eReady.restoreLimit(true, "weekly limit")
-		if !eReady.useGatewayProxy.Load() || !eReady.claudeExhausted.Load() || eReady.limitHit.Load() {
-			t.Fatalf("restoreLimit(ready): useGateway=%v claudeExhausted=%v limitHit=%v", eReady.useGatewayProxy.Load(), eReady.claudeExhausted.Load(), eReady.limitHit.Load())
+		if !eReady.usingGateway() || !eReady.claudeExhausted.Load() || eReady.limitHit.Load() {
+			t.Fatalf("restoreLimit(ready): usingGateway=%v claudeExhausted=%v limitHit=%v", eReady.usingGateway(), eReady.claudeExhausted.Load(), eReady.limitHit.Load())
 		}
 
 		eNotReady := &helperEnv{
@@ -599,8 +599,8 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 			gatewayProxyReady: false,
 		}
 		eNotReady.restoreLimit(true, "weekly limit")
-		if eNotReady.useGatewayProxy.Load() || !eNotReady.limitHit.Load() || eNotReady.limitMsg != "weekly limit" {
-			t.Fatalf("restoreLimit(not ready): useGateway=%v limitHit=%v limitMsg=%q", eNotReady.useGatewayProxy.Load(), eNotReady.limitHit.Load(), eNotReady.limitMsg)
+		if eNotReady.usingGateway() || !eNotReady.limitHit.Load() || eNotReady.limitMsg != "weekly limit" {
+			t.Fatalf("restoreLimit(not ready): usingGateway=%v limitHit=%v limitMsg=%q", eNotReady.usingGateway(), eNotReady.limitHit.Load(), eNotReady.limitMsg)
 		}
 	})
 
@@ -736,7 +736,7 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 				openLLMsBin:        fakeOC,
 				openLLMsConfigured: true,
 			}
-			e.useGatewayProxy.Store(true)
+			e.setBackend(helperBackendGateway)
 
 			const limit = 380 * time.Millisecond
 			start := time.Now()
@@ -750,8 +750,8 @@ func TestHelpersGatewayProxyMultiTurnBudgetAndEdgeCases(t *testing.T) {
 			if elapsed > 560*time.Millisecond {
 				t.Fatalf("%s fallback elapsed %s, exceeded shared %s budget (started fresh timeout)", kind, elapsed, limit)
 			}
-			if !e.useOpenLLMs.Load() || e.useGatewayProxy.Load() {
-				t.Fatalf("after %s fallback: useOpenLLMs=%v useGatewayProxy=%v, want true/false", kind, e.useOpenLLMs.Load(), e.useGatewayProxy.Load())
+			if !e.usingLocalOpenLLMs() || e.usingGateway() {
+				t.Fatalf("after %s fallback: usingLocalOpenLLMs=%v usingGateway=%v, want true/false", kind, e.usingLocalOpenLLMs(), e.usingGateway())
 			}
 		})
 	}

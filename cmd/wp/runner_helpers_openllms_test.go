@@ -410,8 +410,8 @@ printf '{"type":"text","part":{"text":"{\"verdict\":\"confirmed\",\"evidence\":\
 		t.Fatalf("direct opencode helper blocked by Zen SignedIn=false: skip=%q bin=%q", e.skip, e.openLLMsBin)
 	}
 	hFallback := &auditHelpers{CLI: "claude", Model: "haiku", FallbackCLI: "opencode", FallbackModel: "openllms/review-verify", Weakest: core.ReviewFloorBar, Verify: true}
-	if e := p.newHelpers(newRun(time.Minute), hFallback, t.TempDir()); e.skip != "" || !e.useOpenLLMs.Load() {
-		t.Fatalf("fallback opencode helper blocked by Zen SignedIn=false: skip=%q useOpenLLMs=%v", e.skip, e.useOpenLLMs.Load())
+	if e := p.newHelpers(newRun(time.Minute), hFallback, t.TempDir()); e.skip != "" || !e.usingLocalOpenLLMs() {
+		t.Fatalf("fallback opencode helper blocked by Zen SignedIn=false: skip=%q usingLocalOpenLLMs=%v", e.skip, e.usingLocalOpenLLMs())
 	}
 
 	// 2. verify() runs on Claude; even if useOpenLLMs flips true after Claude runs,
@@ -609,7 +609,7 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 			run: newRun(time.Minute), h: h, work: t.TempDir(), p: p,
 			bin: filepath.Join(binDir, "claude"),
 		}
-		e.useOpenLLMs.Store(true)
+		e.setBackend(helperBackendLocalOpenLLMs)
 		res, err := e.runHelperModelUntil(context.Background(), "fable", "prompt", panelLeadSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
 		if err != nil {
 			t.Fatalf("runHelperModelUntil(fable) err = %v", err)
@@ -695,8 +695,8 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 			Weakest: core.ReviewFloorBar,
 		}
 		e := p.newHelpers(run, h, t.TempDir())
-		if e.skip != "" || !e.useOpenLLMs.Load() {
-			t.Fatalf("expected OpenLLMs primary, skip=%q useOpenLLMs=%v", e.skip, e.useOpenLLMs.Load())
+		if e.skip != "" || !e.usingLocalOpenLLMs() {
+			t.Fatalf("expected OpenLLMs primary, skip=%q usingLocalOpenLLMs=%v", e.skip, e.usingLocalOpenLLMs())
 		}
 		_, err := e.runHelperModelUntil(context.Background(), "openllms/review-verify", "batch prompt", verifyBatchSchema, time.Now().Add(15*time.Second), 15*time.Second, true)
 		if err == nil {
@@ -770,9 +770,8 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 		}
 	})
 
-	// c12600 / Audit 7119.6: restoreLimit restores claudeExhausted independently
-	// of activateOpenLLMsFallback so OpenLLMs-primary jobs with FallbackCLI=="claude"
-	// stay off Claude after a checkpoint restart.
+	// c12600 / Audit 7119.6 / Audit 7638.2: restoreLimit and noteClaudeFallbackLimit
+	// record claudeExhausted without tripping limitHit when OpenLLMs is primary.
 	t.Run("restoreLimit_restores_claudeExhausted_when_openllms_primary_with_claude_fallback", func(t *testing.T) {
 		mk := func() *helperEnv {
 			e := &helperEnv{
@@ -780,19 +779,167 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 				bin:               "/usr/bin/claude",
 				gatewayProxyReady: true,
 			}
-			e.useGatewayProxy.Store(true)
+			e.setBackend(helperBackendGateway)
 			return e
 		}
 		before := mk()
 		before.noteClaudeFallbackLimit(errors.New("account quota exceeded: upgrade your plan"))
+		if before.limitHit.Load() {
+			t.Fatal("noteClaudeFallbackLimit must not set limitHit while OpenLLMs is active")
+		}
 		hit, msg := before.snapshotLimit()
 		if !hit {
 			t.Fatal("expected snapshotLimit hit=true after noteClaudeFallbackLimit")
 		}
 		after := mk()
 		after.restoreLimit(hit, msg)
-		if !after.claudeExhausted.Load() || after.canFallbackToClaude() {
-			t.Fatalf("after restoreLimit: claudeExhausted=%v canFallbackToClaude=%v, want true/false", after.claudeExhausted.Load(), after.canFallbackToClaude())
+		if !after.claudeExhausted.Load() || after.canFallbackToClaude() || after.limitHit.Load() {
+			t.Fatalf("after restoreLimit: claudeExhausted=%v canFallbackToClaude=%v limitHit=%v, want true/false/false",
+				after.claudeExhausted.Load(), after.canFallbackToClaude(), after.limitHit.Load())
+		}
+	})
+
+	// Audit 7638.2: concurrent gateway->local OpenLLMs failover keeps
+	// usingOpenLLMs() continuously true so sibling helper goroutines never
+	// observe a window where !usingOpenLLMs() && claudeExhausted/limitHit.
+	t.Run("concurrent_gateway_to_local_failover_has_no_non_openllms_window", func(t *testing.T) {
+		var gwCalls, localCalls atomic.Int32
+		apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gwCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(core.GatewayHelperChatResponse{
+				HTTPStatus: http.StatusTooManyRequests,
+				ErrorKind:  "call_limit",
+				Error:      "helper call limit reached",
+			})
+		}))
+		defer apiSrv.Close()
+
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			localCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}]}`))
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+
+		p := &runnerProc{c: &cli{cfg: Config{Server: apiSrv.URL, Token: "tok"}, out: io.Discard, err: io.Discard}}
+		e := p.newHelpers(&jobRun{id: 113, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+			CLI: core.GatewayCLI, Model: "openllms/review",
+			FallbackCLI: "claude", FallbackModel: "haiku",
+			Weakest: core.ReviewFloorBar,
+		}, t.TempDir())
+		e.noteClaudeFallbackLimit(errors.New("You've hit your weekly limit"))
+		if e.limitHit.Load() || !e.usingGateway() {
+			t.Fatalf("precondition: limitHit=%v usingGateway=%v", e.limitHit.Load(), e.usingGateway())
+		}
+
+		const workers = 6
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		var sawNonOpenLLMs atomic.Bool
+		stopWatch := make(chan struct{})
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			for {
+				select {
+				case <-stopWatch:
+					return
+				default:
+					if !e.usingOpenLLMs() {
+						sawNonOpenLLMs.Store(true)
+					}
+				}
+			}
+		}()
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := e.callHelper(context.Background(), "openllms/review", "prompt", panelLeadSchema, 15*time.Second)
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(stopWatch)
+		<-watchDone
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Errorf("concurrent helper failed during gateway->local failover: %v", err)
+			}
+		}
+		if sawNonOpenLLMs.Load() {
+			t.Error("observed !usingOpenLLMs() during gateway->local OpenLLMs transition")
+		}
+		if !e.usingLocalOpenLLMs() || e.limitHit.Load() {
+			t.Fatalf("post-failover: usingLocalOpenLLMs=%v limitHit=%v, want true/false", e.usingLocalOpenLLMs(), e.limitHit.Load())
+		}
+	})
+
+	// Audit 7638.3: when FallbackCLI=="gateway" and server gateway is
+	// unavailable, budget-exhausted, or not ready on a resumed runner,
+	// activateOpenLLMsFallback (via both restoreLimit and live Claude usage
+	// limits) falls through to local opencode/openllms instead of tripping limitHit.
+	t.Run("fallback_gateway_falls_through_to_local_openllms_on_unavailable_or_unready", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			proxyReady  bool
+			unavailable bool
+			budgetHit   bool
+		}{
+			{"gateway_unavailable", true, true, false},
+			{"gateway_budget_hit", true, false, true},
+			{"gateway_not_ready", false, false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := &helperEnv{
+					h:                  &auditHelpers{CLI: "claude", Model: "haiku", FallbackCLI: core.GatewayCLI, FallbackModel: "openllms/review"},
+					gatewayProxyReady:  tc.proxyReady,
+					openLLMsBin:        "/usr/bin/opencode",
+					openLLMsConfigured: true,
+				}
+				e.gatewayUnavailable.Store(tc.unavailable)
+				e.gatewayBudgetHit.Store(tc.budgetHit)
+				e.restoreLimit(true, "weekly limit")
+				if !e.usingLocalOpenLLMs() || e.usingGateway() || e.limitHit.Load() || !e.claudeExhausted.Load() {
+					t.Fatalf("%s restoreLimit: local=%v gateway=%v limitHit=%v claudeExhausted=%v, want true/false/false/true",
+						tc.name, e.usingLocalOpenLLMs(), e.usingGateway(), e.limitHit.Load(), e.claudeExhausted.Load())
+				}
+			})
+		}
+
+		// Live Claude usage limit with FallbackCLI=="gateway" and gatewayUnavailable=true
+		// must fail over to local opencode/openllms rather than returning errHelperLimit.
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-OpenLLMs-Model", "deepseek/deepseek-v4.1-flash")
+			_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"{\"leads\":[]}"},"finish_reason":"stop"}]}`))
+		}))
+		defer upstream.Close()
+		t.Setenv("OPENLLMS_BASE_URL", upstream.URL)
+		t.Setenv("OPENLLMS_API_KEY", "test-key")
+		fakeCLI(t, "claude", "#!/bin/sh\necho \"You've hit your weekly limit\" >&2\nexit 1\n")
+		fakeCLI(t, "opencode", "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then\n  echo 'Usage: opencode run [--format json]'\n  exit 0\nfi\nprintf '{\"type\":\"text\",\"part\":{\"text\":\"{\\\"leads\\\":[]}\"}}\\n'\n")
+
+		p := newTestProc(t)
+		e := p.newHelpers(&jobRun{id: 114, out: newLogSink(), timeout: time.Minute}, &auditHelpers{
+			CLI: "claude", Model: "haiku",
+			FallbackCLI: core.GatewayCLI, FallbackModel: "openllms/review",
+			Weakest: core.ReviewFloorBar,
+		}, t.TempDir())
+		e.gatewayUnavailable.Store(true)
+		res, err := e.callHelper(context.Background(), "haiku", "prompt", panelLeadSchema, 15*time.Second)
+		if err != nil || len(res.out) == 0 {
+			t.Fatalf("live Claude limit failover to local OpenLLMs failed: res=%+v err=%v", res, err)
+		}
+		if !e.usingLocalOpenLLMs() || e.limitHit.Load() || !e.claudeExhausted.Load() {
+			t.Fatalf("post-live-failover: local=%v limitHit=%v claudeExhausted=%v, want true/false/true",
+				e.usingLocalOpenLLMs(), e.limitHit.Load(), e.claudeExhausted.Load())
 		}
 	})
 
@@ -835,8 +982,8 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("initial callHelper failover failed: %v", err)
 		}
-		if !before.useGatewayProxy.Load() || !before.claudeExhausted.Load() || res1.model != "openllms/deepseek/deepseek-v4.1-flash" {
-			t.Fatalf("before failover state: useGateway=%v claudeExhausted=%v model=%q", before.useGatewayProxy.Load(), before.claudeExhausted.Load(), res1.model)
+		if !before.usingGateway() || !before.claudeExhausted.Load() || res1.model != "openllms/deepseek/deepseek-v4.1-flash" {
+			t.Fatalf("before failover state: useGateway=%v claudeExhausted=%v model=%q", before.usingGateway(), before.claudeExhausted.Load(), res1.model)
 		}
 		hit, msg := before.snapshotLimit()
 		if !hit || !strings.Contains(msg, "weekly limit") {
@@ -846,8 +993,8 @@ func TestRunHelperModelUntilRoutingAndTransientFallback(t *testing.T) {
 		// Resumed helperEnv must immediately route via gateway proxy without touching Claude.
 		resumed := mk(true)
 		resumed.restoreLimit(hit, msg)
-		if !resumed.claudeExhausted.Load() || !resumed.useGatewayProxy.Load() || resumed.limitHit.Load() {
-			t.Fatalf("resumed state: claudeExhausted=%v useGateway=%v limitHit=%v", resumed.claudeExhausted.Load(), resumed.useGatewayProxy.Load(), resumed.limitHit.Load())
+		if !resumed.claudeExhausted.Load() || !resumed.usingGateway() || resumed.limitHit.Load() {
+			t.Fatalf("resumed state: claudeExhausted=%v useGateway=%v limitHit=%v", resumed.claudeExhausted.Load(), resumed.usingGateway(), resumed.limitHit.Load())
 		}
 		if _, err := resumed.callHelper(context.Background(), "haiku", "prompt2", panelLeadSchema, 15*time.Second); err != nil {
 			t.Fatalf("resumed callHelper failed: %v", err)
