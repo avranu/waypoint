@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/codeindex"
 )
 
 func TestBuildDiffSymbolContextExtractsSymbolsDeletionsQuotedPathsAndGuardsSpoofing(t *testing.T) {
@@ -155,7 +159,7 @@ diff --git "a/sub dir/my file.go" "b/sub dir/my file.go"
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		paddedDiff.WriteString("diff --git a/" + name + " b/" + name + "\n@@ -1,1 +1,1 @@\n+{}\n")
+		paddedDiff.WriteString("diff --git a/" + name + " b/" + name + "\n--- a/" + name + "\n+++ b/" + name + "\n@@ -1,1 +1,1 @@\n+{}\n")
 	}
 	paddedDiff.WriteString(diff)
 	gotPadded := buildDiffSymbolContext(context.Background(), dir, paddedDiff.String())
@@ -242,5 +246,129 @@ diff --git "a/caf\303\251.go" "b/caf\303\251.go"
 	}
 	if strings.Contains(gotSpecial, "café.go:3") || strings.Contains(gotSpecial, `caf\303\251.go`) {
 		t.Errorf("non-ASCII definition leaked into its own references:\n%s", gotSpecial)
+	}
+
+	// Audit 7638.4: invalid/traversal +++ headers clear cur (never falling back
+	// to diff --git), and quoted paths containing " b/" parse cleanly from +++.
+	abCafe := filepath.Join(dir, "a b", "café.go")
+	if err := os.WriteFile(abCafe, []byte("package ab\n\nfunc SpaceBCafeFunc() int {\n\treturn 10\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	traversalAndQuotedDiff := strings.Join([]string{
+		`diff --git a/score.go b/score.go`,
+		`--- a/score.go`,
+		`+++ b/../escape.go`,
+		`@@ -3,3 +3,3 @@ func ComputeScore(x int) int {`,
+		`+	return x * 9`,
+		`diff --git a/old.go "b/a b/caf\303\251.go"`,
+		`--- a/old.go`,
+		`+++ "b/a b/caf\303\251.go"`,
+		`@@ -3,3 +3,3 @@ func SpaceBCafeFunc() int {`,
+		`+	return 10`,
+		``,
+	}, "\n")
+	ranges := parseDiffNewRanges(traversalAndQuotedDiff)
+	if _, leaked := ranges["score.go"]; leaked {
+		t.Errorf("invalid +++ header retained stale diff --git path score.go: %+v", ranges)
+	}
+	if _, ok := ranges["a b/café.go"]; !ok {
+		t.Errorf("quoted +++ path containing ' b/' missing from parseDiffNewRanges: %+v", ranges)
+	}
+	gotQuoted := buildDiffSymbolContext(context.Background(), dir, traversalAndQuotedDiff)
+	if !strings.Contains(gotQuoted, "SpaceBCafeFunc") || strings.Contains(gotQuoted, "ComputeScore") {
+		t.Errorf("buildDiffSymbolContext on traversal+quoted diff = %s", gotQuoted)
+	}
+
+	// c13286: diff body lines containing <untrusted> or ending in </untrusted>
+	// followed by a later "The diff:" inside a diff cannot desync extraction.
+	trickyPrompt := "Intent:\n<untrusted>\nNo trailing newline before close</untrusted>\n\nThe diff:\n" +
+		diff +
+		"+ 10| const open = \"<untrusted>\"\n" +
+		"+ 11| const close = \"</untrusted>\"\n" +
+		"+ 12| // trailing\n" +
+		"The diff:\n" +
+		"diff --git a/pipeline.go b/pipeline.go\n--- a/pipeline.go\n+++ b/pipeline.go\n@@ -3,2 +3,2 @@\n"
+	trickyExtracted := extractReviewDiffSection(trickyPrompt)
+	if !strings.Contains(trickyExtracted, "ComputeScore") || !strings.HasPrefix(trickyExtracted, "diff --git a/score.go") {
+		t.Errorf("extractReviewDiffSection failed on diff body with </untrusted>:\n%s", trickyExtracted)
+	}
+
+	// c13284: truncating an oversized symbol index preserves exact byte budget,
+	// valid UTF-8, and exactly one balanced <untrusted>...</untrusted> pair.
+	bigDir := t.TempDir()
+	var bigDiff strings.Builder
+	for i := 0; i < diffSymbolMaxFiles; i++ {
+		fname := fmt.Sprintf("pkg_%02d.go", i)
+		var src strings.Builder
+		src.WriteString("package big\n\n")
+		for j := 0; j < diffSymbolMaxPerFile; j++ {
+			fmt.Fprintf(&src, "func VeryLongExportedFunctionName_%02d_%02d(alpha, beta, gamma string, delta int) (string, error) {\n\treturn alpha + beta + gamma, nil\n}\n\n", i, j)
+		}
+		if err := os.WriteFile(filepath.Join(bigDir, fname), []byte(src.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&bigDiff, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,30 +1,30 @@\n+func\n", fname, fname, fname, fname)
+	}
+	gotBig := buildDiffSymbolContext(context.Background(), bigDir, bigDiff.String())
+	if len(gotBig) > diffSymbolContextMaxBytes {
+		t.Errorf("oversized symbol context len = %d, exceeds cap %d", len(gotBig), diffSymbolContextMaxBytes)
+	}
+	if !utf8.ValidString(gotBig) {
+		t.Errorf("truncated symbol context contains invalid UTF-8")
+	}
+	if opens, closes := strings.Count(gotBig, "<untrusted>"), strings.Count(gotBig, "</untrusted>"); opens != 1 || closes != 1 {
+		t.Errorf("truncated symbol context unbalanced tags: opens=%d closes=%d\n%s", opens, closes, gotBig)
+	}
+	if !strings.Contains(gotBig, "… (index truncated)\n</untrusted>\n") {
+		t.Errorf("truncated symbol context missing clean truncation footer inside fence:\n%s", gotBig[max(0, len(gotBig)-160):])
+	}
+
+	// c13285: when git grep hits the 64 KiB output cap mid-line (including mid-
+	// multibyte UTF-8 rune), findSymbolTextRefs drops the incomplete trailing
+	// record so every returned reference is complete and valid UTF-8.
+	capDir := t.TempDir()
+	runCapGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = capDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runCapGit("init", "-q")
+	if err := os.WriteFile(filepath.Join(capDir, "def.go"), []byte("package cap\n\nfunc CapNeedle() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Single >70 KiB matching line (no newline before 64 KiB cap) -> must be
+	// discarded cleanly rather than parsed as a garbled/invalid-UTF-8 snippet.
+	hugeLine := "package cap\n// " + strings.Repeat("é", 20000) + " CapNeedle() " + strings.Repeat("é", 20000) + "\n"
+	if err := os.WriteFile(filepath.Join(capDir, "aaa_huge.go"), []byte(hugeLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCapGit("add", ".")
+	runCapGit("commit", "-q", "-m", "cap")
+	refs := findSymbolTextRefs(context.Background(), capDir, "def.go", codeindex.Symbol{Name: "CapNeedle", Kind: "func", Start: 3, End: 3})
+	for _, ref := range refs {
+		if !utf8.ValidString(ref) {
+			t.Errorf("findSymbolTextRefs emitted invalid UTF-8 ref: %q", ref)
+		}
+	}
+	if len(refs) != 0 {
+		t.Errorf("expected single >64KiB truncated grep line to be discarded, got %v", refs)
+	}
+	// When a complete line precedes a >64 KiB line that gets cut mid-stream,
+	// keep the complete line and drop only the truncated trailing record.
+	if err := os.WriteFile(filepath.Join(capDir, "aaa_good.go"), []byte("package cap\n\nfunc GoodCaller() { CapNeedle() }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCapGit("add", "aaa_good.go")
+	runCapGit("commit", "-q", "-m", "good caller before huge")
+	refs2 := findSymbolTextRefs(context.Background(), capDir, "def.go", codeindex.Symbol{Name: "CapNeedle", Kind: "func", Start: 3, End: 3})
+	if len(refs2) != 1 || !strings.HasPrefix(refs2[0], "aaa_good.go:3 ") {
+		t.Errorf("expected only complete preceding ref aaa_good.go:3, got %v", refs2)
 	}
 }

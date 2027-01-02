@@ -65,16 +65,16 @@ func reviewJobDiffText(target *agentJob) string {
 }
 
 // extractReviewDiffSection isolates the actual unified diff portion of a review
-// prompt strictly after the LAST "\nThe diff:\n" marker that appears outside
-// any <untrusted>...</untrusted> block. reviewPrompt and reviewPromptForRunner
+// prompt strictly after the first trusted "\nThe diff:\n" marker outside any
+// <untrusted>...</untrusted> block. reviewPrompt and reviewPromptForRunner
 // wrap all untrusted PR data (body, comments, rules, intent, churn, manifest)
 // in <untrusted> tags (with internal tag variants stripped by kernel.Untrusted)
-// and omit promptDiff when ch.text is empty (overflow into .waypoint-review/).
-// Ignoring markers inside <untrusted> blocks prevents PR text from spoofing
-// diff extraction when no inline diff is present (Audit 7523.3).
+// and place promptDiff last, omitting it when ch.text is empty (overflow into
+// .waypoint-review/). Returning immediately on the trusted marker prevents
+// spoofed markers inside <untrusted> blocks from leaking when no inline diff
+// is present AND avoids ever scanning diff body lines (Audit 7523.3, c13286).
 func extractReviewDiffSection(prompt string) string {
-	untrustedDepth := 0
-	lastDiffStart := -1
+	inUntrusted := false
 	pos := 0
 	for pos < len(prompt) {
 		nl := strings.IndexByte(prompt[pos:], '\n')
@@ -89,44 +89,47 @@ func extractReviewDiffSection(prompt string) string {
 			nextPos = len(prompt)
 		}
 		trimmed := strings.TrimRight(line, "\r")
-		switch {
-		case trimmed == "<untrusted>":
-			untrustedDepth++
-		case untrustedDepth > 0 && (trimmed == "</untrusted>" || strings.HasSuffix(trimmed, "</untrusted>")):
-			untrustedDepth--
-		case untrustedDepth == 0 && pos > 0 && hasNL && trimmed == "The diff:":
-			lastDiffStart = nextPos
+		if inUntrusted {
+			// Inside a Waypoint-emitted <untrusted> block, kernel.Untrusted
+			// strips all inner tag variants, so the first line ending in
+			// "</untrusted>" (alone on a line or directly after text without
+			// a trailing newline, as in promptIntent/promptChurn) closes it.
+			if trimmed == "</untrusted>" || strings.HasSuffix(trimmed, "</untrusted>") {
+				inUntrusted = false
+			}
+		} else {
+			switch {
+			case trimmed == "<untrusted>":
+				inUntrusted = true
+			case pos > 0 && hasNL && trimmed == "The diff:":
+				return prompt[nextPos:]
+			}
 		}
 		pos = nextPos
-	}
-	if lastDiffStart >= 0 {
-		return prompt[lastDiffStart:]
 	}
 	return ""
 }
 
-// parseDiffNewRanges parses unified diff headers ("diff --git ..." / "+++ ..." + "@@ -a,b +c,d @@")
-// into new-file line ranges touched per relative path. Pure deletions (+c,0) are
-// anchored at line max(c,1) so removed guards/checks still surface their
-// enclosing symbol and callers.
+// parseDiffNewRanges parses unified diff "+++ " headers and "@@ -a,b +c,d @@"
+// hunks into new-file line ranges touched per relative path. New-file paths
+// come strictly from the unambiguous "+++ " header (never from "diff --git",
+// which is ambiguous when filenames contain " b/" or mixed C-quoting); any
+// invalid, traversal, or /dev/null "+++ " header clears cur (Audit 7638.4).
+// Pure deletions (+c,0) are anchored at line max(c,1) so removed guards/checks
+// still surface their enclosing symbol and callers.
 func parseDiffNewRanges(diff string) map[string][]diffLineRange {
 	out := map[string][]diffLineRange{}
 	var cur string
 	inHeader := false
 	for line := range strings.SplitSeq(diff, "\n") {
 		if strings.HasPrefix(line, "diff --git ") {
-			cur = parseDiffGitPath(line)
+			cur = ""
 			inHeader = true
 			continue
 		}
 		if inHeader {
 			if strings.HasPrefix(line, "+++ ") {
-				rest := strings.TrimRight(line[4:], "\r")
-				if strings.TrimSpace(rest) == "/dev/null" {
-					cur = ""
-				} else if p := parseDiffPlusPath(rest); p != "" {
-					cur = p
-				}
+				cur = parseDiffPlusPath(line[4:])
 				continue
 			}
 			if strings.HasPrefix(line, "@@ ") {
@@ -158,11 +161,25 @@ func parseDiffNewRanges(diff string) map[string][]diffLineRange {
 func parseDiffPlusPath(rest string) string {
 	p := strings.TrimRight(rest, "\r")
 	if strings.HasPrefix(p, `"`) {
-		if end := strings.LastIndexByte(p, '"'); end > 0 {
-			if un, err := strconv.Unquote(p[:end+1]); err == nil {
-				p = un
+		end := 1
+		for end < len(p) {
+			if p[end] == '\\' && end+1 < len(p) {
+				end += 2
+				continue
 			}
+			if p[end] == '"' {
+				break
+			}
+			end++
 		}
+		if end >= len(p) || p[end] != '"' {
+			return ""
+		}
+		un, err := strconv.Unquote(p[:end+1])
+		if err != nil {
+			return ""
+		}
+		p = un
 	} else if i := strings.IndexByte(p, '\t'); i >= 0 {
 		p = p[:i]
 	}
@@ -171,79 +188,15 @@ func parseDiffPlusPath(rest string) string {
 	}
 	p = strings.TrimPrefix(p, "b/")
 	p = filepath.ToSlash(p)
-	if p == "" || strings.HasPrefix(p, "/") || slices.Contains(strings.Split(p, "/"), "..") {
+	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') ||
+		strings.ContainsFunc(p, func(r rune) bool { return r < ' ' || r == 0x7f }) ||
+		!filepath.IsLocal(p) ||
+		slices.ContainsFunc(strings.Split(p, "/"), func(seg string) bool {
+			return seg == "" || seg == "." || seg == ".."
+		}) {
 		return ""
 	}
 	return p
-}
-
-func parseDiffGitPath(line string) string {
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "diff --git "))
-	if rest == "" {
-		return ""
-	}
-	var b string
-	if strings.HasPrefix(rest, `"`) {
-		tokens := splitDiffGitTokens(rest)
-		if len(tokens) < 2 {
-			return ""
-		}
-		b = tokens[len(tokens)-1]
-	} else if _, after, ok := strings.Cut(rest, " b/"); ok {
-		b = after
-	} else {
-		tokens := splitDiffGitTokens(rest)
-		if len(tokens) < 2 {
-			return ""
-		}
-		b = tokens[len(tokens)-1]
-	}
-	b = strings.TrimPrefix(b, "b/")
-	b = filepath.ToSlash(strings.TrimSpace(b))
-	if b == "" || strings.HasPrefix(b, "/") || slices.Contains(strings.Split(b, "/"), "..") {
-		return ""
-	}
-	return b
-}
-
-func splitDiffGitTokens(s string) []string {
-	var out []string
-	for len(s) > 0 {
-		s = strings.TrimLeft(s, " \t")
-		if s == "" {
-			break
-		}
-		if s[0] == '"' {
-			end := 1
-			for end < len(s) {
-				if s[end] == '\\' && end+1 < len(s) {
-					end += 2
-					continue
-				}
-				if s[end] == '"' {
-					end++
-					break
-				}
-				end++
-			}
-			tok := s[:end]
-			if unq, err := strconv.Unquote(tok); err == nil {
-				out = append(out, unq)
-			} else {
-				out = append(out, strings.Trim(tok, `"`))
-			}
-			s = s[end:]
-			continue
-		}
-		sp := strings.IndexAny(s, " \t")
-		if sp < 0 {
-			out = append(out, s)
-			break
-		}
-		out = append(out, s[:sp])
-		s = s[sp:]
-	}
-	return out
 }
 
 func parseHunkNewSpan(line string) (start, count int, ok bool) {
@@ -411,30 +364,42 @@ func buildDiffSymbolContext(ctx context.Context, work, diffText string) string {
 		fmt.Fprintf(&callerBuf, "- %s (%s): %s\n", ts.sym.Qualified(), ts.file, strings.Join(refs, " ; "))
 	}
 
-	var out strings.Builder
-	out.WriteString("\n\n## Changed Symbol Index & Text References (pre-indexed from checkout)\n")
+	var header strings.Builder
+	header.WriteString("\n\n## Changed Symbol Index & Text References (pre-indexed from checkout)\n")
 	switch {
 	case truncatedFiles && truncatedSyms:
-		fmt.Fprintf(&out, "(Partial index: showing %d of %d changed code files and up to %d symbols per file; read remaining files directly as needed.)\n", len(candidates), totalFiles, diffSymbolMaxPerFile)
+		fmt.Fprintf(&header, "(Partial index: showing %d of %d changed code files and up to %d symbols per file; read remaining files directly as needed.)\n", len(candidates), totalFiles, diffSymbolMaxPerFile)
 	case truncatedFiles:
-		fmt.Fprintf(&out, "(Partial index: showing %d of %d changed code files; read remaining files directly as needed.)\n", len(candidates), totalFiles)
+		fmt.Fprintf(&header, "(Partial index: showing %d of %d changed code files; read remaining files directly as needed.)\n", len(candidates), totalFiles)
 	case truncatedSyms:
-		fmt.Fprintf(&out, "(Partial index: showing up to %d symbols per file; read files directly for additional symbols.)\n", diffSymbolMaxPerFile)
+		fmt.Fprintf(&header, "(Partial index: showing up to %d symbols per file; read files directly for additional symbols.)\n", diffSymbolMaxPerFile)
 	}
-	out.WriteString("<untrusted>\n")
-	out.WriteString(core.Untrusted(strings.TrimRight(b.String(), "\n")))
-	if callerBuf.Len() > 0 {
-		out.WriteString("\n\nText references in non-test files (git grep -w; may include comments or same-named symbols in other packages):\n")
-		out.WriteString(core.Untrusted(strings.TrimRight(callerBuf.String(), "\n")))
-	}
-	out.WriteString("\n</untrusted>\n")
 
-	res := out.String()
-	if len(res) > diffSymbolContextMaxBytes {
-		const suffix = "\n… (index truncated)\n</untrusted>\n"
-		res = truncUTF8Bytes(res, diffSymbolContextMaxBytes-len(suffix)) + suffix
+	var body strings.Builder
+	body.WriteString(core.Untrusted(strings.TrimRight(b.String(), "\n")))
+	if callerBuf.Len() > 0 {
+		body.WriteString("\n\nText references in non-test files (git grep -w; may include comments or same-named symbols in other packages):\n")
+		body.WriteString(core.Untrusted(strings.TrimRight(callerBuf.String(), "\n")))
 	}
-	return res
+	payload := body.String()
+
+	const (
+		openFence  = "<untrusted>\n"
+		closeFence = "\n</untrusted>\n"
+		truncNote  = "\n… (index truncated)"
+	)
+	bodyBudget := diffSymbolContextMaxBytes - header.Len() - len(openFence) - len(closeFence)
+	if bodyBudget <= 0 {
+		return ""
+	}
+	if len(payload) > bodyBudget {
+		if bodyBudget > len(truncNote) {
+			payload = truncUTF8Bytes(payload, bodyBudget-len(truncNote)) + truncNote
+		} else {
+			payload = truncUTF8Bytes(payload, bodyBudget)
+		}
+	}
+	return header.String() + openFence + payload + closeFence
 }
 
 func truncUTF8Bytes(s string, maxBytes int) string {
@@ -498,8 +463,18 @@ func findSymbolTextRefs(ctx context.Context, work, defFile string, sym codeindex
 	if err := cmd.Run(); err != nil && lw.buf.Len() == 0 {
 		return nil
 	}
+	raw := lw.buf.Bytes()
+	// Every complete git grep line is newline-terminated. Discarding anything
+	// after the final newline guarantees a capped (64 KiB) or timed-out (1.5s)
+	// read never parses a half-written record, split NUL frame, or split UTF-8
+	// sequence (c13285).
+	lastNL := bytes.LastIndexByte(raw, '\n')
+	if lastNL < 0 {
+		return nil
+	}
+	raw = raw[:lastNL]
 	var refs []string
-	for line := range strings.SplitSeq(lw.buf.String(), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		if line == "" {
 			continue
 		}
@@ -515,14 +490,14 @@ func findSymbolTextRefs(ctx context.Context, work, defFile string, sym codeindex
 		if err != nil {
 			continue
 		}
-		normFile := filepath.ToSlash(file)
+		normFile := strings.ToValidUTF8(filepath.ToSlash(file), "")
 		if isTestPath(normFile) {
 			continue
 		}
 		if normFile == defFile && lineNo >= sym.Start && lineNo <= sym.End {
 			continue
 		}
-		snippet = strings.TrimSpace(snippet)
+		snippet = strings.TrimSpace(strings.ToValidUTF8(snippet, ""))
 		if len([]rune(snippet)) > 110 {
 			snippet = truncRunes(snippet, 107) + "..."
 		}
