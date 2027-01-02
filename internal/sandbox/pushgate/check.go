@@ -80,12 +80,12 @@ func (g *Gateway) check(ctx context.Context, m *mirror, in *incoming, st *repoSt
 	if len(v.refused) > 0 {
 		return v
 	}
-	return g.checkContent(ctx, m, in, cmds, v)
+	return g.checkContent(ctx, m, in, st, cmds, v)
 }
 
 // checkContent is what an update carries, whatever ref it goes to: its
 // size, known secret values and protected paths.
-func (g *Gateway) checkContent(ctx context.Context, m *mirror, in *incoming, cmds []Update, v *verdict) *verdict {
+func (g *Gateway) checkContent(ctx context.Context, m *mirror, in *incoming, st *repoState, cmds []Update, v *verdict) *verdict {
 	env := m.quarantineEnv(in.objects())
 	var tips []string
 	for _, c := range cmds {
@@ -120,10 +120,38 @@ func (g *Gateway) checkContent(ctx context.Context, m *mirror, in *incoming, cmd
 			return v
 		}
 	}
-	if len(g.protect) > 0 && len(commits) > 0 {
-		files, err := g.changedFiles(ctx, m, env, commits)
+	if len(g.protect) > 0 {
+		seen := map[string]bool{}
+		var files []string
+		add := func(list []string) {
+			for _, f := range list {
+				if !seen[f] {
+					seen[f] = true
+					files = append(files, f)
+				}
+			}
+		}
+		if len(commits) > 0 {
+			cf, err := g.changedFiles(ctx, m, env, commits)
+			if err != nil {
+				return &verdict{err: err}
+			}
+			add(cf)
+		}
+		defaultRef := g.defaultRef(st)
+		hasDefault, err := g.hasCommit(ctx, m, defaultRef)
 		if err != nil {
 			return &verdict{err: err}
+		}
+		for _, c := range cmds {
+			if c.delete() {
+				continue
+			}
+			nf, err := g.netChangedFiles(ctx, m, env, defaultRef, hasDefault, c.New)
+			if err != nil {
+				return &verdict{err: err}
+			}
+			add(nf)
 		}
 		v.protected = g.protectedOf(files)
 	}
@@ -158,6 +186,24 @@ func (g *Gateway) refRule(st *repoState, c Update) string {
 
 func (g *Gateway) isDefault(st *repoState, ref string) bool {
 	return ref == "refs/heads/"+st.DefaultBranch || (st.forgeHead != "" && ref == st.forgeHead)
+}
+
+func (g *Gateway) defaultRef(st *repoState) string {
+	if st.forgeHead != "" {
+		return st.forgeHead
+	}
+	return "refs/heads/" + st.DefaultBranch
+}
+
+func (g *Gateway) hasCommit(ctx context.Context, m *mirror, ref string) (bool, error) {
+	_, err := g.git(ctx, m, nil, nil, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	if err == nil {
+		return true, nil
+	}
+	if exitCode(err) == 1 {
+		return false, nil
+	}
+	return false, err
 }
 
 // updateRule checks an update against the forge's refs as the mirror has
@@ -229,6 +275,38 @@ func (g *Gateway) changedFiles(ctx context.Context, m *mirror, env []string, com
 		}
 		seen[string(f)] = true
 		files = append(files, string(f))
+	}
+	return files, nil
+}
+
+// netChangedFiles lists every path changed between merge-base(defaultRef, tip)
+// and tip, falling back to emptyTree when defaultRef is absent or shares no
+// ancestor with tip. Combined diff (-c) on individual merge commits omits paths
+// matching any parent, so this catches merges that revert a protected file to
+// an already-reachable ancestor without flagging clean merges of the default
+// branch.
+func (g *Gateway) netChangedFiles(ctx context.Context, m *mirror, env []string, defaultRef string, hasDefault bool, tip string) ([]string, error) {
+	base := emptyTree
+	if hasDefault {
+		mb, err := g.git(ctx, m, env, nil, "merge-base", defaultRef, tip)
+		switch {
+		case err == nil:
+			base = strings.TrimSpace(string(mb))
+		case exitCode(err) == 1:
+		default:
+			return nil, err
+		}
+	}
+	out, err := g.git(ctx, m, env, nil,
+		"diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", base, tip)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, f := range bytes.Split(out, []byte{0}) {
+		if len(f) > 0 {
+			files = append(files, string(f))
+		}
 	}
 	return files, nil
 }

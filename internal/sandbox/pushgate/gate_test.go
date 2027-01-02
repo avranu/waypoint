@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -431,6 +432,94 @@ func TestMergingMainIsNotAProtectedChange(t *testing.T) {
 	mustGit(t, e.work, "commit", "--quiet", "--no-edit")
 	out, err := e.push("agent/feature")
 	wantRefused(t, out, err, "held for a person's approval")
+}
+
+func TestEvilMergeRevertingProtectedFileIsHeld(t *testing.T) {
+	t.Run("merge older ancestor", func(t *testing.T) {
+		e := newEnv(t)
+		root := e.forgeRef("refs/heads/main")
+		seed := filepath.Join(e.dir, "seed")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+		mainTip := e.forgeRef("refs/heads/main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/evil", mainTip)
+		// Restore ci.yml to the older reachable ancestor root, creating a 2-parent merge
+		// whose every file matches at least one parent so `git diff-tree -c` reports nothing.
+		mustGit(t, e.work, "checkout", root, "--", ".forgejo/workflows/ci.yml")
+		tree := mustGit(t, e.work, "write-tree")
+		evil := mustGit(t, e.work, "commit-tree", tree, "-p", mainTip, "-p", root, "-m", "evil merge")
+		mustGit(t, e.work, "reset", "--quiet", "--hard", evil)
+
+		out, err := e.push("agent/evil")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+		if e.forgeRef("refs/heads/agent/evil") != "" {
+			t.Fatal("evil merge reached the forge")
+		}
+	})
+
+	t.Run("merge main keeping old protected file", func(t *testing.T) {
+		e := newEnv(t)
+		seed := filepath.Join(e.dir, "seed")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/stale")
+		e.commit("work", map[string]string{"work.txt": "w\n"})
+		if out, err := e.push("agent/stale"); err != nil {
+			t.Fatalf("initial push: %v\n%s", err, out)
+		}
+
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "merge", "--quiet", "-s", "ours", "--no-edit", "origin/main")
+
+		out, err := e.push("agent/stale")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+	})
+
+	t.Run("orphan branch with protected file", func(t *testing.T) {
+		e := newEnv(t)
+		mustGit(t, e.work, "checkout", "--quiet", "--orphan", "agent/orphan")
+		mustGit(t, e.work, "rm", "-rf", "--quiet", ".")
+		e.commit("orphan", map[string]string{".forgejo/workflows/ci.yml": "on: []\n"})
+
+		out, err := e.push("agent/orphan")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+	})
+
+	t.Run("import evil merge", func(t *testing.T) {
+		e := newEnv(t)
+		root := e.forgeRef("refs/heads/main")
+		seed := filepath.Join(e.dir, "seed")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+		mainTip := e.forgeRef("refs/heads/main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/evil-import", mainTip)
+		mustGit(t, e.work, "checkout", root, "--", ".forgejo/workflows/ci.yml")
+		tree := mustGit(t, e.work, "write-tree")
+		evil := mustGit(t, e.work, "commit-tree", tree, "-p", mainTip, "-p", root, "-m", "evil merge")
+		mustGit(t, e.work, "reset", "--quiet", "--hard", evil)
+
+		res := e.importBundle(ImportRequest{Base: mainTip, Branch: "agent/evil-import", Push: true}, e.bundle(mainTip))
+		if res.Verdict != HeldUp || !slices.Equal(res.Protected, []string{".forgejo/workflows/ci.yml"}) {
+			t.Fatalf("import push: got %+v", res)
+		}
+	})
 }
 
 func TestSecretsRefused(t *testing.T) {
