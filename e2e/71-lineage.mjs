@@ -5,6 +5,7 @@
 // Needs user robin (run 01-signup-flow first).
 import { chromium } from "playwright";
 import fs from "node:fs";
+import http from "node:http";
 import { DatabaseSync } from "node:sqlite";
 import { looks } from "./looks.mjs";
 
@@ -92,16 +93,53 @@ for (const [width, scheme] of looks([[1440, "light"], [390, "light"], [390, "dar
   await ctx.close();
 }
 
-// A person's review of t1 shortens t3's chain and releases it.
+// A person's review of t1 shortens t3's chain to depth 2; with a safety screen
+// model configured, re-screening clears t3 (WP-2710: without a configured model,
+// unreviewed agent text fails closed even below depth 3).
 {
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const send = (code, body) => {
+        res.writeHead(code, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.url === "/v1/models") return send(200, { data: [{ id: "fake/screen-1" }] });
+      if (req.url === "/v1/chat/completions") {
+        return send(200, { choices: [{ message: { content: JSON.stringify({ flags: [], reason: "" }) } }] });
+      }
+      send(404, {});
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const fake = `http://127.0.0.1:${srv.address().port}`;
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   await login(page);
-  await page.request.fetch(`${base}/api/v1/review/issue/${t1.key}`, { method: "POST", headers: H });
-  const d3 = await page.request.fetch(`${base}/api/v1/issues/${t3.key}`, { headers: H }).then((r) => r.json());
-  ok(d3.lineage?.depth === 2 && !d3.lineage.held && d3.lineage.chain?.[1]?.reviewed, `after t1's review t3 is at depth 2: ${JSON.stringify(d3.lineage)}`);
-  ok(d3.safety?.verdict !== "hold", `and no longer held: ${JSON.stringify(d3.safety)}`);
-  await ctx.close();
+  const api = (m, p, d) =>
+    page.request.fetch(base + "/api/v1" + p, { method: m, headers: H, data: d }).then((r) => r.json());
+  try {
+    const provider = await api("POST", "/ai/providers", { kind: "openai", name: "Fake lineage screen", base_url: `${fake}/v1` });
+    await api("PUT", "/ai/tasks/task_safety", { provider_id: provider.id, model: "fake/screen-1", fallbacks: [] });
+    await page.request.fetch(`${base}/api/v1/review/issue/${t1.key}`, { method: "POST", headers: H });
+    let d3;
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      d3 = await api("GET", `/issues/${t3.key}`);
+      if (d3.safety?.verdict && d3.safety.verdict !== "pending") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!d3?.safety?.verdict || d3.safety.verdict === "pending") {
+      fail(`the safety screen never re-screened t3 within 30s (audit 7636.1): ${JSON.stringify(d3?.safety)}`);
+    } else {
+      ok(d3.lineage?.depth === 2 && !d3.lineage.held && d3.lineage.chain?.[1]?.reviewed, `after t1's review t3 is at depth 2: ${JSON.stringify(d3.lineage)}`);
+      ok(d3.safety?.verdict === "clear", `and no longer held: ${JSON.stringify(d3.safety)}`);
+    }
+  } finally {
+    await page.request.fetch(`${base}/api/v1/ai/tasks/task_safety`, { method: "PUT", headers: H, data: { provider_id: 0, model: "" } });
+    await ctx.close();
+    srv.close();
+  }
 }
 
 await browser.close();

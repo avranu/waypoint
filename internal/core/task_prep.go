@@ -624,7 +624,7 @@ func (s *Service) runPrep(ctx context.Context, issueID int64) error {
 // comments cannot steer the prep model (WP-2711, audit 5903.4).
 func prepTaskText(key, typ, title, desc string, comments []string) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Task %s (%s): <untrusted>%s</untrusted>\n", key, typ, kernel.Untrusted(title))
+	fmt.Fprintf(&sb, "Task %s (%s): <untrusted>%s</untrusted>\n", key, typ, kernel.UntrustedInline(title))
 	if d := strings.TrimSpace(desc); d != "" {
 		if fenced := kernel.UntrustedBlock(truncateBytes(d, 8000)); fenced != "" {
 			sb.WriteString(fenced + "\n")
@@ -685,7 +685,7 @@ func prepPrompt(key, typ, title, desc string, comments []string, b *PrepBundle, 
 	if c != nil && len(c.related) > 0 {
 		sb.WriteString("\nEarlier tasks (key [status]: title; files of the bundle its commits changed):\n")
 		for _, r := range c.related {
-			fmt.Fprintf(&sb, "%s [%s]: <untrusted>%s</untrusted>", r.Key, r.State, kernel.Untrusted(excerpt(r.Title, 140)))
+			fmt.Fprintf(&sb, "%s [%s]: <untrusted>%s</untrusted>", r.Key, r.State, kernel.UntrustedInline(excerpt(r.Title, 140)))
 			if len(r.Files) > 0 {
 				sb.WriteString("; changed " + strings.Join(r.Files, ", "))
 			}
