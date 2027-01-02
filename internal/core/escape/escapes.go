@@ -173,6 +173,80 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *kernel.Actor, machine 
 	return out, nil
 }
 
+type escapePlaceGroup struct {
+	project int64
+	repo    string
+	dir     string
+	dirs    []string
+}
+
+func (g *escapePlaceGroup) addDir(dir string) {
+	if dir == "" {
+		return
+	}
+	if g.dir == "" {
+		g.dir = dir
+		return
+	}
+	if dir != g.dir && !slices.Contains(g.dirs, dir) {
+		g.dirs = append(g.dirs, dir)
+	}
+}
+
+func addDueDir(d *EscapeDue, dir string) {
+	if dir == "" {
+		return
+	}
+	if d.Dir == "" {
+		d.Dir = dir
+		return
+	}
+	if dir != d.Dir && !slices.Contains(d.Dirs, dir) {
+		d.Dirs = append(d.Dirs, dir)
+	}
+}
+
+// dedupeEscapePlaces checks project access once per project and collapses
+// place rows sharing (project, lower(repo)) so due queries run at most once
+// per pair while preserving the primary (first non-empty) Dir and all other
+// distinct non-empty Dirs.
+func (s *Service) dedupeEscapePlaces(ctx context.Context, a *kernel.Actor, places []escapePlace, repo string) []escapePlaceGroup {
+	type key struct {
+		project int64
+		repo    string
+	}
+	canEdit := map[int64]bool{}
+	idx := map[key]int{}
+	var groups []escapePlaceGroup
+	for _, pl := range places {
+		ok, checked := canEdit[pl.project]
+		if !checked {
+			ok = s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) == nil
+			canEdit[pl.project] = ok
+		}
+		if !ok {
+			continue
+		}
+		wantRepo := repo
+		if pl.repo != "" {
+			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
+				continue
+			}
+			wantRepo = pl.repo
+		}
+		k := key{project: pl.project, repo: strings.ToLower(wantRepo)}
+		if i, exists := idx[k]; exists {
+			groups[i].addDir(pl.dir)
+			continue
+		}
+		idx[k] = len(groups)
+		g := escapePlaceGroup{project: pl.project, repo: wantRepo}
+		g.addDir(pl.dir)
+		groups = append(groups, g)
+	}
+	return groups
+}
+
 // EscapesDue lists fixes for a runner to trace, on a machine (each with the
 // checkout to use) or for one repo (a person running it in a checkout). Each
 // repo gets its own slots: a project attaching a repo no runner has must not
@@ -190,12 +264,12 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 	}
 	began := time.Now()
 	var tLate, tPlaces, tDue, tTrace time.Duration
-	var nPlaces, nDue int
+	var nPlaces, nGroups, nDue int
 	defer func() {
 		if total := time.Since(began); total > escapesDueSlow {
 			s.k.Log.WarnContext(ctx, "escapes due slow", "total", total.Round(time.Millisecond), "late", tLate.Round(time.Millisecond),
 				"places", tPlaces.Round(time.Millisecond), "due_queries", tDue.Round(time.Millisecond), "may_trace", tTrace.Round(time.Millisecond),
-				"place_rows", nPlaces, "due_rows", nDue, "out_rows", len(out), "machine", machine, "repo", repo)
+				"place_rows", nPlaces, "place_groups", nGroups, "due_rows", nDue, "out_rows", len(out), "machine", machine, "repo", repo)
 		}
 	}()
 	if err := s.fillLateEscapes(ctx, a); err != nil {
@@ -208,21 +282,16 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 		return nil, err
 	}
 	nPlaces = len(places)
+	groups := s.dedupeEscapePlaces(ctx, a, places, repo)
+	nGroups = len(groups)
 	tPlaces = time.Since(mark)
 	seen := map[int64]*EscapeDue{}
-	for _, pl := range places {
-		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
-			continue
-		}
-		wantRepo := repo
-		if pl.repo != "" {
-			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
-				continue
-			}
-			wantRepo = pl.repo
+	for _, g := range groups {
+		if len(out) >= limit {
+			break
 		}
 		mark = time.Now()
-		due, err := s.escapesDueIn(ctx, pl.project, wantRepo)
+		due, err := s.escapesDueIn(ctx, g.project, g.repo)
 		tDue += time.Since(mark)
 		if err != nil {
 			return nil, err
@@ -230,13 +299,16 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 		nDue += len(due)
 		for _, d := range due {
 			if first, known := seen[d.PR]; known {
-				if first != nil && pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
-					first.Dirs = append(first.Dirs, pl.dir)
+				if first != nil {
+					addDueDir(first, g.dir)
+					for _, dir := range g.dirs {
+						addDueDir(first, dir)
+					}
 				}
 				continue
 			}
 			if len(out) >= limit {
-				continue
+				break
 			}
 			mark = time.Now()
 			ok, err := s.mayTraceFix(ctx, a, d.PR)
@@ -245,7 +317,8 @@ func (s *Service) EscapesDue(ctx context.Context, a *kernel.Actor, machine, repo
 				return nil, err
 			}
 			if ok {
-				d.Dir = pl.dir
+				d.Dir = g.dir
+				d.Dirs = slices.Clone(g.dirs)
 				seen[d.PR] = d
 				out = append(out, d)
 			} else {
