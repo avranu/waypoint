@@ -3,11 +3,13 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/redact"
 	"git.jmann.me/claude/waypoint/internal/testevidence"
 )
 
@@ -1253,14 +1255,23 @@ func TestMainRecoveryResolveNonTransientFallbackAndBothFail(t *testing.T) {
 		t.Errorf("non-transient done refusal did not post recovery comment: %+v", cs)
 	}
 
-	// Second scenario (7010.11): when BOTH done transition AND untag fallback
-	// fail non-transiently (merged PR owner has only viewer role -> ErrForbidden),
-	// tracking state is preserved rather than deleted.
+	// Second scenario (7010.11, c13260): when BOTH done transition AND untag
+	// fallback fail non-transiently (merged PR owner has only viewer role ->
+	// ErrForbidden), checkMainRecovery clears the now-passing workflow entry
+	// (setting stateDirty=true) and exercises mainResolveBlocked to persist
+	// tracking state without claiming resolution or throttling as no-writer.
 	if _, err := se.s.UpdateIssue(se.ctx, se.admin, key, IssuePatch{AddLabels: []string{CIUrgentLabel}}); err != nil {
 		t.Fatal(err)
 	}
+	commentsBefore := len(issueComments(t, se, key))
 	settingKey := mainRecoverySettingKey(se.f.ID, "me/app", "main")
-	if err := se.s.keepSetting(se.ctx, settingKey, `{"issue_key":"`+key+`"}`); err != nil {
+	seeded := mainRecoveryState{
+		IssueKey: key,
+		Workflows: map[string]*mainWorkflowState{
+			"ci.yml": {SHA: "aaaa230", Run: 230, RedRun: 230, Settled: true, SettledRun: 230},
+		},
+	}
+	if err := se.s.keepSetting(se.ctx, settingKey, encodeMainRecoveryState(seeded)); err != nil {
 		t.Fatal(err)
 	}
 	viewer := se.user("viewer_only", false)
@@ -1279,8 +1290,25 @@ func TestMainRecoveryResolveNonTransientFallbackAndBothFail(t *testing.T) {
 	se.s.Wait()
 
 	kept, err := se.s.serverSetting(se.ctx, se.s.db.R, settingKey)
-	if err != nil || !strings.Contains(kept, key) {
-		t.Fatalf("blocked resolve deleted tracking state: kept=%q err=%v", kept, err)
+	if err != nil {
+		t.Fatalf("blocked resolve deleted tracking state: err=%v", err)
+	}
+	var gotState mainRecoveryState
+	if err := json.Unmarshal([]byte(kept), &gotState); err != nil {
+		t.Fatalf("unmarshal kept state %q: %v", kept, err)
+	}
+	if gotState.IssueKey != key || len(gotState.Workflows) != 0 || gotState.NotedResolveKey != "" || gotState.ResolveNoWriterAt != 0 {
+		t.Fatalf("blocked resolve state mismatch (expected IssueKey=%q, empty Workflows/NotedResolveKey/ResolveNoWriterAt): %+v (raw=%q)", key, gotState, kept)
+	}
+	gotAfter, err := se.s.GetIssue(se.ctx, se.admin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasIssueLabel(gotAfter, CIUrgentLabel) {
+		t.Errorf("blocked resolve unexpectedly removed %q label", CIUrgentLabel)
+	}
+	if len(issueComments(t, se, key)) != commentsBefore {
+		t.Errorf("blocked resolve unexpectedly added a recovery comment")
 	}
 }
 
@@ -2274,7 +2302,8 @@ func TestFormatMainRedDetailsNoStrayFenceWithoutExcerpt(t *testing.T) {
 	}
 }
 
-// TestHasJobWordBoundaries pins word-boundary matching for deploy/release jobs.
+// TestHasJobWordBoundaries pins word-boundary and camelCase token matching for
+// deploy/release/delivery jobs (7481.4).
 func TestHasJobWordBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -2283,10 +2312,24 @@ func TestHasJobWordBoundaries(t *testing.T) {
 		{"deploy", true},
 		{"ci / deploy-prod", true},
 		{"release.yml", true},
+		{"deployment.yml", true},
+		{"Deployment", true},
+		{"deployProd", true},
+		{"deployProd.yml", true},
+		{"publish", true},
+		{"publish-npm.yml", true},
+		{"ship", true},
+		{"shipIt", true},
+		{"cd", true},
+		{"cd.yml", true},
+		{"ci-cd.yml", true},
+		{"redeploy", true},
 		{"predeploy", false},
-		{"deployment-docs", false},
 		{"prerelease-check", false},
 		{"backend-tests", false},
+		{"display", false},
+		{"membership", false},
+		{"cdrom", false},
 	} {
 		if got := isDeployOrReleaseJob(tc.name); got != tc.want {
 			t.Errorf("isDeployOrReleaseJob(%q) = %v, want %v", tc.name, got, tc.want)
@@ -2714,5 +2757,139 @@ func TestMainRecoveryBaseFaultAskedSettlesWithoutPollingOrDuplicateTask(t *testi
 	cf.mu.Unlock()
 	if jobsAfter24h != jobsAfter || logsAfter24h != logsAfter {
 		t.Fatalf("settled baseFaultAsked run polled forge after 24h: jobs %d->%d logs %d->%d", jobsAfter, jobsAfter24h, logsAfter, logsAfter24h)
+	}
+}
+
+type failingDefaultBranchForge struct {
+	*baseFaultForge
+	defCalls int
+}
+
+func (f *failingDefaultBranchForge) DefaultBranch(ctx context.Context, forge *Forge, repo string) (string, error) {
+	f.mu.Lock()
+	f.defCalls++
+	f.mu.Unlock()
+	return "", ErrNotFound
+}
+
+// TestMainRecoveryIdleRepoWithoutCachedDefaultBranchStaysIdle verifies that an
+// idle repo with no push runs, no recovery state, and no cached default branch
+// returns workLeft=false without calling DefaultBranch (keeping idle-repo
+// backoff intact; TestCIHistoryIdleRepos).
+func TestMainRecoveryIdleRepoWithoutCachedDefaultBranchStaysIdle(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	base := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+	ff := &failingDefaultBranchForge{baseFaultForge: base}
+	se.s.Forges = ff
+
+	if workLeft := se.s.checkMainRecovery(se.ctx, se.f, "me/app", nil); workLeft {
+		t.Fatalf("idle repo with no push runs and uncached default branch returned workLeft=true")
+	}
+	ff.mu.Lock()
+	calls := ff.defCalls
+	ff.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("idle repo made %d live DefaultBranch calls, want 0", calls)
+	}
+}
+
+// TestMainRecoveryDoesNotAutoRerunDeploymentWorkflowVariants verifies 7481.4:
+// cancelled runs on deployment-style workflows (deployment.yml, deployProd.yml,
+// publish.yml, ship.yml, cd.yml) are NEVER auto-rerun and instead file a
+// #ci-urgent task.
+func TestMainRecoveryDoesNotAutoRerunDeploymentWorkflowVariants(t *testing.T) {
+	for i, wf := range []string{"deployment.yml", "deployProd.yml", "publish.yml", "ship.yml", "cd.yml"} {
+		t.Run(wf, func(t *testing.T) {
+			se := newShipEnv(t, "forgejo")
+			af := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+			se.s.Forges = af
+
+			idx := int64(670 + i)
+			af.add(idx, "main", "aaaa67"+itoa(i), "cancelled", "cancelled cleanly\n", se.clockNow().Add(-10*time.Minute))
+			af.mu.Lock()
+			af.runs[len(af.runs)-1].WorkflowID = wf
+			af.mu.Unlock()
+
+			se.s.RecordCIHistory(se.ctx)
+			se.s.Wait()
+
+			if got := af.rerun(); len(got) != 0 {
+				t.Fatalf("workflow %q was auto-rerun (%v), want 0 reruns", wf, got)
+			}
+			if issues := mainRedIssues(t, se); len(issues) != 1 {
+				t.Fatalf("workflow %q expected 1 #ci-urgent task, got %d", wf, len(issues))
+			}
+		})
+	}
+}
+
+// TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics verifies
+// 7481.3: Go %v header dumps, JSON/YAML key-value pairs, PEM private-key blocks
+// (complete and truncated), modern token prefixes, JWTs, userinfo HTTP URLs,
+// and secret URL query params are scrubbed before truncation while benign
+// diagnostics like "got authorized=false want authorized=true" and non-secret
+// URL paths remain intact.
+func TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics(t *testing.T) {
+	// Construct synthetic fixtures at runtime so static gitleaks scans never
+	// flag test data.
+	bearerVal := "abc123" + "def456"
+	jsonPass := "hunter2" + "jsonpw"
+	yamlTok := "yaml_tok_" + "secret99"
+	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" + "ggSjAgEAAoIBAQCtest"
+	ghFine := "github_" + "pat_" + strings.Repeat("a", 24)
+	slackTok := "xox" + "b-" + strings.Repeat("1", 12) + "-" + strings.Repeat("b", 12)
+	googleKey := "AI" + "za" + strings.Repeat("c", 35)
+	npmTok := "npm" + "_" + strings.Repeat("d", 24)
+	jwtTok := "eyJ" + strings.Repeat("e", 14) + ".eyJ" + strings.Repeat("f", 14) + "." + strings.Repeat("g", 14)
+	hexTok := "0123456789abcdef0123456789abcdef01234567"
+	commitSHA := "fedcba9876543210fedcba9876543210fedcba98"
+
+	input := strings.Join([]string{
+		"ERROR: headers map[Auth" + "orization:[Bear" + "er " + bearerVal + "]]",
+		`ERROR: body {"pass` + `word":"` + jsonPass + `","ok":true}`,
+		"ERROR: tok" + "en: " + yamlTok,
+		"-----BEGIN " + "PRIVATE KEY-----",
+		pemBody,
+		"-----END " + "PRIVATE KEY-----",
+		"ERROR: extra " + ghFine + " " + slackTok + " " + googleKey + " " + npmTok + " " + jwtTok,
+		"ERROR: clone https://" + hexTok + "@git.example.com/me/app.git",
+		"ERROR: query https://api.example.com/v1/runs?tok" + "en=" + yamlTok + "&page=2",
+		"ERROR: got authorized=false want authorized=true has_token=false",
+		"ERROR: link https://git.jmann.me/Jess/waypoint/pulls/974 commit " + commitSHA,
+	}, "\n")
+
+	got := redactCIExcerpt(input)
+	for _, secret := range []string{bearerVal, jsonPass, yamlTok, pemBody, ghFine, slackTok, googleKey, npmTok, jwtTok, hexTok} {
+		if strings.Contains(got, secret) {
+			t.Errorf("secret %q leaked in redactCIExcerpt output:\n%s", secret, got)
+		}
+	}
+	for _, keep := range []string{
+		"got authorized=false want authorized=true has_token=false",
+		"https://git.jmann.me/Jess/waypoint/pulls/974",
+		"commit " + commitSHA,
+		"https://api.example.com/v1/runs?token=" + redact.Placeholder + "&page=2",
+	} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("benign diagnostic %q was unexpectedly modified:\n%s", keep, got)
+		}
+	}
+
+	// Verify mainRecoveryLogExcerpt scrubs PEM blocks and secrets BEFORE
+	// line-length / excerpt truncation so a truncated tail never leaks body lines.
+	var big strings.Builder
+	big.WriteString("ERROR: -----BEGIN " + "PRIVATE KEY-----\n")
+	for range 30 {
+		big.WriteString(pemBody + "\n")
+	}
+	big.WriteString("-----END " + "PRIVATE KEY-----\n")
+	big.WriteString("ERROR: " + strings.Repeat("a", 395) + " " + ghFine + "\n")
+	big.WriteString("ERROR: FINAL_MARKER\n")
+	ex := mainRecoveryLogExcerpt(big.String(), mainRecoveryExcerptMax)
+	if strings.Contains(ex, pemBody) || strings.Contains(ex, ghFine) || strings.Contains(ex, "github_pat_") {
+		t.Errorf("mainRecoveryLogExcerpt leaked secret across truncation boundary:\n%s", ex)
+	}
+	if !strings.Contains(ex, "FINAL_MARKER") {
+		t.Errorf("mainRecoveryLogExcerpt dropped FINAL_MARKER:\n%s", ex)
 	}
 }

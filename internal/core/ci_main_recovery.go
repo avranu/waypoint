@@ -1,6 +1,7 @@
 package core
 
 import (
+	gocmp "cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -67,10 +68,20 @@ var ciMainRecoveryTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 }, []string{"action"})
 
 var (
-	ciAuthHeaderRE = lazyre.New(`(?i)\b(Authorization:\s*(?:Bearer|Basic|Token)\s+)\S+`)
-	ciTokenPrefRE  = lazyre.New(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b`)
-	ciCredURLRE    = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"` + "`" + `@)\]}]+:[^\s'"` + "`" + `@)\]}]+@[^\s'"` + "`" + `)\]}]+`)
-	goTestFailRE   = lazyre.New(`^--- FAIL: (\S+)`)
+	ciPEMBeginRE        = lazyre.New(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	ciPEMEndRE          = lazyre.New(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	ciPEMInlineRE       = lazyre.New(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|[^\n])*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	ciPEMBodyLineRE     = lazyre.New(`^(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):.*)$`)
+	ciAuthHeaderRE      = lazyre.New(`(?i)((?:proxy-)?authorization["']?\s*[:=]\s*\[?\s*["']?(?:(?:bearer|basic|token)\s+)?)([^\s"'\],;}]+)`)
+	ciBearerSchemeRE    = lazyre.New(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
+	ciTokenPrefRE       = lazyre.New(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	ciCredURLRE         = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s'"` + "`" + `@)\]}]+:[^\s'"` + "`" + `@)\]}]+@[^\s'"` + "`" + `)\]}]+`)
+	ciUserInfoHTTPURLRE = lazyre.New(`https?://[^\s'"` + "`" + `@/)\]}]+@[^\s'"` + "`" + `)\]}]+`)
+	ciURLQuerySecretRE  = lazyre.New(`(?i)([?&](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password|passwd|pwd|sig|signature|key)=)([^&#\s"'\)]+)`)
+	ciSecretKVRE        = lazyre.New(`(?i)(^|[\s,{(\[;"'])("?(?:[A-Za-z0-9_.-]*(?:password|passwd|secret|token|apikey|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|credential|cookie|session[_-]?(?:id|token|key|secret)|auth[_-]?(?:token|key|header|secret|pass|password)|client[_-]?secret|x[_-]?api[_-]?key|x[_-]?auth[_-]?token)[A-Za-z0-9_.-]*|pwd|pat|jwt|bearer)"?\s*(?:=|:)\s*\[?\s*)(?:'([^']*)'|"((?:\\.|[^"\\])*)"|([^\s"',;}\])]+))`)
+	ciAttachedFlagRE    = lazyre.New(`(^|\s)(-H|-u)('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
+	ciSpacedFlagRE      = lazyre.New(`(?i)(^|\s)(-(?:H|u)|--(?:header|user|token|password|passwd|secret|api[_-]?key|auth[_-]?token))(\s+)('[^']*'|"(?:\\.|[^"\\])*"|[^\s-]\S*)`)
+	goTestFailRE        = lazyre.New(`^--- FAIL: (\S+)`)
 )
 
 // mainWorkflowState tracks durable recovery state for one workflow on the
@@ -193,20 +204,62 @@ func isMainFailedJob(j ActionJob) bool {
 	return isMainFailedOrCancelledStatus(j.Status)
 }
 
+// isDeployOrReleaseJob reports whether a workflow or job name indicates a
+// deployment, release, or delivery/publishing side effect that must never be
+// auto-rerun (6957.2, 7481.4).
 func isDeployOrReleaseJob(name string) bool {
-	return hasJobWord(name, "deploy") || hasJobWord(name, "release")
-}
-
-func hasJobWord(name, word string) bool {
-	low := strings.ToLower(name)
-	for _, part := range strings.FieldsFunc(low, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
-	}) {
-		if part == word {
+	for _, tok := range splitJobTokens(name) {
+		switch tok {
+		case "deploy", "deploys", "deployed", "deploying", "deployment", "deployments",
+			"redeploy", "redeploying", "redeployment",
+			"release", "releases", "released", "releasing",
+			"publish", "publishes", "published", "publishing",
+			"ship", "ships", "shipped", "shipping",
+			"cd", "rollout", "rollouts", "promote", "promotion":
 			return true
 		}
 	}
 	return false
+}
+
+// splitJobTokens splits a workflow/job name on non-alphanumerics as well as
+// camelCase, acronym, and digit transitions (e.g. "deployProd.yml" -> ["deploy", "prod", "yml"]).
+func splitJobTokens(name string) []string {
+	var tokens []string
+	var cur []rune
+	runes := []rune(name)
+	flush := func() {
+		if len(cur) > 0 {
+			tokens = append(tokens, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for i, r := range runes {
+		isLower := r >= 'a' && r <= 'z'
+		isUpper := r >= 'A' && r <= 'Z'
+		isDigit := r >= '0' && r <= '9'
+		if !isLower && !isUpper && !isDigit {
+			flush()
+			continue
+		}
+		if len(cur) > 0 {
+			prev := cur[len(cur)-1]
+			prevLower := prev >= 'a' && prev <= 'z'
+			prevUpper := prev >= 'A' && prev <= 'Z'
+			prevDigit := prev >= '0' && prev <= '9'
+			nextLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
+			if (prevLower && isUpper) || (prevUpper && isUpper && nextLower) || (prevDigit != isDigit) {
+				flush()
+			}
+		}
+		cur = append(cur, r)
+	}
+	flush()
+	return tokens
+}
+
+func hasJobWord(name, word string) bool {
+	return slices.Contains(splitJobTokens(name), strings.ToLower(word))
 }
 
 // containsTestToken reports whether text mentions testName as a standalone
@@ -309,23 +362,91 @@ func excerptTailKeepLines(s string, maxBytes int) string {
 	return prefix + s[cut:]
 }
 
+func isBenignDiagnosticLiteral(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "true", "false", "null", "nil", "<nil>", "none", redact.Placeholder:
+		return true
+	}
+	return false
+}
+
 // redactCIExcerpt scrubs likely secrets/tokens from a CI log excerpt before
-// copying it into a Waypoint task description or comment (6957.14).
+// truncation or copying into a Waypoint task description or comment (6957.14, 7481.3),
+// while preserving benign diagnostic values (such as "authorized=false") and
+// non-credentialed URL paths.
 func redactCIExcerpt(s string) string {
 	if s == "" {
 		return ""
 	}
 	lines := strings.Split(s, "\n")
-	for i, line := range lines {
-		l := ciAuthHeaderRE.ReplaceAllString(line, "${1}"+redact.Placeholder)
-		l = ciTokenPrefRE.ReplaceAllString(l, redact.Placeholder)
-		l = ciCredURLRE.ReplaceAllStringFunc(l, redact.URL)
-		if strings.Contains(l, "=") || strings.Contains(l, " -H") || strings.Contains(l, " -u") || strings.Contains(l, " --") {
-			l = redact.Command(l)
+	out := make([]string, 0, len(lines))
+	inPEM := false
+	for _, line := range lines {
+		l := line
+		if inPEM {
+			if ciPEMEndRE.MatchString(l) {
+				inPEM = false
+				continue
+			}
+			body := strings.TrimSpace(logStamp.ReplaceAllString(strings.TrimRight(l, "\r"), ""))
+			if body == "" || ciPEMBodyLineRE.MatchString(body) {
+				continue
+			}
+			// Truncated PEM block followed by normal log output: stop skipping
+			// and fall through to redact this line normally.
+			inPEM = false
 		}
-		lines[i] = l
+		if strings.Contains(l, "PRIVATE KEY-----") {
+			l = ciPEMInlineRE.ReplaceAllString(l, redact.Placeholder)
+			if loc := ciPEMBeginRE.FindStringIndex(l); loc != nil {
+				l = l[:loc[0]] + redact.Placeholder
+				inPEM = true
+				out = append(out, l)
+				continue
+			}
+		}
+		if strings.Contains(l, "://") {
+			l = ciCredURLRE.ReplaceAllStringFunc(l, redact.URL)
+			l = ciUserInfoHTTPURLRE.ReplaceAllStringFunc(l, redact.URL)
+			if strings.Contains(l, "?") || strings.Contains(l, "&") {
+				l = ciURLQuerySecretRE.ReplaceAllString(l, "${1}"+redact.Placeholder)
+			}
+		}
+		l = ciAuthHeaderRE.ReplaceAllString(l, "${1}"+redact.Placeholder)
+		l = ciBearerSchemeRE.ReplaceAllString(l, "${1}"+redact.Placeholder)
+		l = ciTokenPrefRE.ReplaceAllString(l, redact.Placeholder)
+		if strings.Contains(l, "=") || strings.Contains(l, ":") {
+			l = ciSecretKVRE.ReplaceAllStringFunc(l, func(m string) string {
+				sub := ciSecretKVRE.FindStringSubmatch(m)
+				if len(sub) < 6 {
+					return m
+				}
+				switch {
+				case sub[3] != "":
+					if isBenignDiagnosticLiteral(sub[3]) {
+						return m
+					}
+					return sub[1] + sub[2] + "'" + redact.Placeholder + "'"
+				case sub[4] != "":
+					if isBenignDiagnosticLiteral(sub[4]) {
+						return m
+					}
+					return sub[1] + sub[2] + `"` + redact.Placeholder + `"`
+				default:
+					if isBenignDiagnosticLiteral(sub[5]) {
+						return m
+					}
+					return sub[1] + sub[2] + redact.Placeholder
+				}
+			})
+		}
+		if strings.Contains(l, " -") || strings.HasPrefix(l, "-") {
+			l = ciAttachedFlagRE.ReplaceAllString(l, "${1}${2}"+redact.Placeholder)
+			l = ciSpacedFlagRE.ReplaceAllString(l, "${1}${2}${3}"+redact.Placeholder)
+		}
+		out = append(out, l)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(out, "\n")
 }
 
 func isNonTransientIssueErr(err error) bool {
@@ -393,7 +514,7 @@ func mainBranchWorkflowTips(runs []ActionRun) []mainWorkflowTip {
 		return nil
 	}
 	sorted := slices.Clone(runs)
-	slices.SortFunc(sorted, func(a, b ActionRun) int { return int(b.Index - a.Index) })
+	slices.SortFunc(sorted, func(a, b ActionRun) int { return gocmp.Compare(b.Index, a.Index) })
 	byWF := map[string]*mainWorkflowTip{}
 	for _, r := range sorted {
 		if strings.EqualFold(strings.TrimSpace(r.Status), "skipped") {
@@ -439,9 +560,22 @@ func (s *Service) checkMainRecovery(ctx context.Context, f *Forge, repo string, 
 	if !ok || f.token == "" {
 		return false
 	}
-	branch := s.mainRecoveryDefaultBranch(ctx, f, repo)
+	branch := s.cachedDefaultBranch(ctx, f.ID, repo)
 	if branch == "" {
-		return true
+		hasCandidates, err := s.hasMainRecoveryCandidates(ctx, f.ID, repo, fresh)
+		if err != nil {
+			if kernel.ReadFault(err) {
+				s.log.WarnContext(ctx, "main recovery: check candidate runs", "repo", repo, "err", err)
+			}
+			return true
+		}
+		if !hasCandidates {
+			return false
+		}
+		branch = strings.TrimPrefix(s.baseDefaultBranch(ctx, f, repo), "refs/heads/")
+		if branch == "" {
+			return true
+		}
 	}
 	key := mainRecoverySettingKey(f.ID, repo, branch)
 	st, had, corrupt, err := s.mainRecoveryStateFor(ctx, key)
@@ -945,18 +1079,41 @@ func baseFaultStatus(cur ActionRun, createdFallback time.Time, branch, branchHea
 	return true, false
 }
 
-func (s *Service) mainRecoveryDefaultBranch(ctx context.Context, f *Forge, repo string) string {
-	// Prefer cached ci_default_branch (kept fresh by recordDefaultBranch on each
-	// RecordCIHistory pass) to avoid an extra live forge lookup per pass (7481.5);
-	// fall back to live baseDefaultBranch on cache miss.
-	key := ciDefaultBranchKey + kernel.Itoa64(f.ID) + "|" + strings.ToLower(repo)
+func (s *Service) cachedDefaultBranch(ctx context.Context, forgeID int64, repo string) string {
+	key := ciDefaultBranchKey + kernel.Itoa64(forgeID) + "|" + strings.ToLower(repo)
 	if v, err := s.serverSetting(ctx, s.db.R, key); err == nil && strings.TrimSpace(v) != "" {
 		return strings.TrimPrefix(strings.TrimSpace(v), "refs/heads/")
 	}
-	if d := strings.TrimPrefix(s.baseDefaultBranch(ctx, f, repo), "refs/heads/"); d != "" {
-		return d
-	}
 	return ""
+}
+
+func (s *Service) hasMainRecoveryCandidates(ctx context.Context, forgeID int64, repo string, fresh map[int64]ActionRun) (bool, error) {
+	since := s.now().Add(-mainRecoveryWindow)
+	for _, r := range fresh {
+		if r.Event == "push" && validTime(r.Created) && r.Created.After(since) && r.CommitSHA != "" {
+			return true, nil
+		}
+	}
+	var one int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM ci_runs
+		WHERE forge_id = ? AND repo = ? AND event = 'push' AND created_at >= ? LIMIT 1`,
+		forgeID, repo, since.UnixMilli()).Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	prefix := fmt.Sprintf("%s%d|%s|", mainRecoveryKeyPrefix, forgeID, strings.ToLower(repo))
+	err = s.db.R.QueryRowContext(ctx, `SELECT 1 FROM server_settings WHERE key >= ? AND key < ? LIMIT 1`,
+		prefix, prefix+"\xff").Scan(&one)
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	return false, nil
 }
 
 func (s *Service) mainRecoveryStateFor(ctx context.Context, key string) (st mainRecoveryState, had, corrupt bool, err error) {
@@ -1040,14 +1197,16 @@ func matchesNonClosingLogRule(l string) bool {
 	return false
 }
 
-// mainRecoveryLogExcerpt extracts the failing excerpt while ensuring logs with
-// more matched error lines than failingExcerpt's line cap still retain their
-// terminal failure lines before redaction and byte-tail truncation (c13048).
+// mainRecoveryLogExcerpt scrubs secrets before extracting and truncating the
+// failing excerpt so truncation never splits a PEM block or leaves a partial
+// token behind (7481.3), while preserving terminal failure lines on logs with
+// more matched error lines than failingExcerpt's line cap (c13048).
 func mainRecoveryLogExcerpt(log string, maxBytes int) string {
-	ex := failingExcerpt(log, 60)
+	redacted := redactCIExcerpt(log)
+	ex := failingExcerpt(redacted, 60)
 	raw := ex.Text
 	if ex.Cut {
-		lines := cleanLog(log)
+		lines := cleanLog(redacted)
 		for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 			lines = lines[:len(lines)-1]
 		}
@@ -1087,7 +1246,7 @@ func mainRecoveryLogExcerpt(log string, maxBytes int) string {
 		}
 		raw = tb.String()
 	}
-	return strings.ToValidUTF8(excerptTailKeepLines(redactCIExcerpt(raw), maxBytes), "")
+	return strings.ToValidUTF8(excerptTailKeepLines(raw, maxBytes), "")
 }
 
 func buildMainFailedJob(run ActionRun, j ActionJob, tests []string, log string) mainFailedJob {
