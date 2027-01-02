@@ -507,10 +507,13 @@ func TestNewClaudeCodeRecordTypesAreIgnoredNotUnknown(t *testing.T) {
 	if r.UnknownTotal() != 0 {
 		t.Fatalf("unknown = %v, want empty", r.Unknown)
 	}
-	for _, k := range []string{"data-flow-records", "derived-from", "system/model_refusal_no_fallback", "system/api_error"} {
+	for _, k := range []string{"data-flow-records", "derived-from", "system/api_error"} {
 		if r.Ignored[k] != 1 {
 			t.Errorf("Ignored[%q] = %d, want 1", k, r.Ignored[k])
 		}
+	}
+	if len(r.SafetyBlocks) != 1 || r.SafetyBlocks[0].Kind != "model_refusal_no_fallback" {
+		t.Errorf("SafetyBlocks = %+v, want 1 model_refusal_no_fallback row", r.SafetyBlocks)
 	}
 	for _, at := range attTypes {
 		if r.Ignored["attachment/"+at] != 1 {
@@ -650,5 +653,106 @@ func TestParseNewClaudeCodeRecordTypes(t *testing.T) {
 		if (got.Name == nil) != (want == nil) || (want != nil && *got.Name != *want) {
 			t.Errorf("pdf[%d].Name = %v, want %v", i, got.Name, want)
 		}
+	}
+}
+
+func TestSafetyBlocksAndSilentDowngrades(t *testing.T) {
+	r := parse(t, "main",
+		// 1. Assistant refusal via stop_reason="refusal".
+		j(m{
+			"type":      "assistant",
+			"uuid":      "u-refusal",
+			"timestamp": ts(10),
+			"message": m{
+				"id":          "m-refusal",
+				"model":       "claude-opus-5-6",
+				"stop_reason": "refusal",
+				"content":     []m{{"type": "text", "text": "I cannot assist with that request."}},
+				"usage":       m{"output_tokens": 12},
+			},
+		}),
+		// 2. System model_refusal_no_fallback event.
+		j(m{
+			"type":      "system",
+			"subtype":   "model_refusal_no_fallback",
+			"uuid":      "u-sys-refusal",
+			"timestamp": ts(20),
+			"model":     "claude-opus-5-6",
+			"content":   "Model refusal with no fallback available",
+		}),
+		// 3. Safety api_error (should be captured) vs transient rate limit api_error (should NOT be captured as safety block).
+		j(m{
+			"type":      "system",
+			"subtype":   "api_error",
+			"uuid":      "u-api-safety",
+			"timestamp": ts(30),
+			"error":     m{"type": "content_filter", "message": "Output blocked by content filtering policy"},
+		}),
+		j(m{
+			"type":      "system",
+			"subtype":   "api_error",
+			"uuid":      "u-api-rate",
+			"timestamp": ts(35),
+			"error":     m{"type": "rate_limit_error", "message": "429 too many requests"},
+		}),
+		// 4. Silent provider downgrade: requestedModel != message.model.
+		j(m{
+			"type":           "assistant",
+			"uuid":           "u-silent-dg",
+			"timestamp":      ts(40),
+			"requestedModel": "claude-opus-5-6",
+			"message": m{
+				"id":          "m-silent-dg",
+				"model":       "claude-opus-4-8",
+				"stop_reason": "end_turn",
+				"content":     []m{{"type": "text", "text": "Continuing work."}},
+				"usage":       m{"output_tokens": 20},
+			},
+		}),
+	)
+
+	if r.UnknownTotal() != 0 {
+		t.Fatalf("unexpected unknown records: %v", r.Unknown)
+	}
+	if len(r.SafetyBlocks) != 4 {
+		t.Fatalf("SafetyBlocks = %d (%+v), want 4 (refusal, model_refusal_no_fallback, safety api_error, silent downgrade)", len(r.SafetyBlocks), r.SafetyBlocks)
+	}
+
+	byKind := map[string]SafetyBlock{}
+	for _, b := range r.SafetyBlocks {
+		byKind[b.Kind] = b
+	}
+	if b, ok := byKind["stop_reason_refusal"]; !ok || b.Model != "claude-opus-5-6" {
+		t.Errorf("stop_reason_refusal block = %+v (ok=%v)", b, ok)
+	}
+	if b, ok := byKind["model_refusal_no_fallback"]; !ok || b.Model != "claude-opus-5-6" {
+		t.Errorf("model_refusal_no_fallback block = %+v (ok=%v)", b, ok)
+	}
+	if b, ok := byKind["api_error_safety"]; !ok || b.Detail == "" {
+		t.Errorf("api_error_safety block = %+v (ok=%v)", b, ok)
+	}
+	if b, ok := byKind["model_mismatch"]; !ok || b.RequestedModel != "claude-opus-5-6" || b.Model != "claude-opus-4-8" {
+		t.Errorf("model_mismatch block = %+v (ok=%v)", b, ok)
+	}
+}
+
+func TestParseSafetyBlocksDetectsConsecutiveModelDropWithoutRequestedModel(t *testing.T) {
+	lines := strings.Join([]string{
+		`{"type":"assistant","uuid":"u1","timestamp":"2026-12-23T01:00:00Z","message":{"id":"m1","model":"claude-opus-5-6","content":[{"type":"text","text":"start"}]}}`,
+		`{"type":"assistant","uuid":"u2","isSidechain":true,"agentId":"sub-1","timestamp":"2026-12-23T01:00:01Z","message":{"id":"m2","model":"claude-haiku-5-5","content":[{"type":"text","text":"sidechain"}]}}`,
+		`{"type":"assistant","uuid":"u3","timestamp":"2026-12-23T01:00:02Z","message":{"id":"m3","model":"claude-opus-4-8","content":[{"type":"text","text":"silent drop"}]}}`,
+	}, "\n") + "\n"
+	res, err := Parse(strings.NewReader(lines), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mismatches []SafetyBlock
+	for _, sb := range res.SafetyBlocks {
+		if sb.Kind == "model_mismatch" {
+			mismatches = append(mismatches, sb)
+		}
+	}
+	if len(mismatches) != 1 || mismatches[0].RequestedModel != "claude-opus-5-6" || mismatches[0].Model != "claude-opus-4-8" {
+		t.Fatalf("expected 1 main-thread 5.6->4.8 model_mismatch (ignoring sidechain), got %+v", mismatches)
 	}
 }

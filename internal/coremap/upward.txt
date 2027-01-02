@@ -243,6 +243,7 @@ kernel>kit
 kernel>leftover
 kernel>llm
 kernel>merge
+kernel>modelwatch
 kernel>notify
 kernel>objective
 kernel>periodic

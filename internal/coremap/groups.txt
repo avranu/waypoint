@@ -162,3 +162,4 @@ autopush: autopush.go autopush_*.go
 pipeline: pipeline.go pipeline_*.go
 periodic: periodic_review.go periodic_review_*.go snapshot_flight.go
 alignment: alignment_*.go
+modelwatch: model_watch.go model_watch_*.go

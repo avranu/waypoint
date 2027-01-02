@@ -13,7 +13,7 @@ func (claudeAdapter) Name() string          { return "claude" }
 func (claudeAdapter) Aliases() []string     { return []string{"claude-code"} }
 func (claudeAdapter) Label() string         { return "Claude Code" }
 func (claudeAdapter) AgentIdentity() string { return "anthropic/claude-code" }
-func (claudeAdapter) SchemaVersion() int    { return 21 }
+func (claudeAdapter) SchemaVersion() int    { return 22 }
 
 func (claudeAdapter) Caps() Capabilities {
 	return Capabilities{

@@ -60,6 +60,11 @@ const KINDS: [string, string, string][] = [
     'Safety drill',
     'The weekly drill finds the task screen letting a bad task through (admins)',
   ],
+  [
+    'model_watch',
+    'Model Watch',
+    'Provider safety classifier disagreements, model downgrades, takeovers, and critical cross-family audit alerts',
+  ],
 ]
 
 export function NotificationsTab({ me }: { me: User }) {

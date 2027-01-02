@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelwatch"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	trscript "git.jmann.me/claude/waypoint/internal/transcript"
 )
@@ -110,21 +112,36 @@ type usageLedgerRow struct {
 	FreshCtx int64  `json:"fresh_ctx,omitempty"`
 }
 
+// usageSafetyBlockRow records a provider safety refusal, refusal-without-fallback
+// system line, safety API error, or silent requested-vs-served model downgrade
+// observed in a transcript (WP-2694).
+type usageSafetyBlockRow struct {
+	At             int64  `json:"t"`
+	Session        string `json:"s"`
+	Repo           string `json:"repo,omitempty"`
+	Kind           string `json:"kind"` // stop_reason_refusal, model_refusal_no_fallback, api_error_safety, model_mismatch
+	Model          string `json:"model,omitempty"`
+	RequestedModel string `json:"requested_model,omitempty"`
+	Detail         string `json:"detail,omitempty"`
+	Excerpt        string `json:"excerpt,omitempty"`
+}
+
 // usageChunk is what one range of one file added; its id names the range.
 type usageChunk struct {
-	ID       string            `json:"id"`
-	Ledger   []usageLedgerRow  `json:"ledger,omitempty"`
-	Messages []usageMsgRow     `json:"messages,omitempty"`
-	Tools    []usageToolRow    `json:"tools,omitempty"`
-	Sessions []usageSessionRow `json:"sessions,omitempty"`
-	Refusals []usageRefusalRow `json:"refusals,omitempty"`
-	Risky    []usageRiskyRow   `json:"risky,omitempty"`
-	CLI      []usageCLIRow     `json:"cli,omitempty"`
-	Traces   []usageTraceRow   `json:"traces,omitempty"`
+	ID           string                `json:"id"`
+	Ledger       []usageLedgerRow      `json:"ledger,omitempty"`
+	Messages     []usageMsgRow         `json:"messages,omitempty"`
+	Tools        []usageToolRow        `json:"tools,omitempty"`
+	Sessions     []usageSessionRow     `json:"sessions,omitempty"`
+	Refusals     []usageRefusalRow     `json:"refusals,omitempty"`
+	Risky        []usageRiskyRow       `json:"risky,omitempty"`
+	CLI          []usageCLIRow         `json:"cli,omitempty"`
+	Traces       []usageTraceRow       `json:"traces,omitempty"`
+	SafetyBlocks []usageSafetyBlockRow `json:"safety_blocks,omitempty"`
 }
 
 func (c *usageChunk) rows() int {
-	return len(c.Messages) + len(c.Tools) + len(c.Sessions) + len(c.Refusals) + len(c.Ledger) + len(c.Risky) + len(c.CLI) + len(c.Traces)
+	return len(c.Messages) + len(c.Tools) + len(c.Sessions) + len(c.Refusals) + len(c.Ledger) + len(c.Risky) + len(c.CLI) + len(c.Traces) + len(c.SafetyBlocks)
 }
 
 // usageFileState is where a transcript has been read to, and what the next
@@ -167,12 +184,13 @@ type usageFileState struct {
 	// message written again with more tokens adds only the difference.
 	Last []usageSeenMsg `json:"last,omitempty"`
 	// Open: tool calls whose result hasn't been read yet.
-	Open    map[string]*usageOpenCall `json:"open,omitempty"`
-	Cwd     string                    `json:"cwd,omitempty"`
-	Repo    string                    `json:"repo,omitempty"`
-	Branch  string                    `json:"branch,omitempty"`
-	Version string                    `json:"version,omitempty"`
-	Title   string                    `json:"title,omitempty"`
+	Open          map[string]*usageOpenCall `json:"open,omitempty"`
+	Cwd           string                    `json:"cwd,omitempty"`
+	Repo          string                    `json:"repo,omitempty"`
+	Branch        string                    `json:"branch,omitempty"`
+	Version       string                    `json:"version,omitempty"`
+	Title         string                    `json:"title,omitempty"`
+	LastMainModel string                    `json:"lm,omitempty"` // last main-thread assistant model across incremental reads (WP-2694)
 	// AgyNext: one past the highest Antigravity step read. AgyFloor: the
 	// steps below it were counted under the conversation's other transcript
 	// file, which is gone; only those still in Last are read again.
@@ -333,15 +351,19 @@ type rawLine struct {
 	// APIError names an API error record's kind (usage_limit_reached,
 	// connection_failed); a limit record also carries the account's
 	// rate_limit_info under apiErrorParams.
-	APIError       string `json:"apiError"`
+	APIError       string          `json:"apiError"`
+	RequestedModel string          `json:"requestedModel"`
+	Error          json.RawMessage `json:"error"`
+	Content        json.RawMessage `json:"content"`
 	APIErrorParams *struct {
 		RateLimitInfo *rawRateLimit `json:"rate_limit_info"`
 	} `json:"apiErrorParams"`
 	Message *struct {
-		ID      string          `json:"id"`
-		Model   string          `json:"model"`
-		Usage   *rawUsage       `json:"usage"`
-		Content json.RawMessage `json:"content"`
+		ID         string          `json:"id"`
+		Model      string          `json:"model"`
+		StopReason string          `json:"stop_reason"`
+		Usage      *rawUsage       `json:"usage"`
+		Content    json.RawMessage `json:"content"`
 	} `json:"message"`
 	PermissionDecision *rawDecision `json:"permissionDecision"`
 }
@@ -537,21 +559,24 @@ type usageParser struct {
 	st    *usageFileState
 	stats usageStats
 
-	msgs         map[string]*usageMsg
-	order        []string
-	calls        map[string]*usageOpenCall
-	done         map[string]bool
-	agyCalls     map[string]int // by Antigravity step: tool calls counted
-	agyCallOrder []string       // agyCalls' steps, as first read
-	tools        map[toolAccKey]*usageToolRow
-	refs         []usageRefusalRow
-	risky        []usageRiskyRow
-	cli          map[usageCLIKey]int64
-	traceRows    map[int]usageTraceRow
-	traceTouched bool
-	comp         int64
-	first        int64
-	last         int64
+	msgs          map[string]*usageMsg
+	order         []string
+	calls         map[string]*usageOpenCall
+	done          map[string]bool
+	agyCalls      map[string]int // by Antigravity step: tool calls counted
+	agyCallOrder  []string       // agyCalls' steps, as first read
+	tools         map[toolAccKey]*usageToolRow
+	refs          []usageRefusalRow
+	risky         []usageRiskyRow
+	safetyBlocks  []usageSafetyBlockRow
+	safetySeen    map[string]bool
+	lastMainModel string
+	cli           map[usageCLIKey]int64
+	traceRows     map[int]usageTraceRow
+	traceTouched  bool
+	comp          int64
+	first         int64
+	last          int64
 }
 
 type toolAccKey struct {
@@ -624,8 +649,28 @@ func (p *usageParser) line(b []byte) {
 		p.user(b, &l)
 	case "system":
 		p.meta(&l)
-		if l.Subtype == "compact_boundary" {
+		switch l.Subtype {
+		case "compact_boundary":
 			p.comp++
+		case "model_refusal_no_fallback":
+			ts := parseTS(l.Timestamp)
+			if ts == 0 {
+				ts = p.last
+			}
+			detail := usageSystemDetail(l.Content, l.Error, l.APIError)
+			if detail == "" {
+				detail = "model_refusal_no_fallback"
+			}
+			p.addSafetyBlock(ts, "model_refusal_no_fallback", "", cleanModel(l.RequestedModel), detail, "")
+		case "api_error":
+			detail := usageSystemDetail(l.Error, l.Content, l.APIError)
+			if usageSafetyAPIErrorRE.MatchString(l.APIError + " " + detail) {
+				ts := parseTS(l.Timestamp)
+				if ts == 0 {
+					ts = p.last
+				}
+				p.addSafetyBlock(ts, "api_error_safety", "", cleanModel(l.RequestedModel), detail, "")
+			}
 		}
 		p.stats.Parsed++
 	case "ai-title":
@@ -721,6 +766,24 @@ func (p *usageParser) assistant(b []byte, l *rawLine) {
 			p.order = append(p.order, m.ID)
 		}
 		cur.u = u
+	}
+	if p.f.Main && !l.Sidechain {
+		if strings.EqualFold(strings.TrimSpace(m.StopReason), "refusal") {
+			p.addSafetyBlock(ts, "stop_reason_refusal", model, cleanModel(l.RequestedModel), "stop_reason: refusal", usageAssistantText(m.Content, 500))
+		}
+		reqModel := cleanModel(l.RequestedModel)
+		if reqModel != "" && model != "" && !strings.HasPrefix(model, "<") && !strings.EqualFold(reqModel, model) {
+			p.addSafetyBlock(ts, "model_mismatch", model, reqModel, "requested "+reqModel+" served "+model, "")
+		} else if reqModel == "" && model != "" && !strings.HasPrefix(model, "<") {
+			prevMain := cmpStr(p.lastMainModel, p.st.LastMainModel)
+			if prevMain != "" && !strings.EqualFold(prevMain, model) && modelwatch.AssessDowngrade(prevMain, model, "").IsDowngrade {
+				p.addSafetyBlock(ts, "model_mismatch", model, prevMain, "model dropped "+prevMain+" -> "+model, "")
+			}
+		}
+		if model != "" && !strings.HasPrefix(model, "<") {
+			p.lastMainModel = model
+			p.st.LastMainModel = model
+		}
 	}
 	if !bytes.Contains(b, markToolUse) {
 		return
@@ -1199,6 +1262,10 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 		r.Repo = repo
 		out.Chunk.Risky = append(out.Chunk.Risky, r)
 	}
+	for _, r := range p.safetyBlocks {
+		r.Repo = repo
+		out.Chunk.SafetyBlocks = append(out.Chunk.SafetyBlocks, r)
+	}
 	out.Chunk.CLI = p.cliRows(repo)
 	out.Chunk.Traces = p.traceFinish()
 	if out.LedgerOnly || out.RiskyOnly || out.CLIOnly || out.TraceOnly {
@@ -1323,4 +1390,92 @@ func (p *usageParser) ledger(led map[ledgerKey]*usageLedgerRow, hour int64, mode
 	if m.ts > 0 {
 		st.PrevTS, st.PrevLong = m.ts, m.u.CW1 > 0
 	}
+}
+
+var usageSafetyAPIErrorRE = lazyre.New(`(?i)\b(?:content_filter|content\s+filtering|safety\s+classifier|safety_block|policy_violation|output\s+blocked|refusal|usage\s+policy|prohibited_content)\b`)
+
+func (p *usageParser) addSafetyBlock(at int64, kind, model, requestedModel, detail, excerpt string) {
+	if at <= 0 {
+		at = p.last
+	}
+	key := fmt.Sprintf("%s|%s|%s|%d", kind, model, requestedModel, at/1000)
+	if p.safetySeen == nil {
+		p.safetySeen = map[string]bool{}
+	}
+	if p.safetySeen[key] {
+		return
+	}
+	p.safetySeen[key] = true
+	p.safetyBlocks = append(p.safetyBlocks, usageSafetyBlockRow{
+		At:             at,
+		Session:        p.f.Session,
+		Kind:           kind,
+		Model:          model,
+		RequestedModel: requestedModel,
+		Detail:         truncRunes(redact(detail), 500),
+		Excerpt:        truncRunes(redact(excerpt), 500),
+	})
+}
+
+func usageAssistantText(content json.RawMessage, limit int) string {
+	if len(content) == 0 {
+		return ""
+	}
+	var blocks []rawBlock
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, bl := range blocks {
+		if bl.Type == "text" && strings.TrimSpace(bl.Text) != "" {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(strings.TrimSpace(bl.Text))
+			if b.Len() >= limit {
+				break
+			}
+		}
+	}
+	return truncRunes(b.String(), limit)
+}
+
+func usageSystemDetail(a, b json.RawMessage, fallback string) string {
+	extract := func(raw json.RawMessage) string {
+		s := strings.TrimSpace(string(raw))
+		if s == "" || s == "null" {
+			return ""
+		}
+		var str string
+		if json.Unmarshal(raw, &str) == nil {
+			return strings.TrimSpace(str)
+		}
+		var obj struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Error   *struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			if obj.Error != nil && obj.Error.Message != "" {
+				return strings.TrimSpace(obj.Error.Type + ": " + obj.Error.Message)
+			}
+			if obj.Message != "" {
+				if obj.Type != "" {
+					return strings.TrimSpace(obj.Type + ": " + obj.Message)
+				}
+				return strings.TrimSpace(obj.Message)
+			}
+		}
+		return truncRunes(s, 400)
+	}
+	if s := extract(a); s != "" {
+		return s
+	}
+	if s := extract(b); s != "" {
+		return s
+	}
+	return strings.TrimSpace(fallback)
 }

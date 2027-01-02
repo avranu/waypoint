@@ -398,3 +398,35 @@ func eventText(e *Event) string {
 	}
 	return who + " " + strings.ReplaceAll(e.Kind, ".", " ") + " " + e.IssueKey
 }
+
+// Model watch events and their payloads (WP-2694).
+const (
+	EvModelWatchCrosscheck = "model_watch.crosscheck"
+	EvModelWatchAudit      = "model_watch.audit"
+	EvModelWatchTakeover   = "model_watch.takeover"
+	EvModelWatchAlert      = "model_watch.alert"
+)
+
+type modelWatchCrosscheckJob struct {
+	SafetyEventID int64
+}
+
+type modelWatchAuditJob struct {
+	SessionID            int64
+	IssueID              *int64
+	ProjectID            *int64
+	UserID               int64
+	SafetyEventID        *int64
+	DowngradeID          *int64
+	TriggerKind          string
+	TurnIndex            int
+	TurnHash             string
+	SubjectModel         string
+	CurrentMessage       string
+	RecentCommands       []string
+	DeterministicSignals []string
+}
+
+type modelWatchTakeoverJob struct {
+	DowngradeID int64
+}

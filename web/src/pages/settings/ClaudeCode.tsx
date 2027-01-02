@@ -7,6 +7,7 @@ import { Button, IconButton } from '@/components/ui/button'
 import { Field, Input, Select } from '@/components/ui/input'
 import { Section } from '@/components/ui/misc'
 import { toastError } from '@/components/ui/toast'
+import { DowngradeTakeoverPolicyCard } from '../agents/ModelWatch'
 
 const repoRE = /^[a-z0-9._-]+(\/[a-z0-9._-]+)+$/
 
@@ -229,6 +230,7 @@ export function ClaudeCodeTab({ me }: { me: User }) {
           />
         </Section>
       ))}
+      <DowngradeTakeoverPolicyCard />
     </>
   )
 }

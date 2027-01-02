@@ -22,6 +22,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 	}
 	loadAlignmentSchemas()
 	loadRequestReviewSchema()
+	loadModelWatchSchemas()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
 		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema, "request_safety": requestSafetySchema,
@@ -41,6 +42,8 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"request_review":          requestReviewSchema,
 		"request_withdraw_assess": requestWithdrawAssessSchema,
 		"safety_cross_check":      safetyCrossCheckSchema,
+		"model_watch_crosscheck":  modelWatchCrosscheckSchema,
+		"model_watch_audit":       modelWatchAuditSchema,
 	}
 }
 

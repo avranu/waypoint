@@ -122,9 +122,9 @@ func TestAIEstimates(t *testing.T) {
 			}
 			continue
 		}
-		if tk.Task == "request_review" {
+		if tk.Task == "request_review" || tk.Task == "model_watch" {
 			if tk.Model != "" {
-				t.Errorf("request_review should not default to direct opencode: %+v", tk)
+				t.Errorf("%s should not default to direct opencode: %+v", tk.Task, tk)
 			}
 			continue
 		}

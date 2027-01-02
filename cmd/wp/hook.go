@@ -96,8 +96,13 @@ var claudeHooks = []claudeHook{
 	{event: "PostCompact", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "ConfigChange", command: hookEvent, opts: hookOpts{async: true}},
 	{event: "InstructionsLoaded", command: hookEvent, opts: hookOpts{async: true}},
-	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{async: true}},
-	{event: "PreToolUse", command: hookNudge, opts: hookOpts{matcher: nudgeToolMatcher, timeout: hookNudgeTimeout}},
+	// PostModelSwitch is synchronous (5s timeout) so stop/takeover downgrade
+	// policies can return StopTurn:true immediately on a model downgrade (WP-2694).
+	{event: "PostModelSwitch", command: hookEvent, opts: hookOpts{timeout: 5}},
+	// PreToolUse nudge runs on all tools (no matcher) so active downgrade stops
+	// and mid-turn silent downgrade checks block Glob, Grep, WebFetch, MCP, and
+	// every other tool; nudge rules themselves still filter to Bash|Read|Monitor|Grep|Glob.
+	{event: "PreToolUse", command: hookNudge, opts: hookOpts{timeout: hookNudgeTimeout}},
 	{event: "PreToolUse", command: hookGate, opts: hookOpts{matcher: "Agent|Task", timeout: hookGateTimeout}},
 	{event: "PreToolUse", command: hookGuard, opts: hookOpts{matcher: "Bash|Write|Edit|MultiEdit|NotebookEdit", timeout: hookGuardTimeout}},
 	{event: "PostToolUse", command: hookBurn, opts: hookOpts{timeout: 20}},
@@ -362,7 +367,7 @@ func hookClaude(c *cli, args []string) error {
 // usage hooks and the status line. Bump it whenever they change (the test
 // TestHookSchemaFollowsTheHooks fails until it is): hooks that an older wp
 // installed then bring themselves up to date the next time one runs.
-const hookSchema = 22
+const hookSchema = 23
 
 // hookRefreshEvery is how often a hook may try to bring the hooks up to date.
 const hookRefreshEvery = 24 * time.Hour
@@ -733,7 +738,10 @@ func addHook(settings map[string]any, event, command, marker string) (bool, erro
 }
 
 // addHookOpts is addHook with settings: an entry of ours that is there
-// already is brought up to date (command, matcher, async, timeout).
+// already is brought up to date (command, matcher, async, timeout). A
+// matcher of "" is meaningful — it wants the hook in a group with no
+// matcher (every tool) — so an entry found in a group with a matcher is
+// moved to its own unmatched group, mirroring the matched case.
 func addHookOpts(settings map[string]any, event, command, marker string, o hookOpts) (bool, error) {
 	hooks, ok := settings["hooks"].(map[string]any)
 	if !ok && settings["hooks"] != nil {
@@ -775,7 +783,8 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 			if o.timeout != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(o.timeout) {
 				hm["timeout"], changed = o.timeout, true
 			}
-			if o.matcher != "" && gm["matcher"] != o.matcher {
+			gmMatcher, _ := gm["matcher"].(string)
+			if gmMatcher != o.matcher {
 				moved = append(moved, hm)
 			} else {
 				kept = append(kept, hm)
@@ -790,12 +799,20 @@ func addHookOpts(settings map[string]any, event, command, marker string, o hookO
 				detached = append(detached, moved...)
 				changed = true
 			} else {
-				gm["matcher"], changed = o.matcher, true
+				if o.matcher == "" {
+					delete(gm, "matcher")
+				} else {
+					gm["matcher"] = o.matcher
+				}
+				changed = true
 			}
 		}
 	}
 	if len(detached) > 0 {
-		group := map[string]any{"hooks": detached, "matcher": o.matcher}
+		group := map[string]any{"hooks": detached}
+		if o.matcher != "" {
+			group["matcher"] = o.matcher
+		}
 		hooks[event] = append(groups, group)
 	}
 	if found {
