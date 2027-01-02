@@ -54,12 +54,32 @@ var (
 // findingMarkerRE finds the run and place a finding's comment names.
 var findingMarkerRE = lazyre.New(`<!-- waypoint-finding run=(\d+) n=(\d+) -->`)
 
-// isWaypointText: a comment Waypoint wrote (a finding, a reply, a review).
+// isWaypointText checks whether body carries a Waypoint HTML comment marker.
+// Callers making security or attribution decisions MUST pair this with author
+// verification via posters.waypointComment(id, author, body) (WP-2707).
 func isWaypointText(body string) bool { return strings.Contains(body, "<!-- waypoint") }
 
-// isPersonComment: a person wrote it, not a bot or Waypoint.
-func isPersonComment(c ThreadComment) bool {
-	return !isWaypointText(c.Body) && !isBotLogin(c.Author) && !isBotText(c.Body)
+// isPersonComment: a person wrote it, not a bot or Waypoint (verified against
+// Waypoint's own non-mirror poster accounts or DB-recorded comment IDs; WP-2707).
+func isPersonComment(c ThreadComment, ours posters) bool {
+	return !ours.waypointComment(c.ID, c.Author, c.Body) && !isBotLogin(c.Author) && !ours.botText(c.Author, c.Body)
+}
+
+// threadPosters augments ours with the root author of a DB-verified Waypoint
+// finding thread (audit 5780.6, 5799.1). Because bot_findings rows and their
+// comment_id are recorded only by Waypoint, when root.ID == fnd.commentID,
+// root.Author is Waypoint's own forge account for that thread even when
+// TokenLogin failed (partially or completely) while other commenters remain
+// untrusted.
+func threadPosters(th ReviewThread, fnd *findingRow, ours posters) posters {
+	if fnd == nil || fnd.commentID == "" || len(th.Comments) == 0 {
+		return ours
+	}
+	root := th.Comments[0]
+	if root.ID != fnd.commentID {
+		return ours
+	}
+	return ours.withLogin(root.Author)
 }
 
 // blocksGate says whether a finding of this severity counts at a gate set
@@ -299,7 +319,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 		th ReviewThread
 	}
 	var links []link
-	ours := s.waypointPosters(ctx, f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	for _, th := range threads {
 		if len(th.Comments) == 0 {
 			continue
@@ -380,7 +400,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			}
 			if len(th.Comments) > fnd.repliesSeen {
 				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 {
-					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen))
+					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen), threadPosters(th, fnd, ours))
 					if rerr != nil {
 						return rerr
 					}
@@ -454,16 +474,16 @@ func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge,
 // stopping at any Waypoint reply, and returns the latest eligible person (or
 // person-approved outsider) comment so a trailing bot/agent comment cannot
 // swallow a person's unanswered question (audit #2806.2).
-func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *Forge, prID int64, th ReviewThread, minIdx int) (ThreadComment, bool, error) {
+func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *Forge, prID int64, th ReviewThread, minIdx int, ours posters) (ThreadComment, bool, error) {
 	if minIdx < 1 {
 		minIdx = 1
 	}
 	for i := len(th.Comments) - 1; i >= minIdx; i-- {
 		c := th.Comments[i]
-		if isWaypointText(c.Body) {
+		if ours.waypointComment(c.ID, c.Author, c.Body) {
 			return ThreadComment{}, false, nil
 		}
-		if isBotText(c.Body) {
+		if ours.botText(c.Author, c.Body) {
 			continue
 		}
 		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)
@@ -914,16 +934,18 @@ type findingThreadClose struct {
 }
 
 // threadHasWaypointReply reports whether th already contains a Waypoint reply
-// after its root comment (WP-2090).
-func threadHasWaypointReply(th ReviewThread) bool {
-	return threadHasWaypointReplyMatching(th, func(string) bool { return true })
+// authored by a verified Waypoint poster after its root comment (WP-2090, WP-2707).
+func threadHasWaypointReply(th ReviewThread, ours posters) bool {
+	return threadHasWaypointReplyMatching(th, ours, func(string) bool { return true })
 }
 
 // threadHasWaypointReplyMatching reports whether th already contains a
-// Waypoint reply after its root comment whose body matches pred (WP-2090).
-func threadHasWaypointReplyMatching(th ReviewThread, pred func(string) bool) bool {
+// Waypoint reply authored by a verified Waypoint poster (or matching a
+// DB-recorded own comment ID) after its root comment whose body matches pred
+// (WP-2090, WP-2707, audit 5754.3, 5780.6).
+func threadHasWaypointReplyMatching(th ReviewThread, ours posters, pred func(string) bool) bool {
 	for i := 1; i < len(th.Comments); i++ {
-		if strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
+		if ours.isOwn(th.Comments[i].ID, th.Comments[i].Author) && strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
 			return true
 		}
 	}
@@ -962,6 +984,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		return
 	}
 	bf := botForge(f)
+	ours := s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, pr.ID))
 	byThreadID := map[string]ReviewThread{}
 	if ts, err := cl.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
 		for _, x := range ts {
@@ -997,12 +1020,15 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		if it.msg != "" {
 			// The same note twice is a duplicate; a new one ("Fixed in <new-sha>"
 			// after a regression, or a dismissal after a fix) still goes
-			// (WP-2090). The thread says what was posted; when it couldn't be
-			// read, the replies recorded for the finding say it (c7894).
-			already := threadHasWaypointReplyMatching(th, func(body string) bool {
+			// (WP-2090). Check both the live thread (augmented with the finding
+			// thread's own root author when TokenLogin is unavailable) and the
+			// DB reply record so failed TokenLogin never double-posts (c7894,
+			// audit 5780.6).
+			thOurs := threadPosters(th, fnd, ours)
+			already := threadHasWaypointReplyMatching(th, thOurs, func(body string) bool {
 				return strings.Contains(body, it.msg)
 			})
-			if !already && !found {
+			if !already {
 				already = s.findingReplyPosted(ctx, fnd, it.msg)
 			}
 			if !already {
@@ -1236,8 +1262,16 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 		severity   string
 		isFinding  bool
 	}
+	findingThreads := map[string]bool{}
+	findingRoots := map[string]bool{}
 	var earlier []prior
 	for _, f := range findings {
+		if f.threadID != "" {
+			findingThreads[f.threadID] = true
+		}
+		if f.commentID != "" {
+			findingRoots[f.commentID] = true
+		}
 		if f.State != FindingFixed {
 			line := 0
 			if f.Line != nil {
@@ -1246,8 +1280,14 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 			earlier = append(earlier, prior{path: f.Path, text: f.Claim, line: line, severity: f.Severity, isFinding: true})
 		}
 	}
+	var ours posters
+	if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil && pr != nil {
+		if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
+			ours = s.waypointPosters(ctx, f).withOwnIDs(s.ownReplyIDs(ctx, prID))
+		}
+	}
 	for _, th := range threads {
-		if th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
+		if th.Resolved || len(th.Comments) == 0 || findingThreads[th.ID] || (th.root().ID != "" && findingRoots[th.root().ID]) || ours.waypointComment(th.root().ID, th.root().Author, th.root().Body) {
 			continue
 		}
 		earlier = append(earlier, prior{path: th.Path, text: th.root().Body, line: th.Line})
@@ -1297,7 +1337,7 @@ const conversationMax = 6000
 // first, with dismissed/withdrawn/open findings and threads on chunkFiles
 // emitted before unrelated files so large PRs with many rounds never truncate
 // away context on the files currently being reviewed (WP-2087).
-func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunkFiles []fileDiff) string {
+func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunkFiles []fileDiff, ours posters) string {
 	inChunk := map[string]bool{}
 	for _, fd := range chunkFiles {
 		inChunk[fd.path] = true
@@ -1347,7 +1387,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 
 	var chunkThreads, otherThreads []ReviewThread
 	for _, th := range threads {
-		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
+		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || ours.waypointComment(th.root().ID, th.root().Author, th.root().Body) {
 			continue
 		}
 		if len(inChunk) > 0 && inChunk[th.Path] {
@@ -1369,9 +1409,9 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			fmt.Fprintf(&b, format+"\n", args...)
 		}
 	}
-	say := func(c ThreadComment) string {
+	say := func(c ThreadComment, thOurs posters) string {
 		who := c.Author
-		if isWaypointText(c.Body) {
+		if thOurs.waypointComment(c.ID, c.Author, c.Body) {
 			who = "Waypoint"
 		}
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
@@ -1389,11 +1429,12 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			}
 			line("- [%s] %s %s: %s", state, priority(f.Severity), findingPlace(f), excerpt(f.Claim, 300))
 			if th, ok := byID[f.threadID]; ok {
+				thOurs := threadPosters(th, f, ours)
 				for n, c := range th.Comments {
 					if n == 0 {
 						continue
 					}
-					line("%s", say(c))
+					line("%s", say(c, thOurs))
 				}
 				if th.Resolved {
 					line("    (a person resolved this thread)")
@@ -1410,7 +1451,7 @@ func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunk
 			root := th.root()
 			line("- %s on %s:%d: %s", root.Author, th.Path, th.Line, excerpt(strings.Join(strings.Fields(root.Body), " "), 300))
 			for _, c := range th.Comments[1:] {
-				line("%s", say(c))
+				line("%s", say(c, ours))
 			}
 		}
 	}

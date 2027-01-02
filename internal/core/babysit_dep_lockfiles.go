@@ -44,13 +44,6 @@ var nonLockfileProtectedPaths = func() []string {
 	return out
 }()
 
-// isDependencyUpdateBranch reports whether ref is an automated dependency-update
-// branch (Renovate or Dependabot; WP-2219).
-func isDependencyUpdateBranch(ref string) bool {
-	r := strings.ToLower(strings.TrimSpace(ref))
-	return strings.HasPrefix(r, "renovate/") || strings.HasPrefix(r, "dependabot/")
-}
-
 // depUpdateExemptLockfiles returns the clean, repo-relative lockfile paths a
 // babysitting round may regenerate on pr without a human push gate (WP-2219).
 // Only applies to non-outside dependency-update branches (renovate/*,
@@ -59,7 +52,7 @@ func isDependencyUpdateBranch(ref string) bool {
 // ancestor lockfile the PR also modifies). Never exempts anything matching a
 // non-lockfile protected path (CI workflows, secrets, .env, keys).
 func depUpdateExemptLockfiles(pr *PullRequest) []string {
-	if pr == nil || pr.Outside || !isDependencyUpdateBranch(pr.HeadRef) || !pr.filesKnown || pr.tooLarge || len(pr.files) == 0 {
+	if pr == nil || pr.Outside || pr.isMirrored() || !isDependencyUpdateBranch(pr.HeadRef) || !pr.filesKnown || pr.tooLarge || len(pr.files) == 0 {
 		return nil
 	}
 	touched := make(map[string]bool, len(pr.files))

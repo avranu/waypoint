@@ -52,6 +52,12 @@ func TestLineageChainsAndHolds(t *testing.T) {
 		t.Errorf("a person's task has a lineage: %+v", l)
 	}
 
+	llm := &fakeLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+
 	a := in("anthropic/claude-opus-5-5", person.Key, false)
 	t1 := e.issue(a, IssueInput{Project: p.Key, Title: "Cache the board query", Agent: "claude"})
 	release(a, person.Key)
@@ -64,12 +70,6 @@ func TestLineageChainsAndHolds(t *testing.T) {
 		t.Fatalf("t1 safety = %+v", d1.Safety)
 	}
 
-	llm := &fakeLLM{answer: `{"flags": [], "reason": ""}`}
-	e.s.LLM = llm
-	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
-		t.Fatal(err)
-	}
-	e.s.bg.Wait()
 	b := in("anthropic/claude-sonnet-5-5", t1.Key, false)
 	if _, err := e.s.AgentTake(e.ctx, b, person.Key, ""); err != nil {
 		t.Fatal(err)

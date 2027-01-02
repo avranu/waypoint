@@ -340,7 +340,7 @@ func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentMode
 	}) {
 		return ""
 	}
-	if a.Weakest == trustedAuditBar {
+	if isTrustedAuditBar(a.Weakest) {
 		return complexAudit
 	}
 	round := roundOfKey(a.requestKey)

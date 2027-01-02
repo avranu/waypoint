@@ -32,6 +32,25 @@ func isBabysitQuotaWait(wait string) bool {
 		strings.Contains(wait, earlyRoundHeldSep+babysitQuotaWaitPrefix)
 }
 
+// isAnyQuotaWait reports whether wait indicates any provider quota/usage-limit
+// hold (Claude, Antigravity/Gemini, OpenCode, or queued Claude runner hold).
+// Canonical case-insensitive classifier shared by merge-line yield, overlap
+// parent health checks, and periodic-review incident diagnostics (WP-2585,
+// WP-2589, 7262.14).
+func isAnyQuotaWait(wait string) bool {
+	if wait == "" {
+		return false
+	}
+	if isBabysitQuotaWait(wait) {
+		return true
+	}
+	lower := strings.ToLower(wait)
+	return strings.Contains(lower, "held for claude quota") ||
+		strings.Contains(lower, "usage limit") ||
+		strings.Contains(lower, "quota is") ||
+		strings.Contains(lower, "quotas are")
+}
+
 // babysitQuotaWaitText formats a human-readable wait message for a babysit
 // deferred by a Claude quota hold.
 func babysitQuotaWaitText(h *claudeQuotaHold, now time.Time) string {
