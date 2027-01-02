@@ -661,7 +661,7 @@ func (s *Service) churnHeld(ctx context.Context, pr *PullRequest) (bool, error) 
 // armed merge is held by the same hold through readiness (reviewHolds),
 // whoever armed it.
 func (s *Service) refuseChurnMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
-	if actor == nil || actor.AgentName() == "" || pr == nil {
+	if !isPRGateAgent(actor) || pr == nil {
 		return nil
 	}
 	data, err := s.loadPRChurnData(ctx, pr)

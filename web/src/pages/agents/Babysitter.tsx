@@ -124,7 +124,10 @@ export function Babysitter({ pr }: { pr: PRDetail }) {
   const b = data.babysit
   const comments = data.comments.filter((c) => !c.gone)
   const canStart = data.can_edit && live && (!b || !b.active)
-  const canStop = data.can_edit && !!b && (b.active || b.state === 'gave_up')
+  const canStop =
+    data.can_edit &&
+    !!b &&
+    (b.active || b.state === 'gave_up' || (b.state === 'stopped' && !!b.stopped_by_agent))
   if (!b && comments.length === 0 && !canStart) return null
   const open = comments.filter((c) => !c.dealt).length
   const state = b ? STATE[b.state] : undefined
@@ -148,7 +151,7 @@ export function Babysitter({ pr }: { pr: PRDetail }) {
           <Button
             size="xs"
             variant="ghost"
-            className="ml-auto"
+            className={canStart ? undefined : 'ml-auto'}
             loading={stop.isPending}
             onClick={() => stop.mutate()}
             title={

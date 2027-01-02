@@ -41,18 +41,24 @@ func TestBabysitAgentCantLiftTheHold(t *testing.T) {
 	be.sg.setNotes(PRNote{ID: "603", Kind: "comment", Author: "carol", Body: "Add a test.", At: time.Now()})
 	pr := be.open()
 	be.start(pr)
-	if _, err := be.s.StopBabysit(be.ctx, be.agent, pr.ID); !IsInvalid(err) || !strings.Contains(err.Error(), "a person stops this babysit") {
-		t.Fatalf("an agent stopped it with a comment left: %v", err)
+	// A competent agent (>= sonnet 5.5 medium) can stop babysitting (WP-2987),
+	// even with undealt comments, without silently lifting the open review
+	// comment merge hold.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.StopBabysit(be.ctx, be.agent, pr.ID); err != nil {
+		t.Fatalf("an agent couldn't stop babysitting with a comment left: %v", err)
 	}
 	if !strings.Contains(be.reasons(7), "1 review comment not dealt with") {
-		t.Errorf("the hold went: %q", be.reasons(7))
+		t.Errorf("the hold went after agent stop: %q", be.reasons(7))
 	}
 	c := be.comment("603")
 	if _, err := be.s.AckReviewComments(be.ctx, be.agent, AckInput{IDs: []string{c.Ref}, Verdict: VerdictRejected, Note: "Covered by TestExportNone."}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.s.StopBabysit(be.ctx, be.agent, pr.ID); err != nil {
-		t.Errorf("nothing left, an agent may stop it: %v", err)
+	if strings.Contains(be.reasons(7), "review comment not dealt with") {
+		t.Errorf("the hold stayed after dealing with the comment: %q", be.reasons(7))
 	}
 }
 
