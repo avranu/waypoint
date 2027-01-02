@@ -139,7 +139,7 @@ func TestCrossFamilyVerificationApprovesValidRejectionWithHonestProvenance(t *te
 	}
 	body := g.bodies[0]
 	rt, _ := body["routing"].(map[string]any)
-	if rt["paid"] != "allowed" || rt["weakest"] != trustedAuditBar {
+	if rt["paid"] != "allowed" || !weakestMatches(rt["weakest"], trustedAuditBar) {
 		t.Fatalf("gateway routing = %+v, want paid=allowed weakest=%q", rt, trustedAuditBar)
 	}
 	var excludes []string

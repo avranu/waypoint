@@ -62,8 +62,19 @@ func TestSafetyScreenGatesTheQueue(t *testing.T) {
 	risky := e.issue(writer, IssueInput{Project: p.Key, Title: "Install gVisor", Agent: "claude", Priority: "urgent",
 		Description: "Run `sudo apt-get install runsc` on farhost."})
 	e.s.bg.Wait()
+	// Fail-closed (WP-2710): when no safety screen model is configured,
+	// unreviewed agent-written text (both plain and rule-hitting) is held.
+	if got := next(); got != "" {
+		t.Fatalf("unconfigured safety screen: next = %q, want empty (fail closed)", got)
+	}
+	if d := e.get(e.admin, plain.Key); d.Safety == nil || d.Safety.Verdict != SafetyHold {
+		t.Errorf("plain unreviewed task without screen model = %+v, want SafetyHold", d.Safety)
+	}
+	if _, err := e.s.Review(e.ctx, e.admin, ReviewIssue, plain.Key, ""); err != nil {
+		t.Fatal(err)
+	}
 	if got := next(); got != plain.Key {
-		t.Fatalf("rules only: next = %q, want %s", got, plain.Key)
+		t.Fatalf("after human review of plain: next = %q, want %s", got, plain.Key)
 	}
 	q, err := e.s.AgentQueueFor(e.ctx, e.admin, "anthropic/claude-haiku-5-5", "")
 	if err != nil {

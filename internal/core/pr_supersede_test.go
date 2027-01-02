@@ -764,6 +764,10 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 		Body: "Synced PR.",
 	})
 	// Spoofed effectiveAuthor body (both without and with pr.Agent trailer).
+	// Under WP-2706, effectiveAuthor never unwraps non-mirror accounts at
+	// ingestion; we assert that first, then simulate legacy diverged rows
+	// (author != forge_author) to also keep the defense-in-depth foreign guard
+	// in agentSupersedeRule under test.
 	prSpoofBody := record("me/app", ForgePR{
 		Number: 426, Title: "Spoofed effective author", Author: "shared", HeadRef: "spoof", HeadSHA: "4264264aaaa",
 		Body: "_Opened on GitHub by **claude** as #13._\n\nSpoofed.",
@@ -772,6 +776,16 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 		Number: 437, Title: "Spoofed effective author with trailer", Author: "shared", HeadRef: "spoof-2", HeadSHA: "4374374aaaa",
 		Body: "_Opened on GitHub by **claude** as #15._\n\n" + trailer,
 	})
+	if prSpoofBody.Author != "shared" || prSpoofBodyWithTrailer.Author != "shared" {
+		t.Fatalf("non-mirror shared login unwrapped mirror header: got %q and %q", prSpoofBody.Author, prSpoofBodyWithTrailer.Author)
+	}
+	for _, p := range []*PullRequest{prSpoofBody, prSpoofBodyWithTrailer} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET author = 'claude' WHERE id = ?`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prSpoofBody = be.pr(426)
+	prSpoofBodyWithTrailer = be.pr(437)
 	// Fork PRs (both without and with pr.Agent trailer).
 	prFork := record("me/app", ForgePR{
 		Number: 427, Title: "Fork bot PR", Author: "renovate[bot]", HeadRef: "t3/forked", HeadRepo: "stranger/app", HeadSHA: repMerged.HeadSHA,

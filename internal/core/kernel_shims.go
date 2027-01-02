@@ -136,8 +136,6 @@ const (
 	fixUntracedSQL      = escape.FixUntracedSQL
 )
 
-type rowQueryer = escape.RowQueryer
-
 func fixProofLine(ctx context.Context, q queryer, pr int64) (string, error) {
 	return escape.FixProofLine(ctx, q, pr)
 }

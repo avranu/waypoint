@@ -55,8 +55,10 @@ func canonicalWeakestKey(bar string) string {
 }
 
 var (
-	canonicalReviewFloorBar       = canonicalWeakestKey(reviewFloorBar)
-	canonicalLegacyReviewFloorBar = canonicalWeakestKey(legacyReviewFloorBar)
+	canonicalReviewFloorBar        = canonicalWeakestKey(reviewFloorBar)
+	canonicalLegacyReviewFloorBar  = canonicalWeakestKey(legacyReviewFloorBar)
+	canonicalTrustedAuditBar       = canonicalWeakestKey(trustedAuditBar)
+	canonicalLegacyTrustedAuditBar = canonicalWeakestKey(legacyTrustedAuditBar)
 )
 
 // isReviewFloorBar reports whether weakest is the current reviewFloorBar or
@@ -68,36 +70,58 @@ func isReviewFloorBar(weakest string) bool {
 	return w == canonicalReviewFloorBar || w == canonicalLegacyReviewFloorBar
 }
 
-// currentAuditBar upgrades a stored floor bar (including legacyReviewFloorBar)
-// to the current reviewFloorBar so reruns and retries of older audits include
-// qwen4-35b-a3b.
+// isTrustedAuditBar reports whether weakest is the current trustedAuditBar or
+// its historical single-model predecessor (legacyTrustedAuditBar), regardless
+// of entry order, case, or whitespace, so existing DB rows and equivalent bar
+// lists keep their high-stakes classification across deploys (WP-3053).
+func isTrustedAuditBar(weakest string) bool {
+	w := canonicalWeakestKey(weakest)
+	return w == canonicalTrustedAuditBar || w == canonicalLegacyTrustedAuditBar
+}
+
+// currentAuditBar upgrades a stored floor or trusted bar (including
+// legacyReviewFloorBar and legacyTrustedAuditBar) to the current bar so reruns
+// and retries of older audits include newly added models.
 func currentAuditBar(weakest string) string {
 	if isReviewFloorBar(weakest) {
 		return reviewFloorBar
+	}
+	if isTrustedAuditBar(weakest) {
+		return trustedAuditBar
 	}
 	return weakest
 }
 
 // sameAuditBar reports whether two stored or computed audit bars represent the
 // same quality tier (order- and whitespace-insensitive), treating
-// legacyReviewFloorBar and reviewFloorBar as equal.
+// legacyReviewFloorBar/reviewFloorBar and legacyTrustedAuditBar/trustedAuditBar
+// as equal.
 func sameAuditBar(a, b string) bool {
 	if canonicalWeakestKey(a) == canonicalWeakestKey(b) {
 		return true
 	}
-	return isReviewFloorBar(a) && isReviewFloorBar(b)
+	return (isReviewFloorBar(a) && isReviewFloorBar(b)) ||
+		(isTrustedAuditBar(a) && isTrustedAuditBar(b))
 }
 
-// trustedAuditBar is the weakest model a high-stakes change's audit accepts:
-// Grok 4.7 (WP-1752), by the upstream id of Cursor's cursor/grok-4.7-medium,
-// which the gateway resolves exactly. The bar, not the author's family, is
-// what makes the reviewer trusted, so an audit held to it sends no
-// exclude (auditFamilyExclude); few models outside Claude rated at Sonnet's
-// level, so with that bar and the family exclusion these audits mostly failed.
+// legacyTrustedAuditBar is the single-model trusted bar stored on historical
+// audits and review_stakes rows before trustedAuditBar expanded to a
+// multi-model list (WP-1752, WP-3053).
+const legacyTrustedAuditBar = "grok-4.7-medium"
+
+// trustedAuditBar is the weakest model bar a high-stakes change's audit (and
+// Tier-2 cross-family verification) accepts (WP-1752, WP-3053): a
+// comma-separated list of concrete Tier-2 model IDs across distinct families
+// (serialized to OpenLLMs as a JSON array in routing.weakest) so OpenLLMs can
+// route across available pools when Cursor/Grok 4.7 candidates are cooling
+// down or at limit without dropping below trusted Tier-2 quality.
 //
-// Not "grok": that is one of the gateway's routes, and routing.weakest
-// refuses a route with a 400 (the same failure "sonnet" gave, WP-1134).
-const trustedAuditBar = "grok-4.7-medium"
+// The bar, not the author's family, is what makes the reviewer trusted, so an
+// audit held to it sends no exclude (auditFamilyExclude).
+//
+// Never use gateway route names ("sonnet", "haiku", "opus", "grok", "claude",
+// "audit"): routing.weakest refuses a route with HTTP 400 (WP-1134).
+const trustedAuditBar = legacyTrustedAuditBar + ", claude-sonnet-5-5, gemini-helium"
 
 // elevatedAuditBar is the bar of an elevated change's audit (WP-1248): a
 // medium-sized or medium-risk change asks for Claude Haiku or better, which

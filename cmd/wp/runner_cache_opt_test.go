@@ -369,8 +369,18 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 	if err != nil {
 		t.Fatalf("opencode normal read driver error: %v", err)
 	}
-	if strings.Contains(ocRead.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
-		t.Errorf("opencode normal read OPENCODE_PERMISSION = %q, should not deny all tools", ocRead.env["OPENCODE_PERMISSION"])
+	var ocReadPerms map[string]string
+	if err := json.Unmarshal([]byte(ocRead.env["OPENCODE_PERMISSION"]), &ocReadPerms); err != nil {
+		t.Fatalf("parse opencode normal read OPENCODE_PERMISSION %q: %v", ocRead.env["OPENCODE_PERMISSION"], err)
+	}
+	if ocReadPerms["*"] != "deny" || ocReadPerms["read"] != "allow" || ocReadPerms["grep"] != "allow" || ocReadPerms["glob"] != "allow" || ocReadPerms["list"] != "allow" {
+		t.Errorf("opencode normal read OPENCODE_PERMISSION = %v, want default-deny with read/grep/glob/list allowlist", ocReadPerms)
+	}
+	if ocReadPerms["edit"] != "deny" || ocReadPerms["bash"] != "deny" || ocReadPerms["webfetch"] != "deny" || ocReadPerms["external_directory"] != "deny" {
+		t.Errorf("opencode normal read OPENCODE_PERMISSION = %v, must deny edit/bash/webfetch/external_directory", ocReadPerms)
+	}
+	if ocRead.keepKeys {
+		t.Errorf("opencode normal read set keepKeys=true")
 	}
 	if ocRead.env["OPENCODE_CONFIG_CONTENT"] == "" {
 		t.Errorf("opencode normal read missing OPENCODE_CONFIG_CONTENT: %v", ocRead.env)

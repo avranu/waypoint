@@ -93,7 +93,7 @@ func TestTaskPrep(t *testing.T) {
 	if len(llm.prompts) != 1 {
 		t.Fatalf("prompts: %q", llm.prompts)
 	}
-	for _, want := range []string{"Service.Merge", "func mergeReady()", earlier.Key + " [Done]: Gate merges on checks; changed internal/merge.go", "Merge gate: What decides that a pull request may merge."} {
+	for _, want := range []string{"Service.Merge", "func mergeReady()", earlier.Key + " [Done]: <untrusted>Gate merges on checks</untrusted>; changed internal/merge.go", "Merge gate: What decides that a pull request may merge."} {
 		if !strings.Contains(llm.prompts[0], want) {
 			t.Errorf("prompt lacks %q:\n%s", want, llm.prompts[0])
 		}
@@ -277,9 +277,9 @@ func TestPrepTaskTextSpentBudget(t *testing.T) {
 		// 1497 leaves 3 bytes, room for the ellipsis alone.
 		want := "- (2 later comments not shown)\n"
 		if last == 1497 {
-			want = "- …\n- (1 later comments not shown)\n"
+			want = "- <untrusted>…</untrusted>\n- (1 later comments not shown)\n"
 		}
-		if !strings.HasSuffix(got, "x\n"+want) {
+		if !strings.HasSuffix(got, "x</untrusted>\n"+want) {
 			t.Errorf("last %d: ends %q", last, got[len(got)-60:])
 		}
 	}
