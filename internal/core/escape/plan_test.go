@@ -66,6 +66,59 @@ func TestEscapesDueQueryUsesIndexes(t *testing.T) {
 	r.assertNoFullScan(t, "due by repo", escapesDueSQL(escapeRepoSQL), r.proj.ID, "o/r")
 }
 
+// WP-2897: escapesDueSQL must use the partial issues_project_bug index rather
+// than scanning every issue in project_id via issues_project_status, both
+// before and after ANALYZE.
+func TestEscapesDueQueryUsesBugPartialIndex(t *testing.T) {
+	r := newRig(t)
+	var todoStatus int64
+	if err := r.K.DB.R.QueryRowContext(r.Ctx, `SELECT id FROM statuses WHERE project_id = ? ORDER BY position LIMIT 1`, r.proj.ID).Scan(&todoStatus); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 500)
+		INSERT INTO issues(project_id, number, type, title, status_id, reporter_id, created_at, updated_at)
+		SELECT ?, x, 'task', 'Task ' || x, ?, ?, 1000, 1000 FROM n`, r.proj.ID, todoStatus, r.admin.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `WITH RECURSIVE n(x) AS (SELECT 501 UNION ALL SELECT x+1 FROM n WHERE x < 505)
+		INSERT INTO issues(project_id, number, type, title, status_id, reporter_id, created_at, updated_at)
+		SELECT ?, x, 'bug', 'Bug ' || x, ?, ?, 1000, 1000 FROM n`, r.proj.ID, todoStatus, r.admin.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `INSERT INTO issues(project_id, number, type, category, title, status_id, reporter_id, created_at, updated_at)
+		VALUES (?, 506, 'task', 'bugfix', 'Bugfix task', ?, ?, 1000, 1000)`, r.proj.ID, todoStatus, r.admin.ID()); err != nil {
+		t.Fatal(err)
+	}
+
+	checkPlans := func(phase string) {
+		t.Helper()
+		for _, tc := range []struct {
+			name string
+			q    string
+			args []any
+		}{
+			{"due", escapesDueSQL(""), []any{r.proj.ID}},
+			{"due by repo", escapesDueSQL(escapeRepoSQL), []any{r.proj.ID, "o/r"}},
+		} {
+			lines := r.planOf(t, tc.q, tc.args...)
+			plan := strings.Join(lines, "\n  ")
+			t.Logf("%s %s:\n  %s", phase, tc.name, plan)
+			if !strings.Contains(plan, "USING INDEX issues_project_bug") {
+				t.Errorf("%s %s did not use issues_project_bug:\n  %s", phase, tc.name, plan)
+			}
+			if strings.Contains(plan, "issues_project_status") || strings.Contains(plan, "issues_project_updated") {
+				t.Errorf("%s %s still scanned all project issues:\n  %s", phase, tc.name, plan)
+			}
+		}
+	}
+
+	checkPlans("before ANALYZE")
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	checkPlans("after ANALYZE")
+}
+
 func TestEscapesPendingQueryUsesIndexes(t *testing.T) {
 	r := newRig(t)
 	r.assertNoFullScan(t, "pending", escapesPendingSQL(1, ""), r.proj.ID)

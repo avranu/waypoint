@@ -61,40 +61,40 @@ func (s *Service) EscapeProofsDue(ctx context.Context, a *kernel.Actor, machine,
 	if err != nil {
 		return nil, err
 	}
+	groups := s.dedupeEscapePlaces(ctx, a, places, repo)
 	seen := map[int64]*ProofDue{}
-	for _, pl := range places {
-		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
-			continue
+	for _, g := range groups {
+		if len(out) >= limit {
+			break
 		}
-		wantRepo := repo
-		if pl.repo != "" {
-			if wantRepo != "" && !strings.EqualFold(wantRepo, pl.repo) {
-				continue
-			}
-			wantRepo = pl.repo
-		}
-		due, err := s.proofsDueIn(ctx, pl.project, wantRepo, limit)
+		due, err := s.proofsDueIn(ctx, g.project, g.repo, limit)
 		if err != nil {
 			return nil, err
 		}
 		for _, d := range due {
-			if first := seen[d.PR]; first != nil {
-				if pl.dir != "" && pl.dir != first.Dir && !slices.Contains(first.Dirs, pl.dir) {
-					first.Dirs = append(first.Dirs, pl.dir)
+			if first, known := seen[d.PR]; known {
+				if first != nil {
+					addDueDir(&first.EscapeDue, g.dir)
+					for _, dir := range g.dirs {
+						addDueDir(&first.EscapeDue, dir)
+					}
 				}
 				continue
 			}
 			if len(out) >= limit {
-				continue
+				break
 			}
 			ok, err := s.mayTraceFix(ctx, a, d.PR)
 			if err != nil {
 				return nil, err
 			}
 			if ok {
-				d.Dir = pl.dir
+				d.Dir = g.dir
+				d.Dirs = slices.Clone(g.dirs)
 				seen[d.PR] = d
 				out = append(out, d)
+			} else {
+				seen[d.PR] = nil
 			}
 		}
 	}

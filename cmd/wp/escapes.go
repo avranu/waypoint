@@ -105,15 +105,49 @@ type fixTraceUpload struct {
 }
 
 type escapeDue struct {
-	PR      int64  `json:"pr_id"`
-	Repo    string `json:"repo"`
-	Number  int    `json:"number"`
-	Merge   string `json:"merge"`
-	Head    string `json:"head"`
-	Base    string `json:"base"`
-	Commits int    `json:"commits"`
-	FiledAt int64  `json:"filed_at"`
-	Dir     string `json:"dir"`
+	PR      int64    `json:"pr_id"`
+	Repo    string   `json:"repo"`
+	Number  int      `json:"number"`
+	Merge   string   `json:"merge"`
+	Head    string   `json:"head"`
+	Base    string   `json:"base"`
+	Commits int      `json:"commits"`
+	FiledAt int64    `json:"filed_at"`
+	Dir     string   `json:"dir"`
+	Dirs    []string `json:"dirs"` // other checkouts the server knows of; Dir may be deleted or hold another repo
+}
+
+// resolveDueDir tries d.Dir and then falls back through non-empty entries in
+// d.Dirs, returning the first resolved directory whose origin matches d.Repo.
+// If no candidate matches, wrongRepo reports whether at least one resolved
+// directory existed but pointed at a different repo, and err is the first
+// dirOf failure encountered.
+func resolveDueDir(d escapeDue, dirOf func(escapeDue) (string, error)) (dir string, wrongRepo bool, err error) {
+	cands := make([]string, 0, 1+len(d.Dirs))
+	cands = append(cands, d.Dir)
+	for _, cand := range d.Dirs {
+		if cand == "" || slices.Contains(cands, cand) {
+			continue
+		}
+		cands = append(cands, cand)
+	}
+	var firstErr error
+	for _, cand := range cands {
+		ed := d
+		ed.Dir = cand
+		resolved, rerr := dirOf(ed)
+		if rerr != nil {
+			if firstErr == nil {
+				firstErr = rerr
+			}
+			continue
+		}
+		if strings.EqualFold(originRepo(resolved), d.Repo) {
+			return resolved, false, nil
+		}
+		wrongRepo = true
+	}
+	return "", wrongRepo, firstErr
 }
 
 func fetchOrigin(ctx context.Context, dir string) error {
@@ -141,13 +175,13 @@ func traceDue(ctx context.Context, c *cli, due []escapeDue, machine string, dirO
 		}
 	}
 	for _, d := range due {
-		dir, err := dirOf(d)
-		if err != nil {
-			note(err)
-			continue
-		}
-		if !strings.EqualFold(originRepo(dir), d.Repo) {
-			noCheckout[d.Repo] = true
+		dir, wrongRepo, err := resolveDueDir(d, dirOf)
+		if dir == "" {
+			if wrongRepo {
+				noCheckout[d.Repo] = true
+			} else {
+				note(err)
+			}
 			continue
 		}
 		ferr, done := fetched[dir]
@@ -253,9 +287,8 @@ const (
 
 type proofDue struct {
 	escapeDue
-	Fix   string   `json:"fix"`
-	Intro string   `json:"intro"`
-	Dirs  []string `json:"dirs"` // other checkouts the server knows of; Dir may hold another repo
+	Fix   string `json:"fix"`
+	Intro string `json:"intro"`
 }
 
 // fixProofUpload is the body of POST /api/v1/escapes/proofs.
@@ -285,20 +318,9 @@ func proveDue(ctx context.Context, c *cli, due []proofDue, machine string, dirOf
 		}
 	}
 	for _, d := range due {
-		dir, err := "", error(nil)
-		for _, cand := range append([]string{d.Dir}, d.Dirs...) {
-			ed := d.escapeDue
-			ed.Dir = cand
-			dir, err = dirOf(ed)
-			if err == nil && strings.EqualFold(originRepo(dir), d.Repo) {
-				break
-			}
-			if err == nil {
-				dir = ""
-			}
-		}
+		dir, wrongRepo, err := resolveDueDir(d.escapeDue, dirOf)
 		if dir == "" {
-			if err == nil {
+			if wrongRepo || err == nil {
 				err = fmt.Errorf("%s#%d: no checkout of %s on this machine", d.Repo, d.Number, d.Repo)
 			}
 			fail(d.PR, err)

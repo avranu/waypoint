@@ -2,8 +2,13 @@ package escape
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,6 +168,130 @@ func TestEscapesDueOnlyListsBugLinkedMergedFixes(t *testing.T) {
 	}
 }
 
+// mergedPRForRepo adds a merged pull request for repo, returning its id.
+func (r *rig) mergedPRForRepo(t *testing.T, repo string, n int, at time.Time, merge string) int64 {
+	t.Helper()
+	res, err := r.K.DB.W.ExecContext(r.Ctx, `INSERT INTO pull_requests(forge_id, repo, number, url, state, merge_sha, merged_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'merged', ?, ?, ?, ?)`, r.forge, repo, n, "http://f.test/"+repo+"/pulls/"+strconv.Itoa(n), merge, at.UnixMilli(), at.UnixMilli(), at.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func (r *rig) linkRepo(t *testing.T, issue int64, repo string, pr int) {
+	t.Helper()
+	if _, err := r.K.DB.W.ExecContext(r.Ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		VALUES (?, 'forgejo', 'pull', ?, ?, ?, 't', 'merged', 1)`, issue, "http://f.test/"+repo+"/pulls/"+strconv.Itoa(pr), repo, pr); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type queryCounter struct {
+	dueQueries atomic.Int64
+	substr     string
+}
+
+type countingConnector struct {
+	dsn    string
+	driver driver.Driver
+	count  *queryCounter
+}
+
+func (c *countingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: conn, count: c.count}, nil
+}
+
+func (c *countingConnector) Driver() driver.Driver { return c.driver }
+
+type countingConn struct {
+	driver.Conn
+	count *queryCounter
+}
+
+func (c *countingConn) record(q string) {
+	if c.count.substr == "" || strings.Contains(q, c.count.substr) {
+		c.count.dueQueries.Add(1)
+	}
+}
+
+func (c *countingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.record(query)
+	if qc, ok := c.Conn.(driver.QueryerContext); ok {
+		return qc.QueryContext(ctx, query, args)
+	}
+	return nil, driver.ErrSkip
+}
+
+func (c *countingConn) Prepare(query string) (driver.Stmt, error) {
+	c.record(query)
+	return c.Conn.Prepare(query)
+}
+
+func (c *countingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	c.record(query)
+	if pc, ok := c.Conn.(driver.ConnPrepareContext); ok {
+		return pc.PrepareContext(ctx, query)
+	}
+	return c.Conn.Prepare(query)
+}
+
+// attachReadQueryCounter wraps r.K.DB.R to count read queries containing substr.
+func (r *rig) attachReadQueryCounter(t *testing.T, substr string) *queryCounter {
+	t.Helper()
+	var seq int
+	var name, dbPath string
+	rows, err := r.K.DB.R.QueryContext(r.Ctx, `PRAGMA database_list`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		if err := rows.Scan(&seq, &name, &dbPath); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		if name == "main" {
+			break
+		}
+	}
+	_ = rows.Close()
+	if dbPath == "" {
+		t.Fatal("main database has no file path")
+	}
+	probe, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(10000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv := probe.Driver()
+	_ = probe.Close()
+
+	orig := r.K.DB.R
+	qc := &queryCounter{substr: substr}
+	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(dbPath)
+	wrapped := sql.OpenDB(&countingConnector{
+		dsn:    "file:" + esc + "?mode=ro&_pragma=busy_timeout(10000)",
+		driver: drv,
+		count:  qc,
+	})
+	wrapped.SetMaxOpenConns(1)
+	r.K.DB.R = wrapped
+	t.Cleanup(func() {
+		r.K.DB.R = orig
+		_ = wrapped.Close()
+	})
+	// Ensure countingConn satisfies io.Closer indirectly via embedded driver.Conn.
+	var _ io.Closer = (*countingConn)(nil)
+	return qc
+}
+
 func TestEscapesDueFiltersByMachinePlace(t *testing.T) {
 	r := newRig(t)
 	now := r.K.Now()
@@ -182,6 +311,76 @@ func TestEscapesDueFiltersByMachinePlace(t *testing.T) {
 	}
 	if len(due) != 1 || due[0].PR != bugPR || due[0].Dir != "/work/alpha" || len(due[0].Dirs) != 0 {
 		t.Fatalf("due = %+v", due)
+	}
+}
+
+func TestEscapesDueDeduplicatesPlacesAndPreservesDirs(t *testing.T) {
+	r := newRig(t)
+	now := r.K.Now()
+	bugPR := r.mergedPR(t, 1, now, "aaa")
+	r.bug(t, "broken", 1)
+
+	places := []MachinePlace{
+		{ProjectID: r.proj.ID, Repo: "o/r", Dir: ""},
+		{ProjectID: r.proj.ID, Repo: "O/R", Dir: "/work/primary"},
+		{ProjectID: r.proj.ID, Repo: "o/r", Dir: "/work/wt-2"},
+		{ProjectID: r.proj.ID, Repo: "o/r", Dir: "/work/wt-2"},
+	}
+	wantDirs := []string{"/work/wt-2"}
+	for i := 3; i <= 16; i++ {
+		dir := "/work/wt-" + strconv.Itoa(i)
+		repo := "o/r"
+		if i%2 == 0 {
+			repo = "O/R"
+		}
+		places = append(places, MachinePlace{ProjectID: r.proj.ID, Repo: repo, Dir: dir})
+		wantDirs = append(wantDirs, dir)
+	}
+	r.places["my-box"] = places
+
+	qc := r.attachReadQueryCounter(t, "ROW_NUMBER() OVER (PARTITION BY lower(repo)")
+	due, err := r.svc.EscapesDue(r.Ctx, r.admin, "MY-BOX", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := qc.dueQueries.Load(); got != 1 {
+		t.Fatalf("escapesDueIn executed %d times for 16 duplicate (project, repo) places; want 1", got)
+	}
+	if len(due) != 1 || due[0].PR != bugPR {
+		t.Fatalf("due = %+v", due)
+	}
+	if due[0].Dir != "/work/primary" {
+		t.Fatalf("due[0].Dir = %q, want /work/primary (dirs=%v)", due[0].Dir, due[0].Dirs)
+	}
+	if !slices.Equal(due[0].Dirs, wantDirs) {
+		t.Fatalf("due[0].Dirs = %v, want %v", due[0].Dirs, wantDirs)
+	}
+}
+
+func TestEscapesDueStopsAtLimit(t *testing.T) {
+	r := newRig(t)
+	now := r.K.Now()
+	for i, repo := range []string{"o/a", "o/b", "o/c"} {
+		r.mergedPRForRepo(t, repo, i+1, now, "m"+strconv.Itoa(i+1))
+		bug := r.insertIssue(t, r.proj, r.admin, "bug "+repo, "bug")
+		r.linkRepo(t, bug.id, repo, i+1)
+		r.places["my-box"] = append(r.places["my-box"], MachinePlace{
+			ProjectID: r.proj.ID,
+			Repo:      repo,
+			Dir:       "/work/" + repo,
+		})
+	}
+
+	qc := r.attachReadQueryCounter(t, "ROW_NUMBER() OVER (PARTITION BY lower(repo)")
+	due, err := r.svc.EscapesDue(r.Ctx, r.admin, "MY-BOX", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 {
+		t.Fatalf("len(due) = %d, want 1", len(due))
+	}
+	if got := qc.dueQueries.Load(); got != 1 {
+		t.Fatalf("escapesDueIn executed %d times with limit=1; want 1", got)
 	}
 }
 
