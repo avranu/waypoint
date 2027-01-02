@@ -261,11 +261,19 @@ func (d *DB) checkpointTick(ctx context.Context, lastWarn *time.Time) {
 			}
 			return
 		}
-		if checkpointed >= logPages || (logPages < checkpointDrainPages && logPages < checkpointWarnPages) {
+		uncheckpointed := logPages - checkpointed
+		// Only treat a PASSIVE checkpoint as starved when either a substantial
+		// backlog remains uncheckpointed (>= checkpointWarnPages) or the WAL
+		// file itself has grown past 4x the warn watermark without wrapping.
+		// A handful of trailing frames committed concurrently with an active
+		// reader (e.g. 15541/15543 checkpointed) is normal WAL overlap, not
+		// reader starvation.
+		starved := uncheckpointed >= checkpointWarnPages || (uncheckpointed > 0 && logPages >= checkpointWarnPages*4)
+		if uncheckpointed <= 0 || (uncheckpointed < checkpointDrainPages && !starved) {
 			return
 		}
 		if i == checkpointDrainMaxRetry {
-			if logPages >= checkpointWarnPages {
+			if starved {
 				d.reportCheckpointIssue(lastWarn, CheckpointIssue{Busy: busy, LogPages: logPages, Checkpointed: checkpointed})
 			}
 			return

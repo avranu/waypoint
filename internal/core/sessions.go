@@ -359,9 +359,7 @@ func (s *Service) SessionForHeader(ctx context.Context, userID int64, cliID, mac
 		return 0
 	}
 	s.sessCache.mu.Lock()
-	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
-		s.sessCache.m = map[string]sessionCacheEntry{}
-	}
+	s.pruneSessionCacheLocked(now)
 	s.sessCache.m[key] = sessionCacheEntry{id: id, until: now.Add(5 * time.Minute)}
 	s.sessCache.mu.Unlock()
 	return id
@@ -409,18 +407,19 @@ func cliPolledSession(x *AgentSession) bool {
 }
 
 // maxActiveCLISessionsPerUser bounds how many currently active (working or
-// waiting, seen within sessionIdleAfter) non-Claude CLI sessions one account
-// can have when EnsureCLISession registers or revives one from an
-// X-Waypoint-Session header on an API write, excluding idle and ended
-// sessions (WP-2242). It guards that header path only: hooks (touchSession)
-// are how a session reports itself, Claude's and others' alike, and are not
-// capped, so the active count can pass this when hooks say sessions work.
-const maxActiveCLISessionsPerUser = 64
+// waiting, seen within sessionIdleAfter) non-Claude interactive CLI sessions
+// one account can have when EnsureCLISession registers or revives one from an
+// X-Waypoint-Session header on an API write, excluding idle, ended, and
+// runner-job sessions (WP-2242). It guards that header path only: hooks
+// (touchSession) are how a session reports itself, Claude's and others' alike,
+// and are not capped, so the active count can pass this when hooks say
+// sessions work.
+const maxActiveCLISessionsPerUser = 256
 
 // maxCLISessionsCreatedPerDay bounds how many non-Claude rows EnsureCLISession
 // may create from headers for one account per sessionEndedAfter window,
 // active or not. Rows hooks created don't count (agent_sessions.via_header).
-const maxCLISessionsCreatedPerDay = 1024
+const maxCLISessionsCreatedPerDay = 4096
 
 // activeCapErr is the notice when maxActiveCLISessionsPerUser refuses a call.
 var activeCapErr = fmt.Sprintf("active CLI session limit reached (%d active in %dm); end stale sessions so pre-PR review can run",
@@ -561,17 +560,58 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 	// existed says the row was there before, so a failure here is not an
 	// insert race SessionForHeader could recover from.
 	var capErr string
+	var capLimit int
 	var recordedModel, recordedEffort, recordedT3, recordedPane, recordedBranch, recordedRepo string
 	var existed bool
 	at := now.UnixMilli()
+	activeCutoff := now.Add(-sessionIdleAfter).UnixMilli()
+	createdCutoff := now.Add(-sessionEndedAfter).UnixMilli()
+	countActiveOn := func(q queryer) (int, error) {
+		var n int
+		// Use literal state values so SQLite matches the partial index
+		// agent_sessions_active_nonclaude (bound parameters prevent partial-index
+		// proofs at prepare time).
+		err := q.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN ('idle', 'ended') AND runner_job IS NULL AND last_seen_at > ?`,
+			actor.User.ID, activeCutoff).Scan(&n)
+		return n, err
+	}
+	countCreatedOn := func(q queryer) (int, error) {
+		var n int
+		err := q.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND via_header = 1 AND cli != 'claude' AND started_at > ?`,
+			actor.User.ID, createdCutoff).Scan(&n)
+		return n, err
+	}
+	// Pre-check on the read pool before taking the single SQLite write lock so
+	// cap-refused callers never queue behind or saturate the writer. The write
+	// transaction re-checks authoritatively before inserting or reviving.
+	var preID, preSeen int64
+	var preState string
+	var preEnded sql.NullInt64
+	preErr := s.db.R.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+		actor.User.ID, machine, cliID).Scan(&preID, &preState, &preEnded, &preSeen)
+	preExists := preErr == nil && preID != 0
+	preActive := preExists && !preEnded.Valid && preState != SessionIdle && preState != SessionEnded && preSeen > activeCutoff
+	if !preActive && (preErr == nil || errors.Is(preErr, sql.ErrNoRows)) {
+		if n, rerr := countActiveOn(s.db.R); rerr == nil && n >= maxActiveCLISessionsPerUser {
+			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser, "reason", activeCapErr)
+			actor.SessionErr = activeCapErr
+			return 0
+		}
+		if !preExists {
+			if created, rerr := countCreatedOn(s.db.R); rerr == nil && created >= maxCLISessionsCreatedPerDay {
+				msg := fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
+				s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
+					"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxCLISessionsCreatedPerDay, "reason", msg)
+				actor.SessionErr = msg
+				return 0
+			}
+		}
+	}
 	agent := agentLabel(actor, cliName)
 	err := s.write(ctx, actor, func(t *tx) error {
-		activeCutoff := now.Add(-sessionIdleAfter).UnixMilli()
 		countActive := func() (int, error) {
-			var n int
-			err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN (?, ?) AND last_seen_at > ?`,
-				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
-			return n, err
+			return countActiveOn(t)
 		}
 		var curState, existingCLI, existingModel, existingT3, existingPane, existingCwd, existingBranch, existingRepo string
 		var curEnded, existingProject sql.NullInt64
@@ -589,6 +629,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 				}
 				if n >= maxActiveCLISessionsPerUser {
 					capErr = activeCapErr
+					capLimit = maxActiveCLISessionsPerUser
 					id = 0
 					return nil
 				}
@@ -677,18 +718,19 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 		}
 		if active >= maxActiveCLISessionsPerUser {
 			capErr = activeCapErr
+			capLimit = maxActiveCLISessionsPerUser
 			return nil
 		}
 		// Hard bound on header-registered rows regardless of idleness:
 		// short-lived rows stop counting as active but are never pruned. Rows
 		// hooks created are real sessions and don't count (via_header = 0).
-		var created int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND via_header = 1 AND cli != 'claude' AND started_at > ?`,
-			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&created); err != nil {
+		created, err := countCreatedOn(t)
+		if err != nil {
 			return err
 		}
 		if created >= maxCLISessionsCreatedPerDay {
 			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
+			capLimit = maxCLISessionsCreatedPerDay
 			return nil
 		}
 		var projectID sql.NullInt64
@@ -742,7 +784,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 		switch {
 		case capErr != "":
 			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
-				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser, "reason", capErr)
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", capLimit, "reason", capErr)
 			actor.SessionErr = capErr
 		case err != nil:
 			s.log.WarnContext(ctx, "register CLI session failed",
@@ -753,9 +795,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 	}
 	actor.SessionErr = ""
 	s.sessCache.mu.Lock()
-	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
-		s.sessCache.m = map[string]sessionCacheEntry{}
-	}
+	s.pruneSessionCacheLocked(now)
 	s.sessCache.m[key] = sessionCacheEntry{
 		id: id, model: recordedModel, effort: recordedEffort,
 		reqModel: model, reqEffort: effort,
@@ -878,9 +918,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 		return
 	}
 	s.sessCache.mu.Lock()
-	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
-		s.sessCache.m = map[string]sessionCacheEntry{}
-	}
+	s.pruneSessionCacheLocked(now)
 	cur := s.sessCache.m[key]
 	if cur.id != sessionID {
 		cur = sessionCacheEntry{id: sessionID}
@@ -1001,9 +1039,7 @@ func (s *Service) refreshWorkingSession(ctx context.Context, actor *Actor, sessi
 func (s *Service) cacheSessionActivity(key string, sessionID int64, branch, repo string, working bool, now time.Time) {
 	s.sessCache.mu.Lock()
 	defer s.sessCache.mu.Unlock()
-	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
-		s.sessCache.m = map[string]sessionCacheEntry{}
-	}
+	s.pruneSessionCacheLocked(now)
 	cur := s.sessCache.m[key]
 	if cur.id != sessionID {
 		cur = sessionCacheEntry{id: sessionID}
@@ -1054,6 +1090,32 @@ func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessi
 		return
 	}
 	var recT3, recPane string
+	// Check the read pool first so cache misses where the delivery target is
+	// already recorded never acquire the single SQLite write lock.
+	if err := s.db.R.QueryRowContext(ctx, `SELECT t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&recT3, &recPane); err == nil {
+		needsT3 := t3Thread != "" && recT3 == ""
+		needsPane := tmuxPane != "" && recPane == "" && recT3 == "" && !needsT3
+		if !needsT3 && !needsPane {
+			s.sessCache.mu.Lock()
+			s.pruneSessionCacheLocked(now)
+			if cur, exists := s.sessCache.m[key]; exists && cur.id == sessionID {
+				cur.t3Thread = recT3
+				cur.tmuxPane = recPane
+				if t3Thread != "" {
+					cur.reqT3 = t3Thread
+				}
+				if tmuxPane != "" {
+					cur.reqPane = tmuxPane
+				}
+				cur.until = now.Add(5 * time.Minute)
+				s.sessCache.m[key] = cur
+			} else {
+				s.sessCache.m[key] = sessionCacheEntry{id: sessionID, t3Thread: recT3, tmuxPane: recPane, reqT3: t3Thread, reqPane: tmuxPane, until: now.Add(5 * time.Minute)}
+			}
+			s.sessCache.mu.Unlock()
+			return
+		}
+	}
 	err := s.write(ctx, actor, func(t *tx) error {
 		var curT3, curPane string
 		if err := t.QueryRowContext(ctx, `SELECT t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&curT3, &curPane); err != nil {
@@ -1085,9 +1147,7 @@ func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessi
 		return
 	}
 	s.sessCache.mu.Lock()
-	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
-		s.sessCache.m = map[string]sessionCacheEntry{}
-	}
+	s.pruneSessionCacheLocked(now)
 	if cur, exists := s.sessCache.m[key]; exists && cur.id == sessionID {
 		cur.t3Thread = recT3
 		cur.tmuxPane = recPane
@@ -1108,6 +1168,54 @@ func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessi
 type sessionCache struct {
 	mu sync.Mutex
 	m  map[string]sessionCacheEntry
+}
+
+const sessionCacheMaxEntries = 1000
+
+func sessionCacheExpiry(e sessionCacheEntry) time.Time {
+	exp := e.until
+	if !e.touchedAt.IsZero() {
+		if te := e.touchedAt.Add(cliSessionTouchEvery); te.After(exp) {
+			exp = te
+		}
+	}
+	return exp
+}
+
+// pruneSessionCacheLocked initializes s.sessCache.m and bounds its size by
+// removing expired entries first (and only trimming extra entries if the live
+// set still exceeds sessionCacheMaxEntries) so active sessions are not wiped
+// en masse into a write storm. Caller must hold s.sessCache.mu.
+func (s *Service) pruneSessionCacheLocked(now time.Time) {
+	if s.sessCache.m == nil {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+		return
+	}
+	if len(s.sessCache.m) < sessionCacheMaxEntries {
+		return
+	}
+	for k, e := range s.sessCache.m {
+		exp := sessionCacheExpiry(e)
+		if exp.IsZero() || !now.Before(exp) {
+			delete(s.sessCache.m, k)
+		}
+	}
+	if len(s.sessCache.m) < sessionCacheMaxEntries {
+		return
+	}
+	type kv struct {
+		k   string
+		exp time.Time
+	}
+	entries := make([]kv, 0, len(s.sessCache.m))
+	for k, e := range s.sessCache.m {
+		entries = append(entries, kv{k: k, exp: sessionCacheExpiry(e)})
+	}
+	slices.SortFunc(entries, func(a, b kv) int { return a.exp.Compare(b.exp) })
+	drop := len(entries) - sessionCacheMaxEntries/2
+	for i := range drop {
+		delete(s.sessCache.m, entries[i].k)
+	}
 }
 
 // modelUnknownLocked reports whether a non-Claude session stopped before any

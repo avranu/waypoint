@@ -453,9 +453,7 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 				r.URL.Path == "/api/v1/sessions/pulse" ||
 				r.URL.Path == "/api/v1/sessions/current" ||
 				r.URL.Path == "/api/v1/sessions/heartbeat"
-			if a.RunnerJob == 0 && cliName != "" && cliName != "claude" && a.IsAgent() && isWrite &&
-				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" &&
-				r.URL.Path != "/api/v1/sessions/heartbeat" {
+			if a.RunnerJob == 0 && cliName != "" && cliName != "claude" && a.IsAgent() && isWrite && !sessionPollPath {
 				a.Session = s.svc.EnsureCLISessionWithContext(r.Context(), a, core.CLISessionContext{
 					CLIID:    sid,
 					Machine:  machine,
@@ -470,7 +468,7 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 				})
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
-				if a.Session != 0 && a.IsAgent() && isWrite && !hookPath {
+				if a.Session != 0 && a.IsAgent() && isWrite && !sessionPollPath {
 					if hdrModel, hdrEffort := strings.TrimSpace(r.Header.Get("X-Waypoint-Model")), strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")); hdrModel != "" || hdrEffort != "" {
 						s.svc.ObserveSessionHeaderModel(r.Context(), a, a.Session, sid, machine, hdrModel, hdrEffort)
 					}
@@ -484,7 +482,7 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 					}
 				}
 			}
-			if a.Session == 0 && a.RunnerJob == 0 && isWrite && !hookPath && r.URL.Path != "/api/v1/sessions/heartbeat" {
+			if a.Session == 0 && a.RunnerJob == 0 && isWrite && !sessionPollPath {
 				if n := noteFrom(r); n != nil {
 					n.unregistered = &unregisteredWrite{user: a.User.ID, machine: machine}
 				}

@@ -540,3 +540,74 @@ func TestCheckpointHandlerReportsErrorAndRateLimits(t *testing.T) {
 		t.Fatalf("rate limit failed: alerts %d and %d came %v apart, want about %v", c, c+1, gap, checkpointWarnEvery)
 	}
 }
+
+func TestCheckpointTickDoesNotWarnOnTinyTrailingReaderOverlap(t *testing.T) {
+	ctx := context.Background()
+	origPages := checkpointWarnPages
+	origDelay := checkpointDrainDelay
+	t.Cleanup(func() {
+		checkpointWarnPages = origPages
+		checkpointDrainDelay = origDelay
+	})
+	checkpointWarnPages = 50
+	checkpointDrainDelay = 2 * time.Millisecond
+
+	// Long background interval so only our explicit checkpointTick calls run.
+	d := openProdForTest(t, time.Hour)
+	if _, err := d.W.ExecContext(ctx, `CREATE TABLE wal_overlap (id INTEGER PRIMARY KEY, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu     sync.Mutex
+		issues []CheckpointIssue
+	)
+	d.SetCheckpointHandler(func(ev CheckpointIssue) {
+		mu.Lock()
+		issues = append(issues, ev)
+		mu.Unlock()
+	})
+
+	// Write > checkpointWarnPages (60 pages) BEFORE starting a reader, then
+	// hold a reader at that frame and write just 2 more pages. PASSIVE
+	// checkpoints all 60 prior pages and stops only 2 frames short of logPages
+	// (the production #29186 pattern: busy=0 log_pages=15543 checkpointed=15541).
+	blob := bytes.Repeat([]byte("o"), 4000)
+	tx, err := d.W.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 65; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO wal_overlap(payload) VALUES (?)`, blob); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	rtx, err := d.R.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+	var n int
+	if err := rtx.QueryRowContext(ctx, `SELECT count(*) FROM wal_overlap`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO wal_overlap(payload) VALUES (?)`, blob); err != nil {
+		t.Fatal(err)
+	}
+
+	var lastWarn time.Time
+	d.checkpointTick(ctx, &lastWarn)
+
+	mu.Lock()
+	got := append([]CheckpointIssue(nil), issues...)
+	mu.Unlock()
+	if len(got) != 0 {
+		t.Fatalf("tiny trailing overlap fired false-positive starvation warning: %+v", got)
+	}
+}

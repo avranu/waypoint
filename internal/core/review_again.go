@@ -3403,16 +3403,17 @@ func (s *Service) fixedAfterCheck(ctx context.Context, q queryer, round, auditID
 	var maxAt int64
 	err := q.QueryRowContext(ctx, `SELECT count(*) > 0, coalesce(max(coalesce(f.decided_at, 0)), 0)
 		FROM code_audit_findings f
-		WHERE f.state = 'fixed' AND (
-			f.audit_id = ?
-			OR (
-				(f.audit_id = ? OR f.audit_id IN (
-					SELECT ca.id FROM code_audits ca
-					WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.id < ?
-				))
-				AND coalesce(f.decided_at, 0) > ?
-			)
-		)`, latestCheckID, auditID, base, base+";", base, base+":", latestCheckID, checkCreatedAt).Scan(&fixed, &maxAt)
+		WHERE f.state = 'fixed'
+		  AND f.audit_id IN (
+			SELECT ?
+			UNION
+			SELECT ?
+			UNION
+			SELECT ca.id FROM code_audits ca
+			WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.id < ?
+		  )
+		  AND (f.audit_id = ? OR coalesce(f.decided_at, 0) > ?)`,
+		latestCheckID, auditID, base, base+";", base, base+":", latestCheckID, latestCheckID, checkCreatedAt).Scan(&fixed, &maxAt)
 	return fixed, maxAt, err
 }
 

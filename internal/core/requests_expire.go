@@ -88,19 +88,36 @@ func (s *Service) expireOnEnd(ctx context.Context, t *tx, sessionID, at int64) e
 // prompt on the session's timeline, a session that ended, or one not heard
 // from in a day (sessionEndedAfter). It returns how many expired.
 func (s *Service) ExpireRequests(ctx context.Context) (int, error) {
+	now := s.nowMS()
+	passes := []struct {
+		where  string
+		args   []any
+		reason string
+		ended  bool
+	}{
+		{`EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = r.session_id AND e.kind = 'prompt' AND e.created_at > r.created_at)`, nil, expiredNewPrompt, false},
+		{`EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = r.session_id AND s.state = 'ended')`, nil, expiredEnded, true},
+		{`EXISTS (SELECT 1 FROM agent_sessions s WHERE s.id = r.session_id AND s.last_seen_at < ?)`, []any{now - sessionEndedAfter.Milliseconds()}, expiredQuiet, true},
+	}
+	// Pre-check on the read pool so empty sweeps never acquire the single
+	// SQLite write lock.
+	hasCandidate := false
+	for _, p := range passes {
+		// #nosec G202 -- p.where is one of this function's fixed conditions; values are bound
+		ok, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM requests r WHERE `+expirable+` AND `+p.where+` LIMIT 1`, p.args...))
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return 0, nil
+	}
 	n := 0
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		now := s.nowMS()
-		passes := []struct {
-			where  string
-			args   []any
-			reason string
-			ended  bool
-		}{
-			{`EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = r.session_id AND e.kind = 'prompt' AND e.created_at > r.created_at)`, nil, expiredNewPrompt, false},
-			{`r.session_id IN (SELECT id FROM agent_sessions WHERE state = 'ended')`, nil, expiredEnded, true},
-			{`r.session_id IN (SELECT id FROM agent_sessions WHERE last_seen_at < ?)`, []any{now - sessionEndedAfter.Milliseconds()}, expiredQuiet, true},
-		}
 		for _, p := range passes {
 			c, err := s.expireRequests(ctx, t, p.where, p.args, p.reason, p.ended, now)
 			n += c

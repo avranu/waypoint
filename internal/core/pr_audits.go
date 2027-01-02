@@ -3867,13 +3867,13 @@ func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, aft
 	// Non-PR branch audits (pr_id IS NULL) never carry pr-audit:* keys, so
 	// default instructions stay required here (Audit #5827.20).
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.to_sha, a.model, a.attempts FROM code_audits a
-		WHERE a.pr_id IS NULL AND a.forge_id = ? AND lower(a.repo) = lower(?) AND a.id > ?
-			AND a.status = ? AND a.purpose = '' AND a.target IN ('branch', 'pr')
+		WHERE a.pr_id IS NULL AND a.forge_id = ? AND a.repo = ? COLLATE NOCASE AND a.id > ?
+			AND a.status = 'done' AND a.purpose = '' AND a.target IN ('branch', 'pr')
 			AND a.model != '' AND a.model != ? AND a.instructions IN ('', ?)
 			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 			AND a.to_sha != '' AND a.base = ?
 			AND NOT `+verifierStandingFindingSQL,
-		pr.ForgeID, pr.Repo, afterID, AuditDone, ownReportModel, DefaultAuditInstructions, pr.BaseRef, VerdictRefuted)
+		pr.ForgeID, pr.Repo, afterID, ownReportModel, DefaultAuditInstructions, pr.BaseRef, VerdictRefuted)
 	if err != nil {
 		return nil, err
 	}

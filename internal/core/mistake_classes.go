@@ -186,10 +186,11 @@ func mistakeWords(text string) []string { return strings.Fields(gistOf(text)) }
 // names no forge, so the pull request must be on a repo of this project: the
 // same owner/name and number on another forge is a different change.
 const mistakeBugFixes = `FROM issues i JOIN projects pj ON pj.id = i.project_id JOIN statuses st ON st.id = i.status_id
-	JOIN external_links el ON el.issue_id = i.id
-	JOIN pull_requests p ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number AND el.provider = (SELECT f.kind FROM forges f WHERE f.id = p.forge_id)))
+	CROSS JOIN external_links el ON el.issue_id = i.id
+	CROSS JOIN pull_requests p ON ` + pullLinkFromLinkSQL + `
 	WHERE i.project_id = ? AND (i.type = 'bug' OR i.category = 'bugfix') AND st.category != 'canceled'
 	  AND p.state = 'merged' AND i.created_at >= ?
+	  AND (el.url = p.url OR el.provider = (SELECT f.kind FROM forges f WHERE f.id = p.forge_id))
 	  AND EXISTS (SELECT 1 FROM project_repos r WHERE r.project_id = i.project_id AND r.forge_id = p.forge_id AND r.repo = p.repo COLLATE NOCASE)`
 
 // fillMistakeFiles reads the files of bug fixes nothing has read yet: they

@@ -232,3 +232,84 @@ func TestUnregisteredSessionBundleRoutesNotCountedAsDrop(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionPollRoutesDoNotReviveOrCreateNonClaudeSession(t *testing.T) {
+	ts, svc, d := setupServerDB(t, nil)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "robin", Email: "robin@example.com", Password: "correct-horse-battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robin := &core.Actor{User: u}
+	agentTok, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "agy", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &reqClient{
+		t:     t,
+		base:  ts.URL,
+		token: agentTok,
+		headers: map[string]string{
+			"X-Waypoint-Machine":     "chiron",
+			"X-Waypoint-Session":     "ag-stopped-1",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Cwd":         "/work/app",
+		},
+	}
+
+	// Register and stop the session via hooks so its stored state is 'idle'.
+	var hookRes core.HookResult
+	if code := ag.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{
+		{"event": "SessionStart", "session_id": "ag-stopped-1", "machine": "chiron", "cli": "antigravity", "cwd": "/work/app"},
+		{"event": "Stop", "session_id": "ag-stopped-1", "machine": "chiron", "cli": "antigravity", "cwd": "/work/app"},
+	}}, &hookRes); code != 200 || hookRes.Session == 0 {
+		t.Fatalf("hook start+stop: %d %+v", code, hookRes)
+	}
+
+	// Polling bundle, outstanding, or pulse after Stop must not revive the idle session.
+	if code, body := ag.do("POST", "/api/v1/sessions/bundle", map[string]any{"room": 4000}); code != 200 {
+		t.Fatalf("bundle: %d %s", code, body)
+	}
+	if code, body := ag.do("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true}); code != 200 {
+		t.Fatalf("outstanding: %d %s", code, body)
+	}
+	if code, body := ag.do("POST", "/api/v1/sessions/pulse", map[string]any{"machine": "chiron"}); code != 200 {
+		t.Fatalf("pulse: %d %s", code, body)
+	}
+
+	var state string
+	if err := d.R.QueryRow(`SELECT state FROM agent_sessions WHERE id = ?`, hookRes.Session).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != core.SessionIdle {
+		t.Fatalf("stopped non-Claude session revived by poll route: state = %q, want %q", state, core.SessionIdle)
+	}
+
+	// Poll routes from an unregistered non-Claude session must not create a phantom row.
+	ag.headers["X-Waypoint-Session"] = "ag-phantom-1"
+	if code, body := ag.do("POST", "/api/v1/sessions/bundle", map[string]any{"room": 4000}); code != 200 {
+		t.Fatalf("phantom bundle: %d %s", code, body)
+	}
+	if code, body := ag.do("POST", "/api/v1/sessions/pulse", map[string]any{"machine": "chiron"}); code != 200 {
+		t.Fatalf("phantom pulse: %d %s", code, body)
+	}
+	var count int
+	if err := d.R.QueryRow(`SELECT count(*) FROM agent_sessions WHERE cli_id = 'ag-phantom-1'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("poll routes created %d phantom agent_sessions rows, want 0", count)
+	}
+	// Poll routes (including /pulse) must not record unregistered_session/api drops.
+	ds, err := svc.HookDrops(ctx, robin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, drop := range ds {
+		if drop.Reason == core.DropUnregisteredWrite && drop.Dropped > 0 {
+			t.Fatalf("poll routes from unknown session counted as unregistered write: %+v", drop)
+		}
+	}
+}
