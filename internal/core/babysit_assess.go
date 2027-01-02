@@ -578,7 +578,11 @@ func (s *Service) parkBabysitWith(ctx context.Context, b *Babysit, pr *PullReque
 	}
 
 	about := parkSubject(roundFailed, conflict, comments, findings)
-	if parkedChurn {
+	// A Waypoint-generated CHURN HOLD escalation parks over the diagnosis
+	// question, not over the round's comments: recording ParkedOn would let
+	// dealing with those comments alone withdraw the escalation (without a
+	// `wp pr diagnose` verdict) and loop past the assessor cap (audit 7637.1).
+	if parkedChurn || churnEscalation {
 		about = nil
 	}
 	liftChecks := parkLifts(roundFailed, conflict, openComments, openFindings)
@@ -607,7 +611,7 @@ func (s *Service) parkBabysitWith(ctx context.Context, b *Babysit, pr *PullReque
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
 	r.ParkedOn = s.stillOpen(ctx, pr, about)
 	r.ParkNamed = nil
-	if !conflict && !namesAny(why, roundFailed) && !parkedChurn {
+	if !conflict && !namesAny(why, roundFailed) && !parkedChurn && !churnEscalation {
 		r.ParkNamed = namedIn(why, append(slices.Clone(comments), findings...))
 		if open, ok := s.openAmong(ctx, pr, r.ParkNamed); ok {
 			r.ParkNamed = open

@@ -473,7 +473,14 @@ func (s *Service) escalateUnresolvedChurnDiagnosis(ctx context.Context, b *Babys
 	if !r.ChurnDiagnose && churnEpochRunnerAssessors(b, st) < babysitMaxAssessors && (b.MaxRounds <= 0 || b.Round < b.MaxRounds) {
 		return false
 	}
-	if alreadyResting && (!parkedOn(b, pr.HeadSHA) || s.churnDiagnosisBlockedByHumanOrHold(ctx, b, pr) || s.parkQuestionClosed(ctx, b, r)) {
+	// A human or outside hold blocks escalation even when an ordinary round
+	// finishes (audit 7637.2): an unarmed, disarmed, do-not-merge/[hold]-tagged,
+	// or live-session PR must not be transitioned to BabysitNeedsPerson nor get
+	// a `wp pr diagnose` request filed just because its churn budget ran out.
+	if s.churnDiagnosisBlockedByHumanOrHold(ctx, b, pr) {
+		return false
+	}
+	if alreadyResting && (!parkedOn(b, pr.HeadSHA) || s.parkQuestionClosed(ctx, b, r)) {
 		return false
 	}
 	roundPushed := r.Pushed || (r.Held != nil && r.Held.State == heldApplied)

@@ -2237,3 +2237,158 @@ func TestChurnEscalationPreservesBareAgentQuestionAndPersistsParkedChurnAtomical
 		}
 	})
 }
+
+// WP-2953 (audit 7637.1): A CHURN HOLD escalation park must not record the
+// round's open review comments in ParkedOn — dealing with those comments
+// alone (without a `wp pr diagnose` verdict) must not withdraw the
+// escalation, set Reply, nor let a fresh assessor round be dispatched past
+// babysitMaxAssessors.
+func TestChurnEscalationParkIgnoresCommentSettlement(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.setNotes(PRNote{ID: "601", Kind: "comment", Author: "carol", Body: "Should exports include archived rows?", At: be.clockNow()})
+	pr := be.open()
+	be.start(pr)
+	seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-4*time.Hour))
+	ref := be.comment("601").Ref
+	start := be.clockNow().Add(-3 * time.Hour)
+	restAt := be.clockNow().Add(-10 * time.Minute)
+	var rounds []BabysitRound
+	for i := 1; i <= babysitMaxAssessors; i++ {
+		at := start.Add(time.Duration(i*20) * time.Minute)
+		r := BabysitRound{
+			N:         i,
+			SHA:       pr.HeadSHA,
+			At:        at,
+			EndedAt:   at.Add(10 * time.Minute),
+			To:        "runner",
+			Assessor:  true,
+			ChurnHold: true,
+			Outcome:   "done, nothing pushed",
+			Comments:  []string{ref},
+		}
+		r.Parked = "assessor didn't settle it"
+		r.ParkSHA = pr.HeadSHA
+		if i < babysitMaxAssessors {
+			r.Reply = "Rest ended."
+			r.RestedAt = at.Add(10 * time.Minute)
+			r.RestUntil = at.Add(time.Hour)
+		} else {
+			r.RestedAt = restAt
+			r.RestUntil = restAt.Add(12 * time.Hour)
+		}
+		rounds = append(rounds, r)
+	}
+	raw, _ := json.Marshal(rounds)
+	if _, err := be.s.db.W.ExecContext(be.ctx,
+		`UPDATE babysits SET round = ?, round_sha = ?, head_sha = ?, rounds = ? WHERE pr_id = ? AND ended_at IS NULL`,
+		len(rounds), pr.HeadSHA, pr.HeadSHA, string(raw), pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.setState(be.ctx, be.babysit(), pr, BabysitResting, restWaitText(&rounds[len(rounds)-1]))
+	be.push(pr.HeadSHA)
+	be.ci(pr.HeadSHA, CheckSuccess)
+
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b := be.babysit()
+	if b.State != BabysitNeedsPerson {
+		t.Fatalf("expected exhausted churn assessors to escalate to BabysitNeedsPerson, got state=%q wait=%q round=%+v jobs=%v", b.State, b.Wait, lastRound(b), be.jobs())
+	}
+	r := lastRound(b)
+	if r == nil || !r.ParkedChurn {
+		t.Fatalf("expected ParkedChurn=true on the escalation park, got %+v", r)
+	}
+	if len(r.ParkedOn) != 0 {
+		t.Fatalf("escalation park recorded ParkedOn=%v; comment settlement alone would withdraw the escalation (7637.1)", r.ParkedOn)
+	}
+
+	// Deal with the comment WITHOUT recording a `wp pr diagnose` verdict.
+	if _, err := be.s.AckReviewComments(be.ctx, be.agent, AckInput{IDs: []string{ref}, Verdict: VerdictRejected, Note: "Archived rows stay out, as the spec says."}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b = be.babysit()
+	r = lastRound(b)
+	if r == nil || r.Reply != "" {
+		t.Fatalf("dealing with the comment withdrew the churn escalation without a diagnosis (7637.1): reply=%q", r.Reply)
+	}
+	if b.State != BabysitNeedsPerson {
+		t.Fatalf("expected the escalation to stay in BabysitNeedsPerson, got state=%q wait=%q", b.State, b.Wait)
+	}
+	if got := openParkQuestions(t, be); got != 1 {
+		t.Fatalf("expected the park request to stay open, got %d", got)
+	}
+	if got := len(be.jobs()); got != 0 {
+		t.Fatalf("expected no fresh assessor job dispatched past babysitMaxAssessors, got %d", got)
+	}
+}
+
+// WP-2953 (audit 7637.2): escalateUnresolvedChurnDiagnosis must refuse to
+// escalate (and file a `wp pr diagnose` request) when the PR is unarmed,
+// disarmed, or carries an explicit human hold — even on the normal
+// round-finish path (alreadyResting == false).
+func TestChurnEscalationBlockedByHumanOrOutsideHoldOnRoundFinish(t *testing.T) {
+	setupFinishedRound := func(t *testing.T) (*bsEnv, *PullRequest) {
+		t.Helper()
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-3*time.Hour))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET ci_state = ?, ci_sha = ? WHERE id = ?`, CIPassed, pr.HeadSHA, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		b := be.babysit()
+		now := be.clockNow()
+		b.Rounds = []BabysitRound{{
+			N: 1, SHA: pr.HeadSHA, At: now.Add(-15 * time.Minute), EndedAt: now.Add(-5 * time.Minute),
+			To: "runner", Assessor: true, ChurnHold: true, ChurnDiagnose: true, ChurnEpoch: 0,
+			Outcome: "done, nothing pushed", Answer: "Could not clear churn hold.",
+		}}
+		b.Round, b.RoundSHA = 1, pr.HeadSHA
+		raw, _ := json.Marshal(b.Rounds)
+		if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "round_sha": pr.HeadSHA, "head_sha": pr.HeadSHA, "rounds": string(raw)}); err != nil {
+			t.Fatal(err)
+		}
+		return be, pr
+	}
+
+	cases := []struct {
+		name string
+		mark func(t *testing.T, be *bsEnv, pr *PullRequest) *PullRequest
+	}{
+		{"unarmed", func(t *testing.T, be *bsEnv, pr *PullRequest) *PullRequest {
+			be.disarm(pr.Number)
+			return be.pr(pr.Number)
+		}},
+		{"doNotMergeLabel", func(t *testing.T, be *bsEnv, pr *PullRequest) *PullRequest {
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET labels = '["do-not-merge"]' WHERE id = ?`, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			return be.pr(pr.Number)
+		}},
+		{"holdTitleMarker", func(t *testing.T, be *bsEnv, pr *PullRequest) *PullRequest {
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET title = '[hold] Add export' WHERE id = ?`, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			return be.pr(pr.Number)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			be, pr := setupFinishedRound(t)
+			pr = tc.mark(t, be, pr)
+			b := be.babysit()
+			if be.s.escalateUnresolvedChurnDiagnosis(be.ctx, b, pr) {
+				t.Fatalf("escalated a %s PR to BabysitNeedsPerson on the round-finish path (7637.2)", tc.name)
+			}
+			if got := openParkQuestions(t, be); got != 0 {
+				t.Fatalf("expected no park request filed for a %s PR, got %d", tc.name, got)
+			}
+		})
+	}
+}
