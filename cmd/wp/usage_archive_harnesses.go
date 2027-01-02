@@ -51,12 +51,13 @@ func shouldArchiveHarnesses(o usageSyncOptions, root string) bool {
 
 func isHarnessFile(f usageFile) bool {
 	switch f.Kind {
-	case "antigravity", "antigravity_compact", "codex", "opencode":
+	case "antigravity", "antigravity_compact", "codex", "opencode", "pi":
 		return true
 	}
 	return strings.HasPrefix(f.FileKey, "antigravity/") ||
 		strings.HasPrefix(f.FileKey, "codex/") ||
-		strings.HasPrefix(f.FileKey, "opencode/")
+		strings.HasPrefix(f.FileKey, "opencode/") ||
+		strings.HasPrefix(f.FileKey, "pi/")
 }
 
 func hasHarnessTranscriptSources() bool {
@@ -142,6 +143,9 @@ func discoverHarnessTranscripts(since time.Duration) []usageFile {
 		add(f)
 	}
 	for _, f := range discoverCodexTranscripts(home) {
+		add(f)
+	}
+	for _, f := range discoverPiTranscripts(home) {
 		add(f)
 	}
 	out := make([]usageFile, len(picked))
@@ -297,6 +301,17 @@ func harnessFileOfPath(p string) (usageFile, bool) {
 		if isCodex {
 			base := strings.TrimSuffix(filepath.Base(p), ".jsonl")
 			return usageFile{Path: p, Session: sanitizeTranscriptSession("codex-" + base), Kind: "codex", FileKey: "codex/main.jsonl"}, true
+		}
+		isPi := strings.Contains(slash, "/.pi/agent/sessions/")
+		if !isPi {
+			if piRoot := piSessionRoot(""); piRoot != "" {
+				rootSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(piRoot)), "/")
+				isPi = strings.HasPrefix(slash, rootSlash+"/")
+			}
+		}
+		if isPi {
+			sid := piSessionIDFromFilename(filepath.Base(p))
+			return usageFile{Path: p, Session: sanitizeTranscriptSession("pi-" + sid), Kind: "pi", FileKey: "pi/main.jsonl"}, true
 		}
 	}
 	return usageFile{}, false

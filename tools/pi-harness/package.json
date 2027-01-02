@@ -1,0 +1,20 @@
+{
+  "name": "@waypoint/pi-harness",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Custom Pi coding-agent harness with Waypoint hooks, safety classifier, token optimization, and assumption/completion verification",
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "bench": "node bench/run-ab.mjs",
+    "install:local": "node scripts/install.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

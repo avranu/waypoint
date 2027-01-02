@@ -619,6 +619,9 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 			return parseOpenCodeDB(f.Path, "", sc.since, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
 		}
 		return parseOpenCodeJSONLFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
+	case "pi":
+		sc.mem = nil
+		return parsePiHarnessFile(f, func(hc harnessCall) { sc.applyHarnessCall(hc, prices) })
 	}
 	fh, err := openTranscriptFile(f.Path)
 	if err != nil {

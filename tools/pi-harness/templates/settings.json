@@ -1,0 +1,28 @@
+{
+  "defaultProvider": "openllms",
+  "defaultModel": "code",
+  "defaultThinkingLevel": "medium",
+  "defaultTools": [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls"
+  ],
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 24000,
+    "keepRecentTokens": 24000
+  },
+  "retry": {
+    "enabled": true,
+    "maxRetries": 3,
+    "baseDelayMs": 1500
+  },
+  "enableSkillCommands": true,
+  "skills": [
+    "/home/claude/.gemini/config/skills"
+  ]
+}

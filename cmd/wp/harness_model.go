@@ -384,6 +384,12 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 			return p
 		}
 		return codexTranscriptOfSession(sessionID)
+	case "pi":
+		p := strings.TrimSpace(transcriptPath)
+		if p != "" {
+			return p
+		}
+		return piTranscriptOfSession(sessionID)
 	}
 	return ""
 }
@@ -412,6 +418,12 @@ func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, la
 				model, effort = codexTranscriptLatestModel(p)
 			} else {
 				model, effort = codexTranscriptModel(p)
+			}
+		case "pi":
+			if latest {
+				model, effort = piTranscriptLatestModel(p)
+			} else {
+				model, effort = piTranscriptModel(p)
 			}
 		default:
 			return "", ""
