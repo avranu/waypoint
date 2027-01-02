@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -358,6 +359,18 @@ func TestProtectedPushIsHeldThenForwarded(t *testing.T) {
 	if got := e.forgeRef("refs/heads/agent/ci"); got != c {
 		t.Fatalf("forge has %q want %s", got, c)
 	}
+	// A follow-up commit touching only non-protected files on a branch with an
+	// already-approved protected change must not be held again (audit 7732.3).
+	c2 := e.commit("follow-up", map[string]string{"followup.txt": "ok\n"})
+	if out, err := e.push("agent/ci"); err != nil {
+		t.Fatalf("follow-up push after approval was held or refused: %v\n%s", err, out)
+	}
+	if got := e.forgeRef("refs/heads/agent/ci"); got != c2 {
+		t.Fatalf("forge has %q want %s", got, c2)
+	}
+	if len(e.held) != 1 {
+		t.Fatalf("expected still 1 held push, got %d", len(e.held))
+	}
 	if err := e.g.Forward(context.Background(), h.ID); err != ErrNoHeld {
 		t.Fatalf("second forward: %v", err)
 	}
@@ -431,6 +444,236 @@ func TestMergingMainIsNotAProtectedChange(t *testing.T) {
 	mustGit(t, e.work, "commit", "--quiet", "--no-edit")
 	out, err := e.push("agent/feature")
 	wantRefused(t, out, err, "held for a person's approval")
+}
+
+func TestEvilMergeRevertingProtectedFileIsHeld(t *testing.T) {
+	t.Run("merge older ancestor", func(t *testing.T) {
+		e := newEnv(t)
+		root := e.forgeRef("refs/heads/main")
+		seed := filepath.Join(e.dir, "seed")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+		mainTip := e.forgeRef("refs/heads/main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/evil", mainTip)
+		// Restore ci.yml to the older reachable ancestor root, creating a 2-parent merge
+		// whose every file matches at least one parent so `git diff-tree -c` reports nothing.
+		mustGit(t, e.work, "checkout", root, "--", ".forgejo/workflows/ci.yml")
+		tree := mustGit(t, e.work, "write-tree")
+		evil := mustGit(t, e.work, "commit-tree", tree, "-p", mainTip, "-p", root, "-m", "evil merge")
+		mustGit(t, e.work, "reset", "--quiet", "--hard", evil)
+
+		out, err := e.push("agent/evil")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+		if e.forgeRef("refs/heads/agent/evil") != "" {
+			t.Fatal("evil merge reached the forge")
+		}
+	})
+
+	t.Run("merge main keeping old protected file", func(t *testing.T) {
+		e := newEnv(t)
+		seed := filepath.Join(e.dir, "seed")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/stale")
+		e.commit("work", map[string]string{"work.txt": "w\n"})
+		if out, err := e.push("agent/stale"); err != nil {
+			t.Fatalf("initial push: %v\n%s", err, out)
+		}
+
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "merge", "--quiet", "-s", "ours", "--no-edit", "origin/main")
+
+		out, err := e.push("agent/stale")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+		// Held.Diff must show the protected-file revert instead of being empty (audit 7732.5).
+		if len(e.held) != 1 || !strings.Contains(e.held[0].Diff, "-on: [push, pull_request]") || !strings.Contains(e.held[0].Diff, "+on: push") {
+			t.Fatalf("held diff missing protected-file revert: %+v", e.held)
+		}
+	})
+
+	t.Run("criss cross merge diamond", func(t *testing.T) {
+		e := newEnv(t)
+		root := e.forgeRef("refs/heads/main")
+		seed := filepath.Join(e.dir, "seed")
+		// B changes a protected file with an earlier timestamp.
+		mustGit(t, seed, "checkout", "--quiet", "-b", "branch-b", root)
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "add", ".forgejo/workflows/ci.yml")
+		cmd := exec.Command("git", "-c", "user.name=Seed", "-c", "user.email=s@example.com", "commit", "--quiet", "-m", "B ci")
+		cmd.Dir = seed
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE=2025-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-01T00:00:00Z")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("commit B: %v\n%s", err, out)
+		}
+		b := mustGit(t, seed, "rev-parse", "HEAD")
+
+		// A changes a non-protected file with a later timestamp.
+		mustGit(t, seed, "checkout", "--quiet", "-b", "branch-a", root)
+		writeFile(t, filepath.Join(seed, "a.txt"), "a\n")
+		mustGit(t, seed, "add", "a.txt")
+		cmd = exec.Command("git", "-c", "user.name=Seed", "-c", "user.email=s@example.com", "commit", "--quiet", "-m", "A ok")
+		cmd.Dir = seed
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_DATE=2025-01-02T00:00:00Z", "GIT_COMMITTER_DATE=2025-01-02T00:00:00Z")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("commit A: %v\n%s", err, out)
+		}
+		a := mustGit(t, seed, "rev-parse", "HEAD")
+
+		// Merge B and A onto main.
+		mustGit(t, seed, "checkout", "--quiet", "main")
+		mustGit(t, seed, "merge", "--quiet", "--no-ff", "--no-edit", b)
+		mustGit(t, seed, "merge", "--quiet", "--no-ff", "--no-edit", a)
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+		// Create criss-cross evil merge E = merge -s ours A B (parents A, B; tree = A).
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/crisscross", a)
+		mustGit(t, e.work, "merge", "--quiet", "-s", "ours", "--no-edit", b)
+
+		out, err := e.push("agent/crisscross")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+		if len(e.held) != 1 || !strings.Contains(e.held[0].Diff, "-on: [push, pull_request]") {
+			t.Fatalf("held diff missing protected-file revert: %+v", e.held)
+		}
+	})
+
+	t.Run("evil merge on existing branch with main", func(t *testing.T) {
+		e := newEnv(t)
+		seed := filepath.Join(e.dir, "seed")
+		// someone-else carries a protected-file change relative to main.
+		mustGit(t, seed, "checkout", "--quiet", "-b", "someone-else-mod", "main")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on branch")
+		mustGit(t, seed, "push", "--quiet", "--force", "origin", "someone-else-mod:refs/heads/someone-else")
+		// Advance main on a non-protected file.
+		mustGit(t, seed, "checkout", "--quiet", "main")
+		writeFile(t, filepath.Join(seed, "main.txt"), "m\n")
+		mustGit(t, seed, "add", "main.txt")
+		mustGit(t, seed, "commit", "--quiet", "-m", "main move")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+		// Merge main into someone-else while silently reverting ci.yml to main's version.
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-B", "someone-else", "origin/someone-else")
+		mustGit(t, e.work, "merge", "--quiet", "--no-commit", "origin/main")
+		mustGit(t, e.work, "checkout", "origin/main", "--", ".forgejo/workflows/ci.yml")
+		mustGit(t, e.work, "commit", "--quiet", "--no-edit")
+
+		out, err := e.push("someone-else")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+	})
+
+	t.Run("unrelated histories merge reverts protected file", func(t *testing.T) {
+		e := newEnv(t)
+		mainTip := e.forgeRef("refs/heads/main")
+		mustGit(t, e.work, "checkout", "--quiet", "--orphan", "other-root")
+		mustGit(t, e.work, "rm", "-rf", "--quiet", ".")
+		e.commit("other root", map[string]string{"other.txt": "o\n"})
+		other := mustGit(t, e.work, "rev-parse", "HEAD")
+
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/unrelated", mainTip)
+		mustGit(t, e.work, "merge", "--quiet", "--allow-unrelated-histories", "-s", "ours", "--no-edit", other)
+
+		out, err := e.push("agent/unrelated")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+	})
+
+	t.Run("clean protected file with non-protected conflict passes", func(t *testing.T) {
+		e := newEnv(t)
+		seed := filepath.Join(e.dir, "seed")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/conflict")
+		e.commit("agent readme", map[string]string{"README.md": "agent\n"})
+		if out, err := e.push("agent/conflict"); err != nil {
+			t.Fatalf("initial push: %v\n%s", err, out)
+		}
+
+		writeFile(t, filepath.Join(seed, "README.md"), "main\n")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "main readme and ci")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		_, _ = gitIn(t, e.work, "merge", "--quiet", "origin/main")
+		writeFile(t, filepath.Join(e.work, "README.md"), "resolved\n")
+		mustGit(t, e.work, "add", "README.md")
+		mustGit(t, e.work, "commit", "--quiet", "--no-edit")
+
+		if out, err := e.push("agent/conflict"); err != nil {
+			t.Fatalf("clean protected merge with non-protected conflict was held: %v\n%s", err, out)
+		}
+	})
+
+	t.Run("orphan branch with protected file", func(t *testing.T) {
+		e := newEnv(t)
+		mustGit(t, e.work, "checkout", "--quiet", "--orphan", "agent/orphan")
+		mustGit(t, e.work, "rm", "-rf", "--quiet", ".")
+		e.commit("orphan", map[string]string{".forgejo/workflows/ci.yml": "on: []\n"})
+
+		out, err := e.push("agent/orphan")
+		wantRefused(t, out, err, "held for a person's approval")
+		if !strings.Contains(out, ".forgejo/workflows/ci.yml") {
+			t.Fatalf("output doesn't name the protected file:\n%s", out)
+		}
+	})
+
+	t.Run("import evil merge", func(t *testing.T) {
+		e := newEnv(t)
+		root := e.forgeRef("refs/heads/main")
+		seed := filepath.Join(e.dir, "seed")
+		writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+		mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+		mustGit(t, seed, "push", "--quiet", "origin", "main")
+		mainTip := e.forgeRef("refs/heads/main")
+
+		mustGit(t, e.work, "fetch", "--quiet", "origin")
+		mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/evil-import", mainTip)
+		mustGit(t, e.work, "checkout", root, "--", ".forgejo/workflows/ci.yml")
+		tree := mustGit(t, e.work, "write-tree")
+		evil := mustGit(t, e.work, "commit-tree", tree, "-p", mainTip, "-p", root, "-m", "evil merge")
+		mustGit(t, e.work, "reset", "--quiet", "--hard", evil)
+
+		res := e.importBundle(ImportRequest{Base: mainTip, Branch: "agent/evil-import", Push: true}, e.bundle(mainTip))
+		if res.Verdict != HeldUp || !slices.Equal(res.Protected, []string{".forgejo/workflows/ci.yml"}) {
+			t.Fatalf("import push: got %+v", res)
+		}
+	})
+}
+
+func TestProtectedDiffUsesForgeHead(t *testing.T) {
+	// Configure DefaultBranch to a non-existent name while the forge HEAD points to main.
+	e := newEnv(t, func(c *Config) { c.Repos[0].DefaultBranch = "stale-default" })
+	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/ci")
+	e.commit("edit ci", map[string]string{".forgejo/workflows/ci.yml": "on: [push, pull_request]\n"})
+	out, err := e.push("agent/ci")
+	wantRefused(t, out, err, "held for a person's approval")
+	if len(e.held) != 1 {
+		t.Fatalf("held %d pushes", len(e.held))
+	}
+	// Diffing against forgeHead (main) shows only the one-line change, not a full
+	// emptyTree diff containing go.sum/new file mode.
+	if !strings.Contains(e.held[0].Diff, "-on: push") || strings.Contains(e.held[0].Diff, "new file mode") {
+		t.Fatalf("expected diff against forgeHead (main), got:\n%s", e.held[0].Diff)
+	}
 }
 
 func TestSecretsRefused(t *testing.T) {

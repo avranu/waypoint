@@ -125,7 +125,11 @@ func (g *Gateway) checkContent(ctx context.Context, m *mirror, in *incoming, cmd
 		if err != nil {
 			return &verdict{err: err}
 		}
-		v.protected = g.protectedOf(files)
+		merged, err := g.mergeProtectedFiles(ctx, m, env, commits)
+		if err != nil {
+			return &verdict{err: err}
+		}
+		v.protected = g.protectedOf(append(files, merged...))
 	}
 	return v
 }
@@ -158,6 +162,13 @@ func (g *Gateway) refRule(st *repoState, c Update) string {
 
 func (g *Gateway) isDefault(st *repoState, ref string) bool {
 	return ref == "refs/heads/"+st.DefaultBranch || (st.forgeHead != "" && ref == st.forgeHead)
+}
+
+func (g *Gateway) defaultRef(st *repoState) string {
+	if st.forgeHead != "" {
+		return st.forgeHead
+	}
+	return "refs/heads/" + st.DefaultBranch
 }
 
 // updateRule checks an update against the forge's refs as the mirror has
@@ -233,11 +244,139 @@ func (g *Gateway) changedFiles(ctx context.Context, m *mirror, env []string, com
 	return files, nil
 }
 
+type mergeCommit struct {
+	id      string
+	parents []string
+}
+
+func (g *Gateway) mergeCommits(ctx context.Context, m *mirror, env []string, commits []string) ([]mergeCommit, error) {
+	if len(commits) == 0 {
+		return nil, nil
+	}
+	in := strings.Join(commits, "\n") + "\n"
+	out, err := g.git(ctx, m, env, strings.NewReader(in), "rev-list", "--no-walk", "--parents", "--stdin")
+	if err != nil {
+		return nil, err
+	}
+	var merges []mergeCommit
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 3 {
+			merges = append(merges, mergeCommit{id: f[0], parents: f[1:]})
+		}
+	}
+	return merges, nil
+}
+
+func (g *Gateway) diffNames(ctx context.Context, m *mirror, env []string, a, b string) ([]string, error) {
+	out, err := g.git(ctx, m, env, nil,
+		"diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", "--no-textconv", a, b)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, f := range bytes.Split(out, []byte{0}) {
+		if len(f) > 0 {
+			files = append(files, string(f))
+		}
+	}
+	return files, nil
+}
+
+// cleanMergeTree runs git merge-tree --write-tree on two commits and returns
+// the resulting tree OID and any conflicted paths. unrelated is true when the
+// two commits share no common ancestor (git exits 128 refusing unrelated
+// histories).
+func (g *Gateway) cleanMergeTree(ctx context.Context, m *mirror, env []string, p1, p2 string) (tree string, conflicts []string, unrelated bool, err error) {
+	out, err := g.git(ctx, m, env, nil, "merge-tree", "--write-tree", "--name-only", "-z", "--no-messages", p1, p2)
+	if err != nil {
+		code := exitCode(err)
+		if code == 128 && strings.Contains(err.Error(), "unrelated histories") {
+			return "", nil, true, nil
+		}
+		if code != 1 {
+			return "", nil, false, err
+		}
+	}
+	parts := bytes.Split(out, []byte{0})
+	if len(parts) == 0 || len(parts[0]) == 0 {
+		return "", nil, false, fmt.Errorf("merge-tree returned empty tree for %s %s", short(p1), short(p2))
+	}
+	tree = string(parts[0])
+	for _, f := range parts[1:] {
+		if len(f) > 0 {
+			conflicts = append(conflicts, string(f))
+		}
+	}
+	return tree, conflicts, false, nil
+}
+
+// mergeProtectedFiles checks every merge commit among commits for protected
+// paths where the merge deviates from its clean automatic 3-way merge result
+// (including criss-cross virtual merge bases and protected-path conflicts).
+// Combined diff (-c) omits paths matching any parent, so this catches evil
+// merges that revert or drop a protected-file change from either parent
+// without flagging clean sync-merges of the default branch or re-holding
+// follow-up commits on branches with already-approved protected changes.
+// Octopus merges and unrelated-history merges fall back to comparing the merge
+// commit against each parent.
+func (g *Gateway) mergeProtectedFiles(ctx context.Context, m *mirror, env []string, commits []string) ([]string, error) {
+	merges, err := g.mergeCommits(ctx, m, env, commits)
+	if err != nil {
+		return nil, err
+	}
+	var hit []string
+	for _, mc := range merges {
+		parentProtected := false
+		for _, p := range mc.parents[1:] {
+			diff, err := g.diffNames(ctx, m, env, mc.parents[0], p)
+			if err != nil {
+				return nil, err
+			}
+			if len(g.protectedOf(diff)) > 0 {
+				parentProtected = true
+				break
+			}
+		}
+		if !parentProtected {
+			continue
+		}
+		if len(mc.parents) == 2 {
+			tree, conflicts, unrelated, err := g.cleanMergeTree(ctx, m, env, mc.parents[0], mc.parents[1])
+			if err != nil {
+				return nil, err
+			}
+			if !unrelated {
+				hit = append(hit, conflicts...)
+				diff, err := g.diffNames(ctx, m, env, tree, mc.id)
+				if err != nil {
+					return nil, err
+				}
+				hit = append(hit, diff...)
+				continue
+			}
+		}
+		for _, p := range mc.parents {
+			diff, err := g.diffNames(ctx, m, env, p, mc.id)
+			if err != nil {
+				return nil, err
+			}
+			hit = append(hit, diff...)
+		}
+	}
+	return hit, nil
+}
+
 func (g *Gateway) protectedOf(files []string) []string {
+	seen := map[string]bool{}
 	var hit []string
 	for _, f := range files {
+		if seen[f] {
+			continue
+		}
 		for _, re := range g.protect {
 			if re.MatchString(f) {
+				seen[f] = true
 				hit = append(hit, f)
 				break
 			}
