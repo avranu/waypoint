@@ -168,6 +168,7 @@ func (g *Gateway) protectedDiff(ctx context.Context, m *mirror, in *incoming, st
 	if len(files) > 200 {
 		files = files[:200]
 	}
+	defaultRef := g.defaultRef(st)
 	var b strings.Builder
 	for _, c := range cmds {
 		if c.delete() {
@@ -176,17 +177,18 @@ func (g *Gateway) protectedDiff(ctx context.Context, m *mirror, in *incoming, st
 		base := c.Old
 		if c.create() {
 			base = emptyTree
-			if mb, err := g.git(ctx, m, env, nil, "merge-base", c.New, "refs/heads/"+st.DefaultBranch); err == nil {
+			if mb, err := g.git(ctx, m, env, nil, "merge-base", c.New, defaultRef); err == nil {
 				base = strings.TrimSpace(string(mb))
 			}
 		}
 		args := append([]string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", base, c.New, "--"}, files...)
 		out, err := g.git(ctx, m, env, nil, args...)
-		if err != nil || len(out) == 0 {
-			continue
+		if err == nil && len(out) > 0 {
+			fmt.Fprintf(&b, "# %s %s..%s\n", c.Ref, short(base), short(c.New))
+			b.Write(out)
+		} else {
+			g.appendMergeProtectedDiff(ctx, m, env, c, files, &b)
 		}
-		fmt.Fprintf(&b, "# %s %s..%s\n", c.Ref, short(base), short(c.New))
-		b.Write(out)
 		if b.Len() > maxDiff {
 			break
 		}
@@ -196,6 +198,46 @@ func (g *Gateway) protectedDiff(ctx context.Context, m *mirror, in *incoming, st
 		return s[:maxDiff], true
 	}
 	return s, false
+}
+
+// appendMergeProtectedDiff populates the approval diff when the primary branch
+// diff has no changes on the protected files (for example, an evil merge that
+// kept the old branch's stale protected file or a criss-cross merge diamond).
+func (g *Gateway) appendMergeProtectedDiff(ctx context.Context, m *mirror, env []string, c Update, files []string, b *strings.Builder) {
+	commits, err := g.newCommits(ctx, m, env, []string{c.New})
+	if err != nil {
+		return
+	}
+	merges, err := g.mergeCommits(ctx, m, env, commits)
+	if err != nil {
+		return
+	}
+	for _, mc := range merges {
+		if b.Len() > maxDiff {
+			return
+		}
+		if len(mc.parents) == 2 {
+			tree, _, unrelated, err := g.cleanMergeTree(ctx, m, env, mc.parents[0], mc.parents[1])
+			if err == nil && !unrelated {
+				args := append([]string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", tree, mc.id, "--"}, files...)
+				if out, err := g.git(ctx, m, env, nil, args...); err == nil && len(out) > 0 {
+					fmt.Fprintf(b, "# %s merge %s (vs clean merge)\n", c.Ref, short(mc.id))
+					b.Write(out)
+				}
+				continue
+			}
+		}
+		for _, p := range mc.parents {
+			args := append([]string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", p, mc.id, "--"}, files...)
+			if out, err := g.git(ctx, m, env, nil, args...); err == nil && len(out) > 0 {
+				fmt.Fprintf(b, "# %s merge %s (vs parent %s)\n", c.Ref, short(mc.id), short(p))
+				b.Write(out)
+			}
+			if b.Len() > maxDiff {
+				return
+			}
+		}
+	}
 }
 
 func short(oid string) string {

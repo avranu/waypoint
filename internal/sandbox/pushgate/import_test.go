@@ -114,6 +114,11 @@ func TestImportProtectedIsHeldOrReported(t *testing.T) {
 	if e.forgeRef("refs/heads/agent/deps") != res.Tip {
 		t.Error("forwarded push didn't reach the forge")
 	}
+	// Idempotent re-import of the already-forwarded bundle must return Pushed, not hold again (audit 7732.3).
+	again := e.importBundle(ImportRequest{Base: base, Branch: "agent/deps", Push: true}, b)
+	if again.Verdict != Pushed {
+		t.Fatalf("idempotent re-import: got %+v, want Pushed", again)
+	}
 }
 
 func TestImportSecretRefusedAndNotShown(t *testing.T) {
@@ -299,5 +304,31 @@ func TestImportStalledStreamDoesNotBlockTheRepo(t *testing.T) {
 	_ = pw.Close()
 	if err := <-stalled; err != nil {
 		t.Errorf("stalled import: %v", err)
+	}
+}
+
+// Merging main into a job branch brings in main's protected-file changes;
+// Import must not hold or report them as protected changes (audit 7732.4).
+func TestImportMergingMainIsNotAProtectedChange(t *testing.T) {
+	e := newEnv(t)
+	base := e.forgeRef("refs/heads/main")
+	seed := filepath.Join(e.dir, "seed")
+	writeFile(t, filepath.Join(seed, ".forgejo/workflows/ci.yml"), "on: [push, pull_request]\n")
+	mustGit(t, seed, "commit", "--quiet", "-am", "ci on main")
+	mustGit(t, seed, "push", "--quiet", "origin", "main")
+
+	mustGit(t, e.work, "checkout", "--quiet", "-b", "agent/sync", base)
+	e.commit("feature", map[string]string{"feature.go": "package feature\n"})
+	mustGit(t, e.work, "fetch", "--quiet", "origin")
+	mustGit(t, e.work, "merge", "--quiet", "--no-edit", "origin/main")
+
+	b := e.bundle(base)
+	check := e.importBundle(ImportRequest{Base: base}, b)
+	if check.Verdict != "" || len(check.Protected) != 0 {
+		t.Fatalf("check sync-merge: got %+v", check)
+	}
+	pushed := e.importBundle(ImportRequest{Base: base, Branch: "agent/sync", Push: true}, b)
+	if pushed.Verdict != Pushed || len(pushed.Protected) != 0 {
+		t.Fatalf("push sync-merge: got %+v", pushed)
 	}
 }

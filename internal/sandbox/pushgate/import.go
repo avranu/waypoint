@@ -249,7 +249,7 @@ func (g *Gateway) Import(ctx context.Context, req ImportRequest, bundle io.Reade
 	if req.Push {
 		v = g.check(ctx, m, in, st, cmds)
 	} else {
-		v = g.checkContent(ctx, m, in, st, cmds, &verdict{})
+		v = g.checkContent(ctx, m, in, cmds, &verdict{})
 	}
 	if v.err != nil {
 		return nil, v.err
@@ -268,11 +268,6 @@ func (g *Gateway) Import(ctx context.Context, req ImportRequest, bundle io.Reade
 		if len(f) > 0 {
 			res.Files = append(res.Files, string(f))
 		}
-	}
-	if len(g.protect) > 0 {
-		merged := append(slices.Clone(v.protected), g.protectedOf(res.Files)...)
-		slices.Sort(merged)
-		v.protected = slices.Compact(merged)
 	}
 	diff, err := g.git(ctx, m, env, nil, "diff", "--no-ext-diff", "--no-textconv", "--no-color", req.Base, hdr.tip)
 	if err != nil {
