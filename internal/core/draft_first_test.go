@@ -940,18 +940,140 @@ func TestDirEntriesAt(t *testing.T) {
 		}
 	})
 
-	t.Run("missing ref 404 on root tree", func(t *testing.T) {
+	t.Run("missing ref 404 and forgejo 400 sha not found on root tree", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"message":"not found"}`))
+			switch r.URL.Path {
+			case "/api/v1/repos/acme/app/git/trees/missing-sha":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"sha not found [sha: missing-sha]"}`))
+			case "/api/v1/repos/acme/app/git/trees/bad-req":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"invalid parameter"}`))
+			case "/api/v3/repos/acme/app/git/trees/empty-gh":
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"message":"Git Repository is empty."}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"not found"}`))
+			}
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		fj := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+		gh := &Forge{Kind: "github", BaseURL: srv.URL, token: "tok"}
+
+		// Forgejo real missing-ref response: 400 "sha not found" -> nil, nil, nil.
+		files, dirs, err := cl.DirEntriesAt(context.Background(), fj, "acme/app", "internal/db/migrations", "missing-sha")
+		if err != nil || files != nil || dirs != nil {
+			t.Fatalf("forgejo 400 sha not found: got files=%v dirs=%v err=%v, want nil, nil, nil", files, dirs, err)
+		}
+		// Unrelated Forgejo 400 still propagates.
+		if _, _, err := cl.DirEntriesAt(context.Background(), fj, "acme/app", "internal/db/migrations", "bad-req"); err == nil {
+			t.Fatal("expected unrelated forgejo 400 to propagate")
+		}
+		// 404 on missing repo/ref -> nil, nil, nil.
+		files, dirs, err = cl.DirEntriesAt(context.Background(), fj, "acme/app", "internal/db/migrations", "nope")
+		if err != nil || files != nil || dirs != nil {
+			t.Fatalf("missing ref 404: got files=%v dirs=%v err=%v, want nil, nil, nil", files, dirs, err)
+		}
+		// GitHub 409 empty repo -> nil, nil, nil.
+		files, dirs, err = cl.DirEntriesAt(context.Background(), gh, "acme/app", "internal/db/migrations", "empty-gh")
+		if err != nil || files != nil || dirs != nil {
+			t.Fatalf("github 409 empty repo: got files=%v dirs=%v err=%v, want nil, nil, nil", files, dirs, err)
+		}
+	})
+
+	t.Run("path traversal segments rejected", func(t *testing.T) {
+		var hit bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit = true
+			w.WriteHeader(http.StatusInternalServerError)
 		}))
 		defer srv.Close()
 		cl := &httpForgeClient{http: srv.Client()}
 		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
 
-		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "internal/db/migrations", "nope")
-		if err != nil || files != nil || dirs != nil {
-			t.Fatalf("missing ref: got files=%v dirs=%v err=%v, want nil, nil, nil", files, dirs, err)
+		for _, bad := range []string{"..", "../internal", "a/../../internal", "internal/.."} {
+			if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", bad, "main"); err == nil {
+				t.Fatalf("path %q: expected error, got nil", bad)
+			}
+		}
+		if hit {
+			t.Fatal("expected traversal paths to be rejected before any HTTP call")
+		}
+	})
+
+	t.Run("slash ref falls back to BranchHead when proxy decodes %2F into 404", func(t *testing.T) {
+		var sawBranchHead bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/repos/acme/app/branches/t3/wp-2900":
+				sawBranchHead = true
+				_ = json.NewEncoder(w).Encode(map[string]any{"commit": map[string]any{"id": "resolved-sha"}})
+			case "/api/v1/repos/acme/app/git/trees/resolved-sha":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sha":  "resolved-sha",
+					"tree": []fakeGitTreeEntry{{Path: "a.go", Type: "blob", SHA: "b1"}},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "t3/wp-2900")
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if !sawBranchHead {
+			t.Fatal("expected fallback to /branches/t3/wp-2900")
+		}
+		if !slices.Equal(files, []string{"a.go"}) || dirs != nil {
+			t.Fatalf("got files=%v dirs=%v", files, dirs)
+		}
+	})
+
+	t.Run("forgejo pagination short read and maxTreePaths guard", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/repos/acme/app/git/trees/short-read":
+				if r.URL.Query().Get("page") == "1" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"sha":         "short-read",
+						"tree":        []fakeGitTreeEntry{{Path: "a.go", Type: "blob", SHA: "b1"}},
+						"truncated":   true,
+						"total_count": 3,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sha":         "short-read",
+					"tree":        []fakeGitTreeEntry{},
+					"truncated":   false,
+					"total_count": 3,
+				})
+			case "/api/v1/repos/acme/app/git/trees/huge":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sha":         "huge",
+					"tree":        []fakeGitTreeEntry{{Path: "a.go", Type: "blob", SHA: "b1"}},
+					"truncated":   true,
+					"total_count": maxTreePaths + 1,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "short-read"); err == nil {
+			t.Fatal("expected error on empty page before total_count")
+		}
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "huge"); err == nil {
+			t.Fatal("expected error when total_count exceeds maxTreePaths")
 		}
 	})
 
@@ -1064,8 +1186,11 @@ func TestDirEntriesAt(t *testing.T) {
 			case "/api/v1/repos/acme/app/git/trees/dangling":
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"sha":  "dangling",
-					"tree": []fakeGitTreeEntry{{Path: "sub", Type: "tree", SHA: "gone"}},
+					"tree": []fakeGitTreeEntry{{Path: "sub", Type: "tree", SHA: "gone"}, {Path: "sub400", Type: "tree", SHA: "gone400"}},
 				})
+			case "/api/v1/repos/acme/app/git/trees/gone400":
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"message":"sha not found [sha: gone400]"}`))
 			default:
 				http.NotFound(w, r)
 			}
@@ -1078,7 +1203,10 @@ func TestDirEntriesAt(t *testing.T) {
 			t.Fatal("expected 500 error")
 		}
 		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "sub", "dangling"); err == nil {
-			t.Fatal("expected error for dangling child tree SHA")
+			t.Fatal("expected error for dangling child tree SHA (404)")
+		}
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "sub400", "dangling"); err == nil {
+			t.Fatal("expected error for dangling child tree SHA (Forgejo 400 sha not found)")
 		}
 	})
 }

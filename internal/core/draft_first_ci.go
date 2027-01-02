@@ -64,8 +64,14 @@ func (c *httpForgeClient) gitTreeEntries(ctx context.Context, f *Forge, repo, re
 		if err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("/repos/%s/git/trees/%s?per_page=1000&page=%d", repo, escaped, page), nil, &out); err != nil {
 			return nil, err
 		}
+		if out.TotalCount > maxTreePaths {
+			return nil, fmt.Errorf("git tree %s exceeds %d entries", short(ref), maxTreePaths)
+		}
 		entries = append(entries, out.Tree...)
 		if len(out.Tree) == 0 {
+			if out.TotalCount > 0 && len(entries) < out.TotalCount {
+				return nil, fmt.Errorf("git tree %s returned empty page (%d of %d entries)", short(ref), len(entries), out.TotalCount)
+			}
 			break
 		}
 		if !out.Truncated && (out.TotalCount == 0 || len(entries) >= out.TotalCount) {
@@ -81,13 +87,52 @@ func (c *httpForgeClient) gitTreeEntries(ctx context.Context, f *Forge, repo, re
 	return entries, nil
 }
 
+// cleanDirPath normalizes a repo-relative directory path and rejects ".." traversal segments.
+func cleanDirPath(path string) (string, bool) {
+	for _, seg := range strings.Split(path, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	return strings.Trim(pathpkg.Clean("/"+path), "/"), true
+}
+
+// isMissingRootTreeErr reports whether an error from the root /git/trees/{ref}
+// lookup means the ref or repository is absent or empty. Forgejo maps
+// ErrSHANotFound on GetTree to HTTP 400 ("sha not found"), while GitHub uses
+// 404 for missing refs and 409 for empty repositories.
+func isMissingRootTreeErr(f *Forge, err error) bool {
+	if err == nil {
+		return false
+	}
+	if isStatus(err, http.StatusNotFound) {
+		return true
+	}
+	if f.Kind == "github" && isStatus(err, http.StatusConflict) {
+		return true
+	}
+	return f.Kind != "github" && isStatus(err, http.StatusBadRequest) && strings.Contains(strings.ToLower(err.Error()), "sha not found")
+}
+
 func (c *httpForgeClient) DirEntriesAt(ctx context.Context, f *Forge, repo, path, ref string) (files, dirs []string, err error) {
 	if f.Kind == "gitlab" {
 		return nil, nil, fmt.Errorf("listing a directory isn't done on GitLab")
 	}
-	cleanDir := strings.Trim(pathpkg.Clean("/"+path), "/")
+	cleanDir, ok := cleanDirPath(path)
+	if !ok {
+		return nil, nil, fmt.Errorf("invalid directory path %q", path)
+	}
 	entries, err := c.gitTreeEntries(ctx, f, repo, ref)
-	if isStatus(err, http.StatusNotFound) {
+	if isStatus(err, http.StatusNotFound) && strings.Contains(ref, "/") {
+		// Reverse proxies that decode %2F turn /git/trees/feat%2Fbranch into a
+		// multi-segment 404; resolve the branch via /branches/* and retry by SHA.
+		if sha, berr := c.BranchHead(ctx, f, repo, ref); berr == nil {
+			entries, err = c.gitTreeEntries(ctx, f, repo, sha)
+		} else if !isStatus(berr, http.StatusNotFound) {
+			return nil, nil, berr
+		}
+	}
+	if isMissingRootTreeErr(f, err) {
 		return nil, nil, nil
 	}
 	if err != nil {
