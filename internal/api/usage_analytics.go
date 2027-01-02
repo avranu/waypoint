@@ -208,6 +208,9 @@ func (s *Server) liftUsageGuard(w http.ResponseWriter, r *http.Request) (any, er
 }
 
 func (s *Server) usagePrices(w http.ResponseWriter, r *http.Request) (any, error) {
+	if r.URL.Query().Get("include_deleted") == "1" {
+		return s.svc.ListModelPricesWithDeletions(r.Context(), actorFrom(r))
+	}
 	return s.svc.ListModelPrices(r.Context(), actorFrom(r))
 }
 

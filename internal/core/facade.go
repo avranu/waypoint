@@ -39,6 +39,7 @@ type (
 	PeriodicReviewMergeLineStatus       = periodicreview.MergeLineStatus
 	PeriodicReviewUrgentPRStall         = periodicreview.UrgentPRStall
 	PeriodicReviewBabysitterHealth      = periodicreview.BabysitterHealth
+	PeriodicReviewNeedsPersonTrigger    = periodicreview.NeedsPersonTrigger
 	PeriodicReviewIncidentAssessment    = periodicreview.IncidentAssessment
 	PeriodicReviewIncidentSignal        = periodicreview.IncidentSignal
 	PeriodicReviewDelta                 = periodicreview.Delta

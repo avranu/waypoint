@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/jsscan"
-
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 

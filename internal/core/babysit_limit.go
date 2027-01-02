@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -67,11 +68,7 @@ func roundLimited(job *RunnerJob) bool {
 		return false
 	}
 	body := job.Error[at[1]:]
-	if limitText(body) {
-		return true
-	}
-	low := strings.ToLower(body)
-	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
+	return limitText(body) || noModelAtBarText(body)
 }
 
 // roundJobCLI is the CLI round r's job ran on: as the job says, else as the
@@ -101,21 +98,28 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	jobCLI := s.roundJobCLI(ctx, b.Rounds[i])
+	esc, escalated := escalationOf(input)
+	roundModel := cmp(b.Rounds[i].Ran, b.Rounds[i].Model)
+	if escalated && esc.Model != "" {
+		roundModel = esc.Model
+	}
 	limitKey := jobCLI
-	limitPool := quotaPoolForCLI(jobCLI, cmp(b.Rounds[i].Ran, b.Rounds[i].Model))
+	limitPool := quotaPoolForCLI(jobCLI, roundModel)
 	// Non-assessor Antigravity fallback rounds track limits per pool
 	// (antigravity:3p vs antigravity:gemini) so a 3P Sonnet limit falls
 	// through to Gemini Neon instead of blocking all of Antigravity (WP-2514).
 	if jobCLI == assessorCLI && !b.Rounds[i].Assessor && limitPool != "" {
 		limitKey = limitPool
+	} else if jobCLI == "opencode" && modelselect.DefaultPool(jobCLI, "", roundModel) == modelselect.PoolOpenCodeGo {
+		limitKey = modelselect.PoolOpenCodeGo
 	}
 	until, known := s.now(), true
-	_, escalated := escalationOf(input)
-	if escalated && !fableMissing(msg) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
-		// Fable's limit came with the owner's whole Claude quota spent:
-		// another model would fail the same way, so it waits like any limited
-		// round. A plan with no Fable says nothing of the quota, however full
-		// it reads, so that round goes again at once on its own model.
+	if escalated && !escalatedModelMissing(msg, esc.Model) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+		// The escalated Claude model's limit came with the owner's whole Claude
+		// quota spent: another model would fail the same way, so it waits like
+		// any limited round. A plan without that model says nothing of the
+		// quota, however full it reads, so that round goes again at once on its
+		// own model.
 		escalated = false
 	}
 	if !escalated {
@@ -158,8 +162,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if escalated {
 		return true
 	}
-	if jobCLI != "opencode" && PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
-		spentModel := cmp(r.Ran, r.Model)
+	if (jobCLI != "opencode" || limitKey == modelselect.PoolOpenCodeGo) && PlanLimitText(msg) && !strings.Contains(strings.ToLower(msg), "rate limit") {
+		spentModel := roundModel
 		if jobCLI == assessorCLI && spentModel == "" {
 			spentModel = assessorModel
 		}
@@ -341,9 +345,28 @@ func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string 
 	return s.limitWaitAt(ctx, b, cli, s.now())
 }
 
+// quotaPoolForLimitKey maps a babysits.cli_limits key to its metered quota
+// pool, or "" for CLIs/pools without a tracked quota meter (e.g. opencode-go).
+func quotaPoolForLimitKey(key string) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case claudeCLI:
+		return QuotaPoolClaude
+	case assessorCLI, QuotaPoolAntigravityGemini:
+		return QuotaPoolAntigravityGemini
+	case QuotaPoolAntigravity3P:
+		return QuotaPoolAntigravity3P
+	case "cursor":
+		return QuotaPoolCursor
+	}
+	return ""
+}
+
 func (s *Service) limitWaitAt(ctx context.Context, b *Babysit, cli string, now time.Time) string {
 	l := b.limits[cli]
-	if l.Until <= now.UnixMilli() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
+	if l.Until <= now.UnixMilli() {
+		return ""
+	}
+	if pool := quotaPoolForLimitKey(cli); pool != "" && s.limitWasResetForPool(ctx, s.db.R, b.ownerID, pool, l, now) {
 		return ""
 	}
 	when := formatQuotaWait(msTime(l.Until), now)
@@ -386,34 +409,68 @@ func (s *Service) limitWaitUntilFor(ctx context.Context, b *Babysit, cli, model 
 			return w1, b.limits[assessorCLI].Until
 		}
 	}
+	if cli == "opencode" && modelselect.DefaultPool(cli, "", model) == modelselect.PoolOpenCodeGo {
+		if w := s.limitWait(ctx, b, modelselect.PoolOpenCodeGo); w != "" {
+			return w, b.limits[modelselect.PoolOpenCodeGo].Until
+		}
+		return "", 0
+	}
 	if w := s.limitWait(ctx, b, cli); w != "" {
 		return w, b.limits[cli].Until
 	}
 	return "", 0
 }
 
-// limitWasReset: the Claude quota window of uid's that limit l waits for was
-// reset since the round stopped, and has room again.
-func (s *Service) limitWasReset(ctx context.Context, uid int64, l cliLimit) bool {
+// limitWasResetForPool reports whether uid's quota in pool was reset mid-window
+// after limit l was recorded (l.At) and now has room again (WP-2998).
+//
+// When l.Until matches an active window's Reset (within 1h), that window itself
+// must have a confirmed mid-window reset after l.At and currently be below 99%.
+// When l.Until does not match any active window's Reset (e.g. a fallback
+// cooldown like limitRetry or auditCLISpentCooldown where no reset time was
+// parsed from the error text), a confirmed mid-window reset after l.At in any
+// active window of pool clears the limit provided no active window in pool is
+// still >= 99%.
+func (s *Service) limitWasResetForPool(ctx context.Context, q queryer, uid int64, pool string, l cliLimit, now time.Time) bool {
 	// A round stopped before its time was kept (migration 0190) waits out.
-	if l.At == 0 {
+	if uid == 0 || pool == "" || l.At == 0 {
 		return false
 	}
+	nowMS := now.UnixMilli()
+	hourMS := time.Hour.Milliseconds()
+	var matchedWindow, anyResetAfter, anyStillFull bool
 	for _, sp := range quotaSpans {
-		q, err := s.currentQuota(ctx, uid, sp.span, s.now())
+		line, err := currentQuotaForPoolQ(ctx, q, uid, pool, sp.span, now)
 		if err != nil {
-			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
-		}
-		if q == nil || q.Last().Pct >= 99 || max(q.Reset-l.Until, l.Until-q.Reset) > time.Hour.Milliseconds() {
+			s.log.WarnContext(ctx, "read the quota", "user", uid, "pool", pool, "span", sp.span, "err", err)
+			anyStillFull = true
 			continue
 		}
-		for i := 1; i < len(q.Knots)-1; i++ {
-			if q.Knots[i].Zeroed && q.Knots[i+1].At > l.At {
+		if line == nil || line.Reset <= nowMS {
+			continue
+		}
+		full := line.Last().Pct >= 99
+		if full {
+			anyStillFull = true
+		}
+		resetAfter := false
+		for i := 1; i < len(line.Knots)-1; i++ {
+			if line.Knots[i].Zeroed && line.Knots[i].From > l.At {
+				resetAfter = true
+				break
+			}
+		}
+		if max(line.Reset-l.Until, l.Until-line.Reset) <= hourMS {
+			matchedWindow = true
+			if !full && resetAfter {
 				return true
 			}
 		}
+		if resetAfter {
+			anyResetAfter = true
+		}
 	}
-	return false
+	return !matchedWindow && anyResetAfter && !anyStillFull
 }
 
 // takeBackRound removes round i from b as if it was never handed out: the

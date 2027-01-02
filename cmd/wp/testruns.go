@@ -426,6 +426,13 @@ func rerunnable(cmd string) string {
 // sendTestEvidence reports the runs on HEAD's tree. It never stops a ship:
 // nil when there's no head to speak of or the server didn't take it.
 func (c *cli) sendTestEvidence(project, repo, key, summary string) *shipEvidence {
+	return c.sendTestEvidenceWithFallback(project, repo, key, summary, "")
+}
+
+// sendTestEvidenceWithFallback reports the runs on HEAD's tree, falling back
+// to fallbackTree (the pre-sync tree when openPR just performed a clean base
+// merge before pushing) when HEAD's merged tree has no runs of its own.
+func (c *cli) sendTestEvidenceWithFallback(project, repo, key, summary, fallbackTree string) *shipEvidence {
 	head, err := localGit("rev-parse", "HEAD")
 	if err != nil {
 		return nil
@@ -434,7 +441,13 @@ func (c *cli) sendTestEvidence(project, repo, key, summary string) *shipEvidence
 	if err != nil {
 		return nil
 	}
-	on, near := runsOnTree(readTestRuns(testRunsPath()), tree)
+	allRuns := readTestRuns(testRunsPath())
+	on, near := runsOnTree(allRuns, tree)
+	if len(on) == 0 && fallbackTree != "" && fallbackTree != tree {
+		if prevOn, _ := runsOnTree(allRuns, fallbackTree); len(prevOn) > 0 {
+			on, near = prevOn, nil
+		}
+	}
 	on = runsToSend(on)
 	body := map[string]any{"repo": repo, "sha": head, "tree": tree, "issue": key, "summary": summary, "runs": on}
 	if len(on) == 0 && near != nil {
@@ -444,7 +457,11 @@ func (c *cli) sendTestEvidence(project, repo, key, summary string) *shipEvidence
 		}
 		body["nearest"] = n
 	}
-	bench := benchToSend(readBenchRecords(benchPath()), tree)
+	allBench := readBenchRecords(benchPath())
+	bench := benchToSend(allBench, tree)
+	if len(bench) == 0 && fallbackTree != "" && fallbackTree != tree {
+		bench = benchToSend(allBench, fallbackTree)
+	}
 	if len(bench) > 0 {
 		body["bench"] = bench
 	}

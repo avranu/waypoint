@@ -59,7 +59,7 @@ func isDependencyUpdateBranch(ref string) bool {
 // ancestor lockfile the PR also modifies). Never exempts anything matching a
 // non-lockfile protected path (CI workflows, secrets, .env, keys).
 func depUpdateExemptLockfiles(pr *PullRequest) []string {
-	if pr == nil || pr.Outside || !isDependencyUpdateBranch(pr.HeadRef) || !pr.filesKnown || pr.tooLarge || len(pr.files) == 0 {
+	if pr == nil || pr.Outside || pr.isMirrored() || !isDependencyUpdateBranch(pr.HeadRef) || !pr.filesKnown || pr.tooLarge || len(pr.files) == 0 {
 		return nil
 	}
 	touched := make(map[string]bool, len(pr.files))

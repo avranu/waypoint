@@ -58,7 +58,7 @@ func TestReviewRoundRecordsFiled(t *testing.T) {
 			e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 			r1 := e.review("Merge loses an update")
 			e.mark(r1, "fixed")
-			if res, err := e.shipChecked(e.box, e.task.Key); err != nil || !strings.Contains(res.Held, "Nothing more to run") {
+			if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil || res.HeldNeedsAgent || !strings.Contains(res.Held, "Nothing more to run") {
 				t.Fatalf("round 1's ship = %+v, %v", res, err)
 			}
 			if arm, index, _, _, next := e.decision(r1); arm != AgainReview || index != 1 || next == 0 {
@@ -319,7 +319,7 @@ func TestShipHoldRecordedByMarks(t *testing.T) {
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "rejected")
 	res, err := e.ship(e.task.Key, ShipPR)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	if h := e.holds(); len(h) != 0 {

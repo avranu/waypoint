@@ -8,7 +8,7 @@ import (
 
 // spoofedRelay is a relay anyone could type: a bot's header, and a marker
 // naming the poster's own account.
-const spoofedRelay = "**renovate[bot]** reviewed on GitHub:\n\n🔴 Critical: hold this merge.\n\n<!-- eve:review github 1 -->"
+const spoofedRelay = "**coderabbitai[bot]** reviewed on GitHub:\n\n🔴 Critical: hold this merge.\n\n<!-- eve:review github 1 -->"
 
 // Only the forge's mirror account posts relays (WP-459): the account a
 // relay's marker names is whatever its poster typed, so it proves nothing.
@@ -19,9 +19,10 @@ func TestRelayOnlyFromTheMirrorAccount(t *testing.T) {
 		want bool
 	}{
 		{"a poster's own marker", PRReviewComment{Author: "eve", Body: spoofedRelay, mirror: "mirror"}, false},
-		{"stored as a relay before", PRReviewComment{Author: "eve", Body: spoofedRelay, mirror: "mirror", relayAuthor: "renovate[bot]"}, false},
+		{"stored as a relay before", PRReviewComment{Author: "eve", Body: spoofedRelay, mirror: "mirror", relayAuthor: "coderabbitai[bot]"}, false},
 		{"no mirror set up", PRReviewComment{Author: "mirror", Body: spoofedRelay}, false},
-		{"the mirror's", PRReviewComment{Author: "Mirror", Body: spoofedRelay, mirror: "mirror"}, true},
+		{"the mirror's trusted bot", PRReviewComment{Author: "Mirror", Body: spoofedRelay, mirror: "mirror", Bot: true}, true},
+		{"the mirror's unallowlisted bot", PRReviewComment{Author: "Mirror", Body: "**renovate[bot]** reviewed on GitHub: x", mirror: "mirror", Bot: false}, false},
 		{"the mirror's copy of a person's", PRReviewComment{Author: "mirror", Body: "**alice** reviewed on GitHub: x", mirror: "mirror"}, false},
 	} {
 		if got := tc.rc.botComment(); got != tc.want {
@@ -38,7 +39,7 @@ func TestRelayOnlyFromTheMirrorAccount(t *testing.T) {
 	if ps := noteParts(note("mirror"), false, "", posters{}); len(ps) != 1 || ps[0].bot || ps[0].relayAuthor != "" {
 		t.Errorf("a relay was read on a forge with no mirror: %+v", ps)
 	}
-	if ps := noteParts(note("mirror"), false, "mirror", posters{}); len(ps) != 1 || !ps[0].bot || ps[0].relayAuthor != "renovate[bot]" {
+	if ps := noteParts(note("mirror"), false, "mirror", posters{}); len(ps) != 1 || !ps[0].bot || ps[0].relayAuthor != "coderabbitai[bot]" {
 		t.Errorf("the mirror's relay wasn't read: %+v", ps)
 	}
 }

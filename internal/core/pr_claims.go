@@ -353,16 +353,14 @@ func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest
 		linkedHeldByOther = true
 	}
 
-	// Step 3: durable opener session or sessionless exact author fallback when
-	// no linked issue is actively held by another session or agent.
+	// Step 3: durable opener session when no linked issue is actively held by
+	// another session or agent. Body-parsed pr.Agent never grants PR ownership
+	// without a verified session or active claim (WP-2706).
 	if linkedHeldByOther {
 		return false, nil
 	}
 	if actor.Session != 0 {
 		return pr.sessionID != 0 && pr.sessionID == actor.Session, nil
 	}
-	if pr.sessionID != 0 {
-		return false, nil
-	}
-	return actorNorm != "" && pr.Agent != "" && actorMatchesAgent(actor, pr.Agent), nil
+	return false, nil
 }

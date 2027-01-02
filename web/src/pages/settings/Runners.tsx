@@ -9,11 +9,13 @@ import {
   CLI_LABELS,
   CLI_SIGN_IN,
   connectCommand,
+  defaultInstallPlatform,
   platform,
   runnerJobsQuery,
   runnersQuery,
   useRemoveRunner,
   useRunCommand,
+  type InstallPlatform,
   type Runner,
   type RunnerCapacity,
   type RunnerCLI,
@@ -23,6 +25,7 @@ import { Button, IconButton } from '@/components/ui/button'
 import { Confirm, Dialog } from '@/components/ui/dialog'
 import { Field, Input, Select } from '@/components/ui/input'
 import { Badge, Empty, Section, Skeleton } from '@/components/ui/misc'
+import { SegmentedControl } from '@/components/ui/segmented'
 import { JobLine } from '@/components/Runners'
 import { copy, Help } from './common'
 import { SandboxMachinesSection } from './SandboxMachines'
@@ -149,18 +152,49 @@ export function RunnersTab({ all = false }: { all?: boolean }) {
 }
 
 export function ConnectPanel() {
+  const origin = window.location.origin
+  const [os, setOS] = useState<InstallPlatform>(defaultInstallPlatform)
   return (
-    <Section title="Connect a runner">
+    <Section
+      title="Connect a runner"
+      actions={
+        <SegmentedControl
+          label="Install shell"
+          value={os}
+          onChange={setOS}
+          textFrom="always"
+          options={[
+            { value: 'unix', label: 'Linux / macOS', icon: null },
+            { value: 'windows', label: 'Windows', icon: null },
+          ]}
+        />
+      }
+    >
       <div className="space-y-3 p-4">
-        <p className="text-[13px] text-muted">On the computer you want to connect, run:</p>
-        <CommandBox command={connectCommand(window.location.origin)} />
+        <p className="text-[13px] text-muted">
+          {os === 'windows'
+            ? 'In PowerShell on the Windows computer you want to connect, run:'
+            : 'On the computer you want to connect, run:'}
+        </p>
+        <CommandBox command={connectCommand(origin, os)} />
         <Help className="!text-xs">
-          This installs <b>wp</b>, asks you to approve a sign-in here, adds the Claude Code hooks if
-          Claude Code is there, and keeps the runner running from then on, updating itself when
-          Waypoint does. It shows what it will do first, with the folders Waypoint may work in: the
-          ones where Claude Code has worked on that computer. To choose them, end the command with{' '}
-          <code className="font-mono">-s -- --allow ~/projects</code>; with none, only coding agents
-          on a fresh checkout can run. Running it again is safe.
+          This installs <b>wp</b>, asks you to approve a sign-in here, adds the coding-agent hooks
+          if installed, and keeps the runner running from then on, updating itself when Waypoint
+          does. It shows what it will do first, with the folders Waypoint may work in: the ones
+          where Claude Code has worked on that computer. To choose them,{' '}
+          {os === 'windows' ? (
+            <>
+              run{' '}
+              <code className="font-mono">
+                &amp; ([scriptblock]::Create((irm {origin}/setup.ps1))) --allow C:\projects
+              </code>
+            </>
+          ) : (
+            <>
+              end the command with <code className="font-mono">-s -- --allow ~/projects</code>
+            </>
+          )}
+          ; with none, only coding agents on a fresh checkout can run. Running it again is safe.
         </Help>
         <ul className="list-disc space-y-1.5 pl-5 text-xs leading-relaxed text-muted">
           <li>
@@ -172,9 +206,19 @@ export function ConnectPanel() {
             Only you, or a rule you own, can send work to your runners. Nothing else runs on them.
           </li>
           <li>
-            On a Linux server also run{' '}
-            <code className="font-mono">sudo loginctl enable-linger $USER</code>, so it keeps
-            running when you log out.
+            {os === 'windows' ? (
+              <>
+                Installs a per-user Windows Scheduled Task (
+                <code className="font-mono">WaypointRunner</code>) that starts at login and restarts
+                on failure — no administrator prompt required.
+              </>
+            ) : (
+              <>
+                On a Linux server also run{' '}
+                <code className="font-mono">sudo loginctl enable-linger $USER</code>, so it keeps
+                running when you log out.
+              </>
+            )}
           </li>
         </ul>
       </div>

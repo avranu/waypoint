@@ -69,7 +69,7 @@ func TestShipRoundTwoCallersShipOnce(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.shipAndCheck(r1, []string{"rejected"})
-	before, told := len(e.g.created), e.noticeCount("%is in review%")
+	before, told := len(e.g.created), e.noticeCount("%")
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Add(1)
@@ -82,7 +82,7 @@ func TestShipRoundTwoCallersShipOnce(t *testing.T) {
 	if n := len(e.g.created); n != before {
 		t.Fatalf("opened %d more", n-before)
 	}
-	if n := e.noticeCount("%is in review%"); n != told {
+	if n := e.noticeCount("%"); n != told {
 		t.Fatalf("told %d more times", n-told)
 	}
 }

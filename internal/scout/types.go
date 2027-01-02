@@ -45,6 +45,9 @@ const (
 	StatusSchemaError   = "schema_error"
 	StatusError         = "error"
 	StatusCanceled      = "canceled"
+	// StatusSetupError: the CLI or provider can't be used as set up (signed
+	// out, no key, bad config, missing program); no call to it will work.
+	StatusSetupError = "setup_error"
 )
 
 // Manifest describes a batch of read-only scout slices.
@@ -85,11 +88,14 @@ type DedupConfig struct {
 	Threshold int    `json:"threshold,omitempty"`
 }
 
-// ModelSpec identifies a CLI driver and model name.
+// ModelSpec identifies a CLI driver, model name, and optional routing metadata.
 type ModelSpec struct {
-	Raw   string `json:"raw"`
-	CLI   string `json:"cli"`
-	Model string `json:"model"`
+	Raw            string `json:"raw"`
+	CLI            string `json:"cli"`
+	Model          string `json:"model"`
+	Effort         string `json:"effort,omitempty"`
+	GatewayWeakest string `json:"gateway_weakest,omitempty"`
+	GatewayPaid    string `json:"gateway_paid,omitempty"`
 }
 
 // Canonical returns a stable "<cli>/<model>" identifier.
@@ -182,6 +188,7 @@ type SliceResult struct {
 	Paths            []string     `json:"paths,omitempty"`
 	Model            string       `json:"model"`
 	FallbackFrom     string       `json:"fallback_from,omitempty"`
+	FallbackReason   string       `json:"fallback_reason,omitempty"`
 	Status           string       `json:"status"`
 	Error            string       `json:"error,omitempty"`
 	OriginalVerdict  string       `json:"original_verdict,omitempty"`
@@ -239,6 +246,7 @@ type VerifyResult struct {
 	ClaimID          string       `json:"claim_id"`
 	Model            string       `json:"model"`
 	FallbackFrom     string       `json:"fallback_from,omitempty"`
+	FallbackReason   string       `json:"fallback_reason,omitempty"`
 	Status           string       `json:"status"`
 	Error            string       `json:"error,omitempty"`
 	OriginalVerdict  string       `json:"original_verdict,omitempty"`

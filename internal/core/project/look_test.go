@@ -38,7 +38,21 @@ func TestLookPaletteMatchesWeb(t *testing.T) {
 	if !slices.Equal(web, LookColors) {
 		t.Errorf("LookColors %v differ from PROJECT_COLORS %v", LookColors, web)
 	}
-	bgs := src[strings.Index(src, "export const BACKGROUNDS"):strings.Index(src, "// Unsaved look")]
+	start := strings.Index(src, "export const BACKGROUNDS")
+	if start < 0 {
+		t.Fatal("BACKGROUNDS not found in theme.ts")
+	}
+	rest := src[start:]
+	eq := strings.Index(rest, "= [")
+	if eq < 0 {
+		t.Fatal("BACKGROUNDS array literal not found in theme.ts")
+	}
+	arr := rest[eq:]
+	end := strings.Index(arr, "]")
+	if end < 0 {
+		t.Fatal("BACKGROUNDS closing bracket not found in theme.ts")
+	}
+	bgs := arr[:end]
 	var webBg []string
 	for _, m := range regexp.MustCompile(`id: '([a-z]+)'`).FindAllStringSubmatch(bgs, -1) {
 		webBg = append(webBg, m[1])

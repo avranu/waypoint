@@ -1230,10 +1230,18 @@ func (s *Service) expireLapsedClaims(ctx context.Context, now int64) error {
 			return items, errors.Join(rows.Err(), rows.Close())
 		}()
 		if err != nil {
-			s.log.WarnContext(ctx, "handoff: list lapsed claims", "err", err)
+			return err
 		}
+		waitingCutoff := now - sessionEndedAfter.Milliseconds()
+		idleCutoff := now - sessionIdleAfter.Milliseconds()
+		strandedCutoff := now - strandedIdle.Milliseconds()
 		for _, it := range items {
 			s.snapshotHandoffTx(ctx, t, it.issueID, it.agent, it.sessionID, HandoffTriggerLapsed)
+			if s.stages != nil {
+				if uerr := s.stages.UnbindLapsedIssueTx(ctx, t.Tx, it.issueID, it.sessionID, waitingCutoff, idleCutoff, strandedCutoff); uerr != nil {
+					return uerr
+				}
+			}
 		}
 		_, err = t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE `+lapsed, now)
 		return err

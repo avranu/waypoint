@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+const (
+	// Category and thresholds for flagging recurring needs_person automation
+	// gaps (WP-2734). Kept in periodicreview so this package stays free of
+	// sibling internal/core imports (WP-ADR151); pinned in core tests.
+	NeedsPersonCategoryAutomationGap = "automation_gap"
+	NeedsPersonCategoryHumanGate     = "human_gate"
+	needsPersonGapMinCount24h        = 3
+	needsPersonGapMinDistinctPRs     = 2
+	needsPersonGapHighDistinctPRs    = 3
+	needsPersonGapHighActivePRs      = 2
+)
+
 // Snapshot is the deterministic point-in-time health snapshot captured for a
 // project before invoking the periodic reviewer (and returned by wp report health).
 type Snapshot struct {
@@ -111,10 +123,43 @@ type CISnapshot struct {
 	// repositories when collected with admin/server-wide telemetry.
 	FleetMergeLines []MergeLineStatus `json:"fleet_merge_lines,omitempty"`
 	// UrgentPRStalls captures armed ci-urgent PRs stalled outside normal
-	// merge-line front detection (e.g. usage-limit wait, audit retry loop,
+	// merge-line progression (e.g. usage-limit wait, audit retry loop,
 	// unaddressed comments, or failed checks with no active round).
 	UrgentPRStalls      []UrgentPRStall `json:"urgent_pr_stalls,omitempty"`
 	FleetUrgentPRStalls []UrgentPRStall `json:"fleet_urgent_pr_stalls,omitempty"`
+	// GreenUnarmedDrafts captures open draft PRs whose checks passed with zero
+	// open findings/comments while remaining unarmed past the idle threshold
+	// (WP-2853, reusing ci_doctor's pure-SQLite doctorGreenDrafts).
+	GreenUnarmedDrafts      []GreenUnarmedDraft `json:"green_unarmed_drafts,omitempty"`
+	FleetGreenUnarmedDrafts []GreenUnarmedDraft `json:"fleet_green_unarmed_drafts,omitempty"`
+	// BrokenDefaultBranches captures repositories whose latest finished push run
+	// on their default/tracked base branch failed or was cancelled (WP-2853).
+	BrokenDefaultBranches      []BrokenDefaultBranch `json:"broken_default_branches,omitempty"`
+	FleetBrokenDefaultBranches []BrokenDefaultBranch `json:"fleet_broken_default_branches,omitempty"`
+}
+
+// GreenUnarmedDraft describes an open draft PR whose checks passed with zero
+// unresolved findings/comments while remaining unarmed past the idle threshold.
+type GreenUnarmedDraft struct {
+	ProjectKey string `json:"project_key,omitempty"`
+	ForgeID    int64  `json:"forge_id,omitempty"`
+	Repo       string `json:"repo"`
+	Number     int    `json:"number"`
+	Title      string `json:"title,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
+// BrokenDefaultBranch describes a repository whose latest finished push run on
+// its default/tracked base branch failed or was cancelled.
+type BrokenDefaultBranch struct {
+	ProjectKey string `json:"project_key,omitempty"`
+	ForgeID    int64  `json:"forge_id,omitempty"`
+	Repo       string `json:"repo"`
+	Branch     string `json:"branch"`
+	RunNumber  int    `json:"run_number"`
+	Status     string `json:"status"`
+	SHA        string `json:"sha,omitempty"`
+	AgeSec     int64  `json:"age_sec,omitempty"`
 }
 
 // SlowTest describes one slow test observed in CI/test runs.
@@ -125,20 +170,37 @@ type SlowTest struct {
 	Count       int     `json:"count,omitempty"`
 }
 
+// NeedsPersonTrigger summarizes recurring needs_person transitions grouped by
+// structured reason_kind and trigger_site so repeated hits highlight
+// automation gaps to close (WP-2734).
+type NeedsPersonTrigger struct {
+	ReasonKind  string   `json:"reason_kind"`
+	TriggerSite string   `json:"trigger_site,omitempty"`
+	Category    string   `json:"category"` // "automation_gap" or "human_gate"
+	Count24h    int      `json:"count_24h"`
+	DistinctPRs int      `json:"distinct_prs"`
+	ActivePRs   int      `json:"active_prs,omitempty"`
+	SamplePRs   []string `json:"sample_prs,omitempty"`
+	SampleWait  string   `json:"sample_wait,omitempty"`
+}
+
 // BabysitterHealth summarizes active babysitter liveness and quota/fault pause
 // clustering across open and draft pull requests (WP-2568).
 type BabysitterHealth struct {
-	ActiveTotal       int      `json:"active_total"`
-	ArmedActive       int      `json:"armed_active"`
-	QuotaPaused       int      `json:"quota_paused"`
-	Resting           int      `json:"resting"`
-	NeedsPerson       int      `json:"needs_person"`
-	FaultBackoff      int      `json:"fault_backoff"`
-	GaveUp24h         int      `json:"gave_up_24h"`
-	NoBabysitterArmed int      `json:"no_babysitter_armed"`
-	OldestPausedSec   int64    `json:"oldest_paused_sec,omitempty"`
-	PausedCLIs        []string `json:"paused_clis,omitempty"`
-	SampleWait        string   `json:"sample_wait,omitempty"`
+	ActiveTotal         int                  `json:"active_total"`
+	ArmedActive         int                  `json:"armed_active"`
+	QuotaPaused         int                  `json:"quota_paused"`
+	Resting             int                  `json:"resting"`
+	NeedsPerson         int                  `json:"needs_person"`
+	NeedsPerson24h      int                  `json:"needs_person_24h,omitempty"`
+	NeedsPersonGap24h   int                  `json:"needs_person_gap_24h,omitempty"`
+	FaultBackoff        int                  `json:"fault_backoff"`
+	GaveUp24h           int                  `json:"gave_up_24h"`
+	NoBabysitterArmed   int                  `json:"no_babysitter_armed"`
+	OldestPausedSec     int64                `json:"oldest_paused_sec,omitempty"`
+	PausedCLIs          []string             `json:"paused_clis,omitempty"`
+	SampleWait          string               `json:"sample_wait,omitempty"`
+	NeedsPersonTriggers []NeedsPersonTrigger `json:"needs_person_triggers,omitempty"`
 }
 
 // ProblemsSnapshot summarizes active operational alerts, stalled jobs, collectors,
@@ -590,6 +652,50 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("%d stalled ci-urgent PR(s): %s", len(stalledUrgent), strings.Join(stalledUrgent, "; ")),
 			fmt.Sprintf("%d", len(stalledUrgent)))
 	}
+	var brokenMains []string
+	seenMain := map[string]bool{}
+	inspectMains := func(list []BrokenDefaultBranch) {
+		for _, m := range list {
+			if strings.TrimSpace(m.Repo) == "" || strings.TrimSpace(m.Branch) == "" {
+				continue
+			}
+			k := fmt.Sprintf("%d:%s:%s", m.ForgeID, strings.ToLower(strings.TrimSpace(m.Repo)), strings.TrimSpace(m.Branch))
+			if seenMain[k] {
+				continue
+			}
+			seenMain[k] = true
+			brokenMains = append(brokenMains, fmt.Sprintf("%s %s (run #%d %s, %s ago)", m.Repo, m.Branch, m.RunNumber, m.Status, formatStallDuration(m.AgeSec)))
+		}
+	}
+	inspectMains(s.CI.BrokenDefaultBranches)
+	inspectMains(s.CI.FleetBrokenDefaultBranches)
+	if len(brokenMains) > 0 {
+		add("main_red", "operations", "high",
+			fmt.Sprintf("%d broken default branch(es): %s", len(brokenMains), strings.Join(brokenMains, "; ")),
+			fmt.Sprintf("%d", len(brokenMains)))
+	}
+	var greenDrafts []string
+	seenGreen := map[string]bool{}
+	inspectGreen := func(list []GreenUnarmedDraft) {
+		for _, g := range list {
+			if strings.TrimSpace(g.Repo) == "" || g.Number <= 0 {
+				continue
+			}
+			k := fmt.Sprintf("%d:%s#%d", g.ForgeID, strings.ToLower(strings.TrimSpace(g.Repo)), g.Number)
+			if seenGreen[k] {
+				continue
+			}
+			seenGreen[k] = true
+			greenDrafts = append(greenDrafts, fmt.Sprintf("%s#%d", g.Repo, g.Number))
+		}
+	}
+	inspectGreen(s.CI.GreenUnarmedDrafts)
+	inspectGreen(s.CI.FleetGreenUnarmedDrafts)
+	if len(greenDrafts) > 0 {
+		add("green_unarmed_draft", "operations", "medium",
+			fmt.Sprintf("%d green unarmed draft PR(s) ready to arm or park: %s", len(greenDrafts), strings.Join(greenDrafts, ", ")),
+			fmt.Sprintf("%d", len(greenDrafts)))
+	}
 	if s.CI.QueuedRuns >= 5 || s.CI.QueueWaitP90Sec >= 600 {
 		sev := "medium"
 		if s.CI.QueuedRuns >= 15 || s.CI.QueueWaitP90Sec >= 1800 {
@@ -658,6 +764,35 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("Project babysitters paused on quota (%s): %d/%d active (%d armed) paused up to %s",
 				clis, bh.QuotaPaused, bh.ActiveTotal, bh.ArmedActive, formatStallDuration(bh.OldestPausedSec)),
 			fmt.Sprintf("paused=%d,clis=%s", bh.QuotaPaused, clis))
+	}
+	// Recurring needs_person automation-gap triggers (WP-2734).
+	npSource := s.Problems.Babysitters
+	npScope := "Project"
+	if s.Problems.FleetBabysitters != nil && len(s.Problems.FleetBabysitters.NeedsPersonTriggers) > 0 {
+		npSource = *s.Problems.FleetBabysitters
+		npScope = "Fleet"
+	}
+	var recurringGaps []string
+	gapHigh := false
+	for _, tr := range npSource.NeedsPersonTriggers {
+		if tr.Category != NeedsPersonCategoryAutomationGap {
+			continue
+		}
+		if tr.Count24h >= needsPersonGapMinCount24h || tr.DistinctPRs >= needsPersonGapMinDistinctPRs {
+			recurringGaps = append(recurringGaps, fmt.Sprintf("%s (%d×, %d PRs, active=%d)", tr.ReasonKind, tr.Count24h, tr.DistinctPRs, tr.ActivePRs))
+			if tr.DistinctPRs >= needsPersonGapHighDistinctPRs || tr.ActivePRs >= needsPersonGapHighActivePRs {
+				gapHigh = true
+			}
+		}
+	}
+	if len(recurringGaps) > 0 {
+		sev := "medium"
+		if gapHigh {
+			sev = "high"
+		}
+		add("needs_person_automation_gap", "operations", sev,
+			fmt.Sprintf("%s recurring needs_person automation gaps (24h): %s", npScope, strings.Join(recurringGaps, "; ")),
+			fmt.Sprintf("gaps=%d,hits_24h=%d", len(recurringGaps), npSource.NeedsPersonGap24h))
 	}
 
 	// Duplicate dispatch & PRs (WP-2334).
@@ -1111,6 +1246,8 @@ func StripServerWide(s *Snapshot) {
 	projectStalledJobs = max(0, projectStalledJobs)
 	s.CI.FleetMergeLines = nil
 	s.CI.FleetUrgentPRStalls = nil
+	s.CI.FleetGreenUnarmedDrafts = nil
+	s.CI.FleetBrokenDefaultBranches = nil
 	s.Problems = ProblemsSnapshot{
 		StalledJobs:   projectStalledJobs,
 		StaleBabysits: s.Problems.StaleBabysits,
@@ -1165,6 +1302,8 @@ func isServerWideErrorSource(src string) bool {
 	return s == "problems" || strings.HasPrefix(s, "problems.") ||
 		s == "ci.fleet_merge_lines" ||
 		s == "ci.fleet_urgent_pr_stalls" ||
+		s == "ci.fleet_green_unarmed_drafts" ||
+		s == "ci.fleet_broken_default_branches" ||
 		s == "reviews.fleet_recent_audits" ||
 		s == "resources" || strings.HasPrefix(s, "resources.") ||
 		s == "forge_sync.daemon" ||
@@ -1324,6 +1463,35 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		writeUrgent("Stalled ci-urgent PRs", snap.CI.UrgentPRStalls)
 		writeUrgent("Fleet stalled ci-urgent PRs (other repos)", snap.CI.FleetUrgentPRStalls)
 	}
+	if len(snap.CI.BrokenDefaultBranches) > 0 || len(snap.CI.FleetBrokenDefaultBranches) > 0 {
+		writeMains := func(label string, list []BrokenDefaultBranch) {
+			if len(list) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, m := range list {
+				fmt.Fprintf(&b, "  - `%s %s`: run #%d %s (%s ago)\n",
+					sanitizeUntrustedLine(m.Repo), sanitizeUntrustedLine(m.Branch),
+					m.RunNumber, sanitizeUntrustedLine(m.Status), formatStallDuration(m.AgeSec))
+			}
+		}
+		writeMains("Broken default branches", snap.CI.BrokenDefaultBranches)
+		writeMains("Fleet broken default branches (other repos)", snap.CI.FleetBrokenDefaultBranches)
+	}
+	if len(snap.CI.GreenUnarmedDrafts) > 0 || len(snap.CI.FleetGreenUnarmedDrafts) > 0 {
+		writeGreen := func(label string, list []GreenUnarmedDraft) {
+			if len(list) == 0 {
+				return
+			}
+			fmt.Fprintf(&b, "- %s:\n", label)
+			for _, g := range list {
+				fmt.Fprintf(&b, "  - `%s#%d`: %s\n",
+					sanitizeUntrustedLine(g.Repo), g.Number, cmpStr(sanitizeUntrustedLine(g.Title), "green unarmed draft"))
+			}
+		}
+		writeGreen("Green unarmed draft PRs", snap.CI.GreenUnarmedDrafts)
+		writeGreen("Fleet green unarmed draft PRs (other repos)", snap.CI.FleetGreenUnarmedDrafts)
+	}
 	if len(snap.CI.SlowestTests) > 0 {
 		b.WriteString("- Slowest tests:\n")
 		for _, st := range snap.CI.SlowestTests {
@@ -1341,11 +1509,11 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 		snap.Problems.UnackedProblems, snap.Problems.StalledJobs, snap.Problems.StalledCollectors,
 		snap.Problems.FailingAITasks, snap.Problems.DroppedSessions, snap.Problems.StaleBabysits, snap.Problems.StuckSessions)
 	writeBabysitters := func(label string, bh BabysitterHealth) {
-		if bh.ActiveTotal == 0 && bh.GaveUp24h == 0 && bh.NoBabysitterArmed == 0 {
+		if bh.ActiveTotal == 0 && bh.GaveUp24h == 0 && bh.NoBabysitterArmed == 0 && bh.NeedsPerson24h == 0 {
 			return
 		}
-		fmt.Fprintf(&b, "- %s: active=%d (armed=%d), quota_paused=%d, resting=%d, needs_person=%d, fault_backoff=%d, gave_up_24h=%d, no_babysitter_armed=%d",
-			label, bh.ActiveTotal, bh.ArmedActive, bh.QuotaPaused, bh.Resting, bh.NeedsPerson, bh.FaultBackoff, bh.GaveUp24h, bh.NoBabysitterArmed)
+		fmt.Fprintf(&b, "- %s: active=%d (armed=%d), quota_paused=%d, resting=%d, needs_person=%d (24h=%d, automation_gaps=%d), fault_backoff=%d, gave_up_24h=%d, no_babysitter_armed=%d",
+			label, bh.ActiveTotal, bh.ArmedActive, bh.QuotaPaused, bh.Resting, bh.NeedsPerson, bh.NeedsPerson24h, bh.NeedsPersonGap24h, bh.FaultBackoff, bh.GaveUp24h, bh.NoBabysitterArmed)
 		if bh.OldestPausedSec > 0 {
 			fmt.Fprintf(&b, ", oldest_paused=%s", formatStallDuration(bh.OldestPausedSec))
 		}
@@ -1353,6 +1521,19 @@ func FormatSnapshotMarkdown(snap Snapshot, delta Delta) string {
 			fmt.Fprintf(&b, ", paused_clis=%s", sanitizeUntrustedLine(strings.Join(bh.PausedCLIs, ",")))
 		}
 		b.WriteByte('\n')
+		for _, tr := range bh.NeedsPersonTriggers {
+			site := ""
+			if tr.TriggerSite != "" {
+				site = " @" + sanitizeUntrustedLine(tr.TriggerSite)
+			}
+			samples := ""
+			if len(tr.SamplePRs) > 0 {
+				samples = " [" + sanitizeUntrustedLine(strings.Join(tr.SamplePRs, ", ")) + "]"
+			}
+			fmt.Fprintf(&b, "  - needs_person `%s` (%s%s): 24h=%d, distinct_prs=%d, active=%d%s\n",
+				sanitizeUntrustedLine(tr.ReasonKind), sanitizeUntrustedLine(tr.Category), site,
+				tr.Count24h, tr.DistinctPRs, tr.ActivePRs, samples)
+		}
 	}
 	writeBabysitters("Babysitters (project)", snap.Problems.Babysitters)
 	if snap.Problems.FleetBabysitters != nil {

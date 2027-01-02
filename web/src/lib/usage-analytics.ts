@@ -560,6 +560,7 @@ export interface ModelPrice {
   cache_write_5m: number
   cache_write_1h: number
   cache_read: number
+  source?: string
   updated_at: string | null
 }
 

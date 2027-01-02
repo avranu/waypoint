@@ -14,6 +14,8 @@ func (s *Server) pullRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/pulls/{id}", a(s.getPull))
 	mux.HandleFunc("GET /api/v1/admin/review-note", a(s.getReviewNote))
 	mux.HandleFunc("PUT /api/v1/admin/review-note", a(s.setReviewNote))
+	mux.HandleFunc("GET /api/v1/admin/relayed-review-bots", a(s.getRelayedReviewBots))
+	mux.HandleFunc("PUT /api/v1/admin/relayed-review-bots", a(s.setRelayedReviewBots))
 	mux.HandleFunc("GET /api/v1/admin/ship-reply", a(s.getShipReply))
 	mux.HandleFunc("PUT /api/v1/admin/ship-reply", a(s.setShipReply))
 	mux.HandleFunc("GET /api/v1/admin/pr-bodies", a(s.getPRBodies))
@@ -49,6 +51,23 @@ func (s *Server) setReviewNote(w http.ResponseWriter, r *http.Request) (any, err
 		return nil, err
 	}
 	return s.svc.SetReviewNote(r.Context(), actorFrom(r), in.Note)
+}
+
+func (s *Server) getRelayedReviewBots(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetTrustedRelayedReviewBots(r.Context(), actorFrom(r))
+}
+
+func (s *Server) setRelayedReviewBots(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		Bots []string `json:"bots"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if _, err := s.svc.SetTrustedRelayedReviewBots(r.Context(), actorFrom(r), in.Bots); err != nil {
+		return nil, err
+	}
+	return s.svc.GetTrustedRelayedReviewBots(r.Context(), actorFrom(r))
 }
 
 func (s *Server) getShipReply(w http.ResponseWriter, r *http.Request) (any, error) {

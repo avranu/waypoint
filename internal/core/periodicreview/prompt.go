@@ -358,7 +358,7 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 	if canRunCLI {
 		b.WriteString("- Investigate thoroughly beyond the deterministic snapshot using live CLI/read-only inspection tools (`wp`, git/PR/CI status, logs, transcripts) to verify root causes rather than merely repeating snapshot counts.\n")
 		b.WriteString("- Be creative and curious: actively look for important operational, architectural, quality, or workflow issues even if they are NOT explicitly listed in the checks below, and record them in `creative_observations` or `findings` (with `check_id: \"creative\"`).\n")
-		b.WriteString("- For transcript audits, multi-file scans, or claims verification across many sessions, use parallel Haiku fanouts (`wp fanout` or subagents) to gather evidence systematically, then apply your own judgment.\n")
+		b.WriteString("- For transcript audits, multi-file scans, or claims verification across many sessions, use `wp scout` (omitting `--models`; Waypoint routes automatically) to gather evidence systematically, then apply your own judgment.\n")
 	} else {
 		b.WriteString("- **Tool-less gateway execution**: You have NO CLI, shell, repository, log, or subagent tools available in this run. Base your review strictly on the deterministic snapshot and delta provided below.\n")
 		b.WriteString("- Do NOT invent or fabricate command outputs, file paths, logs, or issue/request keys that are not present in the snapshot. For checks requiring live CLI inspection that cannot be verified from the snapshot alone, mark their `check_results` entry as `skipped` or note the limitation honestly.\n")

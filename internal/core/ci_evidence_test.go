@@ -50,7 +50,7 @@ func TestCIEvidence(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID)
-	a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "main"}
+	a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "main"})
 
 	runJobs := map[int64][]map[string]any{}
 	job := func(task, run int64, name, event, ref, sha, title string, end time.Duration, log string) {
@@ -63,9 +63,9 @@ func TestCIEvidence(t *testing.T) {
 			VALUES (?, 'acme/app', ?, ?, 'ci.yml', ?, ?, ?, ?, ?, 'success', ?, ?)`, f.ID, task, run, name, event, ref, sha, tier,
 			e.clockNow().Add(end-time.Minute).UnixMilli(), e.clockNow().Add(end).UnixMilli())
 		runJobs[run] = append(runJobs[run], map[string]any{"id": 1000 + task, "run_id": 5000 + run, "name": name, "task_id": task, "status": "success"})
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/runs?run_number=%d&limit=1", run)] = map[string]any{"workflow_runs": []map[string]any{{"id": 5000 + run, "index_in_repo": run}}}
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/runs/%d/jobs", 5000+run)] = runJobs[run]
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/jobs/%d/logs", 1000+task)] = log
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/runs?run_number=%d&limit=1", run), map[string]any{"workflow_runs": []map[string]any{{"id": 5000 + run, "index_in_repo": run}}})
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/runs/%d/jobs", 5000+run), runJobs[run])
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/jobs/%d/logs", 1000+task), log)
 	}
 	file := func(hit byte) []testevidence.File {
 		return []testevidence.File{
@@ -114,12 +114,12 @@ func TestCIEvidence(t *testing.T) {
 		t.Error("the fourth lint log was read; after three without evidence it should be skipped")
 	}
 
-	n := len(a.got)
+	n := len(a.allCalls())
 	if err := e.s.readCIEvidence(e.ctx, f, "acme/app"); err != nil {
 		t.Fatal(err)
 	}
-	if len(a.got) != n {
-		t.Errorf("second pass made %d forge calls, want none", len(a.got)-n)
+	if got := len(a.allCalls()); got != n {
+		t.Errorf("second pass made %d forge calls, want none", got-n)
 	}
 
 	tests, err := e.s.CITests(e.ctx, e.admin, CITestsInput{Repo: "acme/app"})
@@ -267,22 +267,22 @@ func TestCIEvidenceBeforeRerun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "main"}
-	a.reply["GET /repos/acme/app/actions/runs?page=1&limit=50"] = map[string]any{"total_count": 2, "workflow_runs": []map[string]any{
+	a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "main"})
+	a.setReply("GET /repos/acme/app/actions/runs?page=1&limit=50", map[string]any{"total_count": 2, "workflow_runs": []map[string]any{
 		{"id": 77, "index_in_repo": 7, "commit_sha": "dddd444", "trigger_event": "pull_request", "prettyref": "feature", "title": "Try", "status": "failure", "stopped": "2026-11-07T11:50:00Z"},
 		{"id": 78, "index_in_repo": 8, "commit_sha": "dddd444", "trigger_event": "push", "prettyref": "main", "title": "Merge", "status": "failure", "stopped": "2026-11-07T11:51:00Z"},
-	}}
-	a.reply["GET /repos/acme/app/actions/runs/78/jobs"] = []map[string]any{
+	}})
+	a.setReply("GET /repos/acme/app/actions/runs/78/jobs", []map[string]any{
 		{"id": 711, "run_id": 78, "name": "backend shard (1)", "task_id": 81, "status": "failure"},
-	}
-	a.reply["GET /repos/acme/app/actions/jobs/711/logs"] = evidenceLog(t, &testevidence.Payload{V: 1, Shard: "1/2",
-		Tests: []testevidence.Test{{Package: "internal/x", Name: "TestFlaky", Outcome: "fail", Ms: 31}}})
-	a.reply["GET /repos/acme/app/actions/runs/77/jobs"] = []map[string]any{
+	})
+	a.setReply("GET /repos/acme/app/actions/jobs/711/logs", evidenceLog(t, &testevidence.Payload{V: 1, Shard: "1/2",
+		Tests: []testevidence.Test{{Package: "internal/x", Name: "TestFlaky", Outcome: "fail", Ms: 31}}}))
+	a.setReply("GET /repos/acme/app/actions/runs/77/jobs", []map[string]any{
 		{"id": 701, "run_id": 77, "name": "backend shard (1)", "task_id": 71, "status": "failure"},
 		{"id": 702, "run_id": 77, "name": "lint", "task_id": 72, "status": "success"},
-	}
-	a.reply["GET /repos/acme/app/actions/jobs/701/logs"] = evidenceLog(t, &testevidence.Payload{V: 1, Shard: "1/2",
-		Tests: []testevidence.Test{{Package: "internal/x", Name: "TestFlaky", Outcome: "fail", Ms: 30}}})
+	})
+	a.setReply("GET /repos/acme/app/actions/jobs/701/logs", evidenceLog(t, &testevidence.Payload{V: 1, Shard: "1/2",
+		Tests: []testevidence.Test{{Package: "internal/x", Name: "TestFlaky", Outcome: "fail", Ms: 30}}}))
 	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, status, started_at, ended_at)
 		VALUES (?, 'acme/app', 71, 7, 'ci.yml', 'backend shard (1)', 'pull_request', 'feature', 'dddd444', 'failure', 0, ?)`, f.ID, e.clockNow().Add(-10*time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
@@ -349,7 +349,7 @@ func TestCIEvidenceKindProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.reply["GET /repos/acme/app"] = map[string]any{"default_branch": "main"}
+	a.setReply("GET /repos/acme/app", map[string]any{"default_branch": "main"})
 	withEvidence := evidenceLog(t, &testevidence.Payload{V: 1, Shard: "1/1", Tests: []testevidence.Test{{Package: "internal/x", Name: "TestA", Outcome: "pass", Ms: 3}}})
 	job := func(task int64, end time.Duration, log string) {
 		t.Helper()
@@ -357,9 +357,9 @@ func TestCIEvidenceKindProbe(t *testing.T) {
 			VALUES (?, 'acme/app', ?, ?, 'ci.yml', 'backend shard (1)', 'pull_request', 'feature', 'eeee555', 'success', 0, ?)`, f.ID, task, task, e.clockNow().Add(end).UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/runs?run_number=%d&limit=1", task)] = map[string]any{"workflow_runs": []map[string]any{{"id": 5000 + task, "index_in_repo": task}}}
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/runs/%d/jobs", 5000+task)] = []map[string]any{{"id": 1000 + task, "run_id": 5000 + task, "name": "backend shard (1)", "task_id": task, "status": "success"}}
-		a.reply[fmt.Sprintf("GET /repos/acme/app/actions/jobs/%d/logs", 1000+task)] = log
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/runs?run_number=%d&limit=1", task), map[string]any{"workflow_runs": []map[string]any{{"id": 5000 + task, "index_in_repo": task}}})
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/runs/%d/jobs", 5000+task), []map[string]any{{"id": 1000 + task, "run_id": 5000 + task, "name": "backend shard (1)", "task_id": task, "status": "success"}})
+		a.setReply(fmt.Sprintf("GET /repos/acme/app/actions/jobs/%d/logs", 1000+task), log)
 	}
 	verdict := func(task int64) any {
 		t.Helper()

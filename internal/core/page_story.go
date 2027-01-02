@@ -178,17 +178,17 @@ func (s *Service) keepStory(ctx context.Context, t *tx, actor *Actor, id, now in
 // storyChain is the AI task that writes stories: its own, else the
 // automations' model. An error means a lookup failed and none was found:
 // that is not "no model is set up".
-func (s *Service) storyChain(ctx context.Context) (task string, ok bool, err error) {
+func (s *Service) storyChain(ctx context.Context) (chain []ChainModel, ok bool, err error) {
 	for _, task := range []string{storyTask, "automation"} {
-		chain, cerr := s.taskChain(ctx, task)
-		if cerr == nil && len(chain) > 0 {
-			return task, true, nil
+		c, cerr := s.taskChain(ctx, task)
+		if cerr == nil && len(c) > 0 {
+			return c, true, nil
 		}
 		if err == nil {
 			err = cerr
 		}
 	}
-	return "", false, err
+	return nil, false, err
 }
 
 // queueStory has the story model write a page's story in the background
@@ -304,7 +304,7 @@ func (s *Service) writeStory(ctx context.Context, id int64, force bool) error {
 	if !force && !storyWanted(pg) {
 		return nil
 	}
-	task, ok, err := s.storyChain(ctx)
+	chain, ok, err := s.storyChain(ctx)
 	if err != nil {
 		return err
 	}
@@ -320,7 +320,7 @@ func (s *Service) writeStory(ctx context.Context, id int64, force bool) error {
 		return err
 	}
 	var ans storyAnswer
-	model, err := s.runAI(ctx, task, storySystem, prompt, storySchema, &ans)
+	model, err := s.runAIWith(ctx, storyTask, chain, storySystem, prompt, storySchema, &ans)
 	if err != nil {
 		return err
 	}

@@ -345,7 +345,8 @@ func (c *StepCtx) runnerOwnerName(id int64) string {
 // the work, was the problem: a limit, an outage, a missing model or sign-in.
 var modelFailureWords = []string{"rate limit", "rate-limit", "429", "529", "quota", "usage limit", "overloaded", "model not found", "unknown model",
 	"model_not_found", "capacity", "insufficient", "credit balance", "billing", "isn't signed in", "not signed in", "ended without an answer",
-	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "resource_exhausted",
+	"too many requests", "temporarily unavailable", "context length", "context window", "reported an error", "opencode's model refused",
+	"no_model_at_bar", "nothing at the quality bar", "resource_exhausted",
 	"spend limit", "invalid model", "cannot use this model", "can't run a read-only job here"}
 
 // limitWords say a plan's or provider's usage limit stopped the job: what
@@ -391,6 +392,7 @@ type agentSpec struct {
 	Repo       *stepRepo
 	Base       string
 	Branch     string
+	Target     string // PR base branch for trusted pre-push & protected-path checks (WP-2709)
 	Push       bool
 	Permission string
 	Message    string
@@ -443,7 +445,7 @@ func (c *StepCtx) jobProject(r *stepRepo) (int64, error) {
 func (c *StepCtx) RunAgent(spec agentSpec) (*agentOutcome, error) {
 	var lastErr error
 	for i, m := range spec.Chain {
-		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: spec.Prompt, Repo: spec.Repo.cloneURL(), Base: spec.Base, Branch: spec.Branch,
+		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: spec.Prompt, Repo: spec.Repo.cloneURL(), Base: spec.Base, Branch: spec.Branch, Target: spec.Target,
 			Push: spec.Push, Permission: spec.Permission, CommitMessage: spec.Message, ProtectPaths: spec.Protect}
 		raw, _ := json.Marshal(in)
 		projectID, err := c.jobProject(spec.Repo)

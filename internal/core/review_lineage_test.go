@@ -124,7 +124,7 @@ func TestReviewLineageFixCommitCheckedOpensPinnedPR(t *testing.T) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = fixTime
 	})
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship for check = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for mark check.")
@@ -193,7 +193,7 @@ func TestReviewLineageHighFindingAdvancesToRound2WithLineageAndStep(t *testing.T
 		in.Message = ptrOf("Fixed concurrent merge update")
 		in.Summary = ptrOf("Fixed and shipped {task} in PR #{pr}.")
 	})
-	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship for check = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for mark check.")
@@ -288,7 +288,7 @@ func TestReviewLineageExternalPushAfterCheckFailsClosed(t *testing.T) {
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 10
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -337,7 +337,7 @@ func TestReviewLineageSonnetCarryAuditsAndMessageTask(t *testing.T) {
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA1
 		in.HeadTime = e.clockNow().Unix() + 5
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -407,7 +407,7 @@ func TestReviewLineageUnshippedPushBeforeCheckRunsFailsClosed(t *testing.T) {
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 10
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -457,7 +457,7 @@ func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
 		in.Ready = false
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 15
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -507,7 +507,7 @@ func TestReviewLineageTransientForgeErrorWhileWorkingRetriesViaSweep(t *testing.
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 15
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -570,7 +570,7 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	r1 := e.review("Merge loses an update")
 	e.mark(r1, "fixed")
 	res, err := e.ship(e.task.Key, ShipAuto)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")

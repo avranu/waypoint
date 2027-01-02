@@ -189,6 +189,69 @@ func TestClassifyRoundCarriedAndConflict(t *testing.T) {
 	}
 }
 
+// A stale RoundBase class from an earlier nothing-pushed round must not be
+// carried forward once the base branch turns green; otherwise subsequent
+// nothing-pushed rounds stay RoundBase and evade stalled()/assessorBlockedFor
+// parking (audit 6098.1, WP-2832).
+func TestCarriedRoundBaseReclassifiedWhenBaseTurnsGreen(t *testing.T) {
+	check := "ci / e2e shard 2 (push)"
+	rounds := []BabysitRound{
+		{
+			N:         1,
+			SHA:       "aaa",
+			Assessor:  true,
+			Class:     RoundNothingPushed,
+			WorkClass: RoundBase,
+			Checks:    []string{check},
+			Ledger:    []LedgerEntry{{ID: check, Kind: "check", Class: RoundBase, Why: "it fails on the base branch too"}},
+		},
+	}
+
+	// While the base is still red on that job, RoundBase stays carried.
+	stillRed, class := classifyRound(ledgerInput{
+		Head:    "aaa",
+		Rounds:  rounds,
+		Checks:  []ledgerCheck{{Name: check, Log: "FAIL"}},
+		BaseRed: map[string]bool{checkJob(check): true},
+	})
+	if class != RoundBase || len(stillRed) != 1 || stillRed[0].Class != RoundBase {
+		t.Fatalf("with base still red: class=%q entries=%+v, want RoundBase", class, stillRed)
+	}
+
+	// Once the base turns green, the check must be reclassified so a subsequent
+	// nothing-pushed round counts in stalled() and assessorBlockedFor().
+	recovered, class := classifyRound(ledgerInput{
+		Head:    "aaa",
+		Rounds:  rounds,
+		Checks:  []ledgerCheck{{Name: check, Log: "FAIL"}},
+		BaseRed: map[string]bool{},
+	})
+	if class != RoundCIConflict || len(recovered) != 1 || recovered[0].Class != RoundCIConflict {
+		t.Fatalf("after base turned green: class=%q entries=%+v, want RoundCIConflict", class, recovered)
+	}
+
+	next := BabysitRound{
+		N:         2,
+		SHA:       "aaa",
+		Assessor:  true,
+		Class:     RoundNothingPushed,
+		WorkClass: class,
+		Checks:    []string{check},
+		Ledger:    recovered,
+	}
+	b := &Babysit{Model: babysitModel, MaxRounds: babysitMaxRounds, MaxRepeats: babysitMaxRepeats, Round: 2, Rounds: append(rounds, next)}
+	if why := assessorBlockedFor(b, "aaa", &BabysitRound{Checks: []string{check}}, nil); why == "" {
+		t.Fatalf("expected assessorBlockedFor to block same head after reclassified nothing_pushed assessor round")
+	}
+	bNonAssessor := &Babysit{Model: babysitModel, MaxRounds: babysitMaxRounds, MaxRepeats: babysitMaxRepeats, Round: 2, Rounds: []BabysitRound{
+		{N: 1, SHA: "aaa", Class: RoundNothingPushed, WorkClass: RoundBase, Checks: []string{check}, Ledger: rounds[0].Ledger},
+		{N: 2, SHA: "aaa", Class: RoundNothingPushed, WorkClass: class, Checks: []string{check}, Ledger: recovered},
+	}}
+	if got := stalled(bNonAssessor); got != 1 {
+		t.Fatalf("expected stalled=1 after reclassified nothing_pushed round, got %d", got)
+	}
+}
+
 func TestBabysitPromptRepeatHistory(t *testing.T) {
 	pr := &PullRequest{Repo: "o/r", Number: 4, HeadRef: "b", HeadSHA: "ccc"}
 	b := &Babysit{MaxRounds: 5, Rounds: []BabysitRound{

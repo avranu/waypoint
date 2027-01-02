@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"golang.org/x/tools/go/analysis/multichecker"
 
@@ -18,7 +19,63 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "repo" {
 		os.Exit(repo(os.Args[2:]))
 	}
+	if rawTags, hasTags := extractTagsFlag(os.Args[1:]); hasTags {
+		tags := wplint.ParseBuildTags(rawTags)
+		wplint.SetFastTestBuildTags(tags)
+		// multichecker's analysisflags treats -tags as a deprecated no-op;
+		// propagate it via GOFLAGS so go/packages honors it for both non-test
+		// files and explicit -test=true runs as well.
+		tagFlag := "-tags=" + strings.Join(tags, ",")
+		if cur := strings.TrimSpace(os.Getenv("GOFLAGS")); cur != "" {
+			_ = os.Setenv("GOFLAGS", cur+" "+tagFlag)
+		} else {
+			_ = os.Setenv("GOFLAGS", tagFlag)
+		}
+	}
+	if !hasTestFlag(os.Args[1:]) {
+		// Default to -test=false with lightweight AST scanning for the three
+		// test-aware rules (corelayers, schemachain, testenv) so go/packages
+		// does not parse and type-check ~400k test lines twice (WP-2308).
+		wplint.SetFastTestScan(true)
+		args := make([]string, 0, len(os.Args)+1)
+		args = append(args, os.Args[0], "-test=false")
+		args = append(args, os.Args[1:]...)
+		os.Args = args
+	}
 	multichecker.Main(wplint.Analyzers...)
+}
+
+func hasTestFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-test" || a == "--test" || strings.HasPrefix(a, "-test=") || strings.HasPrefix(a, "--test=") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTagsFlag(args []string) (string, bool) {
+	var val string
+	var found bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case strings.HasPrefix(a, "-tags="):
+			val, found = strings.TrimPrefix(a, "-tags="), true
+		case strings.HasPrefix(a, "--tags="):
+			val, found = strings.TrimPrefix(a, "--tags="), true
+		case (a == "-tags" || a == "--tags") && i+1 < len(args):
+			i++
+			val, found = args[i], true
+		}
+	}
+	return val, found
 }
 
 func repo(args []string) int {

@@ -137,37 +137,107 @@ type ShippingRun struct {
 }
 
 // changesRequestedBy lists the people whose latest review of the pull
-// request asked for changes.
+// request asked for changes. Mirrored reviews are keyed by (relayed_from,
+// relay_author) so distinct source-forge reviewers never collapse onto the
+// shared mirror transport account; unattributed mirror transport rows
+// (relay_author=") are never attributed to the mirror account itself, and
+// source-forge listed agent accounts (user_id IS NULL, not mapped to a person)
+// are excluded just like native agent accounts while mapped people and
+// unmapped human reviewers hold merge fail-safely (WP-2705).
+//
+// A mirror row not yet attributed (recorded before WP-2705 stored relay
+// identity, or backfill still pending after a failed boot quarantine) is
+// attributed at read time from its stored relay header — the fallback
+// screenStoredTimelineBody uses — so a mapped person's request for changes
+// still holds the merge. Rows whose header does not parse (blank transport
+// rows) never hold anything, so they cannot wedge the gate.
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.kind FROM pr_events e
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.relay_author, e.relayed_from, e.kind, e.body, coalesce(fg.mirror_account, '') FROM pr_events e
 		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges fg ON fg.id = p.forge_id
 		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
-		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
-			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+		WHERE e.pr_id = ? AND e.actor != '' AND e.kind IN ('approved','changes_requested')
+			AND (e.bot = 0 OR (fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+				AND e.relay_author = ''))
+			AND CASE
+				WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+				THEN e.relay_author = ''
+					OR (e.relayed_from NOT IN ('', 'mirror')
+						AND (
+							EXISTS (
+								SELECT 1 FROM forge_people sfp
+								JOIN forges sg ON sg.id = sfp.forge_id
+								WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NOT NULL
+									AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+							)
+							OR NOT EXISTS (
+								SELECT 1 FROM forge_people sfp
+								JOIN forges sg ON sg.id = sfp.forge_id
+								WHERE sg.kind = e.relayed_from AND sfp.login = e.relay_author COLLATE NOCASE AND sfp.user_id IS NULL
+									AND (sg.mirror_account = '' OR lower(sg.mirror_account) != lower(sfp.login))
+							)
+						))
+				ELSE NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+			END
 		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	last := map[string]string{}
-	var order []string
+	type evRow struct {
+		actor, relayAuthor, relayedFrom, kind, body, mirror string
+	}
+	var evs []evRow
 	for rows.Next() {
-		var who, kind string
-		if err := rows.Scan(&who, &kind); err != nil {
+		var r evRow
+		if err := rows.Scan(&r.actor, &r.relayAuthor, &r.relayedFrom, &r.kind, &r.body, &r.mirror); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if _, ok := last[who]; !ok {
-			order = append(order, who)
+		evs = append(evs, r)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	last := map[string]string{}
+	display := map[string]string{}
+	var order []string
+	for _, r := range evs {
+		who := cmp(r.relayAuthor, r.actor)
+		source := r.relayedFrom
+		if r.relayAuthor == "" && r.mirror != "" && strings.EqualFold(r.actor, r.mirror) {
+			// Unattributed mirror row (regardless of relayed_from): attribute
+			// it from its stored header or ignore it (blank transport rows
+			// hold nothing and must never be attributed to the mirror itself).
+			author, parsedSource, ok := relayHeaderOf(r.body)
+			if !ok || author == "" {
+				continue
+			}
+			isBot, berr := s.relayedPREventBotErr(ctx, s.db.R, nil, parsedSource, author, true)
+			if berr != nil {
+				return nil, berr
+			}
+			if isBot {
+				continue
+			}
+			who, source = author, parsedSource
 		}
-		last[who] = kind
+		key := strings.ToLower(source) + "\x00" + strings.ToLower(who)
+		if _, ok := last[key]; !ok {
+			order = append(order, key)
+		}
+		display[key] = who
+		last[key] = r.kind
 	}
 	var out []string
-	for _, who := range order {
-		if last[who] == "changes_requested" {
-			out = append(out, who)
+	for _, key := range order {
+		if last[key] == "changes_requested" {
+			out = append(out, display[key])
 		}
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // readiness works out whether pr can be merged, from what Waypoint knows;
@@ -277,6 +347,10 @@ func (s *Service) readinessFor(ctx context.Context, pr *PullRequest, settle bool
 // them can still move the head. It notes on r what it learns besides (an
 // audit's note, when to look again).
 func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool, r *PRReadiness) ([]string, error) {
+	return s.reviewHoldsForLine(ctx, pr, settle, false, r)
+}
+
+func (s *Service) reviewHoldsForLine(ctx context.Context, pr *PullRequest, settle, skipAuditGoing bool, r *PRReadiness) ([]string, error) {
 	var reasons []string
 	no := func(format string, args ...any) { reasons = append(reasons, fmt.Sprintf(format, args...)) }
 	retry := func() {
@@ -314,6 +388,10 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	for _, p := range people {
 		no("%s asked for changes", p)
 	}
+	if pr.rereadComments {
+		no("review comments haven't been re-read from the forge after mirror screening")
+		retry()
+	}
 	undealt, err := s.undealtComments(ctx, pr)
 	if err != nil {
 		return nil, err
@@ -321,13 +399,17 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	if n := len(undealt); n > 0 {
 		no("%d review comment%s not dealt with", n, plural(n))
 	}
-	going, _, auditErr := s.auditGoingErr(ctx, pr.ID)
-	if auditErr != nil {
-		if readFault(auditErr) {
-			s.log.WarnContext(ctx, "read a pull request's running audits for its merge", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", auditErr)
+	var going int64
+	var auditErr error
+	if !skipAuditGoing {
+		going, _, auditErr = s.auditGoingErr(ctx, pr.ID)
+		if auditErr != nil {
+			if readFault(auditErr) {
+				s.log.WarnContext(ctx, "read a pull request's running audits for its merge", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", auditErr)
+			}
+			no("the running audits couldn't be read")
+			retry()
 		}
-		no("the running audits couldn't be read")
-		retry()
 	}
 	holds, note, err := s.auditHolds(ctx, pr.ID, going)
 	if err != nil {
@@ -365,10 +447,13 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 	} else if why != "" {
 		no("%s", why)
 	}
-	if why, err := s.mergeOverlapHold(ctx, pr); err != nil {
+	if why, ovWake, err := s.mergeOverlapHoldWake(ctx, pr); err != nil {
 		unread("read whether a PR overlap reconciliation holds this merge", "whether a PR overlap reconciliation holds it couldn't be read", err)
 	} else if why != "" {
 		no("%s", why)
+		if ovWake != nil && (r.wake == nil || ovWake.Before(*r.wake)) {
+			r.wake = ovWake
+		}
 	}
 	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil && (b.State == BabysitResting || b.State == BabysitWatching) && isBabysitQuotaWait(b.Wait) {
 		r.Notes = append(r.Notes, b.Wait)
@@ -874,11 +959,37 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 	return &MergeResult{Armed: true, Reasons: rd.Reasons}, nil
 }
 
+// isVerifiedLabelEditor reports whether login on f is a verified Waypoint
+// person (mapped in forge_people with user_id IS NOT NULL, active user, not
+// MirrorAccount, not a bot) who holds owner/editor authority on a project
+// attached to repo (WP-2708). Fails closed on missing or ambiguous identity.
+func (s *Service) isVerifiedLabelEditor(ctx context.Context, q queryer, f *Forge, repo, login string) (bool, error) {
+	login = strings.TrimSpace(login)
+	if f == nil || login == "" || isMirrorAccount(f, login) || isBotLogin(login) {
+		return false, nil
+	}
+	var ok bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM forge_people fp
+		JOIN users u ON u.id = fp.user_id
+		WHERE fp.forge_id = ? AND fp.login = ? COLLATE NOCASE AND fp.user_id IS NOT NULL AND u.disabled = 0
+		  AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_repos r
+			JOIN project_members m ON m.project_id = r.project_id
+			WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE AND m.user_id = u.id AND m.role IN ('owner', 'editor')
+		  ))
+	)`, f.ID, login, f.ID, repo).Scan(&ok)
+	return ok, err
+}
+
 // armByLabel arms (or disarms) a pull request by its `automerge` label, in
-// the transaction that recorded it.
-func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live bool) error {
+// the transaction that recorded it. Never arms outside PRs, forge-sync/pr/*
+// branches, mirror-authored PRs, or PRs whose automerge label adder cannot be
+// verified as a Waypoint project editor/owner (WP-2708).
+func (s *Service) armByLabel(ctx context.Context, t *tx, f *Forge, old, pr *PullRequest, fp *ForgePR, live bool) error {
 	labeled := live && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
-	has := labeled && !pr.Outside && pr.SupersededAt == nil
+	mirrored := pr.isMirrored() || isMirrorAccount(f, pr.forgeAuthor) || (fp != nil && isMirrorAccount(f, fp.Author))
+	has := labeled && !pr.Outside && !mirrored && pr.SupersededAt == nil
 	switch {
 	case !live && pr.ArmedAt != nil:
 		pr.ArmedAt = nil
@@ -888,6 +999,44 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		}
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
+		if fp == nil {
+			return nil
+		}
+		oldHasAutomerge := old != nil && slices.ContainsFunc(old.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+		switch fp.hookAction {
+		case "":
+		case "labeled":
+			if fp.addedLabel != "" && !strings.EqualFold(fp.addedLabel, automergeLabel) {
+				return nil
+			}
+		case "label_updated":
+			// Forgejo sends pull_request action="label_updated" with the full
+			// label list (often without a singular label field). Reject if
+			// another label was named, or if automerge was already present
+			// before this update (so editing an unrelated label can't arm a
+			// pre-existing unverified automerge label).
+			if fp.addedLabel != "" && !strings.EqualFold(fp.addedLabel, automergeLabel) {
+				return nil
+			}
+			if fp.addedLabel == "" && oldHasAutomerge {
+				return nil
+			}
+		case "opened":
+			if old != nil {
+				return nil
+			}
+		default:
+			return nil
+		}
+		verified, verr := s.isVerifiedLabelEditor(ctx, t, f, pr.Repo, fp.actor)
+		if verr != nil {
+			s.log.WarnContext(ctx, "armByLabel: verify label adder; failing closed", "pr", pr.ID, "actor", fp.actor, "err", verr)
+			return verr
+		}
+		if !verified {
+			s.log.InfoContext(ctx, "armByLabel: refused unverified automerge labeler", "pr", pr.ID, "actor", fp.actor, "action", fp.hookAction)
+			return nil
+		}
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			s.log.WarnContext(ctx, "armByLabel: read pre-PR review hold; failing closed", "pr", pr.ID, "err", cerr)
 			return cerr

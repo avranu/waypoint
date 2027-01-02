@@ -79,6 +79,7 @@ type PRSummary struct {
 	Agent       string     `json:"agent,omitempty"`
 	CIState     string     `json:"ci_state,omitempty"`
 	GateState   string     `json:"gate_state,omitempty"`
+	Urgent      bool       `json:"urgent,omitempty"`
 	Mergeable   *bool      `json:"mergeable,omitempty"`
 	OpenedAt    *time.Time `json:"opened_at,omitempty"`
 	Files       []string   `json:"files,omitempty"`
@@ -226,7 +227,9 @@ type Record struct {
 	OutcomeNote         string             `json:"outcome_note,omitempty"`
 	RequestID           int64              `json:"request_id,omitempty"`
 	Attempts            int                `json:"attempts"`
+	DeferCount          int                `json:"defer_count,omitempty"`
 	NextRetryAt         *time.Time         `json:"next_retry_at,omitempty"`
+	StageStartedAt      time.Time          `json:"stage_started_at,omitempty"`
 	CreatedAt           time.Time          `json:"created_at"`
 	UpdatedAt           time.Time          `json:"updated_at"`
 	ResolvedAt          *time.Time         `json:"resolved_at,omitempty"`

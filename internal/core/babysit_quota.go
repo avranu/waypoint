@@ -32,6 +32,25 @@ func isBabysitQuotaWait(wait string) bool {
 		strings.Contains(wait, earlyRoundHeldSep+babysitQuotaWaitPrefix)
 }
 
+// isAnyQuotaWait reports whether wait indicates any provider quota/usage-limit
+// hold (Claude, Antigravity/Gemini, OpenCode, or queued Claude runner hold).
+// Canonical case-insensitive classifier shared by merge-line yield, overlap
+// parent health checks, and periodic-review incident diagnostics (WP-2585,
+// WP-2589, 7262.14).
+func isAnyQuotaWait(wait string) bool {
+	if wait == "" {
+		return false
+	}
+	if isBabysitQuotaWait(wait) {
+		return true
+	}
+	lower := strings.ToLower(wait)
+	return strings.Contains(lower, "held for claude quota") ||
+		strings.Contains(lower, "usage limit") ||
+		strings.Contains(lower, "quota is") ||
+		strings.Contains(lower, "quotas are")
+}
+
 // babysitQuotaWaitText formats a human-readable wait message for a babysit
 // deferred by a Claude quota hold.
 func babysitQuotaWaitText(h *claudeQuotaHold, now time.Time) string {
@@ -256,6 +275,37 @@ func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
 		}
 	}
 	_ = rows.Close()
+	for _, prID := range prs {
+		s.nudgeBabysit(prID, false)
+	}
+}
+
+// wakeLimitWaitingBabysits nudges active babysits owned by ownerID that hold
+// a CLI usage-limit backoff in cli_limits (any provider pool), so an unexpected
+// mid-period quota reset resumes them immediately (WP-2998).
+func (s *Service) wakeLimitWaitingBabysits(ctx context.Context, ownerID int64) {
+	if ownerID == 0 {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits
+		WHERE owner_id = ? AND ended_at IS NULL AND coalesce(job_id, 0) = 0
+		  AND cli_limits != '' AND cli_limits != '{}'`, ownerID)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read limit-waiting babysits to wake", "owner", ownerID, "err", err)
+		}
+		return
+	}
+	var prs []int64
+	for rows.Next() {
+		var prID int64
+		if rows.Scan(&prID) == nil {
+			prs = append(prs, prID)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "read limit-waiting babysits to wake", "owner", ownerID, "err", err)
+	}
 	for _, prID := range prs {
 		s.nudgeBabysit(prID, false)
 	}

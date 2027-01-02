@@ -167,8 +167,38 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		_, err := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET state = ?, note = ?, written_at = ? WHERE id = ?`, state, note, s.nowMS(), id)
 		return err
 	}
-	if s.prBodyMode(ctx) == PRBodyTemplate {
+	recordTry := func(err error) error {
+		tries++
+		if tries >= prBodyTries {
+			_, err2 := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET tries = ?, state = 'failed', note = ?, written_at = ? WHERE id = ?`, tries, excerpt(err.Error(), 300), s.nowMS(), id)
+			return err2
+		}
+		_, err2 := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET tries = ?, note = ? WHERE id = ? AND state = 'pending'`, tries, excerpt(err.Error(), 300), id)
+		return err2
+	}
+	mode := s.prBodyMode(ctx)
+	if mode == PRBodyTemplate {
 		return finish("skipped", "descriptions are set to template: no model asked")
+	}
+	if mode == PRBodyModel {
+		if note := s.prBodyAgeNote(created); note != "" {
+			return finish("skipped", note)
+		}
+		if note := prBodySummaryAnchorNote(body, summary); note != "" {
+			return finish("skipped", note)
+		}
+		pr, perr := s.prByID(ctx, s.db.R, prID)
+		if perr != nil {
+			if errors.Is(perr, ErrNotFound) {
+				return finish("skipped", "not published: "+perr.Error())
+			}
+			// Count transient/DB read errors toward prBodyTries so a broken
+			// row cannot starve the LIMIT 3 pending queue forever (Audit #5629.5).
+			return recordTry(perr)
+		}
+		if note := prBodyStateNote(pr); note != "" {
+			return finish("skipped", note)
+		}
 	}
 	chain := s.prBodyChain(ctx)
 	if len(chain) == 0 {
@@ -193,13 +223,7 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		if errors.As(err, &wait) {
 			return nil
 		}
-		tries++
-		if tries >= prBodyTries {
-			_, err2 := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET tries = ?, state = 'failed', note = ?, written_at = ? WHERE id = ?`, tries, excerpt(err.Error(), 300), s.nowMS(), id)
-			return err2
-		}
-		_, err2 := s.db.W.ExecContext(ctx, `UPDATE pr_bodies SET tries = ?, note = ? WHERE id = ? AND state = 'pending'`, tries, excerpt(err.Error(), 300), id)
-		return err2
+		return recordTry(err)
 	}
 	ms := time.Since(start).Milliseconds()
 	got := cleanPRSummary(ans.Summary)
@@ -217,8 +241,8 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 		return nil
 	}
 	var note string
-	if n := strings.Count(body, summary); summary == "" || n != 1 {
-		note = "not published: the Summary text isn't found once in the description"
+	if n := prBodySummaryAnchorNote(body, summary); n != "" {
+		note = n
 	} else {
 		note = s.publishPRBody(ctx, prID, created, body, strings.Replace(body, summary, got, 1), missing)
 	}
@@ -230,21 +254,42 @@ func (s *Service) writePRBody(ctx context.Context, id int64) error {
 	return err
 }
 
+func (s *Service) prBodyAgeNote(created int64) string {
+	if s.nowMS()-created > prBodyPublishWithin.Milliseconds() {
+		return "not published: written too long after the pull request opened"
+	}
+	return ""
+}
+
+func prBodyStateNote(pr *PullRequest) string {
+	if pr.State != "open" && pr.State != "draft" {
+		return "not published: the pull request is " + pr.State
+	}
+	return ""
+}
+
+func prBodySummaryAnchorNote(body, summary string) string {
+	if summary == "" || strings.Count(body, summary) != 1 {
+		return "not published: the Summary text isn't found once in the description"
+	}
+	return ""
+}
+
 // publishPRBody puts the model's description on the forge; what it says is
 // why it didn't ("" when it did).
 func (s *Service) publishPRBody(ctx context.Context, prID, created int64, opened, body string, missing []string) string {
-	switch {
-	case len(missing) > 0:
+	if len(missing) > 0 {
 		return "not published: it names what the inputs don't (" + strings.Join(missing, ", ") + ")"
-	case s.nowMS()-created > prBodyPublishWithin.Milliseconds():
-		return "not published: written too long after the pull request opened"
+	}
+	if note := s.prBodyAgeNote(created); note != "" {
+		return note
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return "not published: " + err.Error()
 	}
-	if pr.State != "open" && pr.State != "draft" {
-		return "not published: the pull request is " + pr.State
+	if note := prBodyStateNote(pr); note != "" {
+		return note
 	}
 	g, ok := s.Forges.(ForgePRs)
 	ed, ok2 := s.Forges.(ForgePREditor)

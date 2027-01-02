@@ -110,11 +110,13 @@ func checkOps(t *testing.T, a, b []string) []diffOp {
 // Past the edit cap the middle is split on lines unique to both sides, so
 // lines the two share are still context and the counts are the real change.
 func TestUnifiedPastTheEditCap(t *testing.T) {
+	half := maxEdits/2 + 250
+	n := half * 2
 	a := []string{"head\n"}
 	b := []string{"head\n"}
-	a = append(a, numbered("old", 0, 2000)...)
-	b = append(b, numbered("new", 0, 1000)...)
-	b = append(b, numbered("old", 0, 1000)...)
+	a = append(a, numbered("old", 0, n)...)
+	b = append(b, numbered("new", 0, half)...)
+	b = append(b, numbered("old", 0, half)...)
 	a = append(a, "tail\n")
 	b = append(b, "tail\n")
 	checkOps(t, a, b)
@@ -128,8 +130,8 @@ func TestUnifiedPastTheEditCap(t *testing.T) {
 			minus++
 		}
 	}
-	if add != plus || del != minus || add != 1000 || del != 1000 {
-		t.Fatalf("counts +%d -%d, the diff shows +%d -%d; want +1000 -1000", add, del, plus, minus)
+	if add != plus || del != minus || add != half || del != half {
+		t.Fatalf("counts +%d -%d, the diff shows +%d -%d; want +%d -%d", add, del, plus, minus, half, half)
 	}
 	if strings.Contains(d, "-head") || strings.Contains(d, "-tail") {
 		t.Fatal("the shared ends should stay context")
@@ -139,26 +141,29 @@ func TestUnifiedPastTheEditCap(t *testing.T) {
 // No line is common to both sides: nothing to anchor on, so the middle is
 // replaced whole, and the diff is still valid.
 func TestPastTheCapNoAnchors(t *testing.T) {
-	a := append([]string{"head\n"}, numbered("old", 0, 2000)...)
-	b := append([]string{"head\n"}, numbered("new", 0, 2000)...)
+	n := maxEdits + 500
+	a := append([]string{"head\n"}, numbered("old", 0, n)...)
+	b := append([]string{"head\n"}, numbered("new", 0, n)...)
 	ops := checkOps(t, a, b)
-	if p, m := count(ops); p != 2000 || m != 2000 {
-		t.Fatalf("+%d -%d, want +2000 -2000", p, m)
+	if p, m := count(ops); p != n || m != n {
+		t.Fatalf("+%d -%d, want +%d -%d", p, m, n, n)
 	}
 }
 
 // Anchors exist but the gap between two of them is itself past the cap and
 // has no anchor: that gap is replaced, the rest is still matched.
 func TestPastTheCapOneGapStillOver(t *testing.T) {
+	gap := maxEdits + 500
 	a := append(numbered("x", 0, 10), "anchor\n")
 	b := append(numbered("y", 0, 10), "anchor\n")
-	a = append(a, numbered("old", 0, 2000)...)
-	b = append(b, numbered("new", 0, 2000)...)
+	a = append(a, numbered("old", 0, gap)...)
+	b = append(b, numbered("new", 0, gap)...)
 	a = append(a, "anchor2\n", "z\n")
 	b = append(b, "anchor2\n", "w\n")
 	ops := checkOps(t, a, b)
-	if p, m := count(ops); p != 2011 || m != 2011 {
-		t.Fatalf("+%d -%d, want +2011 -2011", p, m)
+	want := gap + 11
+	if p, m := count(ops); p != want || m != want {
+		t.Fatalf("+%d -%d, want +%d -%d", p, m, want, want)
 	}
 	ctx := 0
 	for _, op := range ops {
@@ -182,7 +187,8 @@ func TestPastTheCapRepeatedLinesOnly(t *testing.T) {
 		}
 		return out
 	}
-	a, b := gen(4000), gen(4000)
+	n := maxEdits*2 + 1000
+	a, b := gen(n), gen(n)
 	ops := checkOps(t, a, b)
 	if len(uniqueAnchors(a, b)) != 0 {
 		t.Fatal("expected no anchors")
@@ -197,7 +203,8 @@ func TestPastTheCapRepeatedLinesOnly(t *testing.T) {
 func TestPastTheCapReconstructs(t *testing.T) {
 	r := rand.New(rand.NewSource(11))
 	for round := 0; round < 6; round++ {
-		a := numbered("line", 0, 3000+r.Intn(3000))
+		base := maxEdits * 2
+		a := numbered("line", 0, base+r.Intn(base))
 		for i := 0; i < 200; i++ { // repeated lines
 			a[r.Intn(len(a))] = "dup\n"
 		}
@@ -238,7 +245,7 @@ func nested(layers, n int) (a, b []string) {
 // However deeply anchors nest, a piece is split at most maxSplits times, so
 // the capped search isn't rerun on the same lines once per layer.
 func TestPastTheCapNestedAnchors(t *testing.T) {
-	a, b := nested(400, 2000)
+	a, b := nested(400, maxEdits+500)
 	ops := checkOps(t, a, b)
 	// Each split keeps its anchor and the shared line in the gap before it.
 	p, m := count(ops)

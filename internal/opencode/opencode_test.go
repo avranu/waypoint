@@ -56,3 +56,23 @@ func TestIsOpenLLMsVirtualRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestIsGo(t *testing.T) {
+	for model, want := range map[string]bool{
+		"opencode-go/muse-ember-1.1":      true,
+		" OpenCode-Go/deepseek-v4.1 ":     true,
+		"opencode-go/":                    false,
+		"opencode-go/   ":                 false,
+		"opencode-go / muse-ember-1.1":    false,
+		"opencode-go/ muse-ember-1.1":     false,
+		"":                                false,
+		"opencode/beam-free":              false,
+		"openllms/free":                   false,
+		"openllms/opencode-go/muse-ember": false,
+		"openrouter/deepseek/deepseek-v4": false,
+	} {
+		if got := IsGo(model); got != want {
+			t.Errorf("IsGo(%q) = %v, want %v", model, got, want)
+		}
+	}
+}

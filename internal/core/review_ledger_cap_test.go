@@ -130,7 +130,7 @@ func TestWP2121InterruptedRoundPreservesLedgerWithoutInflatingLoop(t *testing.T)
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 10
-	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+	}); err != nil || !e.heldForCheck(res) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
@@ -222,7 +222,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal(err)
 		}
 		// Must NOT skip checkMarks at cap!
-		if res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+		if res.Pull != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship skipped checkMarks: %+v", res)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -315,8 +315,13 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal(err)
 		}
 		prRow.Labels = []string{automergeLabel}
+		f, ferr := e.s.forgeByID(e.ctx, prRow.ForgeID)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		e.exec(`INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'me', ?)`, f.ID, e.admin.User.ID)
 		if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-			return e.s.armByLabel(e.ctx, t, prRow, true)
+			return e.s.armByLabel(e.ctx, t, f, prRow, prRow, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -404,7 +409,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
-		}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		}); err != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -484,7 +489,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		})
-		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || !e.heldForCheck(res) {
 			t.Fatalf("initial ship = %+v, %v", res, err)
 		}
 		e.stopWith("Waiting for check.")
@@ -537,7 +542,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		})
-		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+		if err != nil || res.Pull != nil || !e.heldForCheck(res) {
 			t.Fatalf("cap round ship = %+v, %v; want held for checkMarks", res, err)
 		}
 		e.stopWith("Waiting for cap round check.")
@@ -725,7 +730,7 @@ func TestWP2121UpheldRejectionsStayVerifiedAndRetainedWhenAnotherMarkDisputed(t 
 		t.Fatal(err)
 	}
 	res, err := e.ship(e.task.Key, ShipPR)
-	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+	if err != nil || !e.heldForCheck(res) {
 		t.Fatalf("round 1 ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -430,14 +431,29 @@ func readJSON(path string, v any) error {
 // writeJSON saves atomically with owner-only permissions (it may hold a
 // token). A symlinked file (dotfile managers) is written through the link.
 func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeJSONBytes(path, b)
+}
+
+// writeCompactJSON saves v as compact JSON (no indentation) atomically with
+// owner-only permissions, for large machine-written state files such as
+// usage-state.json.
+func writeCompactJSON(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeJSONBytes(path, b)
+}
+
+func writeJSONBytes(path string, b []byte) error {
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		path = target
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
@@ -457,6 +473,136 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+const (
+	// staleTempMaxAge is well past any hook or CLI write timeout so in-flight
+	// atomic .tmp-* files are never touched, while SIGKILLed leftovers are
+	// reclaimed on the next hourly sweep.
+	staleTempMaxAge = time.Hour
+	// staleTempSweepEvery amortizes directory scans to at most once per hour.
+	staleTempSweepEvery = time.Hour
+	tmpSweepStampFile   = "tmp-sweep.stamp"
+	tmpSweepLockFile    = "tmp-sweep.lock"
+	tmpSweepLockStale   = 2 * time.Minute
+)
+
+// sweepWindowDue reports whether a periodic maintenance sweep guarded by stamp
+// is due at now. A future stamp mtime (clock skew) is treated as due so the
+// window cannot stall indefinitely.
+func sweepWindowDue(stamp string, now time.Time, interval time.Duration) bool {
+	if fi, err := os.Stat(stamp); err == nil {
+		if age := now.Sub(fi.ModTime()); age >= 0 && age < interval {
+			return false
+		}
+	}
+	return true
+}
+
+// recordSweepWindow records a completed sweep at now in stamp.
+func recordSweepWindow(stamp string, now time.Time) {
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o700); err != nil {
+		return
+	}
+	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(now.UnixMilli(), 10)), 0o600); err != nil {
+		return
+	}
+	_ = os.Chtimes(stamp, now, now)
+}
+
+// tryLockAt takes a lock file without waiting, treating an existing lock whose
+// mtime is older than stale relative to now as abandoned. The returned unlock
+// removes the lock only if its nonce still matches.
+func tryLockAt(path string, now time.Time, stale time.Duration) (unlock func(), ok bool) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, false
+	}
+	for range 2 {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- our own lock file
+		if err == nil {
+			nonce := newNonce()
+			_, werr := f.WriteString(nonce)
+			_ = f.Close()
+			if werr != nil {
+				_ = os.Remove(path)
+				return nil, false
+			}
+			return func() {
+				if b, err := os.ReadFile(path); err == nil && string(b) == nonce { // #nosec G304 -- our own lock file
+					_ = os.Remove(path)
+				}
+			}, true
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, false
+		}
+		fi, serr := os.Lstat(path)
+		if serr != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) <= stale {
+			return nil, false
+		}
+		_ = os.Remove(path)
+	}
+	return nil, false
+}
+
+// maybeSweepTempFiles removes orphaned .tmp-* files older than staleTempMaxAge
+// in c.dir and its burn/, nudge/, and posted-taken/ subdirectories, rate-limited
+// to once per staleTempSweepEvery via a stamp file in c.dir.
+func (c *cli) maybeSweepTempFiles(now time.Time) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	if _, err := os.Stat(c.dir); err != nil {
+		return
+	}
+	stamp := filepath.Join(c.dir, tmpSweepStampFile)
+	if !sweepWindowDue(stamp, now, staleTempSweepEvery) {
+		return
+	}
+	unlock, ok := tryLockAt(filepath.Join(c.dir, tmpSweepLockFile), now, tmpSweepLockStale)
+	if !ok {
+		return
+	}
+	defer unlock()
+	if !sweepWindowDue(stamp, now, staleTempSweepEvery) {
+		return
+	}
+	c.sweepTempFiles(now)
+	recordSweepWindow(stamp, now)
+}
+
+func (c *cli) sweepTempFiles(now time.Time) {
+	if c == nil || c.dir == "" {
+		return
+	}
+	for _, dir := range []string{
+		c.dir,
+		filepath.Join(c.dir, "burn"),
+		filepath.Join(c.dir, "nudge"),
+		filepath.Join(c.dir, "posted-taken"),
+	} {
+		sweepTempDir(dir, now, staleTempMaxAge)
+	}
+}
+
+func sweepTempDir(dir string, now time.Time, maxAge time.Duration) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".tmp-") || e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
 }
 
 // cli carries settings and output for one invocation.
@@ -625,33 +771,39 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 		change(&c.state)
 		return nil
 	}
-	unlock, err := lockFileWithin(filepath.Join(c.dir, "state.lock"), wait)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	path := filepath.Join(c.dir, "state.json")
-	var s State
-	if err := readJSON(path, &s); err != nil && !errors.Is(err, os.ErrNotExist) {
-		if mustRead {
+	err := func() error {
+		unlock, err := lockFileWithin(filepath.Join(c.dir, "state.lock"), wait)
+		if err != nil {
 			return err
 		}
-		var syn *json.SyntaxError
-		var typ *json.UnmarshalTypeError
-		if !errors.As(err, &syn) && !errors.As(err, &typ) {
-			return err
+		defer unlock()
+		path := filepath.Join(c.dir, "state.json")
+		var s State
+		if err := readJSON(path, &s); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if mustRead {
+				return err
+			}
+			var syn *json.SyntaxError
+			var typ *json.UnmarshalTypeError
+			if !errors.As(err, &syn) && !errors.As(err, &typ) {
+				return err
+			}
+			if berr := setBadStateAside(path); berr != nil {
+				return berr
+			}
+			s = State{}
 		}
-		if berr := setBadStateAside(path); berr != nil {
-			return berr
-		}
-		s = State{}
+		change(&s)
+		s.pruneGoneClaims()
+		c.stateMu.Lock()
+		c.state = s
+		c.stateMu.Unlock()
+		return writeJSON(path, s)
+	}()
+	if err == nil {
+		c.maybeSweepTempFiles(time.Now())
 	}
-	change(&s)
-	s.pruneGoneClaims()
-	c.stateMu.Lock()
-	c.state = s
-	c.stateMu.Unlock()
-	return writeJSON(path, s)
+	return err
 }
 
 // setBadStateAside saves a corrupt state.json as state.json.bad before a fresh
@@ -802,8 +954,9 @@ func detectHarness(getenv func(string) string) string {
 
 var configCmd = &command{
 	name: "config", group: "Setup", args: "[get KEY | set KEY [VALUE]]",
-	summary: "show or change settings",
-	about: `Settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+	summary: "local CLI settings (same as wp settings cli)",
+	about: `Local CLI settings live in config.json in your config directory (WAYPOINT_CONFIG_DIR).
+For project settings (or both together), use "wp settings".
 Keys:
   server   the Waypoint URL (changing it forgets the token)
   token    the API token (wp auth login sets it)
@@ -817,8 +970,8 @@ No arguments shows them all.`,
 
 func init() {
 	configCmd.subs = []*command{
-		{name: "get", args: "KEY", summary: "print one setting", examples: []string{"wp config get project"}, run: configGet},
-		{name: "set", args: "KEY [VALUE]", summary: "change a setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
+		{name: "get", args: "KEY", summary: "print one local CLI setting", examples: []string{"wp config get project"}, run: configGet},
+		{name: "set", args: "KEY [VALUE]", summary: "change a local CLI setting (no VALUE clears it)", examples: []string{"wp config set project APP", "wp config set agent anthropic/claude-opus-5-5"}, run: configSet},
 		{name: "server", args: "URL", summary: "set the server (same as set server URL)", examples: []string{"wp config server https://waypoint.example.com"}, hidden: true,
 			run: func(c *cli, args []string) error { return configSet(c, append([]string{"server"}, args...)) }},
 		{name: "doctor", summary: "the same as wp setup doctor", hidden: true, run: setupDoctorCmd.run},
@@ -833,6 +986,9 @@ func configShow(c *cli, args []string) error {
 	}
 	if len(pos) > 0 {
 		return c.usage("no config command %q", pos[0])
+	}
+	if c.asJSON {
+		return c.emitValue(c.cliConfigPayload())
 	}
 	fmt.Fprintf(c.out, "config: %s\n", filepath.Join(c.dir, "config.json"))
 	fmt.Fprintf(c.out, "server:  %s\n", orDash(c.server()))
@@ -850,12 +1006,7 @@ func configGet(c *cli, args []string) error {
 	if len(pos) != 1 {
 		return c.usage("expected one KEY: %s", strings.Join(configKeys, ", "))
 	}
-	v, err := c.getConfig(pos[0])
-	if err != nil {
-		return err
-	}
-	c.println(v)
-	return nil
+	return c.emitCLIGet(pos[0])
 }
 
 func configSet(c *cli, args []string) error {
@@ -881,13 +1032,14 @@ func (c *cli) getConfig(key string) (string, error) {
 	case "project":
 		return c.cfg.Project, nil
 	case "agent":
-		return c.agentID(), nil
+		return c.agentHeader(), nil
 	}
 	return "", c.usage("keys are %s", strings.Join(configKeys, ", "))
 }
 
 func (c *cli) setConfig(key, value string) error {
 	value = strings.TrimSpace(value)
+	tokenCleared := false
 	switch key {
 	case "server":
 		value = strings.TrimRight(value, "/")
@@ -896,13 +1048,14 @@ func (c *cli) setConfig(key, value string) error {
 		}
 		if value != c.cfg.Server && c.cfg.Token != "" {
 			c.cfg.Token = ""
-			defer c.println("Forgot the token for the old server; run wp auth login.")
+			tokenCleared = true
 		}
 		c.cfg.Server = value
 	case "token":
 		c.cfg.Token = value
 	case "project":
-		c.cfg.Project = strings.ToUpper(value)
+		value = strings.ToUpper(value)
+		c.cfg.Project = value
 	case "agent":
 		c.cfg.Agent = value
 	default:
@@ -911,10 +1064,29 @@ func (c *cli) setConfig(key, value string) error {
 	if err := c.saveConfig(); err != nil {
 		return err
 	}
-	if key == "token" {
-		value = maskToken(value)
+	if c.asJSON {
+		jsonVal := value
+		out := map[string]any{
+			"scope":         "cli",
+			"key":           key,
+			"value":         jsonVal,
+			"token_cleared": tokenCleared,
+			"config_path":   filepath.Join(c.dir, "config.json"),
+		}
+		if key == "token" {
+			out["value"] = maskTokenJSON(value)
+			out["token_set"] = value != ""
+		}
+		return c.emitValue(out)
 	}
-	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(value))
+	shown := value
+	if key == "token" {
+		shown = maskToken(value)
+	}
+	fmt.Fprintf(c.out, "%s = %s\n", key, orDash(shown))
+	if tokenCleared {
+		c.println("Forgot the token for the old server; run wp auth login.")
+	}
 	return nil
 }
 
@@ -928,6 +1100,18 @@ func orDash(s string) string {
 func maskToken(t string) string {
 	if len(t) <= 12 {
 		return orDash(t)
+	}
+	return t[:12] + "…"
+}
+
+// maskTokenJSON masks tokens for JSON responses while preserving "" for unset
+// tokens (instead of text-display "-").
+func maskTokenJSON(t string) string {
+	if t == "" {
+		return ""
+	}
+	if len(t) <= 12 {
+		return t
 	}
 	return t[:12] + "…"
 }

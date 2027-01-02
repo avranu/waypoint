@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -518,8 +519,10 @@ func TestPROverlapStaleReopenAndDiffErrorHandling(t *testing.T) {
 		df := &overlapErrDiffForge{shipForge: be.sg, failDiff: &failDiff}
 		be.s.Forges = df
 
-		nonConflictA := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func a() {}\n"
-		nonConflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -50,2 +50,3 @@\n+func b() {}\n"
+		nonConflictA := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func a() {}\n" +
+			"diff --git a/internal/df2.go b/internal/df2.go\n--- a/internal/df2.go\n+++ b/internal/df2.go\n@@ -1,2 +1,3 @@\n+func a2() {}\n"
+		nonConflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -50,2 +50,3 @@\n+func b() {}\n" +
+			"diff --git a/internal/df2.go b/internal/df2.go\n--- a/internal/df2.go\n+++ b/internal/df2.go\n@@ -50,2 +50,3 @@\n+func b2() {}\n"
 		conflictB := "diff --git a/internal/df.go b/internal/df.go\n--- a/internal/df.go\n+++ b/internal/df.go\n@@ -1,2 +1,3 @@\n+func conflict() {}\n"
 		setOverlapDiff(be, "264aaa", nonConflictA)
 		setOverlapDiff(be, "265bbb", nonConflictB)
@@ -1306,12 +1309,17 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 
 	// Barrier inside PRDiff so BOTH dispatches pass the pre-I/O activePROverlapFor
 	// check simultaneously before entering the enqueue+commit section.
+	// Respect ctx.Done() and select on errCh + a bounded deadline so an early
+	// return or slow -race CI run fails fast instead of deadlocking for 30m (WP-2761).
 	be.runnerOnline()
 	seen311 := make(chan struct{})
 	seen312 := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
 	hf.mu.Lock()
-	hf.onDiff = func(sha string) {
+	hf.onDiffCtx = func(ctx context.Context, sha string) {
 		switch sha {
 		case "311bbb":
 			select {
@@ -1319,24 +1327,54 @@ func TestPROverlapConcurrentDispatchPerPRExclusivity(t *testing.T) {
 			default:
 				close(seen311)
 			}
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
 		case "312ccc":
 			select {
 			case <-seen312:
 			default:
 				close(seen312)
 			}
-			<-release
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
 		}
 	}
 	hf.mu.Unlock()
 
+	dispatchCtx, cancelDispatch := context.WithCancel(be.ctx)
+	var wg sync.WaitGroup
 	errCh := make(chan error, 2)
-	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAB) }()
-	go func() { errCh <- be.s.dispatchPROverlapReconcile(be.ctx, idAC) }()
-	<-seen311
-	<-seen312
-	close(release)
+	wg.Add(2)
+	go func() { defer wg.Done(); errCh <- be.s.dispatchPROverlapReconcile(dispatchCtx, idAB) }()
+	go func() { defer wg.Done(); errCh <- be.s.dispatchPROverlapReconcile(dispatchCtx, idAC) }()
+	defer func() {
+		cancelDispatch()
+		closeRelease()
+		wg.Wait()
+	}()
+	waitSeen := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case err := <-errCh:
+			cancelDispatch()
+			closeRelease()
+			t.Fatalf("dispatchPROverlapReconcile exited before reaching %s barrier: err=%v", name, err)
+		case <-timer.C:
+			cancelDispatch()
+			closeRelease()
+			t.Fatalf("timed out waiting for %s PRDiff barrier", name)
+		}
+	}
+	waitSeen("311bbb", seen311)
+	waitSeen("312ccc", seen312)
+	closeRelease()
 	for range 2 {
 		if err := <-errCh; err != nil {
 			t.Fatalf("dispatchPROverlapReconcile: %v", err)
@@ -1431,9 +1469,9 @@ func TestPROverlapStage1DiffFetchErrorDefersInsteadOfBlindDispatch(t *testing.T)
 }
 
 // 5525.7: When applyHeld defers a verified (or approved) protected-file push
-// because an overlap reconciliation job is active, heldWait must preserve
-// "waiting for PR overlap reconciliation" instead of overwriting it with
-// "owner's access can't be read".
+// because a Stage-2 overlap apply job is active on the PR's branch, heldWait
+// must preserve "waiting for PR overlap reconciliation" instead of overwriting
+// it with "owner's access can't be read".
 func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 	be := newOverlapEnv(t)
 	be.runnerOnline()
@@ -1450,8 +1488,28 @@ func TestPROverlapBabysitHeldWaitNotOverwritten(t *testing.T) {
 		be.pullHook("opened", p)
 		be.s.Wait()
 	}
-	if len(overlapReconcileJobs(t, be)) != 1 {
-		t.Fatal("expected active overlap reconciliation job on #316/#317")
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Stage-1 overlap reconciliation job on #316/#317, got %d", len(jobs))
+	}
+	// Transition to Stage-2 apply targeting #316 (stacked onto #317).
+	be.endRound(jobs[0], "done", "", map[string]any{
+		"structured": PROverlapDecision{
+			Action:           PROverlapActionStack,
+			ParentPRNumber:   317,
+			ChildPRNumber:    316,
+			GoalAlignment:    "stack #316 onto #317",
+			ArchitecturePlan: "stack #316 onto #317",
+			Summary:          "Stack #316 onto #317.",
+		},
+		"pushed": false,
+	})
+	got := overlapReconcileJobs(t, be)
+	if len(got) != 2 {
+		t.Fatalf("expected Stage-2 apply job targeting #316, got %d overlap jobs", len(got))
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, got[1]); err != nil {
+		t.Fatal(err)
 	}
 
 	pr := be.pr(316)

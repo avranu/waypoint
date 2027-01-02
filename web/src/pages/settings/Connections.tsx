@@ -3,10 +3,17 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bot, CalendarDays, ExternalLink, RefreshCw, Terminal } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q } from '@/lib/queries'
+import {
+  connectCommand,
+  defaultInstallPlatform,
+  installCLICommand,
+  type InstallPlatform,
+} from '@/lib/runners'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
 import { Field, Input } from '@/components/ui/input'
 import { Section, Skeleton } from '@/components/ui/misc'
+import { SegmentedControl } from '@/components/ui/segmented'
 import { toast, toastError } from '@/components/ui/toast'
 import { CopyField, Help, Steps } from './common'
 
@@ -111,6 +118,7 @@ function CalendarSection() {
 
 function CLISection() {
   const origin = window.location.origin
+  const [os, setOS] = useState<InstallPlatform>(defaultInstallPlatform)
   return (
     <Section
       title={
@@ -118,26 +126,43 @@ function CLISection() {
           <Terminal className="size-4 text-subtle" /> Command line
         </span>
       }
+      actions={
+        <SegmentedControl
+          label="Install shell"
+          value={os}
+          onChange={setOS}
+          textFrom="always"
+          options={[
+            { value: 'unix', label: 'Linux / macOS', icon: null },
+            { value: 'windows', label: 'Windows', icon: null },
+          ]}
+        />
+      }
       helpId="settings:cli"
       help={
         <>
           <b>wp</b> works with issues and pages from a terminal, and lets coding agents take work
-          meant for them (<b>wp next</b>, <b>wp done</b>). It installs to ~/.local/bin.
+          meant for them (<b>wp next</b>, <b>wp done</b>). It installs to{' '}
+          <code className="font-mono">
+            {os === 'windows' ? '$HOME\\.local\\bin' : '~/.local/bin'}
+          </code>
+          .
         </>
       }
     >
       <div className="space-y-4 p-4">
         <p className="text-[13px] text-muted">
-          On a computer where you use Claude Code, one command installs it, signs you in, adds the
-          session hooks and starts a runner, and keeps all of it up to date:
+          {os === 'windows'
+            ? 'In PowerShell on a computer where you use coding agents, one command installs wp, signs you in, adds the session hooks and starts a runner as a Windows scheduled task, and keeps all of it up to date:'
+            : 'On a computer where you use Claude Code, one command installs it, signs you in, adds the session hooks and starts a runner, and keeps all of it up to date:'}
         </p>
-        <CopyField value={`curl -fsSL ${origin}/setup | sh`} />
+        <CopyField value={connectCommand(origin, os)} />
         <p className="text-[13px] text-muted">Or just the command line:</p>
         <Steps
           items={[
             <>
               Install it:
-              <CopyField value={`curl -fsSL ${origin}/cli | sh`} className="mt-1.5" />
+              <CopyField value={installCLICommand(origin, os)} className="mt-1.5" />
             </>,
             <>
               Sign in. It shows a code and opens this site to approve it; add{' '}

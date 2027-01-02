@@ -119,8 +119,10 @@ func TestServerShipStoppedTellsTheReporterWhenThePersonIsGone(t *testing.T) {
 	e.exec(`UPDATE issues SET reporter_id = ? WHERE id = ?`, reporter.User.ID, e.task.ID)
 	e.exec(`UPDATE users SET disabled = 1 WHERE id = (SELECT user_id FROM agent_sessions WHERE id = ?)`, e.ag.Session)
 	e.finishShip()
-	if len(e.g.created) != 0 || e.noticeCount("%pull request not opened") == 0 {
-		t.Fatalf("opened %d, told %d", len(e.g.created), e.noticeCount("%pull request not opened"))
+	var n int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND title LIKE ?`, reporter.User.ID, "%pull request not opened").Scan(&n)
+	if len(e.g.created) != 0 || n == 0 {
+		t.Fatalf("opened %d, told reporter %d", len(e.g.created), n)
 	}
 }
 
