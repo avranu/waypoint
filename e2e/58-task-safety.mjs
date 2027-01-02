@@ -1,8 +1,8 @@
-// The safety screen (WP-270, WP-ADR10): a task with agent-written text no
-// person reviewed waits on the Agents page under "Agent-written, not
-// cleared" with what to check; the issue says it is held from agents;
-// "Mark reviewed" releases it. No screen model here, so the rules decide.
-// Desktop and phone widths, light and dark.
+// The safety screen (WP-270, WP-ADR10, WP-2710): a task with agent-written text
+// no person reviewed fails closed when no screen model is configured, waiting on
+// the Agents page under "Agent-written, not cleared" with what to check; the
+// issue says it is held from agents; "Mark reviewed" or "Release safety screen"
+// releases it. Desktop and phone widths, light and dark.
 // Needs user robin (run 01-signup-flow first).
 import { chromium } from "playwright";
 import fs from "node:fs";
@@ -68,7 +68,16 @@ let plain, released, raced;
   db.prepare(`UPDATE issues SET text_agent = 'anthropic/claude-opus-5-5', reporter_agent = 'anthropic/claude-opus-5-5', reviewed_at = NULL WHERE id IN (${ids.join(",")})`).run();
   db.close();
   const q = await api("GET", `/agents/queue?project=${KEY}`);
-  ok(q.next?.some((it) => it.issue.key === plain.key), "the agent-written task without commands is in the queue");
+  const wPlain = q.waiting?.find((it) => it.issue.key === plain.key);
+  ok(
+    !q.next?.some((it) => it.issue.key === plain.key) &&
+      wPlain?.reason === "safety" &&
+      /no safety screen model/i.test(wPlain.detail ?? ""),
+    `without a screen model, plain unreviewed agent text fails closed: ${wPlain?.reason} ${wPlain?.detail}`,
+  );
+  await api("POST", `/review/issue/${plain.key}`);
+  const qAfter = await api("GET", `/agents/queue?project=${KEY}`);
+  ok(qAfter.next?.some((it) => it.issue.key === plain.key), "after human review, the plain task enters the queue");
   const w = q.waiting?.find((it) => it.issue.key === held[0].key);
   ok(w?.reason === "safety" && /runs as root/.test(w.detail), `the held one waits with why: ${w?.reason} ${w?.detail}`);
   const s = await api("GET", `/search?q=${encodeURIComponent("is:held")}&project=${KEY}`);

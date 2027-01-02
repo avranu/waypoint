@@ -11,6 +11,7 @@ import (
 
 func TestSessionStateAPIAndResumeInjection(t *testing.T) {
 	ts, svc := setup(t)
+	svc.AllowUnconfiguredSafetyClear = true // tests session handoff API without an AI screen model
 	ctx := context.Background()
 	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
 		Username: "robin", Email: "robin@example.com", Password: "correct-horse-battery", IsAdmin: true,

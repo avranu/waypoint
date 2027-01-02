@@ -396,6 +396,50 @@ func (s *Service) waiveNitpicks(ctx context.Context, b *Babysit, pr *PullRequest
 	return arm == NitpickWaived
 }
 
+type nitpickSweepStore interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Service) clearNitpickRetry(ctx context.Context, prID int64) {
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = NULL, nitpicks_retry_attempts = 0
+		WHERE id = ? AND (nitpicks_retry_at IS NOT NULL OR nitpicks_retry_attempts != 0)`, prID); err != nil {
+		s.log.WarnContext(ctx, "clear nitpick retry state", "pr", prID, "err", err)
+	}
+}
+
+// recordNitpickSweep records how a sweep ended:
+//   - Nothing skipped: stamp nitpicks_swept_at and clear retry state.
+//   - Non-transient hold only (unconfigured task_safety, rule/model hold awaiting
+//     human approval, oversize): leave nitpicks_swept_at NULL so configuring
+//     task_safety or approving outside_pr_text can sweep it later, and clear
+//     nitpicks_retry_at so the 5-minute retry ticker does not poll it.
+//   - Transient screen failure: leave nitpicks_swept_at NULL and schedule a
+//     backed-off retry unless nitpicks_retry_attempts has reached the cap.
+func (s *Service) recordNitpickSweep(ctx context.Context, store nitpickSweepStore, prID int64, anySkipped, transientSkipped bool) error {
+	now := s.nowMS()
+	if !anySkipped {
+		_, err := store.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ?, nitpicks_retry_at = NULL, nitpicks_retry_attempts = 0 WHERE id = ?`, now, prID)
+		return err
+	}
+	if !transientSkipped {
+		_, err := store.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = NULL, nitpicks_retry_attempts = 0 WHERE id = ?`, prID)
+		return err
+	}
+	var attempts int
+	if err := store.QueryRowContext(ctx, `SELECT nitpicks_retry_attempts FROM pull_requests WHERE id = ?`, prID).Scan(&attempts); err != nil {
+		return err
+	}
+	if attempts >= nitpickRetryMaxAttempts {
+		s.log.WarnContext(ctx, "nitpick sweep retry limit reached; stopping retries", "pr", prID, "attempts", attempts)
+		_, err := store.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = NULL WHERE id = ?`, prID)
+		return err
+	}
+	nextAt := now + nitpickRetryBackoff(attempts).Milliseconds()
+	_, err := store.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = ? WHERE id = ?`, nextAt, prID)
+	return err
+}
+
 // sweepNitpicks puts a merged pull request's bots' comments that didn't
 // hold its merge and are still open, waived nitpicks and late minor
 // findings, into one audit: its nitpick log. Waypoint's own findings go to
@@ -407,6 +451,7 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 		return 0, err
 	}
 	if pr.State != "merged" || pr.Outside {
+		s.clearNitpickRetry(ctx, prID)
 		return 0, nil
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
@@ -414,6 +459,7 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 		return 0, err
 	}
 	if projectID == 0 {
+		s.clearNitpickRetry(ctx, prID)
 		return 0, nil
 	}
 	comments, err := s.reviewComments(ctx, s.db.R, pr.ID)
@@ -438,14 +484,22 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 		return 0, err
 	}
 	var found []*PRReviewComment
+	var anySkipped, transientSkipped bool
 	for _, rc := range comments {
 		if pass[rc.Ref] && rc.FindingID == 0 && s.nitpickBot(ctx, s.db.R, rc) {
+			if flagged, transient, why := s.botCommentScreen(ctx, s.db.R, pr.ID, rc); flagged {
+				anySkipped = true
+				if transient {
+					transientSkipped = true
+				}
+				s.log.WarnContext(ctx, "nitpick skipped: bot comment flagged by safety screen", "pr", pr.ID, "comment", rc.Ref, "reason", why, "transient", transient)
+				continue
+			}
 			found = append(found, rc)
 		}
 	}
 	if len(found) == 0 {
-		_, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID)
-		return 0, err
+		return 0, s.recordNitpickSweep(ctx, s.db.W, prID, anySkipped, transientSkipped)
 	}
 	sevOf := func(rc *PRReviewComment) string {
 		if sev := rc.severity(); sev != "" {
@@ -469,7 +523,7 @@ func (s *Service) sweepNitpicks(ctx context.Context, prID int64) (int, error) {
 				open = append(open, rc)
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_swept_at = ? WHERE id = ?`, s.nowMS(), prID); err != nil {
+		if err := s.recordNitpickSweep(ctx, t, prID, anySkipped, transientSkipped); err != nil {
 			return err
 		}
 		if len(open) == 0 {

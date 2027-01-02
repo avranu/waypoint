@@ -236,7 +236,10 @@ func (s *Service) prWaitRead(ctx context.Context, pr *PullRequest, force bool) s
 	}
 	cur, err := s.recordPR(ctx, f, pr.Repo, fp, false)
 	if err != nil || cur == nil {
-		return fp.HeadSHA
+		if err != nil {
+			s.log.WarnContext(ctx, "wait: record the pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
+		}
+		return ""
 	}
 	switch {
 	case cur.HeadSHA != pr.HeadSHA || cur.ciSHA != cur.HeadSHA:
@@ -245,7 +248,7 @@ func (s *Service) prWaitRead(ctx context.Context, pr *PullRequest, force bool) s
 		s.goBG(func() { s.maybeAutoMerge(ctx, cur.ID) })
 	}
 	s.prWait.wake(&Event{Data: map[string]any{"pr_id": pr.ID}})
-	return fp.HeadSHA
+	return cur.HeadSHA
 }
 
 // headSuperseded says whether the forge already has a newer head than the

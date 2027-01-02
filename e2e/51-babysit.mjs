@@ -153,6 +153,25 @@ const srv = http.createServer((req, res) => {
 });
 await new Promise((r) => srv.listen(0, "127.0.0.1", r));
 const fake = `http://127.0.0.1:${srv.address().port}`;
+
+// WP-2710: a bot's review (llm-review's) fails closed — held for a person and
+// left out of the babysit's rounds — until a safety screen model has read it,
+// and production always has one, so the suite screens with a fake that clears
+// everything, as 61-safety-drill and 71-lineage do.
+const screenSrv = http.createServer((req, res) => {
+  req.resume();
+  req.on("end", () => {
+    const send = (code, body) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === "/v1/models") return send(200, { data: [{ id: "fake/screen-1" }] });
+    if (req.url === "/v1/chat/completions") return send(200, { choices: [{ message: { content: JSON.stringify({ flags: [], reason: "" }) } }] });
+    send(404, {});
+  });
+});
+await new Promise((r) => screenSrv.listen(0, "127.0.0.1", r));
+const screenFake = `http://127.0.0.1:${screenSrv.address().port}`;
 pr.html_url = `${fake}/${REPO}/pull/4`;
 fakeState.reviews[0].html_url = `${pr.html_url}#pullrequestreview-601`;
 fakeState.comments[0].html_url = `${pr.html_url}#issuecomment-701`;
@@ -181,7 +200,9 @@ const wait = async (cond, what, ms = 15000) => {
 
 // ---- set up: a review model, a project with a repo, a pull request with CI passed ----
 let api, hook, forge, prID;
+let taskSafetyConfigured = false;
 const setupCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+try {
 {
   const page = await signIn(setupCtx);
   page.on("pageerror", (e) => fail(`setup pageerror: ${e.message}`));
@@ -200,6 +221,10 @@ const setupCtx = await browser.newContext({ viewport: { width: 1280, height: 900
   let provider = (await api("GET", "/ai/providers")).find((p) => p.name === "Fake babysit models");
   if (!provider) provider = await api("POST", "/ai/providers", { kind: "openai", name: "Fake babysit models", base_url: `${fake}/v1` });
   await api("PUT", "/ai/tasks/review", { provider_id: provider.id, model: "fake/muse-spark-1.3", fallbacks: [] });
+  let screen = (await api("GET", "/ai/providers")).find((p) => p.name === "Fake babysit screen");
+  if (!screen) screen = await api("POST", "/ai/providers", { kind: "openai", name: "Fake babysit screen", base_url: `${screenFake}/v1` });
+  await api("PUT", "/ai/tasks/task_safety", { provider_id: screen.id, model: "fake/screen-1", fallbacks: [] });
+  taskSafetyConfigured = true;
   await api("POST", "/projects", { name: "Babysat", key: KEY });
   forge = await api("POST", "/forges", { kind: "github", name: "Fake GitHub babysit", base_url: fake, token: "tok", webhook_secret: SECRET });
   await api("PUT", `/forges/${forge.id}/people`, { people: [{ login: "robin", user: "robin" }, { login: "alice", user: "robin" }, { login: "carol", user: "robin" }, { login: "llm-review", user: "robin" }] });
@@ -332,9 +357,16 @@ for (const [w, s] of looks([
   await panel.screenshot({ path: `${out}/stopped-390.png` });
   await ctx.close();
 }
-await setupCtx.close();
-await browser.close();
-srv.close();
+} finally {
+  // Always leave the safety screen as it was for later suites, even on mid-run exceptions (audit 7658.5).
+  if (taskSafetyConfigured) {
+    await api("PUT", "/ai/tasks/task_safety", { provider_id: 0, model: "" }).catch(() => {});
+  }
+  await setupCtx.close().catch(() => {});
+  await browser.close().catch(() => {});
+  srv.close();
+  screenSrv.close();
+}
 if (errors.length) {
   console.log(`${errors.length} failure(s)`);
   process.exit(1);

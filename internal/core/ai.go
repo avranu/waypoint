@@ -201,6 +201,7 @@ func (s *Service) UpdateAIProvider(ctx context.Context, actor *Actor, id int64, 
 		name, kind, base, key, id); err != nil {
 		return nil, err
 	}
+	s.botScreens.Clear()
 	var changes []string
 	if name != cur.Name {
 		changes = append(changes, "renamed from "+cur.Name)
@@ -230,7 +231,7 @@ func (s *Service) DeleteAIProvider(ctx context.Context, actor *Actor, id int64) 
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	err = s.write(ctx, actor, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `DELETE FROM ai_providers WHERE id = ?`, id)
 		if err != nil {
 			return err
@@ -242,6 +243,10 @@ func (s *Service) DeleteAIProvider(ctx context.Context, actor *Actor, id int64) 
 			Target: cur.Name, Detail: "removed; its tasks have no model now"})
 		return nil
 	})
+	if err == nil {
+		s.botScreens.Clear()
+	}
+	return err
 }
 
 // AIModels lists the models a provider offers, free ones first.
@@ -318,6 +323,9 @@ func (s *Service) SetAITask(ctx context.Context, actor *Actor, task string, prov
 		if err == nil && task == "review" {
 			err = s.markReviewModels(ctx)
 		}
+		if err == nil && task == "task_safety" {
+			s.botScreens.Clear()
+		}
 		if err == nil {
 			entry.Detail = "turned off"
 			s.audit(ctx, actor, entry)
@@ -345,6 +353,10 @@ func (s *Service) SetAITask(ctx context.Context, actor *Actor, task string, prov
 		task, providerID, strings.TrimSpace(model), string(fb))
 	if err == nil && task == "review" {
 		err = s.markReviewModels(ctx)
+	}
+	if err == nil && task == "task_safety" {
+		s.botScreens.Clear()
+		s.rescheduleUnconfiguredScreens(ctx)
 	}
 	if err == nil {
 		entry.Detail = strings.TrimSpace(model)
@@ -758,7 +770,13 @@ func (s *Service) estimateConfigured(ctx context.Context) (bool, error) {
 // runAITaskConfigured, "none set up" is (false, nil) and an error is a
 // lookup that failed: the caller must not read it as "none".
 func (s *Service) aiTaskSetUp(ctx context.Context, task string) (bool, error) {
-	ok, err := s.runAITaskConfigured(ctx, task)
+	return s.aiTaskSetUpOn(ctx, s.db.R, task)
+}
+
+// aiTaskSetUpOn is aiTaskSetUp using q so callers holding a transaction stay
+// on that snapshot (c12210, c12916).
+func (s *Service) aiTaskSetUpOn(ctx context.Context, q queryer, task string) (bool, error) {
+	ok, err := s.runAITaskConfiguredOn(ctx, q, task)
 	var inv *InvalidError
 	if err != nil && errors.As(err, &inv) {
 		return false, nil
@@ -825,8 +843,12 @@ func (s *Service) sweepEstimates(ctx context.Context) {
 }
 
 func (s *Service) runAITaskConfigured(ctx context.Context, task string) (bool, error) {
+	return s.runAITaskConfiguredOn(ctx, s.db.R, task)
+}
+
+func (s *Service) runAITaskConfiguredOn(ctx context.Context, q queryer, task string) (bool, error) {
 	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = ?`, task).Scan(&n); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM ai_tasks WHERE task = ?`, task).Scan(&n); err != nil {
 		return false, err
 	}
 	if n == 0 {
