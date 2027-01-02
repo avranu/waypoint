@@ -2,13 +2,17 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -721,20 +725,32 @@ func TestMarkReadyWithoutRunOnEdit(t *testing.T) {
 	}
 }
 
-// DirAt lists a directory's files through Forgejo's contents API; a missing
+// DirAt lists a directory's files through the Git Trees API; a missing
 // directory is nil, not an error.
 func TestDirAt(t *testing.T) {
+	trees := map[string][]fakeGitTreeEntry{
+		"abc":       {{Path: ".forgejo", Type: "tree", SHA: "t-forgejo"}},
+		"t-forgejo": {{Path: "workflows", Type: "tree", SHA: "t-wf"}},
+		"t-wf": {
+			{Path: "ci.yml", Mode: "100644", Type: "blob", SHA: "b-ci"},
+			{Path: "lib", Mode: "040000", Type: "tree", SHA: "t-lib"},
+		},
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/repos/acme/app/contents/.forgejo/workflows":
-			if r.URL.Query().Get("ref") != "abc" {
-				t.Errorf("ref %q", r.URL.Query().Get("ref"))
-			}
-			_, _ = w.Write([]byte(`[{"path":".forgejo/workflows/ci.yml","type":"file"},{"path":".forgejo/workflows/lib","type":"dir"}]`))
-		default:
+		const prefix = "/api/v1/repos/acme/app/git/trees/"
+		if !strings.HasPrefix(r.URL.Path, prefix) {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"message":"not found"}`))
+			return
 		}
+		sha := strings.TrimPrefix(r.URL.Path, prefix)
+		es, ok := trees[sha]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"not found"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es})
 	}))
 	defer srv.Close()
 	cl := &httpForgeClient{http: srv.Client()}
@@ -746,6 +762,325 @@ func TestDirAt(t *testing.T) {
 	if got, err := cl.DirAt(context.Background(), f, "acme/app", ".github/workflows", "abc"); err != nil || got != nil {
 		t.Fatalf("missing: %v %v", got, err)
 	}
+}
+
+type fakeGitTreeEntry struct {
+	Path string `json:"path"`
+	Mode string `json:"mode,omitempty"`
+	Type string `json:"type"`
+	SHA  string `json:"sha"`
+}
+
+func TestDirEntriesAt(t *testing.T) {
+	t.Run("nested 300+ files never calls contents", func(t *testing.T) {
+		var migrations []fakeGitTreeEntry
+		for i := 1; i <= 305; i++ {
+			migrations = append(migrations, fakeGitTreeEntry{
+				Path: fmt.Sprintf("%04d_m.sql", i),
+				Mode: "100644",
+				Type: "blob",
+				SHA:  fmt.Sprintf("blob%04d", i),
+			})
+		}
+		migrations = append(migrations,
+			fakeGitTreeEntry{Path: "archive", Mode: "040000", Type: "tree", SHA: "tree-archive"},
+			fakeGitTreeEntry{Path: "link.sql", Mode: "120000", Type: "blob", SHA: "blob-link"},
+			fakeGitTreeEntry{Path: "submod", Mode: "160000", Type: "commit", SHA: "commit-sub"},
+		)
+		trees := map[string][]fakeGitTreeEntry{
+			"main": {
+				{Path: "README.md", Mode: "100644", Type: "blob", SHA: "blob-readme"},
+				{Path: "internal", Mode: "040000", Type: "tree", SHA: "tree-internal"},
+			},
+			"tree-internal": {
+				{Path: "db", Mode: "040000", Type: "tree", SHA: "tree-db"},
+			},
+			"tree-db": {
+				{Path: "migrations", Mode: "040000", Type: "tree", SHA: "tree-migrations"},
+			},
+			"tree-migrations": migrations,
+		}
+		var contentsCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/contents/") {
+				contentsCalls.Add(1)
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+			const prefix = "/api/v1/repos/acme/app/git/trees/"
+			if !strings.HasPrefix(r.URL.Path, prefix) {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Query().Get("recursive") != "" {
+				t.Errorf("unexpected recursive query: %q", r.URL.RawQuery)
+			}
+			sha := strings.TrimPrefix(r.URL.Path, prefix)
+			es, ok := trees[sha]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es, "truncated": false, "total_count": len(es)})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "internal/db/migrations", "main")
+		if err != nil {
+			t.Fatalf("DirEntriesAt error: %v", err)
+		}
+		if contentsCalls.Load() != 0 {
+			t.Fatalf("/contents/ called %d times, want 0", contentsCalls.Load())
+		}
+		if len(files) != 305 {
+			t.Fatalf("got %d files, want 305", len(files))
+		}
+		if files[0] != "internal/db/migrations/0001_m.sql" || files[304] != "internal/db/migrations/0305_m.sql" {
+			t.Fatalf("unexpected file paths: first=%q last=%q", files[0], files[304])
+		}
+		if !slices.Equal(dirs, []string{"internal/db/migrations/archive"}) {
+			t.Fatalf("got dirs %v, want [internal/db/migrations/archive]", dirs)
+		}
+	})
+
+	t.Run("root empty and dot", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/repos/acme/app/git/trees/abc123" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha": "abc123",
+				"tree": []fakeGitTreeEntry{
+					{Path: "go.mod", Mode: "100644", Type: "blob", SHA: "b1"},
+					{Path: "internal", Mode: "040000", Type: "tree", SHA: "t1"},
+				},
+			})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		for _, dir := range []string{"", ".", "/", "./"} {
+			files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", dir, "abc123")
+			if err != nil {
+				t.Fatalf("dir=%q err=%v", dir, err)
+			}
+			if !slices.Equal(files, []string{"go.mod"}) || !slices.Equal(dirs, []string{"internal"}) {
+				t.Fatalf("dir=%q got files=%v dirs=%v", dir, files, dirs)
+			}
+		}
+	})
+
+	t.Run("leading and trailing slashes", func(t *testing.T) {
+		trees := map[string][]fakeGitTreeEntry{
+			"main": {{Path: "internal", Type: "tree", SHA: "t1"}},
+			"t1":   {{Path: "db", Type: "tree", SHA: "t2"}},
+			"t2":   {{Path: "migrations", Type: "tree", SHA: "t3"}},
+			"t3":   {{Path: "0001.sql", Type: "blob", SHA: "b1"}, {Path: "sub", Type: "tree", SHA: "t4"}},
+			"t4":   {},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sha := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/acme/app/git/trees/")
+			es, ok := trees[sha]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "/internal/db/migrations/", "main")
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		if !slices.Equal(files, []string{"internal/db/migrations/0001.sql"}) || !slices.Equal(dirs, []string{"internal/db/migrations/sub"}) {
+			t.Fatalf("got files=%v dirs=%v", files, dirs)
+		}
+		// Empty directory returns nil, nil, nil.
+		files, dirs, err = cl.DirEntriesAt(context.Background(), f, "acme/app", "/internal/db/migrations/sub/", "main")
+		if err != nil || files != nil || dirs != nil {
+			t.Fatalf("empty dir: files=%v dirs=%v err=%v", files, dirs, err)
+		}
+	})
+
+	t.Run("missing intermediate leaf or non-tree segment", func(t *testing.T) {
+		trees := map[string][]fakeGitTreeEntry{
+			"main": {
+				{Path: "internal", Type: "tree", SHA: "t1"},
+				{Path: "README.md", Type: "blob", SHA: "b1"},
+			},
+			"t1": {
+				{Path: "core", Type: "tree", SHA: "t2"},
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sha := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/acme/app/git/trees/")
+			es, ok := trees[sha]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		for _, dir := range []string{"missing/sub", "internal/missing", "README.md", "README.md/sub"} {
+			files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", dir, "main")
+			if err != nil || files != nil || dirs != nil {
+				t.Fatalf("dir=%q: got files=%v dirs=%v err=%v, want nil, nil, nil", dir, files, dirs, err)
+			}
+		}
+	})
+
+	t.Run("missing ref 404 on root tree", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"not found"}`))
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "internal/db/migrations", "nope")
+		if err != nil || files != nil || dirs != nil {
+			t.Fatalf("missing ref: got files=%v dirs=%v err=%v, want nil, nil, nil", files, dirs, err)
+		}
+	})
+
+	t.Run("paginated forgejo tree", func(t *testing.T) {
+		var pageHits []int
+		trees := map[string][]fakeGitTreeEntry{
+			"main": {
+				{Path: "other", Type: "tree", SHA: "t-other"},
+				{Path: "migrations", Type: "tree", SHA: "t-mig"},
+			},
+			"t-mig": {
+				{Path: "0001.sql", Type: "blob", SHA: "b1"},
+				{Path: "0002.sql", Type: "blob", SHA: "b2"},
+				{Path: "0003.sql", Type: "blob", SHA: "b3"},
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sha := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/acme/app/git/trees/")
+			es, ok := trees[sha]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			if sha == "t-mig" {
+				pageHits = append(pageHits, page)
+			}
+			const pageSize = 2
+			if sha == "main" {
+				// Paginate root too so lookup must walk across pages.
+				lo := min((page-1)*1, len(es))
+				hi := min(lo+1, len(es))
+				_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es[lo:hi], "truncated": hi < len(es), "total_count": len(es)})
+				return
+			}
+			lo := min((page-1)*pageSize, len(es))
+			hi := min(lo+pageSize, len(es))
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": es[lo:hi], "truncated": hi < len(es), "total_count": len(es)})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "migrations", "main")
+		if err != nil {
+			t.Fatalf("err=%v", err)
+		}
+		want := []string{"migrations/0001.sql", "migrations/0002.sql", "migrations/0003.sql"}
+		if !slices.Equal(files, want) || dirs != nil {
+			t.Fatalf("got files=%v dirs=%v, want %v", files, dirs, want)
+		}
+		if !slices.Equal(pageHits, []int{1, 2}) {
+			t.Fatalf("page hits = %v, want [1 2]", pageHits)
+		}
+	})
+
+	t.Run("github single request and ref escaping", func(t *testing.T) {
+		var gotEscaped, gotQuery string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEscaped = r.URL.EscapedPath()
+			gotQuery = r.URL.RawQuery
+			if r.URL.EscapedPath() != "/api/v3/repos/acme/app/git/trees/feat%2Fwp-2900" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha": "root",
+				"tree": []fakeGitTreeEntry{
+					{Path: "README.md", Type: "blob", SHA: "b1"},
+					{Path: "docs", Type: "tree", SHA: "t1"},
+				},
+				"truncated": false,
+			})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "github", BaseURL: srv.URL, token: "tok"}
+
+		files, dirs, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "feat/wp-2900")
+		if err != nil {
+			t.Fatalf("err=%v (path=%q query=%q)", err, gotEscaped, gotQuery)
+		}
+		if gotQuery != "" {
+			t.Fatalf("unexpected github query %q", gotQuery)
+		}
+		if !slices.Equal(files, []string{"README.md"}) || !slices.Equal(dirs, []string{"docs"}) {
+			t.Fatalf("got files=%v dirs=%v", files, dirs)
+		}
+	})
+
+	t.Run("github truncated returns error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"sha": "root", "tree": []fakeGitTreeEntry{}, "truncated": true})
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "github", BaseURL: srv.URL, token: "tok"}
+
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "main"); err == nil {
+			t.Fatal("expected error for truncated GitHub tree")
+		}
+	})
+
+	t.Run("http error and missing child sha propagate", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/repos/acme/app/git/trees/boom":
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"boom"}`))
+			case "/api/v1/repos/acme/app/git/trees/dangling":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"sha":  "dangling",
+					"tree": []fakeGitTreeEntry{{Path: "sub", Type: "tree", SHA: "gone"}},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		cl := &httpForgeClient{http: srv.Client()}
+		f := &Forge{Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "", "boom"); err == nil {
+			t.Fatal("expected 500 error")
+		}
+		if _, _, err := cl.DirEntriesAt(context.Background(), f, "acme/app", "sub", "dangling"); err == nil {
+			t.Fatal("expected error for dangling child tree SHA")
+		}
+	})
 }
 
 // runsAtForge is the shipping fake with Actions runs and jobs, its runs
