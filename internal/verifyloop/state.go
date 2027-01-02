@@ -221,13 +221,16 @@ func ResetStateForFreshRun(stateDir string) error {
 	return nil
 }
 
-// ResetItemForNewRound advances an item to a fresh round, clearing per-round
-// stage results, retry counts, and repeat tracking while preserving attempt history.
+// ResetItemForNewRound prepares an item for a fresh round budget (e.g. after
+// outer-pass requeue or SourceVersion invalidation), clearing per-round stage
+// results, retry counts, and repeat tracking while preserving attempt history.
+// It resets Rounds to 0 so runItemRounds can increment Rounds as each round runs
+// without double-incrementing or stranding items that already reached MaxRounds.
 func ResetItemForNewRound(rec *ItemRecord, reason string, resetStage0 bool) {
 	if rec == nil {
 		return
 	}
-	rec.Rounds++
+	rec.Rounds = 0
 	rec.Stages = map[string]StageResult{}
 	rec.StageRetries = map[string]int{}
 	rec.LastDiffHash = ""

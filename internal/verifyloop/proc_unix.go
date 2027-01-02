@@ -61,7 +61,7 @@ func configureCommandCancel(cmd *exec.Cmd, containerName, dockerBin string, kill
 			}
 			time.Sleep(25 * time.Millisecond)
 		}
-		if err := cmd.Process.Signal(syscall.Signal(0)); !errors.Is(err, os.ErrProcessDone) {
+		if processGroupAlive(pid) {
 			if sigErr := signalProcessGroup(pid, syscall.SIGKILL); sigErr != nil && firstErr == nil {
 				firstErr = sigErr
 			}
@@ -92,9 +92,17 @@ func processGroupAlive(pid int) bool {
 	return false
 }
 
+func processAlive(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func openNoFollowReadOnly(filePath string) (*os.File, error) {
-	// #nosec G304 -- validated local file read guarded with O_NOFOLLOW
-	return os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	// #nosec G304 -- validated local file read guarded with O_NOFOLLOW|O_NONBLOCK (prevents FIFO deadlock)
+	return os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }
 
 func openNoFollowAppend(filePath string) (*os.File, error) {

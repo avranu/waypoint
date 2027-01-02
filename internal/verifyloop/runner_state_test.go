@@ -119,8 +119,8 @@ func TestUpsertItemsSourceVersionInvalidation(t *testing.T) {
 	if st.Items["A"].Status != StatusPending || len(st.Items["A"].Stage0Raw) != 0 || len(st.Items["A"].Stages) != 0 {
 		t.Fatalf("expected item A reset on SourceVersion change, got %+v", st.Items["A"])
 	}
-	if st.Items["A"].SourceVersion != "v2" || st.Items["A"].Rounds != 1 {
-		t.Fatalf("expected item A version=v2 rounds=1, got %+v", st.Items["A"])
+	if st.Items["A"].SourceVersion != "v2" || st.Items["A"].Rounds != 0 {
+		t.Fatalf("expected item A version=v2 rounds=0 (fresh round budget), got %+v", st.Items["A"])
 	}
 	if st.Items["B"].Status != StatusClosedExternal {
 		t.Fatalf("expected vanished item B -> closed_external, got %q", st.Items["B"].Status)
@@ -216,7 +216,7 @@ func TestRunSingleAttemptHostLogIsolationAndProcessGroupCancel(t *testing.T) {
 	// Verify grandchild process in the session/process group was killed BEFORE Wait returned.
 	if rawPID, readErr := os.ReadFile(pidFile); readErr == nil {
 		if gcPID, parseErr := strconv.Atoi(strings.TrimSpace(string(rawPID))); parseErr == nil && gcPID > 1 {
-			if processGroupAlive(gcPID) {
+			if processAlive(gcPID) {
 				t.Fatalf("grandchild pid %d survived process-group cancellation", gcPID)
 			}
 		}

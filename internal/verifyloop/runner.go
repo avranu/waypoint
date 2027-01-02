@@ -584,6 +584,47 @@ func mergeEnv(base []string, overrides ...map[string]string) []string {
 	return out
 }
 
+func defaultStallProbeFn(cfg Config, stepDir, itemID, stageID string, runner AttemptRunnerFunc) func(ctx context.Context, prompt string) (StallVerdict, error) {
+	if runner == nil {
+		runner = RunSingleAttempt
+	}
+	return func(ctx context.Context, prompt string) (StallVerdict, error) {
+		spec, ok := cfg.Models["stallInvestigator"]
+		if !ok || strings.TrimSpace(spec.Model) == "" {
+			spec = DefaultModels()["stallInvestigator"]
+		}
+		models := BuildStallProbeChain(spec)
+		probeDir := filepath.Join(stepDir, "stall-probe")
+		if err := os.MkdirAll(probeDir, 0o750); err != nil {
+			return StallVerdict{Action: "continue", Diagnosis: "could not create stall probe dir"}, err
+		}
+		for _, m := range models {
+			if ctx.Err() != nil {
+				return StallVerdict{Action: "continue", Diagnosis: "stall probe canceled"}, ctx.Err()
+			}
+			att := runner(ctx, AttemptOptions{
+				Config:                   cfg,
+				Model:                    m,
+				Prompt:                   prompt,
+				StepDir:                  probeDir,
+				WorkspaceAccess:          AccessNone,
+				Title:                    fmt.Sprintf("stall-probe:%s:%s", itemID, stageID),
+				ItemID:                   itemID,
+				StageID:                  stageID + "-stall-probe",
+				HardTimeout:              90 * time.Second,
+				EnableStallInvestigation: false,
+			})
+			if !att.OK {
+				continue
+			}
+			if raw, _, err := ExtractJSONObject("", att.OutputTail); err == nil {
+				return NormalizeStallVerdict(raw), nil
+			}
+		}
+		return StallVerdict{Action: "continue", Diagnosis: "stall probe yielded no valid JSON verdict"}, nil
+	}
+}
+
 type StageRunOptions struct {
 	Config               Config
 	ModelSpec            ModelSpec
@@ -604,6 +645,7 @@ type StageRunOptions struct {
 	StageID              string
 	OnHeartbeat          func(Heartbeat)
 	AttemptRunner        AttemptRunnerFunc
+	StallProbeFn         func(ctx context.Context, prompt string) (StallVerdict, error)
 }
 
 // RunValidatedStage runs a fail-closed LLM stage with stale-output clearing,
@@ -627,6 +669,10 @@ func RunValidatedStage(ctx context.Context, opts StageRunOptions) StageResult {
 	}
 
 	makeAttOpts := func(model, prompt, title string, timeout time.Duration, stall bool) AttemptOptions {
+		probeFn := opts.StallProbeFn
+		if stall && probeFn == nil {
+			probeFn = defaultStallProbeFn(opts.Config, opts.StepDir, opts.ItemID, opts.StageID, runner)
+		}
 		return AttemptOptions{
 			Config: opts.Config, Model: model, Prompt: prompt, StepDir: opts.StepDir,
 			WritableRepos: opts.WritableRepos, ReadOnlyRepos: opts.ReadOnlyRepos, ReadOnlyFiles: opts.ReadOnlyFiles,
@@ -634,6 +680,7 @@ func RunValidatedStage(ctx context.Context, opts StageRunOptions) StageResult {
 			RubricWritable: opts.RubricWritable, LogPath: opts.LogPath, Title: title,
 			ItemID: opts.ItemID, StageID: opts.StageID, HardTimeout: timeout,
 			OnHeartbeat: opts.OnHeartbeat, EnableStallInvestigation: stall,
+			StallProbeFn: probeFn,
 		}
 	}
 

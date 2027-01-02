@@ -770,12 +770,12 @@ func BuildSandboxInvocation(opts SandboxOptions) (inv *SandboxInvocation, err er
 		return nil, err
 	}
 
-	stepDir := filepath.Clean(opts.StepDir)
+	stepDir := absCleanPath(opts.StepDir)
 	if err := os.MkdirAll(stepDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create step dir %s: %w", stepDir, err)
 	}
-	stateDir := filepath.Clean(firstNonEmpty(opts.StateDir, filepath.Dir(stepDir)))
-	hostLogDir := filepath.Clean(firstNonEmpty(opts.HostLogDir, HostLogDirPath(stateDir)))
+	stateDir := absCleanPath(firstNonEmpty(opts.StateDir, filepath.Dir(stepDir)))
+	hostLogDir := absCleanPath(firstNonEmpty(opts.HostLogDir, HostLogDirPath(stateDir)))
 	if pathsOverlapResolved(stepDir, hostLogDir) {
 		return nil, fmt.Errorf("refusing to mount stepDir %s overlapping HostLogDir %s", stepDir, hostLogDir)
 	}
@@ -807,7 +807,7 @@ func BuildSandboxInvocation(opts SandboxOptions) (inv *SandboxInvocation, err er
 		uid, gid = currentUIDGID()
 	}
 	containerName := firstNonEmpty(opts.ContainerName, SanitizeContainerName("wp-verify", "worker"))
-	workdir := filepath.Clean(firstNonEmpty(opts.Workdir, stepDir))
+	workdir := absCleanPath(firstNonEmpty(opts.Workdir, stepDir))
 
 	mb := &mountBuilder{
 		hostLogDir: hostLogDir,
@@ -869,10 +869,11 @@ func BuildSandboxInvocation(opts SandboxOptions) (inv *SandboxInvocation, err er
 	// 3. Step work directory + explicit read-only files + optional rubric-extensions.md.
 	mb.add(stepDir, stepDir, false)
 	for _, f := range opts.ReadOnlyFiles {
-		mb.add(f, f, true)
+		af := absCleanPath(f)
+		mb.add(af, af, true)
 	}
 	if opts.RubricExtensionsFile != "" {
-		rubricFile := filepath.Clean(opts.RubricExtensionsFile)
+		rubricFile := absCleanPath(opts.RubricExtensionsFile)
 		if info, lErr := os.Lstat(rubricFile); lErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 				return nil, fmt.Errorf("refusing symlink or non-regular RubricExtensionsFile %s", rubricFile)
@@ -905,7 +906,7 @@ func BuildSandboxInvocation(opts SandboxOptions) (inv *SandboxInvocation, err er
 		if rawRepo == "" {
 			return
 		}
-		rp := filepath.Clean(rawRepo)
+		rp := absCleanPath(rawRepo)
 		if _, statErr := os.Stat(rp); statErr != nil {
 			return
 		}
@@ -1077,11 +1078,21 @@ func pathsOverlap(a, b string) bool {
 	return isSubpathOrEqual(ca, cb) || isSubpathOrEqual(cb, ca)
 }
 
+func absCleanPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
 func resolvePathForOverlap(p string) string {
 	if p == "" {
 		return ""
 	}
-	clean := filepath.Clean(p)
+	clean := absCleanPath(p)
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
 		return filepath.Clean(resolved)
 	}

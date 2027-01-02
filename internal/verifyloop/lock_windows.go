@@ -9,9 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
-// StateLock holds an exclusive lock file on Windows.
+// StateLock holds an OS-enforced exclusive file lock on Windows (LockFileEx)
+// so process crashes automatically release the lock without stale-file deadlocks.
 type StateLock struct {
 	file *os.File
 	path string
@@ -22,7 +25,7 @@ type lockMetadata struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-// AcquireStateLock acquires an exclusive lock file via O_CREATE|O_EXCL on Windows.
+// AcquireStateLock acquires a non-blocking exclusive OS lock on state.lock.
 func AcquireStateLock(stateDir string) (*StateLock, error) {
 	if stateDir == "" {
 		return nil, fmt.Errorf("acquire state lock: empty stateDir")
@@ -32,43 +35,52 @@ func AcquireStateLock(stateDir string) (*StateLock, error) {
 	}
 	lockPath := filepath.Clean(LockFilePath(stateDir))
 	// #nosec G304 -- opens state.lock inside configured stateDir
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+	var ol windows.Overlapped
+	flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &ol); err != nil {
+		closeErr := f.Close()
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
 			return nil, fmt.Errorf("another verify-loop process holds lock %s", lockPath)
 		}
-		return nil, fmt.Errorf("create lock file %s: %w", lockPath, err)
+		return nil, fmt.Errorf("lock %s: %w (close=%v)", lockPath, err, closeErr)
 	}
 	payload, err := json.Marshal(lockMetadata{
 		PID:       os.Getpid(),
 		StartedAt: time.Now().UTC(),
 	})
 	if err != nil {
+		unlockErr := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
 		closeErr := f.Close()
-		remErr := os.Remove(lockPath)
-		return nil, fmt.Errorf("marshal lock metadata: %w (close=%v, remove=%v)", err, closeErr, remErr)
+		return nil, fmt.Errorf("marshal lock metadata: %w (unlock=%v, close=%v)", err, unlockErr, closeErr)
 	}
-	if _, err := f.Write(append(payload, '\n')); err != nil {
-		closeErr := f.Close()
-		remErr := os.Remove(lockPath)
-		return nil, fmt.Errorf("write lock metadata: %w (close=%v, remove=%v)", err, closeErr, remErr)
+	if err := f.Truncate(0); err == nil {
+		if _, seekErr := f.Seek(0, 0); seekErr == nil {
+			if _, wErr := f.Write(append(payload, '\n')); wErr != nil {
+				unlockErr := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
+				closeErr := f.Close()
+				return nil, fmt.Errorf("write lock metadata: %w (unlock=%v, close=%v)", wErr, unlockErr, closeErr)
+			}
+		}
 	}
-	if err := f.Close(); err != nil {
-		remErr := os.Remove(lockPath)
-		return nil, fmt.Errorf("close lock file: %w (remove=%v)", err, remErr)
-	}
-	return &StateLock{path: lockPath}, nil
+	return &StateLock{file: f, path: lockPath}, nil
 }
 
-// Release removes the exclusive lock file on Windows.
+// Release unlocks and closes state.lock on Windows.
 func (l *StateLock) Release() error {
-	if l == nil || l.path == "" {
+	if l == nil || l.file == nil {
 		return nil
 	}
-	p := l.path
-	l.path = ""
-	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	f := l.file
+	l.file = nil
+	var ol windows.Overlapped
+	unlockErr := windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
+	closeErr := f.Close()
+	if unlockErr != nil {
+		return unlockErr
 	}
-	return nil
+	return closeErr
 }

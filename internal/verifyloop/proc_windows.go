@@ -78,3 +78,7 @@ func inspectHostProcessGroup(_ context.Context, _ int) (float64, string) {
 func processGroupAlive(_ int) bool {
 	return false
 }
+
+func processAlive(_ int) bool {
+	return false
+}

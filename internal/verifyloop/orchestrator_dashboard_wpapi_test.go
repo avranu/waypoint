@@ -380,14 +380,14 @@ func TestWPClientRedirectHardeningAndIntegerIDs(t *testing.T) {
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetAuth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		if _, wErr := w.Write([]byte(`[{"id":1000000,"key":"WP-1000000","title":"Big ID"}]`)); wErr != nil {
+		if _, wErr := w.Write([]byte(`{"requests":[{"id":1000000,"code":"R-1000000","ref":"WP:R-1000000","title":"Big ID"}],"total":1}`)); wErr != nil {
 			t.Errorf("write response: %v", wErr)
 		}
 	}))
 	defer targetSrv.Close()
 
 	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, targetSrv.URL+"/api/requests", http.StatusFound)
+		http.Redirect(w, r, targetSrv.URL+"/api/v1/requests", http.StatusFound)
 	}))
 	defer originSrv.Close()
 
@@ -515,7 +515,7 @@ func TestWPClientMultiHopSubdomainRedirectAndDowngrade(t *testing.T) {
 		seenAuth = append(seenAuth, req.URL.String()+"|"+req.Header.Get("Authorization"))
 		seenCookie = append(seenCookie, req.URL.String()+"|"+req.Header.Get("Cookie"))
 		switch req.URL.String() {
-		case "https://example.com/api/requests":
+		case "https://example.com/api/v1/requests":
 			return &http.Response{
 				StatusCode: http.StatusFound,
 				Header:     http.Header{"Location": []string{"https://sub.example.com/hop1"}},
@@ -533,7 +533,7 @@ func TestWPClientMultiHopSubdomainRedirectAndDowngrade(t *testing.T) {
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(`[]`)),
+				Body:       io.NopCloser(strings.NewReader(`{"requests":[]}`)),
 				Request:    req,
 			}, nil
 		default:
@@ -595,7 +595,7 @@ func TestWPClientMultiHopSubdomainRedirectAndDowngrade(t *testing.T) {
 	// 3. Canonical default port (:443 == "") preserves Authorization on same origin.
 	var canonAuth string
 	canonTr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path == "/api/requests" {
+		if req.URL.Path == "/api/v1/requests" {
 			return &http.Response{
 				StatusCode: http.StatusFound,
 				Header:     http.Header{"Location": []string{"https://example.com/api/v2"}},
@@ -607,7 +607,7 @@ func TestWPClientMultiHopSubdomainRedirectAndDowngrade(t *testing.T) {
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`[]`)),
+			Body:       io.NopCloser(strings.NewReader(`{"requests":[]}`)),
 			Request:    req,
 		}, nil
 	})

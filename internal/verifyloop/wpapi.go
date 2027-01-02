@@ -259,16 +259,25 @@ func (c *WPClient) DoJSON(ctx context.Context, method, apiPath string, reqBody, 
 	return nil
 }
 
-// WPRequest is a strongly-typed Waypoint inbox request DTO (ID is int64, never float64).
+// WPProjectRef mirrors core.SessionProject in Waypoint's /api/v1/requests response.
+type WPProjectRef struct {
+	ID   int64  `json:"id,omitempty"`
+	Key  string `json:"key,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// WPRequest is a strongly-typed Waypoint inbox request DTO matching core.Request
+// on /api/v1/requests (ID is int64, never float64).
 type WPRequest struct {
 	ID        int64           `json:"id"`
-	Key       string          `json:"key,omitempty"`
-	Project   string          `json:"project,omitempty"`
+	Code      string          `json:"code,omitempty"`
+	Ref       string          `json:"ref,omitempty"`
+	Number    int             `json:"number,omitempty"`
+	Project   *WPProjectRef   `json:"project,omitempty"`
 	Kind      string          `json:"kind,omitempty"`
-	Status    string          `json:"status,omitempty"`
+	State     string          `json:"state,omitempty"`
 	Title     string          `json:"title,omitempty"`
 	Body      string          `json:"body,omitempty"`
-	URL       string          `json:"url,omitempty"`
 	CreatedAt string          `json:"created_at,omitempty"`
 	UpdatedAt string          `json:"updated_at,omitempty"`
 	Raw       json.RawMessage `json:"-"`
@@ -279,56 +288,82 @@ func (r WPRequest) IDString() string {
 	return strconv.FormatInt(r.ID, 10)
 }
 
-// WPIssue is a strongly-typed Waypoint issue DTO.
-type WPIssue struct {
-	ID          int64  `json:"id"`
-	Key         string `json:"key"`
-	Project     string `json:"project,omitempty"`
-	Title       string `json:"title"`
-	Description string `json:"description,omitempty"`
-	Status      string `json:"status,omitempty"`
-	Priority    string `json:"priority,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
-}
-
-type dismissRequestBody struct {
-	Message string `json:"message"`
-}
-
-// ListRequests fetches Waypoint requests filtered by status (e.g. "open").
-func (c *WPClient) ListRequests(ctx context.Context, status string) ([]WPRequest, error) {
-	q := url.Values{}
-	if status != "" {
-		q.Set("status", status)
+// ProjectKey returns the request's project key if attached to a project.
+func (r WPRequest) ProjectKey() string {
+	if r.Project == nil {
+		return ""
 	}
-	path := "/api/requests"
+	return r.Project.Key
+}
+
+// WPRequestPage matches core.RequestPage returned by GET /api/v1/requests.
+type WPRequestPage struct {
+	Requests []WPRequest `json:"requests"`
+	Total    int         `json:"total,omitempty"`
+}
+
+// WPIssueStatus mirrors core.Status in GET /api/v1/issues/{key}.
+type WPIssueStatus struct {
+	ID   int64  `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+	Kind string `json:"kind,omitempty"`
+}
+
+// WPIssue is a strongly-typed Waypoint issue DTO matching core.Issue on /api/v1/issues/{key}.
+type WPIssue struct {
+	ID          int64         `json:"id"`
+	Key         string        `json:"key"`
+	ProjectKey  string        `json:"project_key,omitempty"`
+	Title       string        `json:"title"`
+	Description string        `json:"description,omitempty"`
+	Status      WPIssueStatus `json:"status"`
+	Priority    int           `json:"priority"`
+	UpdatedAt   string        `json:"updated_at,omitempty"`
+}
+
+type decideRequestBody struct {
+	Decision string `json:"decision"`
+	Note     string `json:"note,omitempty"`
+}
+
+// ListRequests fetches Waypoint requests via GET /api/v1/requests filtered by state (e.g. "open").
+func (c *WPClient) ListRequests(ctx context.Context, state string) ([]WPRequest, error) {
+	q := url.Values{}
+	if state != "" {
+		q.Set("state", state)
+	}
+	path := "/api/v1/requests"
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	var out []WPRequest
-	if err := c.DoJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+	var page WPRequestPage
+	if err := c.DoJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
 		return nil, err
 	}
-	return out, nil
+	return page.Requests, nil
 }
 
-// GetIssue fetches a single Waypoint issue by key (e.g. "WP-123").
+// GetIssue fetches a single Waypoint issue by key via GET /api/v1/issues/{key}.
 func (c *WPClient) GetIssue(ctx context.Context, key string) (*WPIssue, error) {
 	if strings.TrimSpace(key) == "" {
 		return nil, fmt.Errorf("get issue: empty key")
 	}
 	var out WPIssue
-	if err := c.DoJSON(ctx, http.MethodGet, "/api/issues/"+url.PathEscape(key), nil, &out); err != nil {
+	if err := c.DoJSON(ctx, http.MethodGet, "/api/v1/issues/"+url.PathEscape(key), nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// DismissRequest dismisses a Waypoint request by integer ID with a message.
-func (c *WPClient) DismissRequest(ctx context.Context, id int64, message string) error {
-	if id <= 0 {
-		return fmt.Errorf("dismiss request: invalid id %d", id)
+// DismissRequest dismisses a Waypoint request by ref/code/id via POST /api/v1/requests/{ref}/decide.
+func (c *WPClient) DismissRequest(ctx context.Context, ref, note string) error {
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return fmt.Errorf("dismiss request: empty ref")
 	}
-	path := "/api/requests/" + strconv.FormatInt(id, 10) + "/dismiss"
-	return c.DoJSON(ctx, http.MethodPost, path, dismissRequestBody{Message: message}, nil)
+	path := "/api/v1/requests/" + url.PathEscape(trimmed) + "/decide"
+	return c.DoJSON(ctx, http.MethodPost, path, decideRequestBody{
+		Decision: "dismiss",
+		Note:     note,
+	}, nil)
 }

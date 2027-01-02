@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -349,7 +350,13 @@ func (ex *loopExec) processItem(ctx context.Context, rec *ItemRecord) (bool, err
 	if rec.StageRetries == nil {
 		rec.StageRetries = map[string]int{}
 	}
+	if rec.Status == StatusClosedExternal {
+		return false, nil
+	}
 	stage0Eligible := rec.Status == StatusPending || rec.Status == StatusDeferred
+	if !stage0Eligible && len(ex.stageFilter) == 0 && !slices.Contains(ex.inProgressStatuses, rec.Status) {
+		return false, nil
+	}
 	needsStage0 := len(rec.Stage0Raw) == 0 && rec.Stage0Info == nil && len(ex.stageFilter) == 0 && stage0Eligible
 	if !needsStage0 && (ex.stage0Only || !ex.hasEligibleStage(rec)) {
 		return false, nil

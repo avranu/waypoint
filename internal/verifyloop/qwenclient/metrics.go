@@ -81,9 +81,9 @@ type rawBasaltMetrics struct {
 		Queued    int     `json:"queued"`
 		Preempted int     `json:"preempted"`
 		Slots     *struct {
-			Total      int `json:"total"`
-			Active     int `json:"active"`
-			QueueDepth int `json:"queue_depth"`
+			Total      int  `json:"total"`
+			Active     int  `json:"active"`
+			QueueDepth *int `json:"queue_depth"`
 		} `json:"slots"`
 		KV *struct {
 			UsedTokens     int64 `json:"used_tokens"`
@@ -271,8 +271,10 @@ func parseBasaltJSONMetrics(body []byte) (MetricsSnapshot, error) {
 				snap.TotalSlots = raw.Live.Slots.Total
 			}
 			snap.ActiveSlots = raw.Live.Slots.Active
-			snap.QueueDepth = raw.Live.Slots.QueueDepth
-			if raw.Live.Slots.Total > 0 || raw.Live.Slots.Active > 0 || raw.Live.Slots.QueueDepth > 0 {
+			if raw.Live.Slots.QueueDepth != nil {
+				snap.QueueDepth = *raw.Live.Slots.QueueDepth
+			}
+			if raw.Live.Slots.Total > 0 || raw.Live.Slots.Active > 0 || (raw.Live.Slots.QueueDepth != nil && *raw.Live.Slots.QueueDepth > 0) {
 				hasSlots = true
 			}
 		}
@@ -362,28 +364,34 @@ func parsePrometheusMetrics(body []byte) (MetricsSnapshot, error) {
 		if !ok {
 			continue
 		}
-		parsedAny = true
-
 		// Strip common namespace prefixes like "llamacpp:", "basalt_", "vllm:".
 		norm := normalizeMetricName(name)
 		switch norm {
 		case "slots_active", "active_slots", "requests_processing", "num_requests_running":
+			parsedAny = true
 			snap.ActiveSlots = int(math.Round(val))
 		case "slots_total", "total_slots", "batch_slots":
+			parsedAny = true
 			snap.TotalSlots = int(math.Round(val))
 		case "slots_idle", "idle_slots":
+			parsedAny = true
 			idleSlots = int(math.Round(val))
 			hasIdleSlots = true
 		case "queue_depth", "requests_deferred", "requests_queued", "num_requests_waiting":
+			parsedAny = true
 			snap.QueueDepth = int(math.Round(val))
 		case "kv_used_tokens", "kv_cache_used_tokens":
+			parsedAny = true
 			snap.KVUsedTokens = int64(math.Round(val))
 		case "kv_capacity_tokens", "kv_cache_capacity_tokens", "kv_total_tokens":
+			parsedAny = true
 			snap.KVCapacityTokens = int64(math.Round(val))
 		case "kv_cache_usage_ratio", "kv_fraction", "gpu_cache_usage_perc":
+			parsedAny = true
 			directKVFraction = val
 			hasDirectKVFraction = true
 		case "preempted", "requests_preempted":
+			parsedAny = true
 			snap.Preempted = int(math.Round(val))
 		}
 	}
@@ -528,7 +536,13 @@ func evaluateMetricsHeadroom(metrics MetricsSnapshot, minFreeSlots int, maxKVFra
 			)
 		}
 	}
-	if maxKVFraction > 0 && (metrics.KVCapacityTokens > 0 || metrics.KVFraction > 0) {
+	if maxKVFraction > 0 {
+		if metrics.KVCapacityTokens <= 0 && metrics.KVFraction <= 0 {
+			return false, fmt.Sprintf(
+				"KV cache capacity unavailable: capacity=%d kv_fraction=%.3f",
+				metrics.KVCapacityTokens, metrics.KVFraction,
+			)
+		}
 		if metrics.KVFraction >= maxKVFraction {
 			return false, fmt.Sprintf(
 				"KV cache pressure too high: used=%d/%d (%.1f%% >= %.1f%%)",
