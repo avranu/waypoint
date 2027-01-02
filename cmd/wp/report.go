@@ -44,20 +44,24 @@ var recordCmd = &command{
 var reportUsageCmd = &command{
 	name: "usage", aliases: []string{"cost", "spend", "quota"},
 	args:    "[--since 24h] [--until T] [--dir CLAUDE_CONFIG_DIR] [--top N] [--csv FILE] [--task KEY [--user NAME] | --no-task [--days N] [--user NAME] | --session [ID]]",
-	summary: "where this machine's Claude Code spend went in a window, and what looks wasteful",
-	about: `Reads this machine's Claude Code transcripts (main sessions, subagents and
-workflow agents) and prints one report in list-price dollars: totals by
-model with the cache split; by agent, project and how the session was
-started; what the premium-model main threads spent each call on (reading,
-searching, editing through the shell or the Edit tool, tests and builds, git,
-wp, delegating, waiting, text only), counting the commands of a compound line
-(a command that only filters a pipe doesn't count); what
-woke each call (typed prompt, notification, tool result, compaction); each
-session's spend before and after its first wp ship; the top sessions;
-limit incidents with how long each locked calls out and what the record says
-about extra usage; and what the report cannot see. A call is counted once however many records stream it (the largest
-usage wins). --since and --until take a duration ago (24h, 3d) or a time
-(2026-11-24T15:00:00Z, 2026-11-24). --csv writes one row per call.
+	summary: "where this machine's AI coding spend went in a window across harnesses, and what looks wasteful",
+	about: `Reads this machine's local transcripts across supported harnesses (Claude Code,
+Antigravity, Codex, OpenCode, and Gemini CLI — main sessions, subagents and
+workflow agents; pass --dir to scan only one Claude Code config directory) and
+prints one report in list-price dollars: totals by model with the cache split;
+by harness, agent, project and how the session was started; what the
+premium-model main threads spent each call on (reading, searching, editing
+through the shell or the Edit tool, tests and builds, git, wp, delegating,
+waiting, text only), counting the commands of a compound line (a command that
+only filters a pipe doesn't count); what woke each call (typed prompt,
+notification, tool result, compaction); each session's spend before and after
+its first wp ship; the top sessions; limit incidents with how long each locked
+calls out and what the record says about extra usage; and what the report
+cannot see. A call is counted once however many records stream it (the largest
+usage wins for Claude Code, the latest rewrite for Antigravity, and duplicate
+token_count refreshes are ignored for Codex). --since and --until take a
+duration ago (24h, 3d) or a time (2026-11-24T15:00:00Z, 2026-11-24). --csv
+writes one row per call.
 
 --task KEY shows what one task used, and what its agents had: its tokens,
 cost, tool calls, edits, time and merged pull requests, each run's versions
@@ -112,12 +116,12 @@ or a time (UTC); --since defaults to 24h. --by groups them (default task);
 }
 
 // quotaGuardCmd is the control for the quota guard; bare, it reads like
-// wp report usage guard.
+// wp report usage guard, and `wp guard stats` summarizes local guard.log entries.
 var quotaGuardCmd = &command{
 	name: "guard", group: "Tasks", args: usageGuardCmd.args,
-	summary: "show the quota guard, or change or lift its hold on automation",
+	summary: "show the quota guard, change or lift its hold, or summarize local guard.log stats",
 	run:     cmdUsageGuard,
-	subs:    []*command{usageGuardSetCmd, usageGuardLiftCmd},
+	subs:    []*command{usageGuardSetCmd, usageGuardLiftCmd, guardStatsCmd},
 }
 
 // reportSubjects is each report's behavior topics, in the order wp report
@@ -127,7 +131,7 @@ func init() {
 	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd, qualityCoverageCmd, qualityPipelineCmd}
 	envCmd.subs = slices.DeleteFunc(envCmd.subs, func(s *command) bool { return s == envDeployCmd })
 	logCmd.name = "time"
-	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, reportHealthCmd, activityCmd, reportQualityCmd,
+	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, reportHealthCmd, reportDigestCmd, activityCmd, reportQualityCmd,
 		usageMeaningCmd, usageFeatureCmd, reportTasksCmd, reportRequestsCmd}
 	recordCmd.subs = []*command{recordUsageCmd, logCmd, envDeployCmd}
 	for _, cmd := range []*command{activityCmd, mistakesCmd, logCmd, usageMeaningCmd, usageFeatureCmd, envDeployCmd} {
@@ -140,8 +144,8 @@ func init() {
 	reportBehaviorCmd.subs = []*command{usageCLICmd, usageRiskyCmd, usageStalledCmd, usageWarmCmd, usageCompactCmd,
 		usageDelegationCmd, usageSubagentsCmd, usageSuggestCmd, usageGoalContextCmd, usageFactsCmd, usageAlignmentCmd}
 	usageTranscriptCmd.group = "Tasks"
-	quotaGuardCmd.about = usageGuardCmd.about
-	quotaGuardCmd.examples = []string{"wp guard", "wp guard set --churn 40 --session 150", "wp guard lift --for 6h"}
+	quotaGuardCmd.about = usageGuardCmd.about + "\n\nUse `wp guard stats` to summarize local claude-guard denials from guard.log."
+	quotaGuardCmd.examples = []string{"wp guard", "wp guard set --churn 40 --session 150", "wp guard lift --for 6h", "wp guard stats --days 7"}
 	usageGuardCmd.examples = []string{"wp report usage guard", "wp report usage guard --now --hours", "wp report usage guard --days 30"}
 	// The reports that take a window take it as --since or as --days.
 	windowed := []*command{reportUsageCmd, reportAICmd, reportHealthCmd, reportRequestsCmd, usageGuardCmd, quotaGuardCmd, activityCmd, qualityEscapesCmd, qualityReviewsCmd,

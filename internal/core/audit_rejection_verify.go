@@ -82,9 +82,9 @@ func (s *Service) auditAuthorFamilies(ctx context.Context, auditID int64, purpos
 			return nil, err
 		}
 		if run != nil {
-			if run.SessionID != nil && *run.SessionID > 0 {
+			if authSess := run.EffectiveAuthorSessionID(); authSess > 0 {
 				var agent, model string
-				err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *run.SessionID).Scan(&agent, &model)
+				err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, authSess).Scan(&agent, &model)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return nil, err
 				}

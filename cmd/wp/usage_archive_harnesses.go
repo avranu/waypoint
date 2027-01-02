@@ -159,11 +159,13 @@ func antigravityBrainRoots(home string) []string {
 	if dir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")); dir != "" {
 		raw = append(raw, filepath.Join(dir, "brain"))
 	}
-	if matches, err := filepath.Glob(filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")); err == nil {
-		raw = append(raw, matches...)
-	}
-	for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
-		raw = append(raw, filepath.Join(home, ".gemini", sub, "brain"))
+	if home != "" {
+		if matches, err := filepath.Glob(filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")); err == nil {
+			raw = append(raw, matches...)
+		}
+		for _, sub := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
+			raw = append(raw, filepath.Join(home, ".gemini", sub, "brain"))
+		}
 	}
 	seen := map[string]bool{}
 	var roots []string

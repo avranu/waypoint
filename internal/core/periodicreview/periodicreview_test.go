@@ -1087,6 +1087,103 @@ func TestServerWidePromptRule(t *testing.T) {
 	}
 }
 
+func TestDetectAnomaliesMainRedAndGreenUnarmedDraft(t *testing.T) {
+	snap := Snapshot{
+		ProjectKey: "WP",
+		CapturedAt: time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC),
+		WindowDays: 7,
+		CI: CISnapshot{
+			BrokenDefaultBranches: []BrokenDefaultBranch{
+				{ProjectKey: "WP", ForgeID: 1, Repo: "Acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+			},
+			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
+				// Same-forge duplicate repo/branch should be deduplicated in the anomaly summary.
+				{ProjectKey: "WP", ForgeID: 1, Repo: "acme/waypoint", Branch: "main", RunNumber: 412, Status: "failure", SHA: "abc1234", AgeSec: 3600},
+				// Same repo/branch on a DIFFERENT forge must NOT be collapsed (c12254).
+				{ProjectKey: "MIRROR", ForgeID: 2, Repo: "Acme/waypoint", Branch: "main", RunNumber: 99, Status: "failure", SHA: "fed9876", AgeSec: 1800},
+				{ProjectKey: "OPEN", ForgeID: 1, Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "cancelled", SHA: "def5678", AgeSec: 7200},
+			},
+			GreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "WP", ForgeID: 1, Repo: "Acme/waypoint", Number: 901, Title: "Acme/waypoint#901 is a green unarmed draft (idle 3h)"},
+			},
+			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "WP", ForgeID: 1, Repo: "acme/waypoint", Number: 901, Title: "duplicate"},
+				{ProjectKey: "MIRROR", ForgeID: 2, Repo: "Acme/waypoint", Number: 901, Title: "distinct forge draft"},
+				{ProjectKey: "OPEN", ForgeID: 1, Repo: "Acme/openllms", Number: 550, Title: "Acme/openllms#550 is a green unarmed draft (idle 4h)"},
+			},
+		},
+	}
+
+	DetectAnomalies(&snap)
+
+	var mainRed, greenDraft *Anomaly
+	for i := range snap.Anomalies {
+		switch snap.Anomalies[i].Code {
+		case "main_red":
+			mainRed = &snap.Anomalies[i]
+		case "green_unarmed_draft":
+			greenDraft = &snap.Anomalies[i]
+		}
+	}
+	if mainRed == nil {
+		t.Fatalf("expected main_red anomaly, got %+v", snap.Anomalies)
+	}
+	if mainRed.Severity != "high" || mainRed.Value != "3" {
+		t.Fatalf("main_red = %+v, want severity=high value=3", mainRed)
+	}
+	if !strings.Contains(mainRed.Summary, "Acme/waypoint main") || !strings.Contains(mainRed.Summary, "Acme/openllms main") || !strings.Contains(mainRed.Summary, "run #99") {
+		t.Fatalf("main_red summary missing repos/forge run: %q", mainRed.Summary)
+	}
+
+	if greenDraft == nil {
+		t.Fatalf("expected green_unarmed_draft anomaly, got %+v", snap.Anomalies)
+	}
+	if greenDraft.Severity != "medium" || greenDraft.Value != "3" {
+		t.Fatalf("green_unarmed_draft = %+v, want severity=medium value=3", greenDraft)
+	}
+	if !strings.Contains(greenDraft.Summary, "Acme/waypoint#901") || !strings.Contains(greenDraft.Summary, "Acme/openllms#550") {
+		t.Fatalf("green_unarmed_draft summary missing PRs: %q", greenDraft.Summary)
+	}
+
+	md := FormatSnapshotMarkdown(snap, ComputeDelta(nil, snap))
+	for _, want := range []string{"Broken default branches", "Acme/waypoint main", "Green unarmed draft PRs", "Acme/waypoint#901"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("FormatSnapshotMarkdown missing %q:\n%s", want, md)
+		}
+	}
+
+	// StripServerWide must clear fleet green drafts, fleet broken default branches,
+	// and fleet collector errors so they never leak into non-admin baselines.
+	fleetOnly := Snapshot{
+		ProjectKey: "WP",
+		CapturedAt: time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC),
+		WindowDays: 7,
+		CI: CISnapshot{
+			FleetBrokenDefaultBranches: []BrokenDefaultBranch{
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Branch: "main", RunNumber: 88, Status: "failure", AgeSec: 3600},
+			},
+			FleetGreenUnarmedDrafts: []GreenUnarmedDraft{
+				{ProjectKey: "OPEN", Repo: "Acme/openllms", Number: 550, Title: "fleet draft"},
+			},
+		},
+		Errors: []CheckError{
+			{Source: "ci.fleet_green_unarmed_drafts", Error: "db timeout"},
+			{Source: "ci.fleet_broken_default_branches", Error: "db timeout"},
+		},
+	}
+	DetectAnomalies(&fleetOnly)
+	if len(fleetOnly.Anomalies) == 0 {
+		t.Fatalf("expected fleet anomalies before StripServerWide")
+	}
+	StripServerWide(&fleetOnly)
+	if len(fleetOnly.CI.FleetBrokenDefaultBranches) != 0 || len(fleetOnly.CI.FleetGreenUnarmedDrafts) != 0 {
+		t.Fatalf("StripServerWide leaked fleet CI slices: mains=%+v drafts=%+v", fleetOnly.CI.FleetBrokenDefaultBranches, fleetOnly.CI.FleetGreenUnarmedDrafts)
+	}
+	if len(fleetOnly.Errors) != 0 || len(fleetOnly.Anomalies) != 0 {
+		t.Fatalf("StripServerWide leaked fleet errors/anomalies: errors=%+v anomalies=%+v", fleetOnly.Errors, fleetOnly.Anomalies)
+	}
+}
+
 func TestModelChoiceLabelIncludesEffort(t *testing.T) {
 	cases := []struct {
 		m    ModelChoice

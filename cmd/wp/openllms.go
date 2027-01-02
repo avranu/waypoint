@@ -200,23 +200,11 @@ func opencodeConfigJSONFor(gateway *openLLMsConfig, modelID string, allowGo bool
 // openLLMsRouting specifies OpenLLMs capability-bar routing options injected
 // into outgoing OpenAI-compatible chat/responses JSON bodies by the runner's
 // loopback proxy when opencode runs an openllms/* route (WP-2538).
-// PrimaryModel names the run's primary openllms/<id> so background small_model
-// calls ("free") never inherit the primary capability bar, paid policy, or
-// exclude list (WP-2870).
-type openLLMsRouting struct {
-	PrimaryModel string
-	Weakest      string
-	Paid         string
-	Priority     string
-	Exclude      []string
-}
+// Delegates to opencode.RoutingPolicy so runner and server share one policy
+// implementation (audit #7511.3).
+type openLLMsRouting opencode.RoutingPolicy
 
-func (r openLLMsRouting) active() bool {
-	return strings.TrimSpace(r.Weakest) != "" ||
-		strings.TrimSpace(r.Paid) != "" ||
-		strings.TrimSpace(r.Priority) != "" ||
-		len(r.Exclude) > 0
-}
+func (r openLLMsRouting) active() bool { return opencode.RoutingPolicy(r).Active() }
 
 // openLLMsRoutingProxy is an ephemeral loopback HTTP proxy that injects
 // OpenLLMs routing fields (routing.weakest, routing.paid, routing.priority,
@@ -224,14 +212,15 @@ func (r openLLMsRouting) active() bool {
 // opencode, forwards them to the real OpenLLMs gateway with the real API key,
 // and streams responses back without buffering.
 type openLLMsRoutingProxy struct {
-	baseURL     string
-	token       string
-	upstreamURL *url.URL
-	apiKey      string
-	routing     openLLMsRouting
-	client      *http.Client
-	srv         *http.Server
-	closeOne    sync.Once
+	baseURL         string
+	token           string
+	upstreamURL     *url.URL
+	apiKey          string
+	routing         openLLMsRouting
+	passThroughBody bool
+	client          *http.Client
+	srv             *http.Server
+	closeOne        sync.Once
 
 	mu           sync.Mutex
 	closed       bool
@@ -260,6 +249,13 @@ func writeOpenLLMsProxyError(w http.ResponseWriter, status int, msg string) {
 }
 
 func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting) (*openLLMsRoutingProxy, error) {
+	return startOpenLLMsProxy(ctx, upstream, routing, false)
+}
+
+func startOpenLLMsProxy(ctx context.Context, upstream openLLMsConfig, routing openLLMsRouting, passThroughBody bool) (*openLLMsRoutingProxy, error) {
+	if _, err := opencode.WeakestJSONValue(routing.Weakest); err != nil {
+		return nil, err
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("listen for OpenLLMs routing proxy: %w", err)
@@ -278,11 +274,12 @@ func startOpenLLMsRoutingProxy(ctx context.Context, upstream openLLMsConfig, rou
 	}
 
 	px := &openLLMsRoutingProxy{
-		baseURL:     "http://" + ln.Addr().String() + "/v1",
-		token:       tok,
-		upstreamURL: upstreamURL,
-		apiKey:      upstream.APIKey,
-		routing:     routing,
+		baseURL:         "http://" + ln.Addr().String() + "/v1",
+		token:           tok,
+		upstreamURL:     upstreamURL,
+		apiKey:          upstream.APIKey,
+		routing:         routing,
+		passThroughBody: passThroughBody,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
@@ -354,8 +351,24 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 
 	inference := req.Method == http.MethodPost && isOpenLLMsInferencePath(subPath)
 	smallModel := false
-	if inference && len(bodyBytes) > 0 {
-		if injected, isSmall, ok := injectOpenLLMsRouting(bodyBytes, p.routing); ok {
+	if inference {
+		if p.passThroughBody {
+			// Server-proxied jobs apply routing policy authoritatively on
+			// Waypoint server (prepareOpenLLMsProxyBody); avoid double-applying
+			// routing here and only inspect "model" to track primary vs small_model
+			// (audit #7549.3, c13167).
+			isSmall, err := isOpenLLMsSmallModelRequest(bodyBytes, p.routing.PrimaryModel)
+			if err != nil {
+				writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			smallModel = isSmall
+		} else {
+			injected, isSmall, err := injectOpenLLMsRouting(bodyBytes, p.routing)
+			if err != nil {
+				writeOpenLLMsProxyError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			bodyBytes = injected
 			smallModel = isSmall
 		}
@@ -397,9 +410,10 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 	if trackPrimary {
 		p.noteHeaders(resp.Header)
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	for k, vals := range resp.Header {
 		switch strings.ToLower(k) {
-		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length":
+		case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "x-content-type-options":
 			continue
 		}
 		for _, v := range vals {
@@ -433,7 +447,16 @@ func (p *openLLMsRoutingProxy) serveHTTP(w http.ResponseWriter, req *http.Reques
 			}
 		}
 		if rerr != nil {
-			return
+			if errors.Is(rerr, io.EOF) || req.Context().Err() != nil {
+				return
+			}
+			// Headers and possibly partial SSE chunks were already sent; record
+			// the stream abort and terminate the loopback transfer as broken so
+			// opencode sees a transport error rather than clean HTTP 200 EOF (audit #7497.1).
+			if trackPrimary {
+				p.noteError(http.StatusBadGateway, "stream_aborted", rerr.Error())
+			}
+			panic(http.ErrAbortHandler)
 		}
 	}
 }
@@ -551,66 +574,40 @@ func isOpenLLMsAllowedRequest(method, subPath string) bool {
 	}
 }
 
-func isOpenLLMsFreeModel(model string) bool {
-	m := strings.TrimSpace(model)
-	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-	return strings.EqualFold(m, freeID) || strings.EqualFold(m, opencode.OpenLLMsFree)
-}
-
-func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, bool) {
+func isOpenLLMsSmallModelRequest(body []byte, primaryModel string) (bool, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
-		return nil, false, false
+		return false, fmt.Errorf("invalid JSON request body")
+	}
+	var reqModel string
+	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
+		if err := json.Unmarshal(rawModel, &reqModel); err != nil {
+			return false, fmt.Errorf("invalid JSON request body")
+		}
+	}
+	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+	return opencode.IsOpenLLMsFreeModel(reqModel) && !strings.EqualFold(strings.TrimSpace(primaryModel), freeID), nil
+}
+
+func injectOpenLLMsRouting(body []byte, r openLLMsRouting) ([]byte, bool, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || doc == nil {
+		return nil, false, fmt.Errorf("invalid JSON request body")
 	}
 	var reqModel string
 	if rawModel, ok := doc["model"]; ok && len(rawModel) > 0 {
 		_ = json.Unmarshal(rawModel, &reqModel)
 	}
-	routingMap := map[string]any{}
-	if existing, ok := doc["routing"]; ok && len(existing) > 0 {
-		_ = json.Unmarshal(existing, &routingMap)
-		if routingMap == nil {
-			routingMap = map[string]any{}
-		}
-	}
-	freeReq := isOpenLLMsFreeModel(reqModel)
-	freeID := strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
-	smallModel := freeReq && !strings.EqualFold(strings.TrimSpace(r.PrimaryModel), freeID)
-
-	if freeReq {
-		delete(routingMap, "weakest")
-		routingMap["paid"] = "never"
-		if pr := strings.TrimSpace(r.Priority); pr != "" {
-			routingMap["priority"] = pr
-		}
-	} else {
-		if w := strings.TrimSpace(r.Weakest); w != "" {
-			routingMap["weakest"] = w
-		}
-		if p := strings.TrimSpace(r.Paid); p != "" {
-			routingMap["paid"] = p
-		}
-		if pr := strings.TrimSpace(r.Priority); pr != "" {
-			routingMap["priority"] = pr
-		}
-	}
-	if len(routingMap) > 0 {
-		raw, err := json.Marshal(routingMap)
-		if err != nil {
-			return nil, false, false
-		}
-		doc["routing"] = raw
-	}
-	if !smallModel && len(r.Exclude) > 0 {
-		raw, err := json.Marshal(r.Exclude)
-		if err != nil {
-			return nil, false, false
-		}
-		doc["exclude"] = raw
+	smallModel, err := opencode.ApplyRouting(doc, reqModel, opencode.RoutingPolicy(r), opencode.RoutingApplyOptions{
+		AllowRouting: true,
+		AllowExclude: true,
+	})
+	if err != nil {
+		return nil, false, err
 	}
 	out, err := json.Marshal(doc)
 	if err != nil {
-		return nil, false, false
+		return nil, false, err
 	}
-	return out, smallModel, true
+	return out, smallModel, nil
 }

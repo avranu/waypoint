@@ -333,6 +333,10 @@ func (s *Service) urgentFromLink(ctx context.Context, e *Event) {
 	}
 }
 
+func urgentPRAs(alias string) string {
+	return alias + `.labels LIKE '%"` + CIUrgentLabel + `"%'`
+}
+
 // urgentPR is SQL true for a pull_requests row of alias p labelled
 // ci-urgent. Labels are a JSON array of strings; LIKE ignores case.
 const urgentPR = `p.labels LIKE '%"` + CIUrgentLabel + `"%'`
@@ -405,11 +409,20 @@ var urgentOverlapApplyJob = `(source = '` + prReconcileSource + `' AND EXISTS (S
 	WHERE o.id = runner_jobs.source_id AND o.runner_job_id = runner_jobs.id AND o.status = '` + proverlap.StatusApplying + `' AND o.stage = '` + proverlap.StageApply + `'
 	AND ` + overlapStage2GatedPRSQL("p.id") + ` AND ` + urgentPR + `))`
 
+// urgentReviewJob is SQL true for a runner_jobs row (table runner_jobs, no
+// alias) that is a PR bot review/reply job for an open/draft, non-superseded
+// ci-urgent pull request (WP-2884). Correlated EXISTS probes bot_runs and
+// pull_requests by primary key instead of scanning pull_requests on every
+// runner poll.
+const urgentReviewJob = `(kind = '` + JobReview + `' AND source = '` + botRunSource + `' AND EXISTS (SELECT 1 FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+	WHERE b.id = runner_jobs.source_id AND p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND ` + urgentPR + `))`
+
 // urgentJob is SQL true for any runner_jobs row (table runner_jobs, no alias)
 // that belongs to the urgent claim tier: urgent pull requests' babysit rounds,
-// urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287) and the
-// Stage-2 overlap applies on urgent pull requests' branches.
-var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
+// urgent pull requests' bot reviews (WP-2884), urgent pull requests' / pre-PR
+// tasks' audits (WP-686, WP-2287) and the Stage-2 overlap applies on urgent
+// pull requests' branches.
+var urgentJob = `(` + urgentRoundJob + ` OR ` + urgentReviewJob + ` OR ` + urgentAuditJob + ` OR ` + urgentOverlapApplyJob + `)`
 
 // armedPRAuditJob is SQL true for a runner_jobs row (table runner_jobs, no
 // alias) that is a code audit attached to an armed open/draft pull request
@@ -569,32 +582,41 @@ func (s *Service) labelPRUrgent(ctx context.Context, actor *Actor, pr *PullReque
 	if err := cl.ChangePRLabels(ctx, f, pr.Repo, pr.Number, add, remove); err != nil {
 		return fmt.Errorf("label %s#%d: %w", pr.Repo, pr.Number, err)
 	}
-	labels := slices.DeleteFunc(slices.Clone(pr.Labels), func(l string) bool { return strings.EqualFold(l, CIUrgentLabel) })
 	detail := "took the urgent CI lane off"
 	if on {
-		labels, detail = append(labels, CIUrgentLabel), "put the urgent CI lane on"
+		detail = "put the urgent CI lane on"
 	}
-	lb, _ := json.Marshal(labels)
 	projectID, rerr := s.prAuthority(ctx, actor, pr, RoleViewer)
 	if rerr != nil {
 		if readFault(rerr) && !missingOrDenied(rerr) {
 			s.log.WarnContext(ctx, "pr authority failed", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", rerr)
 		}
 	}
+	var linePR *PullRequest
 	err = s.write(ctx, actor, func(t *tx) error {
+		cur, err := s.prByID(ctx, t, pr.ID)
+		if err != nil {
+			return err
+		}
+		labels := slices.DeleteFunc(slices.Clone(cur.Labels), func(l string) bool { return strings.EqualFold(l, CIUrgentLabel) })
+		if on {
+			labels = append(labels, CIUrgentLabel)
+		}
+		lb, _ := json.Marshal(labels)
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET labels = ? WHERE id = ?`, string(lb), pr.ID); err != nil {
 			return err
 		}
+		linePR = cur
 		t.audit(AuditEntry{Action: "pr.urgent", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
-			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail + " for “" + excerpt(pr.Title, 120) + "”", About: actor.AgentName()})
+			Target: fmt.Sprintf("%s#%d", cur.Repo, cur.Number), URL: cur.URL, Detail: detail + " for “" + excerpt(cur.Title, 120) + "”", About: actor.AgentName()})
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: map[bool]string{true: "urgent", false: "not urgent"}[on], Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if on && pr.ArmedAt != nil && pr.QueuedAt != nil {
-		s.lineChangedAsync(lineOf(pr))
+	if on && linePR != nil && linePR.ArmedAt != nil && linePR.QueuedAt != nil {
+		s.lineChangedAsync(lineOf(linePR))
 	}
 	return nil
 }

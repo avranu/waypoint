@@ -207,13 +207,34 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 		userID, projectID, StepStarted, since, userID, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
-	_, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET issue_id = (
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET issue_id = (
 			SELECT st.next_issue FROM autopilot_steps st
 			WHERE st.next_session = agent_sessions.id AND st.next_issue IS NOT NULL ORDER BY st.id DESC LIMIT 1)
 		WHERE issue_id IS NULL AND id IN (
 			SELECT next_session FROM autopilot_steps
 			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NOT NULL AND next_issue IS NOT NULL AND updated_at > ?)`,
-		userID, projectID, StepStarted, since)
+		userID, projectID, StepStarted, since); err != nil {
+		return err
+	}
+	// Promote owned 0 -> 1 on any live step whose session was just late-bound
+	// while still untouched, so a later human follow-up prompt does not drop
+	// autopilot's runaway guard (WP-2850, audit #6565.2).
+	_, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps
+		SET owned = 1
+		WHERE state IN (?, ?, ?)
+		  AND coalesce(owned, 0) = 0
+		  AND session_id IN (
+			SELECT next_session FROM autopilot_steps
+			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NOT NULL AND updated_at > ?
+		  )
+		  AND EXISTS (
+			SELECT 1
+			FROM autopilot_steps born
+			JOIN agent_sessions x ON x.id = born.next_session
+			WHERE born.next_session = autopilot_steps.session_id
+			  AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
+		  )`,
+		StepDue, StepWaiting, StepStarting, userID, projectID, StepStarted, since)
 	return err
 }
 
@@ -531,6 +552,9 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), next_branch = ?, next_thread_id = ?, next_worktree = ?, active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, res.Branch, res.T3ThreadID, res.Worktree, now, st.id, StepStarting)
 		if next.Valid {
+			if _, lerr := latchOwnedSteps(ctx, s.db.W, next.Int64); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: latch step ownership on own start finish", "step", st.id, "session", next.Int64, "err", lerr)
+			}
 			project := sql.NullInt64{Int64: st.projectID, Valid: true}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
 				return s.sessionTimeline(ctx, t, next.Int64, now, "autopilot", "", 0, "started", "", "autopilot started "+nextKey, project, map[string]any{"next": nextKey})
@@ -596,6 +620,18 @@ func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) 
 		return
 	}
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= autopilot_steps.created_at AND (issue_id = autopilot_steps.next_issue OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = autopilot_steps.next_issue)) ORDER BY id DESC LIMIT 1), next_session_at = coalesce(next_session_at, updated_at) WHERE id = ? AND next_issue IS NOT NULL`, st.userID, res.NewCLI, st.id)
+	_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps
+		SET owned = 1
+		WHERE state IN (?, ?, ?)
+		  AND coalesce(owned, 0) = 0
+		  AND session_id = (SELECT next_session FROM autopilot_steps WHERE id = ?)
+		  AND EXISTS (
+			SELECT 1
+			FROM autopilot_steps born
+			JOIN agent_sessions x ON x.id = born.next_session
+			WHERE born.next_session = autopilot_steps.session_id
+			  AND (x.typed_at IS NULL OR x.typed_at < born.next_session_at)
+		  )`, StepDue, StepWaiting, StepStarting, st.id)
 }
 
 // ownStartNeedsRunner keeps one waiting step that says why a ready task isn't

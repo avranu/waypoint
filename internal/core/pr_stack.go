@@ -441,8 +441,11 @@ func (s *Service) moveStackChild(ctx context.Context, f *Forge, parent, child *P
 	if err := rb.EditPRBase(ctx, f, cur.Repo, cur.Number, parent.BaseRef); err != nil {
 		return err
 	}
+	// A place in the line of the parent's branch doesn't carry over; only a
+	// ride on a live candidate of the parent's base does.
+	preserveQueue := cur.ArmedAt != nil && s.inLiveCandidate(ctx, cur, parent.BaseRef)
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		if err := setPRBase(ctx, t, cur.ID, parent.BaseRef, s.now()); err != nil {
+		if err := retargetStackChildBase(ctx, t, cur.ID, parent.BaseRef, preserveQueue, s.now()); err != nil {
 			return err
 		}
 		t.audit(AuditEntry{Action: "pr.edit", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: cur.ID,

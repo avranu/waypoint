@@ -883,17 +883,30 @@ func TestWP2120DirectShipWithFailedFollowupCheckOpensUnarmedAndCarriesAudits(t *
 		t.Fatal(err)
 	}
 	prRow.Labels = []string{automergeLabel}
+	f, ferr := e.s.forgeByID(e.ctx, prRow.ForgeID)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
+	// Map "me" as a verified project editor so armByLabel passes actor authz
+	// and reaches branchUnarmedBlock (c12196).
+	if _, err := e.s.SetForgePeople(e.ctx, e.admin, f.ID, []ForgePersonInput{{Login: "me", User: e.admin.User.Username, PersonOnly: true}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-		return e.s.armByLabel(e.ctx, t, prRow, true)
+		return e.s.armByLabel(e.ctx, t, f, prRow, prRow, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var labelArmedAt *int64
-	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&labelArmedAt); err != nil {
+	var labelArmedNote string
+	if err := e.s.db.R.QueryRow(`SELECT armed_at, armed_note FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&labelArmedAt, &labelArmedNote); err != nil {
 		t.Fatal(err)
 	}
 	if labelArmedAt != nil {
 		t.Fatal("automerge label armed unchecked post-fix PR")
+	}
+	if !strings.Contains(labelArmedNote, "automerge label held:") {
+		t.Fatalf("armed_note = %q, want pre-PR review block hold note from branchUnarmedBlock", labelArmedNote)
 	}
 	hmr, err := e.s.MergePR(e.ctx, e.admin, res.Pull.ID, MergeInput{WhenReady: true})
 	if err != nil || hmr == nil || (!hmr.Armed && !hmr.Merged) {
@@ -1681,21 +1694,28 @@ func TestWP2120ArmByLabelFailsClosedOnBlockReadError(t *testing.T) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.s.noteUncheckedPostCheck(e.ctx, r1)
-	// Cancelled context causes branchUnarmedBlock to error inside armByLabel:
-	// must return the error and NOT arm the PR.
-	canceled, cancel := context.WithCancel(e.ctx)
-	cancel()
 	pr, err := e.s.prByID(e.ctx, e.s.db.R, res.Pull.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pr.ArmedAt, pr.labelOff, pr.Labels = nil, false, []string{automergeLabel}
 	e.exec(`UPDATE pull_requests SET armed_at = NULL, armed_label = 0 WHERE id = ?`, pr.ID)
+	f, ferr := e.s.forgeByID(e.ctx, pr.ForgeID)
+	if ferr != nil {
+		t.Fatal(ferr)
+	}
+	// Map "me" as a verified project editor and drop review_again_decisions so
+	// isVerifiedLabelEditor succeeds and the DB error comes specifically from
+	// branchUnarmedBlock (c12196).
+	if _, err := e.s.SetForgePeople(e.ctx, e.admin, f.ID, []ForgePersonInput{{Login: "me", User: e.admin.User.Username, PersonOnly: true}}); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`DROP TABLE review_again_decisions`)
 	err = e.s.write(e.ctx, SystemActor(), func(t *tx) error {
-		return e.s.armByLabel(canceled, t, pr, true)
+		return e.s.armByLabel(e.ctx, t, f, pr, pr, &ForgePR{actor: "me", hookAction: "labeled"}, true)
 	})
-	if err == nil {
-		t.Fatal("armByLabel succeeded despite branchUnarmedBlock error; expected fail-closed error")
+	if err == nil || !strings.Contains(err.Error(), "review_again_decisions") {
+		t.Fatalf("armByLabel err = %v, want branchUnarmedBlock DB error mentioning review_again_decisions", err)
 	}
 	prAfter, err := e.s.prByID(e.ctx, e.s.db.R, res.Pull.ID)
 	if err != nil {

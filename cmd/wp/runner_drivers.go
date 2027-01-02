@@ -1429,6 +1429,21 @@ func opencodeOutOfUsage(line []byte) error {
 // which waiting won't fix within the job.
 var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
+func (p *runnerProc) resolveServerOpenLLMsProxy(jobID int64) (openLLMsConfig, bool) {
+	if p == nil || p.c == nil || jobID <= 0 {
+		return openLLMsConfig{}, false
+	}
+	server := strings.TrimRight(strings.TrimSpace(p.c.server()), "/")
+	token := strings.TrimSpace(p.c.token())
+	if server == "" || token == "" {
+		return openLLMsConfig{}, false
+	}
+	return openLLMsConfig{
+		BaseURL: fmt.Sprintf("%s/api/v1/runner/jobs/%d/openllms", server, jobID),
+		APIKey:  token,
+	}, true
+}
+
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
 	flags := p.opencodeFlags(ctx, path)
 	args := []string{"run"}
@@ -1452,12 +1467,23 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	// Every run turns the Zen provider off (and OpenCode Go unless in.Model
 	// explicitly names opencode-go/<model>), so no default or session-title
 	// call can silently drain Zen or personal paid opencode-go quota. When
-	// OpenLLMs is configured and in.Model is empty, explicitly route through
-	// openllms/free (--model, config "model", and keepKeys=false) (WP-2883).
+	// OpenLLMs is configured (locally or via Waypoint server's OpenLLMs proxy;
+	// WP-3057) and in.Model is empty, explicitly route through openllms/free
+	// (--model, config "model", and keepKeys=false) (WP-2883).
 	var gateway *openLLMsConfig
 	var routingProxy *openLLMsRoutingProxy
 	if useOpenLLMs || model == "" {
 		cfg, err := resolveOpenLLMsConfig()
+		viaServerProxy := false
+		if err != nil {
+			if useOpenLLMs || p.hasServerOpenLLMsProxy() {
+				if proxyCfg, ok := p.resolveServerOpenLLMsProxy(in.JobID); ok {
+					cfg = proxyCfg
+					err = nil
+					viaServerProxy = true
+				}
+			}
+		}
 		switch {
 		case err == nil:
 			if !useOpenLLMs {
@@ -1466,14 +1492,21 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 				model = opencode.OpenLLMsFree
 			}
 			routing := openLLMsRouting{
-				PrimaryModel: openLLMsID,
-				Weakest:      strings.TrimSpace(in.GatewayWeakest),
-				Paid:         strings.TrimSpace(in.GatewayPaid),
-				Priority:     strings.TrimSpace(in.GatewayPriority),
-				Exclude:      in.GatewayExclude,
+				PrimaryModel:    openLLMsID,
+				Weakest:         strings.TrimSpace(in.GatewayWeakest),
+				Paid:            strings.TrimSpace(in.GatewayPaid),
+				Priority:        strings.TrimSpace(in.GatewayPriority),
+				Exclude:         in.GatewayExclude,
+				Families:        in.GatewayFamilies,
+				ExcludeFamilies: in.GatewayExcludeFamilies,
 			}
-			if useOpenLLMs && routing.active() {
-				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+			// Place the ephemeral loopback proxy in front of server-proxied
+			// OpenLLMs calls (so the child opencode process never sees the
+			// runner's Waypoint auth token; WP-3057) and local OpenLLMs calls
+			// with active routing constraints (audit #7570.1). useOpenLLMs is
+			// unconditionally true here (normalized above when model == "").
+			if routing.active() || viaServerProxy {
+				px, perr := startOpenLLMsProxy(ctx, cfg, routing, viaServerProxy)
 				if perr != nil {
 					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
 				}

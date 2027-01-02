@@ -21,9 +21,6 @@ const (
 	// heldRequestKey is the start of the key of the request a held change
 	// goes to a person in; the babysit and the round follow.
 	heldRequestKey = "auto:babysit-held:"
-	// babysitHeldSource is the source of the runner job that applies a held
-	// change, apart from the babysit's rounds.
-	babysitHeldSource = "babysit_held"
 
 	heldJudging  = "judging"
 	heldApplying = "applying"

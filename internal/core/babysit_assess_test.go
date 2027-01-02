@@ -653,11 +653,7 @@ func TestParkJoinsAnotherPullRequestsWait(t *testing.T) {
 	be.s.Wait()
 	be.drain()
 	pr8 := be.pr(8)
-	b8, err := be.s.StartBabysit(be.ctx, be.agent, pr8.ID, BabysitInput{Via: "ship"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	be.s.Wait()
+	b8 := be.start(pr8)
 	b8.Rounds = []BabysitRound{{N: 1, SHA: pr8.HeadSHA, Checks: []string{"ci / test"}, Parked: "why", ParkSHA: pr8.HeadSHA,
 		ParkedChecks: []string{"ci / test"}, WaitsOn: []ParkRequest{{ID: img.ID, Ref: img.Ref, Title: img.Title}}}}
 	raw, _ := json.Marshal(b8.Rounds)

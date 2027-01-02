@@ -17,7 +17,6 @@ var (
 		`generate unit tests|pre-merge checks|passed checks|full details|walkthrough|sequence diagram|estimated code review effort|` +
 		`poem|possibly related|suggested (labels|reviewers)|additional context used|code graph analysis|learnings|` +
 		`supported by static analysis)`)
-	detailsTagRE   = lazyre.New(`(?i)<details\b[^>]*>|</details\s*>`)
 	summaryRE      = lazyre.New(`(?is)^\s*<details\b[^>]*>\s*(?:>\s*)?<summary\b[^>]*>(.*?)</summary\s*>`)
 	pictureRE      = lazyre.New(`(?is)<picture\b.*?</picture\s*>`)
 	blockTagRE     = lazyre.New(`(?i)</?(?:summary|details|blockquote|dl|dd|dt|p|div|br|hr|table|tr|td|th|ul|ol|li|h[1-6])\b[^>]*>`)
@@ -77,90 +76,29 @@ func tidyBotText(s string) string {
 	return strings.TrimSpace(blankLinesRE.ReplaceAllString(s, "\n\n"))
 }
 
-type textSeg struct {
-	text string
-	code bool
-}
-
-// splitFences parts text into prose and fenced code by CommonMark's rules: a
-// fence opens on a line of three or more backticks or tildes (up to three
-// spaces in) and closes on a line of the same character, at least as long,
-// with nothing after it. An unclosed fence runs to the end. Segments join
-// back into the text.
-func splitFences(s string) []textSeg {
-	var out []textSeg
-	var cur strings.Builder
-	inCode := false
-	var fch byte
-	flen := 0
-	flush := func(code bool) {
-		if cur.Len() > 0 {
-			out = append(out, textSeg{cur.String(), code})
-			cur.Reset()
-		}
-	}
-	for _, line := range strings.SplitAfter(s, "\n") {
-		t := strings.TrimRight(line, "\r\n")
-		trimmed := strings.TrimLeft(t, " ")
-		ind := len(t) - len(trimmed)
-		ch, n := byte(0), 0
-		if ind <= 3 && trimmed != "" && (trimmed[0] == '`' || trimmed[0] == '~') {
-			ch = trimmed[0]
-			for n < len(trimmed) && trimmed[n] == ch {
-				n++
-			}
-		}
-		rest := ""
-		if n > 0 {
-			rest = trimmed[n:]
-		}
-		switch {
-		case !inCode && n >= 3 && (ch != '`' || !strings.Contains(rest, "`")):
-			flush(false)
-			inCode, fch, flen = true, ch, n
-		case inCode && ch == fch && n >= flen && strings.TrimSpace(rest) == "":
-			cur.WriteString(line)
-			flush(true)
-			inCode = false
-			continue
-		}
-		cur.WriteString(line)
-	}
-	flush(inCode)
-	return out
-}
-
 // dropSections removes each <details> section whose summary dropSectionRE
 // names, with everything nested in it.
 func dropSections(s string) string {
 	var b strings.Builder
-	locs := detailsTagRE.FindAllStringIndex(s, -1)
+	tags := findDetailsTags(s)
+	pairs := matchDetailsTags(tags)
 	at := 0
-	for i := 0; i < len(locs); i++ {
-		open := locs[i]
-		if open[0] < at || strings.HasPrefix(s[open[0]:open[1]], "</") {
+	for i := 0; i < len(tags); i++ {
+		open := tags[i]
+		if open.start < at || !open.open {
 			continue
 		}
-		m := summaryRE.FindStringSubmatch(s[open[0]:])
+		m := summaryRE.FindStringSubmatch(s[open.start:])
 		if m == nil || !dropSectionRE.MatchString(strings.TrimSpace(anyTagRE.ReplaceAllString(pictureRE.ReplaceAllString(m[1], ""), ""))) {
 			continue
 		}
-		depth, end := 0, len(s)
-		for j := i; j < len(locs); j++ {
-			if strings.HasPrefix(s[locs[j][0]:locs[j][1]], "</") {
-				depth--
-			} else {
-				depth++
-			}
-			if depth == 0 {
-				end, i = locs[j][1], j
-				break
-			}
+		end := len(s)
+		if closeIdx := pairs[i]; closeIdx >= 0 {
+			end, i = tags[closeIdx].end, closeIdx
+		} else {
+			i = len(tags)
 		}
-		if depth != 0 {
-			i = len(locs)
-		}
-		b.WriteString(s[at:open[0]])
+		b.WriteString(s[at:open.start])
 		at = end
 	}
 	b.WriteString(s[at:])

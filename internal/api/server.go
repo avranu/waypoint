@@ -130,6 +130,7 @@ const (
 type requestNote struct {
 	err          error
 	waits        bool
+	aborted      bool
 	unregistered *unregisteredWrite
 }
 
@@ -209,9 +210,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			p := recover()
 			var stack string
 			abort := p == http.ErrAbortHandler
-			if p != nil {
+			if abort {
+				note.aborted = true
+				p = nil
+			} else if p != nil {
 				stack = string(debug.Stack())
-				if !sw.wrote && !abort {
+				if !sw.wrote {
 					writeJSON(sw, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 				}
 			}
@@ -228,7 +232,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				httpDuration.WithLabelValues(route).Observe(d.Seconds())
 			}
 			s.logRequest(r, note, route, sw.status, d, p, stack)
-			if u := note.unregistered; u != nil && p == nil && sw.status < 400 {
+			if u := note.unregistered; u != nil && p == nil && !abort && sw.status < 400 {
 				s.svc.CountUnregisteredWrite(context.WithoutCancel(r.Context()), u.user, u.machine)
 			}
 			if abort {
@@ -252,6 +256,8 @@ func (s *Server) logRequest(r *http.Request, note *requestNote, route string, st
 	switch {
 	case panicked != nil:
 		lvl, msg = slog.LevelError, "request panicked"
+	case note.aborted:
+		lvl, msg = slog.LevelWarn, "request stream aborted"
 	case status >= 500:
 		lvl, msg = slog.LevelError, "request failed"
 	case status == statusClientClosed && d >= after && !note.waits:

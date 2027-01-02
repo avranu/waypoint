@@ -59,55 +59,74 @@ async function run(width, scheme) {
   await page.getByRole("option", { name: "Fix", exact: true }).click();
   await page.screenshot({ path: `${out}/add-follow-up-${width}-${scheme}.png`, fullPage: true });
   ok(!(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)), `${tag} no sideways scroll in the form`);
-  await box.fill("Export the board");
-  await page.getByRole("listbox", { name: "Matching tasks" }).getByRole("option", { name: new RegExp("Export the board to CSV") }).click();
-  await page.getByText("Follows up on", { exact: true }).first().waitFor();
+  const postRelation = async (action) => {
+    const [res] = await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" &&
+          new URL(r.url()).pathname === `/api/v1/issues/${later.key}/relations`,
+      ),
+      action(),
+    ]);
+    if (!res.ok()) throw new Error(`POST /issues/${later.key}/relations failed: ${res.status()}`);
+  };
+  const list = page.getByRole("listbox", { name: "Matching tasks" });
+  const fillSearch = async (text, expectedQuery, minOptions = 1) => {
+    const [res] = await Promise.all([
+      page.waitForResponse((r) => {
+        if (r.request().method() !== "GET") return false;
+        const u = new URL(r.url());
+        return u.pathname === "/api/v1/suggest" && u.searchParams.get("q") === expectedQuery;
+      }),
+      box.fill(text),
+    ]);
+    if (!res.ok()) throw new Error(`GET /suggest?q=${expectedQuery} failed: ${res.status()}`);
+    await page.waitForFunction((min) => {
+      const l = document.querySelector('[role="listbox"][aria-label="Matching tasks"]');
+      return l && !l.className.includes("opacity") && l.querySelectorAll('[role="option"]').length >= min;
+    }, minOptions);
+  };
+  await fillSearch("Export the board", "Export the board", 1);
+  await postRelation(() =>
+    list.getByRole("option", { name: new RegExp("Export the board to CSV") }).click(),
+  );
+  await page.getByRole("link", { name: new RegExp(first.key) }).first().waitFor();
   let rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === first.key && r.basis === "person"), `${tag} the form adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.basis]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after adding`);
-  await page.getByText("fix", { exact: true }).locator("visible=true").first().waitFor({ timeout: 5000 }).catch(() => {});
-  ok(await page.getByText("fix", { exact: true }).locator("visible=true").first().isVisible(), `${tag} the row shows the subkind`);
+  await page.getByText("fix", { exact: true }).locator("visible=true").first().waitFor();
+  ok(true, `${tag} the row shows the subkind`);
 
   await box.fill(`fix ${extra.key}`);
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.issue.key === x);
-  }, [base, later.key, extra.key]);
+  await postRelation(() => page.keyboard.press("Enter"));
+  await page.getByRole("link", { name: new RegExp(extra.key) }).first().waitFor();
   rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "follows" && r.subkind === "fix" && r.issue.key === extra.key && r.basis === "person"), `${tag} typing "fix KEY" adds a fix: ${JSON.stringify(rels.map((r) => [r.kind, r.subkind, r.issue.key]))}`);
   ok(await box.isVisible(), `${tag} the add box stays open after typing one`);
   await page.waitForFunction(() => /^fix\s*$/i.test(document.querySelector('[aria-label="Task to relate"]')?.value ?? "x"));
   ok(true, `${tag} the relation words are kept and the rest cleared`);
   await box.fill(`fixed by ${simple.key}`);
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.issue.key === x);
-  }, [base, later.key, simple.key]);
+  await postRelation(() => page.keyboard.press("Enter"));
+  await page.getByRole("link", { name: new RegExp(simple.key) }).first().waitFor();
   rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
   ok(rels.some((r) => r.kind === "followed_by" && r.subkind === "fix" && r.issue.key === simple.key), `${tag} "fixed by KEY" adds a followed-by fix`);
-  await box.fill("blocks board");
-  const list = page.getByRole("listbox", { name: "Matching tasks" });
-  await page.waitForFunction(() => {
-    const l = document.querySelector('[role="listbox"]');
-    return l && !l.className.includes("opacity") && l.querySelectorAll('[role="option"]').length > 1;
-  });
+  await fillSearch("blocks board", "board", 2);
   const top = (await list.getByRole("option").first().innerText()).match(/[A-Z]+-\d+/)[0];
   await page.keyboard.press("ArrowDown");
   const picked = (await list.getByRole("option", { selected: true }).innerText()).match(/[A-Z]+-\d+/)[0];
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(async ([b, k, x]) => {
-    const o = await (await fetch(`${b}/api/v1/issues/${k}`)).json();
-    return (o.relations ?? []).some((r) => r.kind === "blocks" && r.issue.key === x);
-  }, [base, later.key, picked]);
+  await postRelation(() => page.keyboard.press("Enter"));
   rels = (await api("GET", `/issues/${later.key}`)).relations ?? [];
-  ok(picked !== top && !rels.some((r) => r.kind === "blocks" && r.issue.key === top), `${tag} Enter after an arrow adds the highlighted ${picked}, not the top ${top}`);
+  ok(
+    picked !== top &&
+      rels.some((r) => r.kind === "blocks" && r.issue.key === picked) &&
+      !rels.some((r) => r.kind === "blocks" && r.issue.key === top),
+    `${tag} Enter after an arrow adds the highlighted ${picked}, not the top ${top}`,
+  );
   for (const r of rels.filter((r) => r.kind === "blocks")) await api("DELETE", `/issues/${later.key}/relations/${r.id}`);
   await page.keyboard.press("Escape");
   await box.waitFor({ state: "hidden" });
   ok(true, `${tag} Esc closes the add box`);
-  await api("DELETE", `/issues/${later.key}/relations/${rels.find((r) => r.issue.key === simple.key).id}`);
+  await api("DELETE", `/issues/${later.key}/relations/${rels.find((r) => r.kind === "followed_by" && r.issue.key === simple.key).id}`);
 
   await api("POST", `/issues/${simple.key}/relations`, { kind: "tension", issue: later.key });
   await page.reload();
