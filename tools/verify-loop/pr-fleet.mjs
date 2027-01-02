@@ -11,9 +11,27 @@
  *   node tools/verify-loop/pr-fleet.mjs --report                    # Regenerate REPORT.md & fleet-summary.json
  */
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { detectCurrentRepoSlug } from './adapters/pr-fleet.mjs';
+
+export function resolveSpawnExit(res, { cliPath = 'cli.mjs', stderr = process.stderr } = {}) {
+  if (res?.error) {
+    stderr?.write?.(`pr-fleet: failed to launch ${cliPath}: ${res.error.message || res.error}\n`);
+    return 1;
+  }
+  if (res?.signal) {
+    stderr?.write?.(`pr-fleet: child process terminated by signal ${res.signal}\n`);
+    const sigNum = os.constants?.signals?.[res.signal];
+    return Number.isInteger(sigNum) ? 128 + sigNum : 1;
+  }
+  if (typeof res?.status === 'number') {
+    return res.status;
+  }
+  stderr?.write?.(`pr-fleet: child process exited abnormally without status or signal\n`);
+  return 1;
+}
 
 export function buildPrFleetCliArgs(rawArgs = [], { cwd = process.cwd(), detectRepo = detectCurrentRepoSlug } = {}) {
   const args = [...rawArgs];
@@ -51,5 +69,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     stdio: 'inherit',
     env: process.env,
   });
-  process.exit(typeof res.status === 'number' ? res.status : 1);
+  process.exit(resolveSpawnExit(res, { cliPath }));
 }

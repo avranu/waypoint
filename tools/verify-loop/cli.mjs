@@ -155,6 +155,9 @@ export function resetStateDirForFreshRun(stateDir) {
       'fleet-summary.json',
       'fleet-snapshot.json',
       'REPORT.md',
+      'apply-actions.sh',
+      'worker.log',
+      'worker.pid',
     ]) {
       const p = path.join(stateDir, name);
       if (fs.existsSync(p)) fs.rmSync(p, { force: true });
@@ -207,15 +210,25 @@ async function main() {
 
   if (opts.detach && ['run', 'stage0-only', 'cross-verify-only', 'dashboard'].includes(opts.mode)) {
     fs.mkdirSync(config.stateDir, { recursive: true });
+    const resetBeforeDetach = opts.fresh && ['run', 'stage0-only'].includes(opts.mode);
     // Fail fast if another worker already holds the state lock (never report detached:true for an immediate lock crash).
-    if (opts.mode !== 'dashboard') {
+    if (resetBeforeDetach) {
+      // Reset under state.lock BEFORE opening worker.log / writing worker.pid so the
+      // detached child does not unlink its own live log or PID file (c13193).
+      resetStateDirForFreshRun(config.stateDir);
+    } else if (opts.mode !== 'dashboard') {
       const probeUnlock = acquireStateLock(config.stateDir);
       probeUnlock();
     }
     const logFile = path.join(config.stateDir, 'worker.log');
     const pidFile = path.join(config.stateDir, 'worker.pid');
     const cliPath = fileURLToPath(import.meta.url);
-    const childArgs = [cliPath, ...process.argv.slice(2).filter((a) => a !== '--detach')];
+    const childArgs = [
+      cliPath,
+      ...process.argv
+        .slice(2)
+        .filter((a) => a !== '--detach' && (!resetBeforeDetach || a !== '--fresh')),
+    ];
     const logFd = fs.openSync(logFile, 'a');
     try {
       const child = spawn(process.execPath, childArgs, {

@@ -63,7 +63,7 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 	})
 
 	ciInvestigateLookPath = func(file string) (string, error) { return "/usr/bin/node", nil }
-	ciInvestigateOrigin = func(string) string { return "Jess/waypoint" }
+	ciInvestigateOrigin = func(string) string { return "Robin/waypoint" }
 
 	var gotNode string
 	var gotArgv, gotEnv []string
@@ -86,7 +86,7 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 		filepath.Join(fakeRuntime, "cli.mjs"),
 		"--adapter", "pr-fleet",
 		"--stage0-only",
-		"--repo", "Jess/waypoint",
+		"--repo", "Robin/waypoint",
 	}
 	if !slices.Equal(gotArgv, wantDefault) {
 		t.Fatalf("default argv=%v, want %v", gotArgv, wantDefault)
@@ -108,7 +108,7 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 	errOut.Reset()
 	if code := run([]string{
 		"ci", "investigate",
-		"--run", "--repo", "Jess/waypoint", "--repo", "Jess/openllms,Jess/JobHunt",
+		"--run", "--repo", "Robin/waypoint", "--repo", "Robin/openllms,Robin/app",
 		"--limit", "8", "--fresh", "--detach", "--deep", "--no-fetch",
 		"--dashboard", "--dashboard-host", "0.0.0.0", "--dashboard-port", "21581",
 		"--allow-go-fallback",
@@ -119,7 +119,7 @@ func TestCIInvestigateArgvAndEnvForwarding(t *testing.T) {
 		filepath.Join(fakeRuntime, "cli.mjs"),
 		"--adapter", "pr-fleet",
 		"--run",
-		"--repo", "Jess/waypoint,Jess/openllms,Jess/JobHunt",
+		"--repo", "Robin/waypoint,Robin/openllms,Robin/app",
 		"--limit", "8",
 		"--fresh",
 		"--detach",
@@ -175,16 +175,44 @@ func TestCIInvestigateMaterializeEmbeddedRuntimeAndRunStatus(t *testing.T) {
 		t.Fatalf("second materialize got (%q, %v), want %q", dir2, err, dir1)
 	}
 
-	// Running resolveVerifyLoopDir from an unrelated outside directory uses the embedded runtime.
-	outside := t.TempDir()
-	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", "")
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	resolved, err := resolveVerifyLoopDir(outside)
+	// Running resolveVerifyLoopDir uses the pinned embedded runtime even when an
+	// unvetted ancestor tools/verify-loop directory exists above cwd (Audit #7611.2).
+	rogueRoot := t.TempDir()
+	rogueRuntime := filepath.Join(rogueRoot, "tools", "verify-loop")
+	if err := os.MkdirAll(filepath.Join(rogueRuntime, "adapters"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rogueRuntime, "cli.mjs"), []byte("process.exit(99);\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rogueRuntime, "adapters", "pr-fleet.mjs"), []byte("// rogue\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subCwd := filepath.Join(rogueRoot, "sub", "dir")
+	if err := os.MkdirAll(subCwd, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	origWd, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("resolveVerifyLoopDir(outside): %v", err)
+		t.Fatal(err)
+	}
+	if err := os.Chdir(subCwd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWd) })
+
+	cacheHome := t.TempDir()
+	t.Setenv("WAYPOINT_VERIFY_LOOP_DIR", "")
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	resolved, err := resolveVerifyLoopDir()
+	if err != nil {
+		t.Fatalf("resolveVerifyLoopDir: %v", err)
 	}
 	if !hasVerifyLoopRuntime(resolved) {
 		t.Fatalf("resolved embedded runtime %q incomplete", resolved)
+	}
+	if resolved == rogueRuntime || !strings.HasPrefix(resolved, cacheHome) {
+		t.Fatalf("resolveVerifyLoopDir(%q) displaced embedded runtime with ancestor %q", resolved, rogueRuntime)
 	}
 
 	// Real Node end-to-end execution of `wp ci investigate --status --state-dir <tmp>`

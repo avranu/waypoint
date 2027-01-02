@@ -107,11 +107,7 @@ func cmdCIInvestigate(c *cli, args []string) error {
 	if err != nil {
 		return errors.New("wp ci investigate needs Node.js (node on PATH)")
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "."
-	}
-	runtimeDir, err := resolveVerifyLoopDir(cwd)
+	runtimeDir, err := resolveVerifyLoopDir()
 	if err != nil {
 		return fmt.Errorf("prepare verify-loop runtime: %w", err)
 	}
@@ -286,17 +282,18 @@ func buildCIInvestigateEnv(c *cli, base []string) []string {
 }
 
 // resolveVerifyLoopDir locates tools/verify-loop: explicit env override first,
-// then a local Waypoint checkout ancestor of cwd, else the embedded runtime
-// materialized into a content-hashed cache directory.
-func resolveVerifyLoopDir(cwd string) (string, error) {
+// else the pinned embedded runtime materialized into a content-hashed cache
+// directory. Never auto-walks arbitrary ancestor directories (Audit #7611.2).
+func resolveVerifyLoopDir() (string, error) {
 	if envDir := strings.TrimSpace(os.Getenv("WAYPOINT_VERIFY_LOOP_DIR")); envDir != "" {
-		if hasVerifyLoopRuntime(envDir) {
-			return envDir, nil
+		absDir, err := filepath.Abs(envDir)
+		if err != nil {
+			return "", fmt.Errorf("WAYPOINT_VERIFY_LOOP_DIR=%q: %w", envDir, err)
+		}
+		if hasVerifyLoopRuntime(absDir) {
+			return absDir, nil
 		}
 		return "", fmt.Errorf("WAYPOINT_VERIFY_LOOP_DIR=%q does not contain cli.mjs and adapters/pr-fleet.mjs", envDir)
-	}
-	if local := findLocalVerifyLoopDir(cwd); local != "" {
-		return local, nil
 	}
 	cacheRoot, err := os.UserCacheDir()
 	if err != nil || strings.TrimSpace(cacheRoot) == "" {
@@ -309,31 +306,18 @@ func hasVerifyLoopRuntime(dir string) bool {
 	if dir == "" {
 		return false
 	}
+	root, err := os.OpenRoot(filepath.Clean(dir))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
 	for _, rel := range []string{"cli.mjs", filepath.Join("adapters", "pr-fleet.mjs")} {
-		st, err := os.Stat(filepath.Join(dir, rel))
+		st, err := root.Stat(rel)
 		if err != nil || st.IsDir() {
 			return false
 		}
 	}
 	return true
-}
-
-func findLocalVerifyLoopDir(cwd string) string {
-	dir, err := filepath.Abs(cwd)
-	if err != nil {
-		return ""
-	}
-	for {
-		cand := filepath.Join(dir, "tools", "verify-loop")
-		if hasVerifyLoopRuntime(cand) {
-			return cand
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
 }
 
 func materializeVerifyLoopRuntime(baseDir string) (string, error) {

@@ -55,15 +55,19 @@ export function defaultStateDirForAdapter(hostHome, adapterName, adapterOpts = {
       ? [...new Set(adapterOpts.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))].sort()
       : [];
     let scopeSlug = 'all';
-    if (repos.length === 1 && /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repos[0])) {
-      scopeSlug = repos[0].replace('/', '_');
-    } else if (repos.length > 0) {
-      const h = crypto.createHash('sha256').update(JSON.stringify(repos)).digest('hex').slice(0, 8);
-      const lead = repos[0].replace(/[^a-z0-9_.-]+/g, '_').slice(0, 32);
-      scopeSlug = `${lead}_n${repos.length}_${h}`;
+    if (repos.length === 1) {
+      const h = crypto.createHash('sha256').update(`repo:${repos[0]}`).digest('hex').slice(0, 8);
+      const safe = repos[0].replace(/[^a-z0-9.-]+/g, '_').slice(0, 48);
+      scopeSlug = `repo_${safe}_${h}`;
+    } else if (repos.length > 1) {
+      const h = crypto.createHash('sha256').update(`repos:${JSON.stringify(repos)}`).digest('hex').slice(0, 8);
+      const lead = repos[0].replace(/[^a-z0-9.-]+/g, '_').slice(0, 32);
+      scopeSlug = `repos_${lead}_n${repos.length}_${h}`;
     } else if (adapterOpts?.project && !adapterOpts?.allRepos) {
       const proj = String(adapterOpts.project).trim().toLowerCase();
-      scopeSlug = `project_${proj.replace(/[^a-z0-9_.-]+/g, '_')}`;
+      const h = crypto.createHash('sha256').update(`project:${proj}`).digest('hex').slice(0, 8);
+      const safe = proj.replace(/[^a-z0-9.-]+/g, '_').slice(0, 32);
+      scopeSlug = `project_${safe}_${h}`;
     }
     return path.join(base, scopeSlug);
   }
