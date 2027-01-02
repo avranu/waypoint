@@ -301,6 +301,9 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 	if err != nil {
 		return err
 	}
+	if state == CIPassed || state == CINone {
+		s.wakeRestingPRsForBaseTip(ctx, f.ID, repo, sha)
+	}
 	for _, p := range prs {
 		if p.old != state && (state == CIPassed || state == CINone) {
 			id := p.id

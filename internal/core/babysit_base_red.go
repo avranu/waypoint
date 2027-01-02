@@ -9,6 +9,157 @@ import (
 
 const baseRedWaitPrefix = "waiting for failing base check"
 
+// isMergeQueueCandidateCheck reports whether failed check c was mirrored onto
+// the PR head from a merge-queue candidate run by lineEjectAct (WP-2953,
+// audits 6955.10, 7012.4). Requiring the exact candFailDescPrefix ensures a
+// PR's own branch (push) failure can never match even when a stale failed
+// queue_stacks candidate exists for the same head.
+func isMergeQueueCandidateCheck(c PRCheck) bool {
+	return strings.HasPrefix(c.Description, candFailDescPrefix)
+}
+
+// allFailedMergeQueueCandidatePush reports whether failedChecks is non-empty
+// and every check in it came solely from a merge-queue candidate run.
+func allFailedMergeQueueCandidatePush(failedChecks []PRCheck) bool {
+	if len(failedChecks) == 0 {
+		return false
+	}
+	for _, c := range failedChecks {
+		if !isMergeQueueCandidateCheck(c) {
+			return false
+		}
+	}
+	return true
+}
+
+// obsoleteCandidateBaseSHA reports whether pr's base branch tip has moved past
+// the recorded base_sha of the latest failed merge-queue candidate for
+// pr.HeadSHA in queue_stacks. Requires a concrete failed queue_stacks row so
+// a PR's own push failure or a current candidate failure is never mistaken for
+// an obsolete candidate (WP-2953, audit 6955.10, 6955.11, 6955.13).
+func (s *Service) obsoleteCandidateBaseSHA(ctx context.Context, pr *PullRequest, tip string) (string, bool, error) {
+	if pr == nil || tip == "" || pr.BaseRef == "" {
+		return "", false, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, base_sha, heads FROM queue_stacks
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = ?
+		  AND (pr_id = ? OR (json_valid(heads) AND EXISTS (
+		    SELECT 1 FROM json_each(heads) WHERE CAST(json_extract(value, '$.pr_id') AS INTEGER) = ?
+		  )))
+		ORDER BY id DESC LIMIT 20`, pr.ForgeID, pr.Repo, pr.BaseRef, stackFailed, pr.ID, pr.ID)
+	if err != nil {
+		return "", false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rowPRID int64
+		var baseSHA, headsRaw string
+		if err := rows.Scan(&rowPRID, &baseSHA, &headsRaw); err != nil {
+			return "", false, err
+		}
+		var heads []stackHead
+		matched := false
+		if json.Unmarshal([]byte(headsRaw), &heads) == nil && len(heads) > 0 {
+			for _, h := range heads {
+				if h.PRID == pr.ID && sameSHA(h.SHA, pr.HeadSHA) {
+					matched = true
+					break
+				}
+			}
+		} else if rowPRID == pr.ID {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		if baseSHA == "" || sameSHA(baseSHA, tip) {
+			return "", false, nil
+		}
+		return baseSHA, true, nil
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, err
+	}
+	return "", false, nil
+}
+
+// wakeRestingPRsForBase nudges open/draft non-outside PRs targeting branch
+// whose babysitter is resting over failing checks (ParkedChecks non-empty) or
+// watching a base-red check so advancing or recovering the base branch wakes
+// them immediately instead of waiting for RestUntil or the periodic sweep,
+// without disturbing PRs resting solely on review comments or churn (WP-2953,
+// audit 7012.12).
+func (s *Service) wakeRestingPRsForBase(ctx context.Context, forgeID int64, repo, branch string) {
+	if repo == "" || branch == "" {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, b.state, b.rounds, p.ci_state FROM babysits b
+		JOIN pull_requests p ON p.id = b.pr_id
+		WHERE b.ended_at IS NULL AND p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.base_ref = ?
+		  AND p.state IN ('open','draft') AND p.outside = 0 AND p.superseded_at IS NULL
+		  AND ((b.state = ? AND p.ci_state = ?) OR (b.state = ? AND b.wait LIKE ?))`,
+		forgeID, repo, branch, BabysitResting, CIFailed, BabysitWatching, baseRedWaitPrefix+"%")
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list resting PRs for moved base", "repo", repo, "branch", branch, "err", err)
+		}
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var state, roundsRaw, ciState string
+		if rows.Scan(&id, &state, &roundsRaw, &ciState) != nil {
+			continue
+		}
+		if state == BabysitResting {
+			var rounds []BabysitRound
+			if json.Unmarshal([]byte(roundsRaw), &rounds) != nil || len(rounds) == 0 || len(rounds[len(rounds)-1].ParkedChecks) == 0 {
+				continue
+			}
+		}
+		ids = append(ids, id)
+	}
+	if rerr := rows.Err(); rerr != nil && readFault(rerr) {
+		s.log.WarnContext(ctx, "iterate resting PRs for moved base", "repo", repo, "branch", branch, "err", rerr)
+	}
+	rows.Close()
+	for _, id := range ids {
+		s.nudgeBabysit(id, false)
+	}
+}
+
+// wakeRestingPRsForBaseTip nudges resting/base-red-watching PRs for any
+// tracked base branch whose current tip is sha (called when sha's CI settles
+// green in refreshHead; WP-2953).
+func (s *Service) wakeRestingPRsForBaseTip(ctx context.Context, forgeID int64, repo, sha string) {
+	if repo == "" || sha == "" {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT branch FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_sha = ?`,
+		forgeID, repo, sha)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list base branches for settled tip", "repo", repo, "sha", short(sha), "err", err)
+		}
+		return
+	}
+	var branches []string
+	for rows.Next() {
+		var branch string
+		if rows.Scan(&branch) == nil && branch != "" {
+			branches = append(branches, branch)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil && readFault(rerr) {
+		s.log.WarnContext(ctx, "iterate base branches for settled tip", "repo", repo, "sha", short(sha), "err", rerr)
+	}
+	rows.Close()
+	for _, branch := range branches {
+		s.wakeRestingPRsForBase(ctx, forgeID, repo, branch)
+	}
+}
+
 func baseRedWaitText(baseRef string, failed []string) string {
 	return fmt.Sprintf("%s%s on %s to pass: %s", baseRedWaitPrefix, plural(len(failed)), cmp(baseRef, "its base"), joinAnd(failed))
 }
@@ -183,9 +334,11 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		return false
 	}
 	var failed []string
+	var failedChecks []PRCheck
 	for _, c := range checks {
 		if c.State == CheckFailed && !cancelledCheck(c.Description) {
 			failed = append(failed, c.Name)
+			failedChecks = append(failedChecks, c)
 		}
 	}
 	if len(failed) == 0 || s.roundConflict(ctx, pr) || len(s.auditRoundWork(ctx, b, pr.ID)) > 0 {
@@ -233,10 +386,7 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 		} else {
 			msg = baseRedWaitText(pr.BaseRef, failed)
 		}
-	} else {
-		if !baseParked {
-			return false
-		}
+	} else if baseParked {
 		if tip != "" && pending {
 			recovered, rerr := s.pendingBaseRecoveredFor(ctx, pr, tip, failed)
 			if rerr != nil {
@@ -252,6 +402,46 @@ func (s *Service) unparkBaseRed(ctx context.Context, b *Babysit, pr *PullRequest
 			}
 		}
 		msg = fmt.Sprintf("rechecking previously base-red check%s on %s: %s", plural(len(failed)), short(pr.HeadSHA), joinAnd(failed))
+	} else {
+		// WP-2953: Wake resting PRs whose failed check(s) came solely from an
+		// obsolete merge-queue candidate push run once the base branch moves
+		// past the failed candidate's recorded base_sha and is no longer
+		// failing or pending-unverified on those jobs (audits 6955.10, 6955.13,
+		// 6955.16, 6955.25).
+		if !resting(r) || tip == "" || anyFailedBaseRed(failed, baseRed) {
+			return false
+		}
+		if !allFailedMergeQueueCandidatePush(failedChecks) {
+			return false
+		}
+		if pending {
+			tipChecks, cerr := s.shaChecks(ctx, pr.ForgeID, pr.Repo, tip)
+			if cerr != nil {
+				if readFault(cerr) {
+					s.log.WarnContext(ctx, "read pending base tip checks before waking obsolete candidate rest", "pr", pr.ID, "err", cerr)
+				}
+				return false
+			}
+			_, tipPassed := baseJobStates(tipChecks)
+			if !allFailedBaseRed(failed, tipPassed) {
+				return false
+			}
+		}
+		oldBase, obsolete, oerr := s.obsoleteCandidateBaseSHA(ctx, pr, tip)
+		if oerr != nil {
+			if readFault(oerr) {
+				s.log.WarnContext(ctx, "check obsolete merge-queue candidate base before waking rest", "pr", pr.ID, "err", oerr)
+			}
+			return false
+		}
+		if !obsolete {
+			return false
+		}
+		s.log.InfoContext(ctx, "waking resting PR after base superseded obsolete merge-queue candidate push check",
+			"repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "base", pr.BaseRef,
+			"old_base", short(oldBase), "new_base", short(tip), "match", "candidate_desc", "checks", joinAnd(failed))
+		msg = fmt.Sprintf("%s moved from %s to %s, superseding obsolete merge-queue candidate check%s (%s)",
+			cmp(pr.BaseRef, "its base"), short(oldBase), short(tip), plural(len(failed)), joinAnd(failed))
 	}
 	r.Reply = capText(fmt.Sprintf("Released from park: %s.", msg), 4000)
 	raw, err := json.Marshal(b.Rounds)

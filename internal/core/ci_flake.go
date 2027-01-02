@@ -184,8 +184,10 @@ func restingOn(b *Babysit, pr *PullRequest) bool {
 // the head's failed checks, re-run once before anything else is made of them,
 // whether or not a round could run. True when it re-ran them or waits for
 // that re-run's results. The same rules as a round's re-run: a check that
-// failed in a round before it is the code's, and a runner fault is not a
-// flake. Not when the rest's own re-run (restOver) already happened here.
+// failed in a round before it is the code's, a runner fault is not a flake,
+// and failures already covered by effectiveBaseRed are not flake-rerun
+// (WP-2953, audit 7012.11). Not when the rest's own re-run (restOver) already
+// happened here.
 func (s *Service) restFlakeRerun(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	if r := lastRound(b); r != nil && !r.RerunAt.IsZero() {
 		return false
@@ -204,6 +206,9 @@ func (s *Service) restFlakeRerun(ctx context.Context, b *Babysit, pr *PullReques
 		}
 	}
 	if len(failed) == 0 || s.headRunnerFaults(ctx, pr) != nil {
+		return false
+	}
+	if _, _, baseRed, _, err := s.effectiveBaseRed(ctx, pr, false); err == nil && allFailedBaseRed(failed, baseRed) {
 		return false
 	}
 	return s.rerunForFlake(ctx, b, pr, failed)
