@@ -1032,7 +1032,7 @@ func (c *cli) getConfig(key string) (string, error) {
 	case "project":
 		return c.cfg.Project, nil
 	case "agent":
-		return c.agentID(), nil
+		return c.agentHeader(), nil
 	}
 	return "", c.usage("keys are %s", strings.Join(configKeys, ", "))
 }
@@ -1054,7 +1054,8 @@ func (c *cli) setConfig(key, value string) error {
 	case "token":
 		c.cfg.Token = value
 	case "project":
-		c.cfg.Project = strings.ToUpper(value)
+		value = strings.ToUpper(value)
+		c.cfg.Project = value
 	case "agent":
 		c.cfg.Agent = value
 	default:

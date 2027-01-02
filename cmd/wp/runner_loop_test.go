@@ -391,6 +391,15 @@ func TestRunnerOnceExitsWhileMemoryIsShort(t *testing.T) {
 // job finish reports must be retried with backoff rather than stopping the
 // runner, cancelling the job, or dropping the outcome.
 func TestRunnerSurvivesTransientPoll404(t *testing.T) {
+	oldReg, oldPoll, oldLog, oldFin, oldFlush := registerRetryDelay, pollRetryDelay, logRetryDelay, finishRetryDelay, logFlushInterval
+	registerRetryDelay = 10 * time.Millisecond
+	pollRetryDelay = 10 * time.Millisecond
+	logRetryDelay = 10 * time.Millisecond
+	finishRetryDelay = 10 * time.Millisecond
+	logFlushInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		registerRetryDelay, pollRetryDelay, logRetryDelay, finishRetryDelay, logFlushInterval = oldReg, oldPoll, oldLog, oldFin, oldFlush
+	})
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	dir := t.TempDir()
@@ -471,11 +480,16 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", front.URL)
 
 	rctx, stop := context.WithCancel(ctx)
-	defer stop()
 	var out syncBuffer
-	done := make(chan error, 1)
+	var runErr error
+	done := make(chan struct{})
 	go func() {
-		done <- runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "runner1", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
+		defer close(done)
+		runErr = runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "runner1", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
+	}()
+	defer func() {
+		stop()
+		<-done
 	}()
 	waitFor(t, "runner to register after transient 404", 10*time.Second, func() bool {
 		rs, _ := e.svc.ListRunners(ctx, me, false)
@@ -494,8 +508,8 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 			return seen404.Load() >= before+2
 		})
 		select {
-		case err := <-done:
-			t.Fatalf("runner exited on transient 404 mode %d (err=%v)\n%s", mode, err, out.String())
+		case <-done:
+			t.Fatalf("runner exited on transient 404 mode %d (err=%v)\n%s", mode, runErr, out.String())
 		default:
 		}
 		// Wait for one clean poll so exponential backoff resets to 1s before the next mode.
@@ -511,7 +525,7 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	poll404Mode.Store(0)
 	log404Once.Store(true)
 	finish404Once.Store(true)
-	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo recovered; sleep 1; echo after-log", dir)})
+	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo recovered; sleep 0.05; echo after-log", dir)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,8 +544,9 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 		t.Errorf("runner falsely logged removal:\n%s", out.String())
 	}
 	stop()
-	if err := <-done; err != nil {
-		t.Errorf("shutdown err = %v", err)
+	<-done
+	if runErr != nil {
+		t.Errorf("shutdown err = %v", runErr)
 	}
 }
 

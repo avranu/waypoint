@@ -442,7 +442,10 @@ func (s *Service) quotaGuardCheck(ctx context.Context, uid int64, from, to time.
 	}
 	c.Person = c.Points - c.Unexplained - c.Automation
 	if len(weeks) > 0 {
-		w := weeks[len(weeks)-1]
+		w, _, ok := guardActiveLineAt(weeks, toMS)
+		if !ok {
+			w = weeks[len(weeks)-1]
+		}
 		if w.Reset > toMS-hourMS && len(w.Knots) > 1 {
 			c.ResetsAt = ptrOf(msTime(w.Reset).UTC())
 			c.WeekPercent = ptrOf(round1(w.At(toMS)))
@@ -526,6 +529,45 @@ func (s *Service) quotaGuardLimits(ctx context.Context, uid int64) (lim Autopilo
 // 0 when it isn't known (turned off before it was recorded).
 type guardOff struct{ from, until int64 }
 
+// guardActiveLineAt selects the active quota line covering h (Start <= h < Reset)
+// that has a reading taken by h, matching autopilot's multi-account selection
+// (WP-2683): fresh (< quota.Fresh) or exhausted (>= quota.ExhaustedPct) readings
+// beat stale non-exhausted ones, and higher utilization wins within that set so
+// a second low-usage account with a later reset never hides a 100%-exhausted
+// account during a Quota Guard check.
+func guardActiveLineAt(lines []*quota.Line, h int64) (*quota.Line, quota.Knot, bool) {
+	freshMS := quota.Fresh.Milliseconds()
+	var bestLine *quota.Line
+	var bestKnot quota.Knot
+	bestEligible := false
+	for _, x := range lines {
+		if h < x.Start || h >= x.Reset {
+			continue
+		}
+		k, ok := x.Seen(h)
+		if !ok {
+			continue
+		}
+		eligible := h-k.At < freshMS || k.Pct >= quota.ExhaustedPct
+		if bestLine == nil {
+			bestLine, bestKnot, bestEligible = x, k, eligible
+			continue
+		}
+		if eligible != bestEligible {
+			if eligible {
+				bestLine, bestKnot, bestEligible = x, k, true
+			}
+			continue
+		}
+		if k.Pct > bestKnot.Pct ||
+			(k.Pct == bestKnot.Pct && k.At > bestKnot.At) ||
+			(k.Pct == bestKnot.Pct && k.At == bestKnot.At && x.Reset > bestLine.Reset) {
+			bestLine, bestKnot = x, k
+		}
+	}
+	return bestLine, bestKnot, bestLine != nil
+}
+
 // guardPhase is the phase of the week at h, as autopilot's gates read it
 // then (quotaPaused): from the latest active-window readings taken by h, with
 // the week's even pace evaluated at h. It returns the week's percent and even
@@ -534,16 +576,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil
 	}
-	var w *quota.Line
-	for _, x := range weeks {
-		if h >= x.Start && h < x.Reset {
-			w = x
-		}
-	}
-	if w == nil {
-		return GuardPhaseUnknown, nil, nil
-	}
-	k, ok := w.Seen(h)
+	w, k, ok := guardActiveLineAt(weeks, h)
 	if !ok {
 		return GuardPhaseUnknown, nil, nil
 	}
@@ -551,17 +584,9 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	now := msTime(h)
 	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
-	var f *quota.Line
-	for _, x := range five {
-		if h >= x.Start && h < x.Reset {
-			f = x
-		}
-	}
-	if f != nil {
-		if k, ok := f.Seen(h); ok {
-			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
-				return GuardPhaseOver, p, e
-			}
+	if _, fk, ok := guardActiveLineAt(five, h); ok {
+		if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && fk.Pct >= c {
+			return GuardPhaseOver, p, e
 		}
 	}
 	if c := weekCap(m, lim, now); c > 0 && pct >= c {
@@ -1534,10 +1559,12 @@ func (s *Service) guardEarlySpend(ctx context.Context, uid int64, c *QuotaGuardC
 		if err := rows.Scan(&at, &key); err != nil {
 			return err
 		}
-		var w *quota.Line
-		for _, x := range weeks {
-			if at >= x.Start && at < x.Reset {
-				w = x
+		w, _, ok := guardActiveLineAt(weeks, at)
+		if !ok {
+			for _, x := range weeks {
+				if at >= x.Start && at < x.Reset {
+					w = x
+				}
 			}
 		}
 		if w == nil {

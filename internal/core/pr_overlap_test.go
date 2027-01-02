@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/proverlap"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func overlapReconcileJobs(t *testing.T, be *bsEnv) []int64 {
@@ -1895,14 +1896,18 @@ type overlapHookForge struct {
 	diffCalls atomic.Int64
 	mu        sync.Mutex
 	onDiff    func(sha string)
+	onDiffCtx func(ctx context.Context, sha string)
 }
 
 func (f *overlapHookForge) PRDiff(ctx context.Context, fg *Forge, repo string, pr *ForgePR) (string, error) {
 	f.diffCalls.Add(1)
 	f.mu.Lock()
 	hook := f.onDiff
+	hookCtx := f.onDiffCtx
 	f.mu.Unlock()
-	if hook != nil {
+	if hookCtx != nil {
+		hookCtx(ctx, pr.HeadSHA)
+	} else if hook != nil {
 		hook(pr.HeadSHA)
 	}
 	return f.shipForge.PRDiff(ctx, fg, repo, pr)
@@ -3009,5 +3014,62 @@ func TestPROverlapBaseRefChangeTriggersImmediateDetection(t *testing.T) {
 	}
 	if why, err := be.s.mergeOverlapHold(be.ctx, be.pr(240)); err != nil || why == "" {
 		t.Fatalf("c10903: expected immediate merge hold after base_ref moved onto shared base, got why=%q err=%v", why, err)
+	}
+}
+
+// WP-2883: When PR overlap reconciliation selects an opencode runner, it must
+// require FeatureOpenLLMs (skipping plain opencode runners in favor of other
+// ready CLIs) and explicitly request openllms/free rather than an empty model
+// string so runners never silently fall back to personal paid opencode-go quota.
+func TestPROverlapReconcileOpencodeFallbackUsesOpenLLMsFree(t *testing.T) {
+	be := newOverlapEnv(t)
+	yes, no := true, false
+	be.runner(be.admin, "oc-plain", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: "opencode", Version: "2.6.7", SignedIn: &yes},
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine}
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0 WHERE name != 'oc-plain'`); err != nil {
+		t.Fatal(err)
+	}
+
+	diff := "diff --git a/internal/overlap_oc.go b/internal/overlap_oc.go\n--- a/internal/overlap_oc.go\n+++ b/internal/overlap_oc.go\n@@ -1,2 +1,3 @@\n+func ocFallback() {}\n"
+	setOverlapDiff(be, "250aaa", diff)
+	setOverlapDiff(be, "251bbb", diff)
+
+	be.pullHook("opened", ForgePR{
+		Number: 250, Title: "PR 250", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-250", HeadRepo: "me/app", HeadSHA: "250aaa", State: "open",
+	})
+	be.s.Wait()
+	be.pullHook("opened", ForgePR{
+		Number: 251, Title: "PR 251", Author: "claude",
+		Body:    "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+		BaseRef: "main", HeadRef: "feat-251", HeadRepo: "me/app", HeadSHA: "251bbb", State: "open",
+	})
+	be.s.Wait()
+
+	// Runner with opencode lacking FeatureOpenLLMs must be skipped in favor of claude/sonnet.
+	jobs := overlapReconcileJobs(t, be)
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 overlap reconcile job, got %d", len(jobs))
+	}
+	ajPlain := overlapJobInput(t, be, jobs[0])
+	if ajPlain.CLI != claudeCLI || ajPlain.Model != "sonnet" {
+		t.Fatalf("plain opencode runner without FeatureOpenLLMs: got %q/%q, want claude/sonnet", ajPlain.CLI, ajPlain.Model)
+	}
+
+	// Once an opencode runner advertises FeatureOpenLLMs (even with Zen SignedIn=false),
+	// selectReconcileRunner picks opencode with explicit openllms/free.
+	be.runner(be.admin, "oc-openllms", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "opencode", Version: "2.6.7", SignedIn: &no}}
+		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
+	})
+	pick := be.s.selectReconcileRunner(be.ctx, be.p.ID, be.pr(250), be.pr(251))
+	if pick.cli != "opencode" || pick.model != opencode.OpenLLMsFree {
+		t.Fatalf("selectReconcileRunner with FeatureOpenLLMs = %+v, want opencode/%s", pick, opencode.OpenLLMsFree)
 	}
 }

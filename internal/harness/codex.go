@@ -29,6 +29,7 @@ func (codexAdapter) Caps() Capabilities {
 		RequiresHookTrust: true, // Codex requires user approval via /hooks after edits
 		SubagentHooks:     true, // Codex installs SubagentStart/SubagentStop
 		StopSystemMessage: true,
+		PreToolClassifier: true,
 	}
 }
 

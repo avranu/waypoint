@@ -34,6 +34,11 @@ type applyJob struct {
 	Push   bool         `json:"push"`
 }
 
+type reviewDiffFile struct {
+	Path string `json:"path"`
+	Diff string `json:"diff"`
+}
+
 type agentJob struct {
 	CLI             string `json:"cli"`
 	Model           string `json:"model"`
@@ -56,6 +61,10 @@ type agentJob struct {
 	// Target is the branch the work is going into, when it isn't the
 	// default one: a protected file the same as it there was merged in.
 	Target string `json:"target"`
+	// MergeTarget tells the runner to cleanly merge Target into the checkout
+	// before starting the agent (or after applying a held patch) when Target
+	// is ahead and merges without conflicts.
+	MergeTarget bool `json:"merge_target,omitempty"`
 	// Patch, for a job that runs no agent: changes to protected files held
 	// back from a round, applied to Branch and pushed once checked.
 	Patch string `json:"patch"`
@@ -66,6 +75,9 @@ type agentJob struct {
 	// CLI must not be able to read beyond its checkout; a CLI that can't be
 	// confined is refused (WP-6).
 	Confine bool `json:"confine"`
+	// ReviewDiff: per-file annotated PR diffs written into `.waypoint-review/`
+	// inside a review checkout when the full PR diff exceeds the prompt cap (WP-2862).
+	ReviewDiff []reviewDiffFile `json:"review_diff,omitempty"`
 	// DiffFrom, for an audit: the commit the change starts from. The diff
 	// from it to Base goes into the prompt (WP-348).
 	DiffFrom string `json:"diff_from"`
@@ -104,10 +116,12 @@ type agentJob struct {
 	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
 	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
 	// (WP-2538).
-	GatewayExclude  []string `json:"gateway_exclude,omitempty"`
-	GatewayWeakest  string   `json:"gateway_weakest,omitempty"`
-	GatewayPriority string   `json:"gateway_priority,omitempty"`
-	GatewayPaid     string   `json:"gateway_paid,omitempty"`
+	GatewayExclude         []string `json:"gateway_exclude,omitempty"`
+	GatewayFamilies        []string `json:"gateway_families,omitempty"`
+	GatewayExcludeFamilies []string `json:"gateway_exclude_families,omitempty"`
+	GatewayWeakest         string   `json:"gateway_weakest,omitempty"`
+	GatewayPriority        string   `json:"gateway_priority,omitempty"`
+	GatewayPaid            string   `json:"gateway_paid,omitempty"`
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`

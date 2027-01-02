@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/modelselect"
 	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
@@ -126,13 +127,16 @@ func (s *Service) resolveRoundFallback(ctx context.Context, b *Babysit, pr *Pull
 //  1. When the primary CLI is ready, not limited, and (for Claude) not
 //     quota-exhausted:
 //     - If Claude is held by a WP-2460 pace/burst hold AND an opencode+OpenLLMs
-//     runner is online and not limited, divert to opencode/openllms/code.
+//     runner is online and not limited, divert to opencode/openllms/code with
+//     paid="never" (free pools only; if no free model meets the bar, opencode
+//     backs off and the babysit rests cleanly under WP-2460; WP-2870).
 //     - Otherwise return plannedCLI untouched so normal dispatch and WP-2460
 //     resting behave identically to main.
 //  2. When the primary CLI cannot run (missing/offline runner, active limit, or
 //     Claude quota exhaustion):
-//     - Primary smart fallback: opencode + openllms/code (capability-bar routed)
-//     whenever an opencode+OpenLLMs runner is online and not in limit backoff.
+//     - Primary smart fallback: opencode + openllms/code (free-only capability-bar
+//     routing, paid="never") whenever an opencode+OpenLLMs runner is online and
+//     not in limit backoff.
 //     - Client-side local fallback (Claude exhausted only, when OpenLLMs is not
 //     ready now): Antigravity (3P Sonnet then Gemini Neon on rungBase; Gemini
 //     Neon then 3P Sonnet on rungStrong), or hold until the earliest lift
@@ -177,7 +181,7 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 				consider(until, fmt.Sprintf("%s's %s quota is full; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
 			}
 		}
-		if until := s.auditSpent.untilCLI(now, b.ownerID, claudeCLI); until.After(now) {
+		if until := s.auditSpentPoolUntil(ctx, b.ownerID, QuotaPoolClaude, now); until.After(now) {
 			consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(claudeCLI), formatQuotaWait(until, now)))
 		}
 		if pr != nil {
@@ -290,7 +294,7 @@ func (s *Service) resolveRoundFallbackInfo(ctx context.Context, b *Babysit, pr *
 					consider(msTime(b.limits[pool].Until), pWait)
 					continue
 				}
-				if until := s.auditSpent.untilModel(now, b.ownerID, assessorCLI, m); until.After(now) {
+				if until := s.auditSpentPoolUntil(ctx, b.ownerID, auditSpentPoolKey(assessorCLI, m), now); until.After(now) {
 					consider(until, fmt.Sprintf("%s's %s usage limit is active; the next round goes after %s", ownerName, cliLabel(assessorCLI), formatQuotaWait(until, now)))
 					continue
 				}
@@ -374,6 +378,8 @@ func cliLabel(cli string) string {
 		return "Antigravity"
 	case cli == "opencode":
 		return "OpenCode"
+	case cli == modelselect.PoolOpenCodeGo:
+		return "OpenCode Go"
 	default:
 		return "Claude Code"
 	}
@@ -752,15 +758,52 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 	return n > 0, err
 }
 
+// isVerifiedOpenerSession reports whether sessionID belongs to an active
+// admin or owner/editor of projectID, proving the PR was opened through
+// Waypoint rather than inferred from untrusted PR body text (WP-2706).
+func (s *Service) isVerifiedOpenerSession(ctx context.Context, projectID, sessionID int64) (bool, error) {
+	if projectID == 0 || sessionID == 0 {
+		return false, nil
+	}
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions x
+		JOIN users u ON u.id = x.user_id
+		WHERE x.id = ? AND u.disabled = 0 AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_members m WHERE m.project_id = ? AND m.user_id = u.id AND m.role IN ('owner','editor')
+		))`,
+		sessionID, projectID).Scan(&n)
+	return n > 0, err
+}
+
+// isVerifiedWaypointOpenedPR reports whether Waypoint itself opened prID via
+// OpenPR (recorded as action='pr.open', never 'pr.adopt') on behalf of an
+// active admin or project owner/editor. This covers server-side ship when the
+// originating session ended before opening and intentionally recorded no dead
+// session_id, without trusting untrusted PR body text (WP-2706).
+func (s *Service) isVerifiedWaypointOpenedPR(ctx context.Context, projectID, prID int64) (bool, error) {
+	if projectID == 0 || prID == 0 {
+		return false, nil
+	}
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM audit_log a
+		JOIN users u ON u.id = a.user_id
+		WHERE a.action = 'pr.open' AND a.target_type = 'pr' AND a.target_id = ?
+		  AND u.disabled = 0 AND (u.is_admin = 1 OR EXISTS(
+			SELECT 1 FROM project_members m WHERE m.project_id = ? AND m.user_id = u.id AND m.role IN ('owner','editor')
+		))`,
+		prID, projectID).Scan(&n)
+	return n > 0, err
+}
+
 // babysitGateFor is the dispatch-time runner gate with awareness of explicit
-// editor opt-in and admin-configured forge agent accounts (WP-2152). Forks,
-// unknown HeadRepo and outside PRs are always refused (D14). An agent's pull
-// request (pr.Agent) needs only its branch in the repository, as before
-// WP-2152: whoever pushed that branch can push to the repository. Editor
-// opt-in is never honored for the forge's mirror account or a mirror copy
-// (optInAuthorAllowed). With a babysit whose runner owner Waypoint picked,
-// that owner must still be allowed the work (babysitOwnerAccess), so every
-// round, recovery and held push that asks the gate asks that too.
+// editor opt-in, verified Waypoint opener sessions, and admin-configured forge
+// agent accounts (WP-2152, WP-2706). Forks, unknown HeadRepo and outside PRs
+// are always refused (D14). Body-parsed pr.Agent is never trusted for
+// authorization. Editor opt-in is never honored for the forge's mirror account
+// or a mirror copy (optInAuthorAllowed). With a babysit whose runner owner
+// Waypoint picked, that owner must still be allowed the work
+// (babysitOwnerAccess), so every round, recovery and held push that asks the
+// gate asks that too.
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
 	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
 		return why, transient
@@ -820,16 +863,10 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	isFork := isForkPR(fp, pr.Repo)
 	unknownHead := !isFork && headRepo == "" && !allowUnknownHeadRepo
 	if isFork || unknownHead {
-		if pr.Agent != "" {
-			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
-		}
 		return "this pull request comes from a fork (or its source repository isn't known), and a fork's text isn't handed to a coding agent on a runner; use a provider model for it", false
 	}
 	if pr.Outside {
 		return "this pull request is from outside and must be approved by a person before babysitting", false
-	}
-	if pr.Agent != "" {
-		return "", false
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
@@ -851,6 +888,41 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	if gateWhy == "" {
 		return "", false
 	}
+	if pr.sessionID != 0 && optInAuthorAllowed(f, pr, fp) {
+		ok, err := s.isVerifiedOpenerSession(ctx, projectID, pr.sessionID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether pull request opener session belongs to a project editor", "project", projectID, "session", pr.sessionID, "err", err)
+			}
+			return "Waypoint couldn't read who opened this pull request to check its runner", true
+		}
+		if ok {
+			return "", false
+		}
+	}
+	if pr.ID != 0 && (fp.Author == "" || optInAuthorAllowed(f, pr, fp)) {
+		ok, err := s.isVerifiedWaypointOpenedPR(ctx, projectID, pr.ID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether Waypoint opened pull request", "project", projectID, "pr", pr.ID, "err", err)
+			}
+			return "Waypoint couldn't read who opened this pull request to check its runner", true
+		}
+		if ok {
+			return "", false
+		}
+	}
+	// An in-repo, non-outside, non-mirror PR opened by Waypoint's own forge
+	// account (verified via forge TokenLogin, never PR body text) passes the
+	// gate (WP-2706).
+	if optInAuthorAllowed(f, pr, fp) {
+		if botLogin := s.forgeBotLogin(ctx, f); botLogin != "" && strings.EqualFold(fp.Author, botLogin) {
+			return "", false
+		}
+		if ownLogin := s.forgeOwnLogin(ctx, f); ownLogin != "" && strings.EqualFold(fp.Author, ownLogin) {
+			return "", false
+		}
+	}
 	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && optInAuthorAllowed(f, pr, fp) {
 		editor, err := s.isProjectEditor(ctx, projectID, b.ownerID)
 		if err != nil {
@@ -866,7 +938,8 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 				return "", false
 			}
 			// An agent opting in on behalf of an editor is allowed only when the
-			// forge author is an admin-configured non-mirror agent/service account.
+			// forge author is an admin-configured non-mirror agent/service account
+			// (WP-2152, WP-2183, WP-2706).
 			agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
 			if err != nil {
 				if readFault(err) {

@@ -517,3 +517,276 @@ func gatewayBase(base string) string {
 	}
 	return base
 }
+
+type gatewayExcludeKey struct{}
+
+// withGatewayExclude asks the gateway to leave models out of the requests made
+// with ctx (its exclude field): the reviewer's models for the
+// verifier, the first reviewer's for a second one. Other providers never
+// see it.
+func withGatewayExclude(ctx context.Context, models []string) context.Context {
+	var pats []string
+	for _, m := range models {
+		for _, p := range excludePatterns(m) {
+			if !slices.Contains(pats, p) {
+				pats = append(pats, p)
+			}
+		}
+	}
+	if len(pats) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+func withoutGatewayExclude(ctx context.Context) context.Context {
+	if gatewayExcludeOf(ctx) == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, []string(nil))
+}
+
+// withGatewayExcludeExact appends exact model IDs to ctx's gateway exclude list
+// without widening them to wildcard weight patterns: one provider's serving of
+// a model may fail (e.g. bad_output on a subscription backend) while another
+// provider serving the same weights succeeds (WP-2243).
+func withGatewayExcludeExact(ctx context.Context, models []string) context.Context {
+	pats := slices.Clone(gatewayExcludeOf(ctx))
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m != "" && !slices.Contains(pats, m) {
+			pats = append(pats, m)
+		}
+	}
+	if len(pats) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+// mergeGatewayExclude appends extra patterns (expanded via excludePatterns)
+// onto any exclude list already on ctx without mutating caller slices or
+// widening caller-supplied exact entries.
+func mergeGatewayExclude(ctx context.Context, extra []string) context.Context {
+	if len(extra) == 0 {
+		return ctx
+	}
+	existing := gatewayExcludeOf(ctx)
+	if len(existing) == 0 {
+		return withGatewayExclude(ctx, extra)
+	}
+	pats := make([]string, len(existing), len(existing)+len(extra)*2)
+	copy(pats, existing)
+	for _, m := range extra {
+		for _, p := range excludePatterns(m) {
+			if !slices.Contains(pats, p) {
+				pats = append(pats, p)
+			}
+		}
+	}
+	if len(pats) == len(existing) {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
+func gatewayExcludeOf(ctx context.Context) []string {
+	p, _ := ctx.Value(gatewayExcludeKey{}).([]string)
+	return p
+}
+
+// maxExcludes is the most patterns the gateway takes in one request.
+const maxExcludes = 32
+
+// excludePatterns are the gateway patterns for a served model: itself, and
+// the same weights on any provider ("*/gpt-oss-120b"; the gateway's * also
+// crosses "/").
+func excludePatterns(model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	last := model
+	if n := strings.LastIndex(model, "/"); n >= 0 {
+		last = model[n+1:]
+	}
+	if last == "" || strings.ContainsAny(last, "*?[") {
+		return []string{model}
+	}
+	return []string{model, "*/" + last}
+}
+
+// safetyFamilySpec defines matching tokens and explicit gateway exclude globs
+// for model families used in cross-family safety adjudication and paired PR
+// audits (WP-2717, WP-2977). Short tokens (<=3 chars, or tokenOnly=true) match
+// only on alphanumeric token boundaries so substrings never misclassify
+// unrelated model IDs, and every family carries explicit globs covering all of
+// its spellings (never naive "*<name>*" synthesis). Lives in gateway.go (below
+// pr and safety in coremap) so both pr_audits and safety_feedback can share it
+// without upward references.
+type safetyFamilySpec struct {
+	name      string
+	words     []string
+	globs     []string
+	tokenOnly bool
+}
+
+// safetyGatewayExtraGlobs adds globs beyond gatewayFamilies' defaults for
+// alternate spellings (e.g. OpenAI o-series models and Claude aliases).
+var safetyGatewayExtraGlobs = map[string][]string{
+	"claude": {"*opus*", "*sonnet*", "*haiku*"},
+	"gpt":    {"*/o1*", "*/o3*", "*/o4*", "o1-*", "o3-*", "o4-*"},
+}
+
+// safetyExtraFamilies maps common free/open model families beyond
+// gatewayFamilies so cross-family adjudicators and paired audits can identify
+// and exclude every family a model belongs to (including multi-family
+// fine-tunes such as Qwen-SEA-LION or Gemma-SEA-LION).
+var safetyExtraFamilies = []safetyFamilySpec{
+	{name: "qwen", words: []string{"qwen"}, globs: []string{"*qwen*"}},
+	{name: "kimi", words: []string{"kimi"}, globs: []string{"*kimi*"}},
+	{name: "glm", words: []string{"glm"}, globs: []string{"*glm*"}},
+	{name: "minimax", words: []string{"minimax"}, globs: []string{"*minimax*"}},
+	{name: "mimo", words: []string{"mimo"}, globs: []string{"*mimo*"}},
+	{name: "inkling", words: []string{"inkling"}, globs: []string{"*inkling*"}},
+	{name: "solar", words: []string{"solar"}, globs: []string{"*solar*"}},
+	{name: "flint", words: []string{"flint"}, globs: []string{"*flint*"}},
+	{name: "nemotron", words: []string{"nemotron"}, globs: []string{"*nemotron*"}},
+	{name: "llama", words: []string{"llama"}, globs: []string{"llama*", "*/llama*", "*-llama*", "*_llama*", "*codellama*", "*tinyllama*"}},
+	{name: "sealion", words: []string{"sealion", "sea-lion"}, globs: []string{"*sealion*", "*sea-lion*"}},
+	{name: "gemma", words: []string{"gemma"}, globs: []string{"*gemma*"}},
+	{name: "cohere", words: []string{"cohere", "command"}, globs: []string{"*cohere*", "*command-*", "*/command*"}, tokenOnly: true},
+	{name: "phi", words: []string{"phi"}, globs: []string{"*phi-*", "*/phi-*"}, tokenOnly: true},
+	{name: "granite", words: []string{"granite"}, globs: []string{"*granite*"}},
+	{name: "step", words: []string{"step", "stepfun"}, globs: []string{"*step-*", "*/step-*", "*stepfun*"}, tokenOnly: true},
+	{name: "doubao", words: []string{"doubao"}, globs: []string{"*doubao*"}},
+	{name: "hunyuan", words: []string{"hunyuan"}, globs: []string{"*hunyuan*"}},
+	{name: "yi", words: []string{"yi"}, globs: []string{"*yi-*", "*/yi-*"}, tokenOnly: true},
+}
+
+// stripSafetyModelPrefix removes any "Provider · " display prefix from a
+// recorded model string.
+func stripSafetyModelPrefix(model string) string {
+	raw := strings.TrimSpace(model)
+	if _, after, ok := strings.Cut(raw, " · "); ok {
+		raw = strings.TrimSpace(after)
+	}
+	return raw
+}
+
+func safetyTokenIn(low, word string) bool {
+	parts := strings.FieldsFunc(low, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+	return slices.Contains(parts, word)
+}
+
+func safetyModelLeaf(raw string) string {
+	if i := strings.LastIndex(raw, "/"); i >= 0 {
+		return raw[i+1:]
+	}
+	return raw
+}
+
+// safetyModelFamilies returns ALL normalized model families matched by model
+// (handling hybrid/fine-tuned IDs like Qwen-SEA-LION or Gemma-SEA-LION).
+// Matching is performed strictly on the model leaf (after the last '/') so
+// hosting/provider prefixes such as "ollama-eshu/" never bleed into model
+// family detection (c11796).
+func safetyModelFamilies(model string) []string {
+	raw := stripSafetyModelPrefix(model)
+	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
+		return nil
+	}
+	low := strings.ToLower(safetyModelLeaf(raw))
+	var out []string
+	for _, f := range gatewayFamilies {
+		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) {
+			out = append(out, f.name)
+		}
+	}
+	for _, f := range safetyExtraFamilies {
+		matched := slices.ContainsFunc(f.words, func(w string) bool {
+			if f.tokenOnly {
+				return safetyTokenIn(low, w)
+			}
+			return strings.Contains(low, w)
+		})
+		if matched && !slices.Contains(out, f.name) {
+			out = append(out, f.name)
+		}
+	}
+	return out
+}
+
+// safetyCrossFamilyExcludes builds the gateway exclude list to keep the
+// screener's exact model, weights, and every matched model family out of an
+// independent cross-family adjudication. Returns (nil, false) when the
+// screener model is missing, an unresolved route name, or does not match any
+// known model family (failing closed so unlisted sibling models cannot grade
+// each other).
+func safetyCrossFamilyExcludes(model string) ([]string, bool) {
+	raw := stripSafetyModelPrefix(model)
+	if raw == "" || raw == gatewaySafetyPurpose || raw == gatewayFreeRoute {
+		return nil, false
+	}
+	fams := safetyModelFamilies(raw)
+	if len(fams) == 0 {
+		return nil, false
+	}
+	var pats []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(pats, p) {
+			pats = append(pats, p)
+		}
+	}
+	for _, p := range excludePatterns(raw) {
+		add(p)
+	}
+	for _, f := range gatewayFamilies {
+		if slices.Contains(fams, f.name) {
+			for _, g := range f.globs {
+				add(g)
+			}
+			for _, g := range safetyGatewayExtraGlobs[f.name] {
+				add(g)
+			}
+		}
+	}
+	for _, f := range safetyExtraFamilies {
+		if slices.Contains(fams, f.name) {
+			for _, g := range f.globs {
+				add(g)
+			}
+		}
+	}
+	if len(pats) == 0 || len(pats) > maxExcludes {
+		return nil, false
+	}
+	return pats, true
+}
+
+// safetyModelsShareFamily reports whether two served models are the same model,
+// share the same leaf weights, share any model family (set intersection), or
+// cannot be proven independent (empty, unresolved route name, or unrecognized
+// family on either side).
+func safetyModelsShareFamily(screener, auditor string) bool {
+	rawA, rawB := stripSafetyModelPrefix(screener), stripSafetyModelPrefix(auditor)
+	if rawA == "" || rawB == "" || rawA == gatewaySafetyPurpose || rawA == gatewayFreeRoute || rawB == gatewaySafetyPurpose || rawB == gatewayFreeRoute {
+		return true
+	}
+	if strings.EqualFold(rawA, rawB) || strings.EqualFold(safetyModelLeaf(rawA), safetyModelLeaf(rawB)) {
+		return true
+	}
+	famsA := safetyModelFamilies(rawA)
+	famsB := safetyModelFamilies(rawB)
+	if len(famsA) == 0 || len(famsB) == 0 {
+		return true
+	}
+	for _, fa := range famsA {
+		if slices.Contains(famsB, fa) {
+			return true
+		}
+	}
+	return false
+}

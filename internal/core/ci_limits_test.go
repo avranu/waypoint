@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -246,6 +247,62 @@ func TestCILimitsWatch(t *testing.T) {
 	}
 	if found == nil || found.Level != "problem" || found.Next != "wp show "+key || !strings.Contains(found.Title, "ran into go test's -timeout of 30m 1 times today") {
 		t.Fatalf("doctor: %+v", d.Findings)
+	}
+}
+
+func TestDoctorLimitsCanonicalKeyPreservesCaseAndForgeID(t *testing.T) {
+	be, f1 := limitsEnv(t)
+	now := be.clockNow()
+	var f2ID int64
+	if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES('fg2', 'forgejo', 'https://git2.test', ?) RETURNING id`, now.UnixMilli()).Scan(&f2ID); err != nil {
+		t.Fatal(err)
+	}
+	f2 := &Forge{ID: f2ID, Name: "fg2", Kind: "forgejo", BaseURL: "https://git2.test"}
+	end := now.Add(-time.Hour).UnixMilli()
+	start := now.Add(-90 * time.Minute).UnixMilli()
+	// Two packages differing only in case on forge 1, plus the same repo/package on forge 2.
+	for _, row := range []struct {
+		fid  int64
+		task int64
+		pkg  string
+	}{
+		{f1.ID, 101, "internal/Foo"},
+		{f1.ID, 102, "internal/foo"},
+		{f2.ID, 201, "internal/Foo"},
+	} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at)
+			VALUES (?, 'me/app', ?, ?, 'ci.yml', 'backend shard 1', 'pull_request', '#1', 'sha1', '', 'failure', ?, ?)`,
+			row.fid, row.task, row.task, start, end); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_job_packages(forge_id, repo, task_id, package, outcome, ms, limit_ms, running, at)
+			VALUES (?, 'me/app', ?, ?, 'timeout', 1800100, 1800000, 'TestSlow', ?)`,
+			row.fid, row.task, row.pkg, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &CIDoctor{}
+	snap := &ciSnapshot{repos: []*ciRepoData{
+		{ref: ciRepoRef{forge: f1, repo: "me/app"}},
+		{ref: ciRepoRef{forge: f2, repo: "me/app"}},
+	}}
+	if err := be.s.doctorLimits(be.ctx, d, snap, func(int64, string) (string, bool) { return "APP", true }); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]int{}
+	for _, f := range d.Findings {
+		if f.Kind == "near_limit" {
+			keys[f.Key]++
+		}
+	}
+	for _, want := range []string{
+		fmt.Sprintf("near_limit:%d:me/app:internal/Foo in backend shard N", f1.ID),
+		fmt.Sprintf("near_limit:%d:me/app:internal/foo in backend shard N", f1.ID),
+		fmt.Sprintf("near_limit:%d:me/app:internal/Foo in backend shard N", f2.ID),
+	} {
+		if keys[want] != 1 {
+			t.Errorf("near_limit key %q count = %d, want 1 in %+v", want, keys[want], keys)
+		}
 	}
 }
 

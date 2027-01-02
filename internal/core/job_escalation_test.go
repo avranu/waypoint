@@ -1875,6 +1875,148 @@ func TestEscalationToOpenCodeOpenLLMsPreservesAuditBarAndExcludes(t *testing.T) 
 	if in2.GatewayWeakest != trustedAuditBar || len(in2.GatewayExclude) == 0 {
 		t.Fatalf("target_family audit weakest=%q exclude=%v, want bar and non-empty excludes", in2.GatewayWeakest, in2.GatewayExclude)
 	}
+
+	// 3) Escalating a babysit strong rung to opencode/openllms/code enforces
+	// gateway_paid="never" and gateway_weakest=babysitStrongBar (WP-2870).
+	bsRaw, _ := json.Marshal(AgentJob{
+		CLI:        claudeCLI,
+		Model:      babysitModel,
+		Prompt:     "fix pr",
+		Repo:       "https://git.example.com/me/app.git",
+		Base:       "feat",
+		Branch:     "feat",
+		Push:       true,
+		Permission: AgentEditRun,
+	})
+	if _, err := a.s.EnqueueRunnerJob(a.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: a.admin.User.ID,
+		Input:   bsRaw,
+		Source:  babysitSource,
+		Timeout: 600,
+		Complex: complexStrongRound,
+	}); err != nil {
+		t.Fatalf("EnqueueRunnerJob(babysit strong): %v", err)
+	}
+	_, in3 := a.claimAs(box)
+	wantModel(t, "openllms babysit strong round", in3, "openllms/code", babysitModel)
+	if in3.CLI != "opencode" || in3.GatewayPaid != "never" || in3.GatewayWeakest != babysitStrongBar {
+		t.Fatalf("babysit escalated routing = cli:%q weakest:%q paid:%q, want opencode/%q/never",
+			in3.CLI, in3.GatewayWeakest, in3.GatewayPaid, babysitStrongBar)
+	}
+}
+
+// Escalating a babysit strong round or audit to free-only opencode/openllms/code
+// that hits no_model_at_bar must uncount/requeue the round on the asked-for
+// Claude model and put opencode/openllms/code into escalation refusal backoff,
+// without cross-suppressing distinct OpenLLMs virtual routes (WP-2870).
+func TestEscalationOpenLLMsNoModelAtBarUncountsAndBacksOff(t *testing.T) {
+	for name, errMsg := range map[string]string{
+		"reported_error": "opencode reported an error: no_model_at_bar: nothing at the quality bar",
+		"model_refused":  "opencode's model refused: no_model_at_bar: nothing at the quality bar",
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := escalationBabysit(t, inEscalationWindow, "")
+			on := true
+			target := "opencode/openllms/code"
+			setEscalation(t, be.s, be.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+
+			no := false
+			box := be.runner(be.admin, "openllms-box", func(r *RunnerRegistration) {
+				r.Features = []string{FeatureEscalatedModel, FeatureConfine, FeatureAudit, FeatureOpenLLMs}
+				r.CLIs = []RunnerCLI{
+					{Name: claudeCLI},
+					{Name: "opencode", SignedIn: &no},
+				}
+			})
+
+			// Base round fails -> strong round enqueued.
+			be.finish(be.jobs()[0], false)
+			j, in := be.claimAs(box)
+			wantModel(t, "escalated strong round", in, "openllms/code", babysitModel)
+			if in.CLI != "opencode" || in.GatewayPaid != "never" || in.GatewayWeakest != babysitStrongBar {
+				t.Fatalf("escalated strong round = cli:%q paid:%q weakest:%q, want opencode/never/%q",
+					in.CLI, in.GatewayPaid, in.GatewayWeakest, babysitStrongBar)
+			}
+
+			// Fail with no_model_at_bar -> roundLimited must be true so the round
+			// is uncounted and retried immediately on claude/sonnet, never counted
+			// as a failed strong round or pushed to the assessor.
+			be.failWith(j.ID, errMsg)
+			be.step()
+			b := be.babysit()
+			if b.Round != 2 || len(b.Rounds) != 2 || b.JobID == 0 || b.JobID == j.ID || !b.Rounds[1].Strong || b.Rounds[1].Model != babysitModel || b.Rounds[1].Assessor {
+				t.Fatalf("babysit did not uncount and retry strong round: round=%d job=%d (was %d) rounds=%+v",
+					b.Round, b.JobID, j.ID, b.Rounds)
+			}
+
+			// escalationRefusedUntil must back off opencode/openllms/code for limitRetry.
+			owner := be.admin.User.ID
+			until, err := be.s.escalationRefusedUntil(be.ctx, be.s.db.R, owner, "opencode", "openllms/code")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantUntil := msTime(be.ended(j.ID)).Add(limitRetry)
+			if !until.Equal(wantUntil) {
+				t.Fatalf("escalationRefusedUntil(opencode/openllms/code) = %v, want %v", until, wantUntil)
+			}
+			// A distinct OpenLLMs virtual route must not be cross-suppressed.
+			otherUntil, err := be.s.escalationRefusedUntil(be.ctx, be.s.db.R, owner, "opencode", "openllms/review-verify")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !otherUntil.IsZero() {
+				t.Fatalf("escalationRefusedUntil(opencode/openllms/review-verify) = %v, want zero", otherUntil)
+			}
+
+			// Next claim of the retried strong round must stay on claude/sonnet.
+			again, inAgain := be.claimAs(box)
+			wantModel(t, "retried strong round during backoff", inAgain, babysitModel, "")
+			if inAgain.CLI != claudeCLI {
+				t.Fatalf("retried strong round cli = %q, want %q", inAgain.CLI, claudeCLI)
+			}
+			be.finish(again.ID, true)
+		})
+	}
+
+	// Escalated Claude audit hitting "opencode's model refused: no_model_at_bar: ..."
+	// must classify as Outcome="model" so refusedEscalation requeues on Claude and
+	// backs off opencode/openllms/code escalation.
+	t.Run("escalated_audit_model_refused_requeues_on_claude", func(t *testing.T) {
+		a := newAgentEnv(t)
+		a.setClock(inEscalationWindow)
+		on := true
+		target := "opencode/openllms/code"
+		setEscalation(t, a.s, a.admin, JobEscalationSettingsInput{Enabled: &on, Target: &target})
+
+		no := false
+		box := a.runner(a.admin, "openllms-audit-box", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureEscalatedModel, FeatureConfine, FeatureAudit, FeatureOpenLLMs}
+			r.CLIs = []RunnerCLI{
+				{Name: claudeCLI},
+				{Name: "opencode", SignedIn: &no},
+			}
+		})
+		aid := a.escalationAudit("feat-nobar", trustedAuditBar, "", AgentModel{CLI: claudeCLI, Model: "sonnet"})
+		j1, in1 := a.claimAs(box)
+		wantModel(t, "escalated audit", in1, "openllms/code", "sonnet")
+		a.finish(j1.ID, "failed", nil, "opencode's model refused: no_model_at_bar: nothing at the quality bar")
+		a.work()
+
+		got, err := a.s.GetAudit(a.ctx, a.admin, aid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditRunning || got.JobID == nil || *got.JobID == j1.ID || len(got.Attempts) != 1 || got.Attempts[0].Outcome != "model" || !refusedEscalation(got.Attempts[0]) {
+			t.Fatalf("audit after opencode no_model_at_bar = status:%q job:%v (was %d) attempts:%+v, want running new job with refusedEscalation Outcome=model",
+				got.Status, got.JobID, j1.ID, got.Attempts)
+		}
+		_, in2 := a.claimAs(box)
+		wantModel(t, "requeued audit on claude", in2, "sonnet", "")
+		if in2.CLI != claudeCLI {
+			t.Fatalf("requeued audit cli = %q, want %q", in2.CLI, claudeCLI)
+		}
+	})
 }
 
 // Review wait text and reviewerLabel must report the actual escalated runtime

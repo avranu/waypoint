@@ -34,7 +34,7 @@ func (s *Server) resolveModelSelect(w http.ResponseWriter, r *http.Request) (any
 		ParentModel: v.Get("parent_model"), ExcludeFamily: v.Get("exclude_family"),
 	}
 	if req.Role == "" {
-		return nil, &core.InvalidError{Msg: "role is required: scout, worker, reasoning or background"}
+		return nil, &core.InvalidError{Msg: "role is required (e.g. scout, worker, reasoning, background, or a configured custom role)"}
 	}
 	if c := v.Get("confined"); c != "" {
 		b, err := strconv.ParseBool(c)
@@ -42,6 +42,20 @@ func (s *Server) resolveModelSelect(w http.ResponseWriter, r *http.Request) (any
 			return nil, &core.InvalidError{Msg: "confined is true or false"}
 		}
 		req.Confined = b
+	}
+	if n := v.Get("count"); n != "" {
+		parsed, err := strconv.Atoi(n)
+		if err != nil {
+			return nil, &core.InvalidError{Msg: "count must be a whole number"}
+		}
+		req.Count = parsed
+	}
+	if d := v.Get("distinct_families"); d != "" {
+		b, err := strconv.ParseBool(d)
+		if err != nil {
+			return nil, &core.InvalidError{Msg: "distinct_families is true or false"}
+		}
+		req.DistinctFamilies = b
 	}
 	res, err := s.svc.ResolveModelSelect(r.Context(), actorFrom(r), req)
 	if err != nil {

@@ -25,6 +25,7 @@ func TestCILineReason(t *testing.T) {
 		{stackCancelled, endDuplicate, "another candidate tests the same places", "duplicate"},
 		{stackCancelled, endBatchSplit, "split", "batch split"},
 		{stackCancelled, endBaseRed, "base red", "base red"},
+		{stackCancelled, endUrgentLane, "an urgent pull request needs the urgent CI lane", "upgraded to urgent lane"},
 		{stackCancelled, endLost, "its run never came or never ended", "overdue/timed out"},
 		{stackFailed, endLost, "no job log of its run could be read after 120 minutes", "no CI status"},
 		{stackFailed, endNoMerge, "the run's log didn't record the merged heads", "merge unverified"},

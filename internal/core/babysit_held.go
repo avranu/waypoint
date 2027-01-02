@@ -21,9 +21,6 @@ const (
 	// heldRequestKey is the start of the key of the request a held change
 	// goes to a person in; the babysit and the round follow.
 	heldRequestKey = "auto:babysit-held:"
-	// babysitHeldSource is the source of the runner job that applies a held
-	// change, apart from the babysit's rounds.
-	babysitHeldSource = "babysit_held"
 
 	heldJudging  = "judging"
 	heldApplying = "applying"
@@ -1198,6 +1195,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
 	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch,
+		Target: pr.BaseRef, MergeTarget: true,
 		CommitMessage: fmt.Sprintf("Protected-file changes from babysitting round %d", r.N)}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

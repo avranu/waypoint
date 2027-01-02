@@ -326,6 +326,9 @@ func (r collectorReading) reposText(now time.Time) string {
 	return strings.Join(parts, ", ")
 }
 
+const collectorNonWorktreeReposSQL = `SELECT DISTINCT lower(machine), lower(repo), cwd
+		FROM agent_sessions WHERE worktree = 0 AND cwd != '' AND repo != ''`
+
 // reachableEscapeRepos returns the lower-cased owner/name repos that at least
 // one recently active runner holds an allowed non-worktree checkout for.
 // hasInventory is false when no active runner has recorded repo checkouts yet
@@ -356,8 +359,7 @@ func (s *Service) reachableEscapeRepos(ctx context.Context, now time.Time) (repo
 	if len(allowedByMachine) == 0 {
 		return nil, false, nil
 	}
-	srows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT lower(machine), lower(repo), cwd
-		FROM agent_sessions WHERE worktree = 0 AND cwd != '' AND repo != ''`)
+	srows, err := s.db.R.QueryContext(ctx, collectorNonWorktreeReposSQL)
 	if err != nil {
 		return nil, false, err
 	}

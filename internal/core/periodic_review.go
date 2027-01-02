@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -1252,6 +1254,14 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 		switch job.State {
 		case "done":
 			answer, structured := extractStepJobAnswer(job.Result)
+			if _, ok := periodicreview.ParseReviewReport(answer, structured); !ok {
+				s.log.WarnContext(ctx, "periodic review runner job returned unparseable structured output",
+					"run", rec.ID, "job", job.ID, "model", rec.Model,
+					"empty", strings.TrimSpace(answer) == "" && isEmptyStructuredJSON(structured))
+				if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
+					continue
+				}
+			}
 			s.finishPrimaryReview(ctx, rec, cfg, ownerID, answer, structured, job.Tail)
 		case "cancelled":
 			why := cmp(job.Error, "runner job cancelled")
@@ -1293,23 +1303,6 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		tried[rec.Model] = true
 	}
 	chain := s.periodicPrimaryChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// If the failed model was a quota safety fallback that is no longer in the
-	// chain (e.g., primary quota hold cleared mid-run), keep safety candidates
-	// available so we can still advance to the next untried model without looping.
-	if attempts < maxPeriodicJobAttempts && rec.Model != "" {
-		inChain := map[string]bool{}
-		for _, m := range chain {
-			inChain[m.Label()] = true
-		}
-		if !inChain[rec.Model] {
-			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
-				if !inChain[sf.Label()] {
-					chain = append(chain, sf)
-					inChain[sf.Label()] = true
-				}
-			}
-		}
-	}
 
 	p, err := s.projectByID(ctx, s.db.R, rec.ProjectID)
 	if err != nil {
@@ -1365,6 +1358,8 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	// If no runner fallback could run (e.g., quota exhausted across runners),
 	// fall back to the LLM gateway when configured.
 	if s.LLM != nil {
+		origModel := rec.Model
+		origJobID := rec.RunnerJobID
 		rec.Model = "gateway/automation"
 		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, rec.Model, 0, false) {
 			return true
@@ -1384,6 +1379,18 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 			s.requeuePeriodicRun(context.WithoutCancel(ctx), rec.ID)
 			return true
 		}
+		var origID int64
+		if origJobID != nil {
+			origID = *origJobID
+		}
+		// Best-effort restore so a concurrent/subsequent poll sees the original
+		// runner model/job. Even if this write fails transiently, rec.Model and
+		// rec.RunnerJobID are restored below and persisted atomically by
+		// finishPrimaryReview / failPeriodicReviewRun under their own
+		// terminal-state SQL guards (6312.3, 6402.2).
+		_ = s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, origModel, origID, false)
+		rec.Model = origModel
+		rec.RunnerJobID = origJobID
 		s.log.WarnContext(ctx, "gateway fallback after failed periodic review runner job failed", "run", rec.ID, "err", aiErr)
 	}
 	return false
@@ -1431,13 +1438,17 @@ func (s *Service) finishPrimaryReview(
 	// outside the run (its Page, the verifier job, notices), so a cancelled run
 	// never produces side effects or overwrites its status.
 	var updated bool
+	var runnerJobID sql.NullInt64
+	if rec.RunnerJobID != nil && *rec.RunnerJobID != 0 {
+		runnerJobID = sql.NullInt64{Int64: *rec.RunnerJobID, Valid: true}
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
-			SET model = ?, report_json = ?, report_text = ?, findings_count = ?,
+			SET model = ?, runner_job_id = ?, report_json = ?, report_text = ?, findings_count = ?,
 				filed_issues_json = ?, filed_requests_json = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			rec.Model, string(repBytes), answer, len(rep.Findings),
+			rec.Model, runnerJobID, string(repBytes), answer, len(rep.Findings),
 			string(issuesBytes), string(reqsBytes),
 			rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
@@ -1937,6 +1948,14 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 			continue
 		}
 		vAnswer, vStructured := extractStepJobAnswer(job.Result)
+		if _, ok := periodicreview.ParseVerificationReport(vAnswer, vStructured, enabledChecks); !ok {
+			s.log.WarnContext(ctx, "periodic review verifier job returned unparseable structured output",
+				"run", rec.ID, "job", job.ID,
+				"empty", strings.TrimSpace(vAnswer) == "" && isEmptyStructuredJSON(vStructured))
+			if s.tryFallbackPeriodicVerify(ctx, rec, cfg, ownerID, enabledChecks, job) {
+				continue
+			}
+		}
 		s.finishVerification(ctx, rec, ownerID, enabledChecks, vAnswer, vStructured, nil)
 	}
 }
@@ -2099,12 +2118,16 @@ func (s *Service) finalizePeriodicReviewRun(
 func (s *Service) failPeriodicReviewRun(ctx context.Context, rec *periodicRunRecord, ownerID int64, why string) {
 	nowMS := s.nowMS()
 	var updated bool
+	var runnerJobID sql.NullInt64
+	if rec.RunnerJobID != nil && *rec.RunnerJobID != 0 {
+		runnerJobID = sql.NullInt64{Int64: *rec.RunnerJobID, Valid: true}
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
-			SET status = ?, error = ?, finished_at = ?
+			SET status = ?, model = ?, runner_job_id = ?, error = ?, finished_at = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			periodicreview.StatusFailed, why, nowMS, rec.ID,
+			periodicreview.StatusFailed, rec.Model, runnerJobID, why, nowMS, rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 		)
 		if err != nil {
@@ -2503,6 +2526,15 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 		in.ReadOnly = true
 		in.TokenReadOnly = false
 	}
+	if strings.EqualFold(strings.TrimSpace(in.CLI), "opencode") && opencode.IsOpenLLMs(in.Model) {
+		mModel := strings.TrimSpace(in.Model)
+		if strings.EqualFold(mModel, opencode.OpenLLMsVerify) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsReview) ||
+			strings.EqualFold(mModel, opencode.OpenLLMsCode) {
+			in.GatewayWeakest = reviewFloorBar
+		}
+		in.GatewayPaid = "never"
+	}
 	b, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
@@ -2645,6 +2677,18 @@ func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) ([]Chai
 		}
 	}
 	return nil, false
+}
+
+func isEmptyStructuredJSON(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || string(b) == "null" {
+		return true
+	}
+	if b[0] == '"' {
+		var s string
+		return json.Unmarshal(b, &s) == nil && strings.TrimSpace(s) == ""
+	}
+	return false
 }
 
 func extractStepJobAnswer(result map[string]any) (string, json.RawMessage) {
@@ -2915,6 +2959,9 @@ func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
 // "periodic_review" or "periodic_verify") instead of conflating calls under
 // "automation" or PR "verify_review".
 func (s *Service) runPeriodicFallbackAI(ctx context.Context, task string, chainTasks []string, system, prompt string, schema map[string]any, out any) (string, error) {
+	if gatewayRoutingOf(ctx) == nil {
+		ctx = withGatewayRouting(ctx, &gatewayRouting{prefix: "wp-" + task, paid: "never"})
+	}
 	var lastErr error
 	for i, ct := range chainTasks {
 		if ctx.Err() != nil {

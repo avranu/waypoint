@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // Waypoint's defaults (WP-ADR9 has the numbers behind them).
@@ -290,14 +292,15 @@ type AutopilotProject struct {
 // project they can work in, the readings the limits look at, and how many
 // summaries wait to be read.
 type AutopilotOverview struct {
-	Defaults   AutopilotLimits     `json:"defaults"`  // what the person set
-	Effective  AutopilotLimits     `json:"effective"` // with Waypoint's defaults filled in
-	Waypoint   AutopilotLimits     `json:"waypoint"`  // Waypoint's own
-	Criteria   string              `json:"criteria"`  // the effective defaults' criteria in words
-	Pace       string              `json:"pace"`      // and their pace
-	Projects   []*AutopilotProject `json:"projects"`
-	Meter      *AutopilotMeter     `json:"meter"`
-	Unreviewed int                 `json:"unreviewed"`
+	Defaults       AutopilotLimits     `json:"defaults"`  // what the person set
+	Effective      AutopilotLimits     `json:"effective"` // with Waypoint's defaults filled in
+	Waypoint       AutopilotLimits     `json:"waypoint"`  // Waypoint's own
+	Criteria       string              `json:"criteria"`  // the effective defaults' criteria in words
+	Pace           string              `json:"pace"`      // and their pace
+	Projects       []*AutopilotProject `json:"projects"`
+	StepsTruncated bool                `json:"steps_truncated,omitempty"`
+	Meter          *AutopilotMeter     `json:"meter"`
+	Unreviewed     int                 `json:"unreviewed"`
 	// Spend: the week's-end plan (WP-262).
 	Spend *SpendPlan `json:"spend"`
 }
@@ -319,8 +322,10 @@ type AutopilotQuotaPool struct {
 	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
 	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`
 	FiveSampled   *time.Time `json:"five_hour_sampled_at,omitempty"`
+	QuotaStale    bool       `json:"quota_stale,omitempty"`
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	PausedBecause string     `json:"paused_because,omitempty"`
+	PausedReason  string     `json:"paused_reason,omitempty"`
 	QuotaHeld     string     `json:"quota_held,omitempty"`
 }
 
@@ -341,9 +346,11 @@ type AutopilotMeter struct {
 	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
 	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`     // the week's reading
 	FiveSampled   *time.Time `json:"five_hour_sampled_at,omitempty"` // the five-hour window's, recorded on its own
+	QuotaStale    bool       `json:"quota_stale,omitempty"`
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	MeasuredAt    time.Time  `json:"measured_at"`
 	PausedBecause string     `json:"paused_because,omitempty"` // the default limits' verdict now
+	PausedReason  string     `json:"paused_reason,omitempty"`  // canonical pause category (hourly, quota_guard, five_hour, week, week_max, limit)
 	// QuotaOffUntil: the person turned the quota limits off until then;
 	// QuotaHeld is what they would pause for now if they were on.
 	QuotaOffUntil *time.Time `json:"quota_off_until,omitempty"`
@@ -430,10 +437,11 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 	if err != nil {
 		return nil, err
 	}
-	steps, err := s.autopilotSteps(ctx, uid, 0)
+	steps, stepsTruncated, err := s.autopilotSteps(ctx, uid, 0)
 	if err != nil {
 		return nil, err
 	}
+	o.StepsTruncated = stepsTruncated
 	open, err := s.autopilotOpenSessions(ctx, uid)
 	if err != nil {
 		return nil, err
@@ -486,10 +494,14 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 			p.QuotaHeld, _ = quotaPaused(pm, o.Effective, now)
 		} else {
 			p.PausedBecause, _ = quotaPaused(pm, o.Effective, now)
+			if p.PausedBecause != "" {
+				p.PausedReason = pauseReason(p.PausedBecause)
+			}
 		}
 	}
 	if why, _ := autopilotPaused(m, o.Effective, now); why != "" {
 		m.PausedBecause = why
+		m.PausedReason = pauseReason(why)
 	}
 	if m.QuotaOffUntil != nil {
 		m.QuotaHeld, _ = quotaPaused(m, o.Effective, now)
@@ -810,7 +822,11 @@ func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePo
 		if name == QuotaPoolClaude || name == QuotaPoolAntigravityGemini || p.Active || !p.QuotaUnknown || p.FiveHour != nil {
 			m.Pools = append(m.Pools, p)
 		}
-		if p.WeekPercent != nil && p.WeekEven != nil {
+		// Include only pools with a fresh reading (or already exhausted, since
+		// an active window cannot un-exhaust before reset) in combined pacing,
+		// so a multi-day-old non-exhausted reading does not skew combined pace
+		// (WP-2683).
+		if p.WeekPercent != nil && p.WeekEven != nil && (!p.QuotaStale || *p.WeekPercent >= quota.ExhaustedPct) {
 			sumWeek += *p.WeekPercent
 			sumEven += *p.WeekEven
 			combinedCount++
@@ -831,6 +847,7 @@ func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePo
 		m.FiveResetsAt = active.FiveResetsAt
 		m.QuotaSampled = active.QuotaSampled
 		m.FiveSampled = active.FiveSampled
+		m.QuotaStale = active.QuotaStale
 		m.QuotaUnknown = active.QuotaUnknown
 	} else {
 		m.QuotaUnknown = true
@@ -872,6 +889,7 @@ func (s *Service) autopilotPausedInTx(ctx context.Context, t *tx, uid int64, act
 		m.FiveResetsAt = p.FiveResetsAt
 		m.QuotaSampled = p.QuotaSampled
 		m.FiveSampled = p.FiveSampled
+		m.QuotaStale = p.QuotaStale
 		m.QuotaUnknown = p.QuotaUnknown
 	} else {
 		m.QuotaUnknown = true
@@ -900,7 +918,9 @@ func (s *Service) readQuotaPoolQ(ctx context.Context, q queryer, uid int64, pool
 	if week != nil && week.Reset > now.UnixMilli() {
 		k := week.Last()
 		even := week.Even(k.From, now.UnixMilli())
-		p.WeekPercent, p.WeekEven, p.WeekResetsAt, p.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(msTime(week.SeenAt))
+		sampled := msTime(week.SeenAt)
+		p.WeekPercent, p.WeekEven, p.WeekResetsAt, p.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(sampled)
+		p.QuotaStale = now.Sub(sampled) >= quota.Fresh
 		// The even pace runs from the week's last allowance reset when there
 		// was one; say when, and from what level (WP-1881).
 		if rs := quotaResetsOf(week); len(rs) > 0 {

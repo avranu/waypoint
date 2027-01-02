@@ -251,8 +251,19 @@ export function useRunCommand() {
 /** "linux/amd64", or whatever the runner reported. */
 export const platform = (r: Pick<Runner, 'os' | 'arch'>) => [r.os, r.arch].filter(Boolean).join('/')
 
-/** The command that sets a machine up: wp, sign-in, Claude Code hooks and the runner (wp setup). */
-export const connectCommand = (origin: string) => `curl -fsSL ${origin}/setup | sh`
+export type InstallPlatform = 'unix' | 'windows'
+
+/** Pick the install shell that matches this browser's OS. */
+export const defaultInstallPlatform = (): InstallPlatform =>
+  typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent || '') ? 'windows' : 'unix'
+
+/** The command that sets a machine up: wp, sign-in, coding-agent hooks and the runner (wp setup). */
+export const connectCommand = (origin: string, os: InstallPlatform = 'unix') =>
+  os === 'windows' ? `irm ${origin}/setup.ps1 | iex` : `curl -fsSL ${origin}/setup | sh`
+
+/** The command that installs wp without running wp setup. */
+export const installCLICommand = (origin: string, os: InstallPlatform = 'unix') =>
+  os === 'windows' ? `irm ${origin}/cli.ps1 | iex` : `curl -fsSL ${origin}/cli | sh`
 
 export interface JobEscalationSettings {
   enabled: boolean

@@ -15,6 +15,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -22,6 +23,8 @@ const (
 	urgentAuditLookback    = 6 * time.Hour
 	maxFleetStalledLines   = 20
 	maxFleetUrgentPRStalls = 20
+	maxFleetGreenDrafts    = 20
+	maxFleetBrokenMains    = 20
 	maxLinePRNumbersShown  = 5
 )
 
@@ -218,6 +221,407 @@ func (s *Service) toMergeLineStatus(ctx context.Context, l CILine, now time.Time
 
 func isAbnormalMergeLine(l periodicreview.MergeLineStatus) bool {
 	return l.Stalled || l.LineFrozen || l.FrontWaiting || l.NoBabysitterCount > 0 || l.NeedsPersonCount > 0 || l.GaveUpCount > 0
+}
+
+// collectGreenUnarmedDrafts reuses ci_doctor's pure-SQLite doctorGreenDrafts
+// analysis (zero forge API calls) to detect reviewed green draft PRs left
+// unarmed past doctorGreenDraftIdle for projectID and, when includeServerWide
+// is true, across other non-archived projects (WP-2853).
+func (s *Service) collectGreenUnarmedDrafts(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectDrafts, fleetDrafts []periodicreview.GreenUnarmedDraft, projErr, fleetErr error) {
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	projRepos := map[repoKey]string{}
+	allRepos := map[repoKey]string{}
+
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for rows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := rows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		if pid == projectID {
+			projRepos[rk] = pkey
+		}
+		if _, exists := allRepos[rk]; !exists {
+			allRepos[rk] = pkey
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	toDrafts := func(fid int64, findings []CIFinding, keyFor func(string) string) []periodicreview.GreenUnarmedDraft {
+		out := make([]periodicreview.GreenUnarmedDraft, 0, len(findings))
+		for _, f := range findings {
+			out = append(out, periodicreview.GreenUnarmedDraft{
+				ProjectKey: keyFor(f.Repo),
+				ForgeID:    fid,
+				Repo:       f.Repo,
+				Number:     f.PR,
+				Title:      f.Title,
+				URL:        f.URL,
+			})
+		}
+		return out
+	}
+
+	projKeyByRepo := map[repoKey]string{}
+	projForges := map[int64]bool{}
+	for rk, pkey := range projRepos {
+		projKeyByRepo[rk] = pkey
+		projForges[rk.forgeID] = true
+	}
+	collectPerForge := func(forges map[int64]bool, keys map[repoKey]string) ([]periodicreview.GreenUnarmedDraft, error) {
+		fids := make([]int64, 0, len(forges))
+		for fid := range forges {
+			fids = append(fids, fid)
+		}
+		slices.Sort(fids)
+		var out []periodicreview.GreenUnarmedDraft
+		var allErr error
+		for _, fid := range fids {
+			findings, err := s.doctorGreenDrafts(ctx, now, func(forgeID int64, repo string) (string, bool) {
+				if forgeID != fid {
+					return "", false
+				}
+				key, ok := keys[repoKey{forgeID: forgeID, repo: strings.ToLower(repo)}]
+				return key, ok
+			})
+			if err != nil {
+				allErr = errors.Join(allErr, err)
+				continue
+			}
+			out = append(out, toDrafts(fid, findings, func(repo string) string {
+				return keys[repoKey{forgeID: fid, repo: strings.ToLower(repo)}]
+			})...)
+		}
+		slices.SortStableFunc(out, func(a, b periodicreview.GreenUnarmedDraft) int {
+			return stdcmp.Or(
+				strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)),
+				stdcmp.Compare(a.ForgeID, b.ForgeID),
+				stdcmp.Compare(a.Number, b.Number),
+			)
+		})
+		return out, allErr
+	}
+
+	projectDrafts, projErr = collectPerForge(projForges, projKeyByRepo)
+
+	if includeServerWide {
+		fleetKeyByRepo := map[repoKey]string{}
+		fleetForges := map[int64]bool{}
+		for rk, pkey := range allRepos {
+			if _, inProj := projRepos[rk]; !inProj {
+				fleetKeyByRepo[rk] = pkey
+				fleetForges[rk.forgeID] = true
+			}
+		}
+		fleetDrafts, fleetErr = collectPerForge(fleetForges, fleetKeyByRepo)
+		if len(fleetDrafts) > maxFleetGreenDrafts {
+			fleetDrafts = fleetDrafts[:maxFleetGreenDrafts]
+		}
+	}
+	return projectDrafts, fleetDrafts, projErr, fleetErr
+}
+
+// collectBrokenDefaultBranches checks the latest finished push runs recorded in
+// ci_runs for each tracked repo's default branch (zero forge API calls, WP-2853).
+// Default branches come from server_settings (ci_default_branch:*), falling back
+// to ci_coverage on_default=1 and finally the most recently pushed of main/master.
+// All workflows on the tip push SHA are inspected (latest run per workflow) so a
+// passing secondary workflow cannot mask a failed CI workflow. Runs where only
+// the advisories job failed are skipped to match ci_doctor's main_red semantics.
+func (s *Service) collectBrokenDefaultBranches(
+	ctx context.Context,
+	projectID int64,
+	now time.Time,
+	includeServerWide bool,
+) (projectMains, fleetMains []periodicreview.BrokenDefaultBranch, projErr, fleetErr error) {
+	type repoSpec struct {
+		projectKey string
+		forgeID    int64
+		repo       string
+		inProject  bool
+	}
+	type repoKey struct {
+		forgeID int64
+		repo    string
+	}
+	type pushRun struct {
+		number    int
+		workflow  string
+		status    string
+		sha       string
+		createdAt int64
+	}
+	specs := map[repoKey]*repoSpec{}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT pr.project_id, p.key, pr.forge_id, pr.repo
+		FROM project_repos pr
+		JOIN projects p ON p.id = pr.project_id
+		WHERE p.archived = 0
+		ORDER BY pr.project_id, pr.forge_id, lower(pr.repo)`)
+	if err != nil {
+		return nil, nil, err, err
+	}
+	for rows.Next() {
+		var pid, fid int64
+		var pkey, repo string
+		if scanErr := rows.Scan(&pid, &pkey, &fid, &repo); scanErr != nil {
+			_ = rows.Close()
+			return nil, nil, scanErr, scanErr
+		}
+		if pid != projectID && !includeServerWide {
+			continue
+		}
+		rk := repoKey{forgeID: fid, repo: strings.ToLower(repo)}
+		sp, exists := specs[rk]
+		if !exists {
+			specs[rk] = &repoSpec{projectKey: pkey, forgeID: fid, repo: repo, inProject: pid == projectID}
+		} else if pid == projectID {
+			sp.inProject = true
+			sp.projectKey = pkey
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err, err
+	}
+	_ = rows.Close()
+
+	// Load recorded default branches from server_settings (ci_default_branch:*),
+	// matching CIHistory (internal/core/ci_history.go). Propagate query/scan errors
+	// so failed discovery is never silently masked as clean (WP-ADR139).
+	defaultBranches := map[string]string{}
+	defRows, err := s.db.R.QueryContext(ctx, `
+		SELECT key, value
+		FROM server_settings
+		WHERE key >= ? AND key < ?`,
+		ciDefaultBranchKey, ciDefaultBranchKey+"\xff")
+	if err != nil {
+		projErr = errors.Join(projErr, err)
+		if includeServerWide {
+			fleetErr = errors.Join(fleetErr, err)
+		}
+	} else {
+		for defRows.Next() {
+			var k, v string
+			if scanErr := defRows.Scan(&k, &v); scanErr != nil {
+				projErr = errors.Join(projErr, scanErr)
+				if includeServerWide {
+					fleetErr = errors.Join(fleetErr, scanErr)
+				}
+				break
+			}
+			if trimmed := strings.TrimPrefix(strings.TrimSpace(v), "refs/heads/"); trimmed != "" {
+				defaultBranches[strings.TrimPrefix(k, ciDefaultBranchKey)] = trimmed
+			}
+		}
+		if rowsErr := defRows.Err(); rowsErr != nil {
+			projErr = errors.Join(projErr, rowsErr)
+			if includeServerWide {
+				fleetErr = errors.Join(fleetErr, rowsErr)
+			}
+		}
+		_ = defRows.Close()
+	}
+
+	recordErr := func(sp *repoSpec, err error) {
+		if sp.inProject {
+			projErr = errors.Join(projErr, err)
+		} else {
+			fleetErr = errors.Join(fleetErr, err)
+		}
+	}
+
+	sortedKeys := make([]repoKey, 0, len(specs))
+	for rk := range specs {
+		sortedKeys = append(sortedKeys, rk)
+	}
+	slices.SortFunc(sortedKeys, func(a, b repoKey) int {
+		return stdcmp.Or(strings.Compare(a.repo, b.repo), stdcmp.Compare(a.forgeID, b.forgeID))
+	})
+
+	for _, rk := range sortedKeys {
+		sp := specs[rk]
+		branch := defaultBranches[ciRepoKey(sp.forgeID, sp.repo)]
+		if branch == "" {
+			var covRef string
+			err := s.db.R.QueryRowContext(ctx, `
+				SELECT ref
+				FROM ci_coverage
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND on_default = 1
+				ORDER BY updated_at DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo,
+			).Scan(&covRef)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				recordErr(sp, err)
+				continue
+			}
+			branch = strings.TrimPrefix(strings.TrimSpace(covRef), "refs/heads/")
+		}
+
+		// Find the latest push run on the repo's default branch. When no explicit
+		// default branch is recorded yet, look at the most recently pushed of
+		// main/master (matching onDefaultBranch).
+		var tip pushRun
+		var tipRef string
+		if branch != "" {
+			err = s.db.R.QueryRowContext(ctx, `
+				SELECT number, workflow, status, sha, created_at, ref
+				FROM ci_runs
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push' AND ref IN (?, ?)
+				ORDER BY number DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo, branch, "refs/heads/"+branch,
+			).Scan(&tip.number, &tip.workflow, &tip.status, &tip.sha, &tip.createdAt, &tipRef)
+		} else {
+			err = s.db.R.QueryRowContext(ctx, `
+				SELECT number, workflow, status, sha, created_at, ref
+				FROM ci_runs
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push'
+				  AND ref IN ('main', 'refs/heads/main', 'master', 'refs/heads/master')
+				ORDER BY created_at DESC, number DESC
+				LIMIT 1`,
+				sp.forgeID, sp.repo,
+			).Scan(&tip.number, &tip.workflow, &tip.status, &tip.sha, &tip.createdAt, &tipRef)
+			branch = strings.TrimPrefix(strings.TrimSpace(tipRef), "refs/heads/")
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			recordErr(sp, err)
+			continue
+		}
+
+		// Inspect the latest run per workflow on the tip push SHA so a passing
+		// secondary workflow (e.g. docs.yml) cannot mask a failed CI workflow.
+		var latestPerWorkflow []pushRun
+		if strings.TrimSpace(tip.sha) != "" {
+			wfRows, err := s.db.R.QueryContext(ctx, `
+				SELECT number, workflow, status, sha, created_at
+				FROM ci_runs
+				WHERE forge_id = ? AND lower(repo) = lower(?) AND event = 'push'
+				  AND ref IN (?, ?) AND sha = ?
+				ORDER BY number DESC`,
+				sp.forgeID, sp.repo, branch, "refs/heads/"+branch, tip.sha,
+			)
+			if err != nil {
+				recordErr(sp, err)
+				continue
+			}
+			seenWF := map[string]bool{}
+			for wfRows.Next() {
+				var r pushRun
+				if scanErr := wfRows.Scan(&r.number, &r.workflow, &r.status, &r.sha, &r.createdAt); scanErr != nil {
+					_ = wfRows.Close()
+					recordErr(sp, scanErr)
+					latestPerWorkflow = nil
+					break
+				}
+				wfKey := strings.TrimSpace(r.workflow)
+				if seenWF[wfKey] {
+					continue
+				}
+				seenWF[wfKey] = true
+				latestPerWorkflow = append(latestPerWorkflow, r)
+			}
+			if rowsErr := wfRows.Err(); rowsErr != nil {
+				_ = wfRows.Close()
+				recordErr(sp, rowsErr)
+				continue
+			}
+			_ = wfRows.Close()
+		} else {
+			latestPerWorkflow = []pushRun{tip}
+		}
+
+		for _, r := range latestPerWorkflow {
+			low := strings.ToLower(strings.TrimSpace(r.status))
+			if low != "failure" && low != "failed" && low != "error" && low != "timed_out" && low != "cancelled" {
+				continue
+			}
+			// Match ci_doctor: skip push runs where only the advisories job failed.
+			if low == "failure" && s.ciRunOnlyAdvisoriesFailed(ctx, sp.forgeID, sp.repo, r.number) {
+				continue
+			}
+			ageSec := int64(0)
+			if r.createdAt > 0 {
+				ageSec = max(int64(0), int64(now.Sub(msTime(r.createdAt)).Seconds()))
+			}
+			item := periodicreview.BrokenDefaultBranch{
+				ProjectKey: sp.projectKey,
+				ForgeID:    sp.forgeID,
+				Repo:       sp.repo,
+				Branch:     branch,
+				RunNumber:  r.number,
+				Status:     low,
+				SHA:        r.sha,
+				AgeSec:     ageSec,
+			}
+			if sp.inProject {
+				projectMains = append(projectMains, item)
+			} else if len(fleetMains) < maxFleetBrokenMains {
+				fleetMains = append(fleetMains, item)
+			}
+			break
+		}
+	}
+	return projectMains, fleetMains, projErr, fleetErr
+}
+
+// ciRunOnlyAdvisoriesFailed reports whether the recorded jobs for a ci_runs
+// entry include at least one failed advisories job and no other failed or
+// cancelled jobs (matching ci_doctor's onlyAdvisoriesFailed semantics).
+func (s *Service) ciRunOnlyAdvisoriesFailed(ctx context.Context, forgeID int64, repo string, runNumber int) bool {
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT name, status
+		FROM ci_jobs
+		WHERE forge_id = ? AND lower(repo) = lower(?) AND run_number = ?`,
+		forgeID, repo, runNumber,
+	)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	sawAdvFail := false
+	for rows.Next() {
+		var name, status string
+		if err := rows.Scan(&name, &status); err != nil {
+			return false
+		}
+		st := strings.ToLower(strings.TrimSpace(status))
+		if st != "failure" && st != "cancelled" && st != "failed" && st != "error" && st != "timed_out" {
+			continue
+		}
+		if name != advisoriesJob || st != "failure" {
+			return false
+		}
+		sawAdvFail = true
+	}
+	return sawAdvFail && rows.Err() == nil
 }
 
 func linePRNumbers(prs []CILinePR, limit int) []int {
@@ -1064,12 +1468,7 @@ func (s *Service) checkUrgentPRAuditStall(
 }
 
 func babysitWaitIndicatesQuota(wait string) bool {
-	lowerWait := strings.ToLower(wait)
-	return isBabysitQuotaWait(wait) ||
-		strings.Contains(lowerWait, "held for claude quota") ||
-		strings.Contains(lowerWait, "usage limit") ||
-		strings.Contains(lowerWait, "quota is") ||
-		strings.Contains(lowerWait, "quotas are")
+	return isAnyQuotaWait(wait)
 }
 
 func cliMatchesQuotaWait(cli string, mentionsClaude, mentionsAntigravity bool) bool {
@@ -1568,9 +1967,13 @@ var (
 		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: periodicreview.DefaultModelEffort},
 		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "high"},
 	}
+	// periodicQuotaSafetyVerify lists strictly confinable CLIs (reviewCLIs:
+	// claude, opencode) because coverage verification runs on confined
+	// JobReview jobs (WP-2865).
 	periodicQuotaSafetyVerify = []periodicreview.ModelChoice{
-		{CLI: assessorCLI, Model: periodicreview.DefaultModelName, Effort: "low"},
-		{CLI: assessorCLI, Model: "claude-sonnet-5-5", Effort: "low"},
+		{CLI: "opencode", Model: opencode.OpenLLMsVerify},
+		{CLI: "opencode"},
+		{CLI: claudeCLI, Model: periodicreview.DefaultVerifyModel},
 	}
 )
 
@@ -1606,9 +2009,10 @@ func (s *Service) periodicModelQuotaBlocked(ctx context.Context, ownerID, projec
 }
 
 // periodicPrimaryChain builds the ordered runner model chain for a periodic
-// review run. When any configured candidate is quota-blocked (e.g., Claude
-// weekly quota exhausted), non-Claude Antigravity safety fallbacks are appended
-// (deduplicated) so admin reviews remain operational.
+// review run. Configured primary and fallback models come first, followed by
+// deduplicated non-Claude Antigravity safety models so both quota exhaustion
+// and non-quota runner failures can fall back across runners before dropping
+// to the LLM gateway (WP-2568, WP-2865).
 func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
 	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels)+len(periodicQuotaSafetyPrimary))
 	seen := map[string]bool{}
@@ -1624,36 +2028,36 @@ func (s *Service) periodicPrimaryChain(ctx context.Context, ownerID, projectID i
 	for _, fb := range cfg.FallbackModels {
 		add(fb)
 	}
-	anyBlocked := false
-	for _, m := range chain {
-		if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, m, now) {
-			anyBlocked = true
-			break
-		}
-	}
-	if anyBlocked {
-		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
-			add(sf)
-		}
+	for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyPrimary) {
+		add(sf)
 	}
 	return chain
 }
 
 // periodicVerifyChain builds the ordered runner model chain for coverage
-// verification. When the configured verify_model is quota-blocked (e.g.,
-// default claude/haiku under Claude quota exhaustion), non-Claude Antigravity
-// fallbacks are appended before falling back to the LLM gateway.
+// verification. Because verification runs as a confined JobReview, only
+// confinable CLIs (reviewCLIs: claude, opencode) are included, and confinable
+// opencode/claude safety fallbacks are always appended (deduplicated) before
+// falling back to the LLM gateway (WP-2865).
 func (s *Service) periodicVerifyChain(ctx context.Context, ownerID, projectID int64, cfg periodicreview.Config, now time.Time) []periodicreview.ModelChoice {
-	chain := []periodicreview.ModelChoice{cfg.VerifyModel}
-	seen := map[string]bool{cfg.VerifyModel.Label(): true}
-	if s.periodicModelQuotaBlocked(ctx, ownerID, projectID, cfg.VerifyModel, now) {
-		for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
-			lbl := sf.Label()
-			if !seen[lbl] {
-				seen[lbl] = true
-				chain = append(chain, sf)
-			}
+	chain := make([]periodicreview.ModelChoice, 0, 1+len(periodicQuotaSafetyVerify))
+	seen := map[string]bool{}
+	add := func(m periodicreview.ModelChoice) {
+		cli := strings.ToLower(strings.TrimSpace(m.CLI))
+		if !slices.Contains(reviewCLIs, cli) {
+			return
 		}
+		m.CLI = cli
+		lbl := m.Label()
+		if seen[lbl] {
+			return
+		}
+		seen[lbl] = true
+		chain = append(chain, m)
+	}
+	add(cfg.VerifyModel)
+	for _, sf := range periodicQuotaSafetyVerify {
+		add(sf)
 	}
 	return chain
 }
@@ -1683,7 +2087,11 @@ func (s *Service) periodicRunTriedModels(ctx context.Context, source string, run
 		count++
 		var aj AgentJob
 		if json.Unmarshal([]byte(raw), &aj) == nil {
-			lbl := periodicreview.ModelChoice{CLI: strings.ToLower(strings.TrimSpace(aj.CLI)), Model: strings.TrimSpace(aj.Model)}.Label()
+			lbl := periodicreview.ModelChoice{
+				CLI:    strings.ToLower(strings.TrimSpace(aj.CLI)),
+				Model:  strings.TrimSpace(aj.Model),
+				Effort: strings.ToLower(strings.TrimSpace(aj.Effort)),
+			}.Label()
 			tried[lbl] = true
 		}
 	}
@@ -1701,7 +2109,7 @@ func (s *Service) notePeriodicJobLimit(ctx context.Context, ownerID int64, job *
 	if !PlanLimitText(job.Error) || strings.Contains(strings.ToLower(job.Error), "rate limit") {
 		return
 	}
-	cli, model := s.periodicStepJobCLIModel(ctx, job.ID, fallbackLabel)
+	cli, model, _ := s.periodicStepJobCLIModel(ctx, job.ID, fallbackLabel)
 	if cli == "" {
 		return
 	}
@@ -1710,7 +2118,21 @@ func (s *Service) notePeriodicJobLimit(ctx context.Context, ownerID int64, job *
 	s.auditSpent.noteUntil(s.now(), until, ownerID, cli, model)
 }
 
-func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fallbackLabel string) (cli, model string) {
+func splitPeriodicLabelEffort(s string) (base, effort string) {
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 || idx == len(s)-1 {
+		return s, ""
+	}
+	eff := strings.ToLower(strings.TrimSpace(s[idx+1:]))
+	switch eff {
+	case "low", "medium", "high", "xhigh", "max":
+		return strings.TrimSpace(s[:idx]), eff
+	default:
+		return s, ""
+	}
+}
+
+func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fallbackLabel string) (cli, model, effort string) {
 	if jobID > 0 {
 		var rawInput string
 		if err := s.db.R.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&rawInput); err == nil {
@@ -1718,16 +2140,22 @@ func (s *Service) periodicStepJobCLIModel(ctx context.Context, jobID int64, fall
 			if json.Unmarshal([]byte(rawInput), &aj) == nil {
 				cli = strings.ToLower(strings.TrimSpace(aj.CLI))
 				model = strings.TrimSpace(aj.Model)
+				effort = strings.ToLower(strings.TrimSpace(aj.Effort))
 			}
 		}
 	}
 	if cli == "" && fallbackLabel != "" {
-		if c, m, ok := strings.Cut(fallbackLabel, "/"); ok {
+		lbl := strings.TrimSpace(fallbackLabel)
+		if c, m, ok := strings.Cut(lbl, "/"); ok {
 			cli = strings.ToLower(strings.TrimSpace(c))
-			model = strings.TrimSpace(m)
+			m = strings.TrimSpace(m)
+			model, effort = splitPeriodicLabelEffort(m)
+		} else {
+			base, eff := splitPeriodicLabelEffort(lbl)
+			cli, effort = strings.ToLower(base), eff
 		}
 	}
-	return cli, model
+	return cli, model, effort
 }
 
 func periodicChecksForRun(rec *periodicRunRecord, cfg periodicreview.Config) []periodicreview.CheckConfig {
@@ -1757,10 +2185,10 @@ func (s *Service) tryFallbackPeriodicVerify(
 	if failedJob == nil {
 		return false
 	}
-	failedCLI, failedModel := s.periodicStepJobCLIModel(ctx, failedJob.ID, "")
+	failedCLI, failedModel, failedEffort := s.periodicStepJobCLIModel(ctx, failedJob.ID, "")
 	failedLabel := ""
 	if failedCLI != "" || failedModel != "" {
-		failedLabel = periodicreview.ModelChoice{CLI: failedCLI, Model: failedModel}.Label()
+		failedLabel = periodicreview.ModelChoice{CLI: failedCLI, Model: failedModel, Effort: failedEffort}.Label()
 	}
 
 	tried, attempts := s.periodicRunTriedModels(ctx, periodicReviewVerifySrc, rec.ID)
@@ -1770,24 +2198,6 @@ func (s *Service) tryFallbackPeriodicVerify(
 
 	now := s.now()
 	chain := s.periodicVerifyChain(ctx, ownerID, rec.ProjectID, cfg, now)
-	// If verification already ran on a quota safety model (because VerifyModel
-	// was temporarily blocked) and that safety model failed, keep the safety
-	// candidates in the chain so we can advance to the next untried model
-	// without looping back to an already-tried model.
-	if len(tried) > 0 && attempts < maxPeriodicJobAttempts {
-		inChain := map[string]bool{}
-		for _, m := range chain {
-			inChain[m.Label()] = true
-		}
-		if failedLabel != "" && !inChain[failedLabel] {
-			for _, sf := range s.periodicSafetyModels(ctx, ownerID, periodicQuotaSafetyVerify) {
-				if !inChain[sf.Label()] {
-					chain = append(chain, sf)
-					inChain[sf.Label()] = true
-				}
-			}
-		}
-	}
 
 	rep := unmarshalReviewReport(rec.ReportJSON)
 	logTail := ""

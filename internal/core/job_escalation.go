@@ -340,7 +340,7 @@ func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentMode
 	}) {
 		return ""
 	}
-	if a.Weakest == trustedAuditBar {
+	if isTrustedAuditBar(a.Weakest) {
 		return complexAudit
 	}
 	round := roundOfKey(a.requestKey)
@@ -377,17 +377,30 @@ func refusedEscalation(x AuditAttempt) bool {
 // modelGone are an agent CLI's words for a model the plan can't use.
 var modelGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|model\s+\S+\s+not found|invalid model|unknown model`)
 
+// noModelAtBarText reports whether an agent error says OpenLLMs had no model
+// meeting the job's capability bar.
+func noModelAtBarText(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
+}
+
 // escalationRefused reports whether an escalated job's failure means the
 // target CLI/model couldn't be had: a usage/rate limit, a missing model from
-// the agent, or Antigravity's runner-side read-only guard rejecting a job
-// whose hooks aren't installed. A runner's own git/checkout failure isn't one,
-// whatever it names.
+// the agent, an OpenLLMs capability-bar refusal on opencode/openllms/*, or
+// Antigravity's runner-side read-only guard rejecting a job whose hooks aren't
+// installed. A runner's own git/checkout failure isn't one, whatever it names.
 func escalationRefused(msg, cli, model string) bool {
 	if cli == assessorCLI && strings.HasPrefix(msg, assessorCLI+" can't run a read-only job here:") {
 		return true
 	}
 	said, ok := agentSaid(msg)
-	return ok && (limitText(said) || modelUnavailable(said, model))
+	if !ok {
+		return false
+	}
+	if limitText(said) || modelUnavailable(said, model) {
+		return true
+	}
+	return cli == "opencode" && opencode.IsOpenLLMs(model) && noModelAtBarText(said)
 }
 
 // escalatedModelMissing reports whether an escalated job's error is its
@@ -656,18 +669,20 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 	}
 	if j.source == auditSource && target.cli == "opencode" && opencode.IsOpenLLMs(target.model) {
 		var a CodeAudit
-		err := t.QueryRowContext(ctx, `SELECT purpose, weakest, coalesce(target_family, ''), coalesce(author_model, '') FROM code_audits WHERE id = ?`, j.sourceID).
-			Scan(&a.Purpose, &a.Weakest, &a.targetFamily, &a.authorModel)
+		var excludeFams string
+		err := t.QueryRowContext(ctx, `SELECT purpose, weakest, coalesce(target_family, ''), coalesce(exclude_families, '[]'), coalesce(gateway_paid, ''), coalesce(author_model, '') FROM code_audits WHERE id = ?`, j.sourceID).
+			Scan(&a.Purpose, &a.Weakest, &a.targetFamily, &excludeFams, &a.gatewayPaid, &a.authorModel)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", j.cli, err
 		}
 		if err == nil {
+			a.excludeFamilies = listJSON(excludeFams)
 			if targetFam := modelFamilyOf(target.model); targetFam != "" && a.targetFamily != "" && !strings.EqualFold(targetFam, a.targetFamily) {
 				// Explicit non-virtual model target overrides an incompatible
 				// target_family exclude list while keeping the weakest bar.
 				a.targetFamily = ""
 			}
-			weakest, paid, exclude := openLLMsAuditRouting(&a)
+			weakest, paid, exclude, families, exFams := openLLMsAuditRouting(&a)
 			if weakest != "" {
 				obj["gateway_weakest"] = weakest
 			}
@@ -679,6 +694,23 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 					obj["gateway_exclude"] = clean
 				}
 			}
+			if len(families) > 0 {
+				if clean, cerr := cleanGatewayFamilies(families); cerr == nil && len(clean) > 0 {
+					obj["gateway_families"] = clean
+				}
+			}
+			if len(exFams) > 0 {
+				if clean, cerr := cleanGatewayFamilies(exFams); cerr == nil && len(clean) > 0 {
+					obj["gateway_exclude_families"] = clean
+				}
+			}
+		}
+	} else if j.source == babysitSource && target.cli == "opencode" && opencode.IsOpenLLMs(target.model) {
+		// Escalating a babysit strong rung to opencode/openllms/* must keep
+		// free-only OpenLLMs routing (matching babysit.go; WP-2870).
+		obj["gateway_paid"] = "never"
+		if strings.EqualFold(target.model, opencode.OpenLLMsCode) {
+			obj["gateway_weakest"] = babysitStrongBar
 		}
 	}
 	raw, err := json.Marshal(obj)
@@ -705,6 +737,11 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 // on that target CLI in the Claude family. Non-Claude targets (e.g.
 // antigravity/gemini-4-neon-high) deduplicate against any sibling already
 // representing that non-Claude family in the round.
+const roundHasEscalatedOrFamilySQL = `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
+	FROM code_audits a CROSS JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
+	WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+	AND j.state IN ('running', 'done')`
+
 func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit int64, target escalationTarget) (bool, error) {
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, audit).Scan(&key); err != nil {
@@ -718,11 +755,9 @@ func (s *Service) roundHasEscalatedOrFamily(ctx context.Context, t *tx, audit in
 		return false, nil
 	}
 	k1, k2, k3 := roundAuditKeys(round)
-	rows, err := t.QueryContext(ctx, `SELECT coalesce(j.cli, ''), coalesce(a.model, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
-		FROM code_audits a JOIN runner_jobs j ON j.source = ? AND j.source_id = a.id
-		WHERE a.id != ? AND (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		AND j.state IN ('running', 'done')`,
-		auditSource, audit, k1, k2, k3, roundFamilyPrefix(round))
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := t.QueryContext(ctx, roundHasEscalatedOrFamilySQL,
+		auditSource, audit, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		return false, err
 	}
@@ -784,6 +819,9 @@ func escalationJobMatchesTarget(cli, jobModel, targetModel string) bool {
 	if cli == claudeCLI {
 		return modelFamily(jobModel) == modelFamily(targetModel)
 	}
+	if opencode.IsOpenLLMsVirtualRoute(jobModel) || opencode.IsOpenLLMsVirtualRoute(targetModel) {
+		return false
+	}
 	jf, tf := modelFamilyOf(jobModel), modelFamilyOf(targetModel)
 	if jf != "" && tf != "" {
 		return jf == tf
@@ -791,20 +829,26 @@ func escalationJobMatchesTarget(cli, jobModel, targetModel string) bool {
 	return true
 }
 
-func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owner int64, cli, model string) (time.Time, error) {
+func (s *Service) escalationRefusedUntil(ctx context.Context, q queryer, owner int64, cli, model string) (time.Time, error) {
 	const longest = 8 * 24 * time.Hour
-	var until time.Time
+	now := s.now()
 	rows, err := q.QueryContext(ctx, sqlEscalationRefusedQuery,
-		s.now().Add(-longest).UnixMilli(), owner, cli)
+		now.Add(-longest).UnixMilli(), owner, cli)
 	if err != nil {
-		return until, err
+		return time.Time{}, err
 	}
-	defer rows.Close()
+	type refusedCand struct {
+		at          int64
+		lifts       time.Time
+		isLimitOnly bool
+	}
+	var cands []refusedCand
 	for rows.Next() {
 		var at int64
 		var msg, rawInput string
 		if err := rows.Scan(&at, &msg, &rawInput); err != nil {
-			return until, err
+			_ = rows.Close()
+			return time.Time{}, err
 		}
 		var in jobEscalation
 		_ = json.Unmarshal([]byte(rawInput), &in)
@@ -819,9 +863,26 @@ func (s *Service) escalationRefusedUntil(ctx context.Context, q rowQueryer, owne
 		if t, ok := limitResetIn(msg, ended); ok && t.After(lifts) && t.Sub(ended) <= longest {
 			lifts = t
 		}
-		if lifts.After(until) {
-			until = lifts
+		said, isAgentErr := agentSaid(msg)
+		cands = append(cands, refusedCand{
+			at:          at,
+			lifts:       lifts,
+			isLimitOnly: isAgentErr && limitText(said) && !modelUnavailable(said, model),
+		})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return time.Time{}, err
+	}
+	pool := quotaPoolForCLI(cli, model)
+	var until time.Time
+	for _, c := range cands {
+		if c.isLimitOnly && c.lifts.After(now) && pool != "" &&
+			s.limitWasResetForPool(ctx, q, owner, pool, cliLimit{At: c.at, Until: c.lifts.UnixMilli()}, now) {
+			continue
+		}
+		if c.lifts.After(until) {
+			until = c.lifts
 		}
 	}
-	return until, rows.Err()
+	return until, nil
 }

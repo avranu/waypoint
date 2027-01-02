@@ -78,3 +78,80 @@ func TestOutsideTextBackfill(t *testing.T) {
 	check(`SELECT title FROM external_links WHERE issue_id = 2`, "")
 	check(`SELECT last_synced_at IS NULL FROM project_repos`, int64(1))
 }
+
+// 0416 is a pure schema migration plus the mirror_rescreen_pending flag: all
+// mirror reconciliation (issues, comments, PR history, review comments) runs
+// in Go's single engine (core.Service.ReconcileMirrorImports) so it never
+// diverges from runtime screening or loses attribution/approvals (WP-2705).
+func TestMirrorQuarantineMigration0416SchemaAndFlag(t *testing.T) {
+	ctx := context.Background()
+	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Fresh DB with no mirror forge must not get a spurious pending flag.
+	var count int
+	if err := d.W.QueryRowContext(ctx, `SELECT count(*) FROM server_settings WHERE key = 'mirror_rescreen_pending'`).Scan(&count); err != nil {
+		t.Fatalf("read mirror_rescreen_pending: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected mirror_rescreen_pending unset on fresh DB without mirror forges, got %d", count)
+	}
+
+	// On an upgraded DB that already has a mirror_account configured, running
+	// the migration's flag statement arms mirror_rescreen_pending = '0416'.
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO forges(id, kind, name, base_url, mirror_account, created_at) VALUES (4, 'forgejo', 'git', 'https://git.example.com', 'forge-sync', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	body, err := migrations.ReadFile("migrations/0418_outside_relayed_from.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	flagStmt := text[strings.Index(text, "INSERT INTO server_settings"):]
+	if _, err := d.W.ExecContext(ctx, flagStmt); err != nil {
+		t.Fatalf("exec flag statement: %v", err)
+	}
+	var flag string
+	if err := d.W.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = 'mirror_rescreen_pending'`).Scan(&flag); err != nil {
+		t.Fatalf("read mirror_rescreen_pending after mirror forge insert: %v", err)
+	}
+	if flag != "0416" {
+		t.Fatalf("mirror_rescreen_pending = %q, want 0416", flag)
+	}
+
+	// Verify every schema column added by 0416 exists with its expected default.
+	for _, tc := range []struct {
+		table, col, def string
+	}{
+		{"issues", "outside_relayed_from", "''"},
+		{"issues", "outside_quarantined", "0"},
+		{"outside_text", "relayed_from", "''"},
+		{"outside_pr_text", "relayed_from", "''"},
+		{"pr_events", "relay_author", "''"},
+		{"pr_events", "relayed_from", "''"},
+		{"review_comments", "relayed_from", "''"},
+		{"comments", "outside_approved", "0"},
+		{"pull_requests", "reread_comments", "0"},
+	} {
+		var dflt string
+		err := d.W.QueryRowContext(ctx, `SELECT dflt_value FROM pragma_table_info(?) WHERE name = ?`, tc.table, tc.col).Scan(&dflt)
+		if err != nil {
+			t.Errorf("%s.%s missing: %v", tc.table, tc.col, err)
+			continue
+		}
+		if dflt != tc.def {
+			t.Errorf("%s.%s default = %q, want %q", tc.table, tc.col, dflt, tc.def)
+		}
+	}
+
+	// Confirm the SQL file contains no retroactive data-rewriting UPDATE/DELETE
+	// over issues, comments, pr_events, or review_comments.
+	for _, forbidden := range []string{"UPDATE issues", "DELETE FROM comments", "UPDATE review_comments", "UPDATE pr_events"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("0418_outside_relayed_from.sql should be schema+flag only, found %q", forbidden)
+		}
+	}
+}

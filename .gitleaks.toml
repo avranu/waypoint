@@ -19,3 +19,12 @@ useDefault = true
 description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
+
+# wp guard's log redaction tests feed it fake curl commands ("curl -u
+# admin:hunter2secret"), which halted forge-sync on PR #876 (WP-2920). Only the two
+# curl rules, and only the files holding those fixtures: a key or token of any other
+# kind still fires there.
+[[allowlists]]
+description = "fake curl credentials in wp guard's redaction tests"
+targetRules = ["curl-auth-header", "curl-auth-user"]
+paths = ['''^cmd/wp/guard(_redact|_stats)?_test\.go$''']

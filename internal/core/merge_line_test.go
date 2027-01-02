@@ -16,18 +16,18 @@ func TestCommentSeverity(t *testing.T) {
 	}{
 		{author: "waypoint", bot: true, finding: 3, findingSev: "medium", body: "**P1** high · stale", want: "medium"},
 		{author: "waypoint", bot: true, body: "**P2** medium · a nil map", want: "medium"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on GitHub: _⚠️ Potential issue_ | _🟡 Minor_\n\nTrim it.", want: "medium"},
-		{author: "mirror", body: "**coderabbitai[bot]** commented on GitHub: <picture><img></picture> Minor <picture><img></picture> Major", want: "high"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on GitHub: <details><summary>🧹 Nitpick comments (2)</summary>", want: "low"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on `a.go` line 3: ** Minor** · **Functional Correctness** · **Quick win** **Close the file.**", want: "medium"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on `a.go` line 3: **Major** · Guard the nil map.", want: "high"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on GitHub: **Actionable comments posted: 2** ** Trivial** · a. ** Minor** · b.", want: "medium"},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on GitHub: **Major refactor** of the loop.", want: ""},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on `a.go` line 3: Note the **Minor** version bump.", want: ""},
-		{author: "mirror", body: "**coderabbitai[bot]** reviewed on `a.go` line 3: Fix it.\n```\n** Minor** · x\n```\n", want: ""},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on GitHub: _⚠️ Potential issue_ | _🟡 Minor_\n\nTrim it.", want: "medium"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** commented on GitHub: <picture><img></picture> Minor <picture><img></picture> Major", want: "high"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on GitHub: <details><summary>🧹 Nitpick comments (2)</summary>", want: "low"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on `a.go` line 3: ** Minor** · **Functional Correctness** · **Quick win** **Close the file.**", want: "medium"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on `a.go` line 3: **Major** · Guard the nil map.", want: "high"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on GitHub: **Actionable comments posted: 2** ** Trivial** · a. ** Minor** · b.", want: "medium"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on GitHub: **Major refactor** of the loop.", want: ""},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on `a.go` line 3: Note the **Minor** version bump.", want: ""},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** reviewed on `a.go` line 3: Fix it.\n```\n** Minor** · x\n```\n", want: ""},
 		{author: "mirror", body: "**alice** commented on GitHub: 🟡 Minor nit", want: ""},
 		{author: "alice", body: "**coderabbitai[bot]** commented on GitHub: 🟡 Minor nit", want: ""},
-		{author: "mirror", body: "**coderabbitai[bot]** commented on GitHub:\n\n🟡 Minor nit\n\n<!-- mirror:comment github 7 -->", want: "medium"},
+		{author: "mirror", bot: true, body: "**coderabbitai[bot]** commented on GitHub:\n\n🟡 Minor nit\n\n<!-- mirror:comment github 7 -->", want: "medium"},
 		{author: "alice", body: "**coderabbitai[bot]** commented on GitHub:\n\n🟡 Minor nit\n\n<!-- mirror:comment github 7 -->", want: ""},
 		{author: "coderabbitai[bot]", body: "Looks fine.", want: ""},
 		{author: "carol", body: "**P3** low", want: ""},
@@ -41,7 +41,7 @@ func TestCommentSeverity(t *testing.T) {
 		}
 	}
 	since := time.Date(2026, 11, 2, 9, 0, 0, 0, time.UTC)
-	minor := &PRReviewComment{Author: "mirror", mirror: "mirror", Body: "**coderabbitai[bot]** commented on GitHub: 🟡 Minor", relayAuthor: "coderabbitai[bot]", CreatedAt: since.Add(time.Minute)}
+	minor := &PRReviewComment{Author: "mirror", mirror: "mirror", Bot: true, Body: "**coderabbitai[bot]** commented on GitHub: 🟡 Minor", relayAuthor: "coderabbitai[bot]", CreatedAt: since.Add(time.Minute)}
 	ours := &PRReviewComment{Author: "waypoint", Bot: true, FindingID: 4, findingSeverity: "medium", CreatedAt: since.Add(time.Minute)}
 	for _, tc := range []struct {
 		name    string
@@ -52,9 +52,9 @@ func TestCommentSeverity(t *testing.T) {
 		want    bool
 	}{
 		{"before any comment round", minor, time.Time{}, false, "", false},
-		{"before the first comment round", &PRReviewComment{Author: minor.Author, Body: minor.Body, CreatedAt: since.Add(-time.Minute)}, since, false, "", false},
+		{"before the first comment round", &PRReviewComment{Author: minor.Author, mirror: "mirror", Bot: true, Body: minor.Body, CreatedAt: since.Add(-time.Minute)}, since, false, "", false},
 		{"a bot's minor after it", minor, since, false, "", true},
-		{"a bot's major after it", &PRReviewComment{Author: minor.Author, Body: "**coderabbitai[bot]** commented on GitHub: 🟠 Major", CreatedAt: minor.CreatedAt}, since, false, "", false},
+		{"a bot's major after it", &PRReviewComment{Author: minor.Author, mirror: "mirror", Bot: true, Body: "**coderabbitai[bot]** commented on GitHub: 🟠 Major", CreatedAt: minor.CreatedAt}, since, false, "", false},
 		{"ours, held by the gate", ours, since, true, "medium", false},
 		{"ours, below the gate", ours, since, true, "high", true},
 	} {

@@ -206,8 +206,11 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load audit 2: %v", err)
 	}
-	if len(aud2.Models) == 0 || aud2.Models[0] != "claude/sonnet" {
-		t.Fatalf("expected round 2 follow-up model claude/sonnet, got %+v", aud2.Models)
+	// 6066.4: the author resolves from the session's agent (claude family,
+	// model unrecorded), so the same-family follow-up model claude/sonnet is
+	// demoted behind grok by authorFamilyLast.
+	if len(aud2.Models) != 2 || aud2.Models[0] != "cursor/grok-4.7-high" || aud2.Models[1] != "claude/sonnet" {
+		t.Fatalf("expected round 2 chain [cursor/grok-4.7-high claude/sonnet] (author family last), got %+v", aud2.Models)
 	}
 	e.s.endAudit(e.ctx, aud2, AuditDone, "claude/sonnet", &auditAnswer{
 		Summary: "Still broken",
@@ -2192,6 +2195,72 @@ func setSessionIdentity(t *testing.T, e *env, sessionID int64, agent, model stri
 	}
 }
 
+// 6066.4: launchStageReviewAudit records the stage author from an
+// agent-only session (model empty), and falls back to the issue's claimed-by
+// for a sessionless stage — the audit's author_model snapshot must not be
+// left empty in either case.
+func TestLaunchStageReviewAuditRecordsAuthor(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	issDetail := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Launch author test"})
+
+	authorOf := func(t *testing.T, auditID int64) string {
+		t.Helper()
+		var authorModel string
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT coalesce(author_model, '') FROM code_audits WHERE id = ?`, auditID).Scan(&authorModel); err != nil {
+			t.Fatal(err)
+		}
+		return authorModel
+	}
+
+	// Agent-only session: model empty, agent recorded.
+	sessID := insertAgentSession(t, e, e.admin.User.ID, "cli-launch-author", "anthropic/claude-code", "", false)
+	iss := &Issue{ID: issDetail.ID, Key: issDetail.Key}
+	cur := &StructuredStageRun{
+		ID: 991, ProjectID: a.p.ID, IssueID: iss.ID, Repo: "robin/app",
+		StageID: "plan", StageName: "Plan", SessionID: &sessID,
+		NonDiffReview: true, MaxRounds: 2,
+	}
+	audit, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch with agent-only session: %v", err)
+	}
+	if got := authorOf(t, audit.ID); got != "anthropic/claude-code" {
+		t.Fatalf("author_model from agent-only session = %q, want anthropic/claude-code", got)
+	}
+
+	// Sessionless stage: claimed-by fallback.
+	iss.ClaimedBy = "anthropic/claude-sonnet-5-5"
+	cur.ID = 992
+	cur.SessionID = nil
+	audit2, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch sessionless with claimed-by: %v", err)
+	}
+	if got := authorOf(t, audit2.ID); got != "anthropic/claude-sonnet-5-5" {
+		t.Fatalf("author_model from claimed-by = %q, want anthropic/claude-sonnet-5-5", got)
+	}
+
+	// 6097.2: a family-less agent name ("google/antigravity") must not shadow
+	// a claimed-by that does name a family.
+	sessID = insertAgentSession(t, e, e.admin.User.ID, "cli-launch-antigravity", "google/antigravity", "", false)
+	iss.ClaimedBy = "google/gemini-4-neon"
+	cur.ID = 993
+	cur.SessionID = &sessID
+	audit3, _, err := e.s.launchStageReviewAudit(e.ctx, e.admin, a.p, iss, cur, 1, "## Plan\nVerify auth.", "", false, false)
+	if err != nil {
+		t.Fatalf("launch with family-less agent and claimed-by: %v", err)
+	}
+	if got := authorOf(t, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("author_model from family-less agent + claimed-by = %q, want google/gemini-4-neon", got)
+	}
+	if got := e.s.resolveStageAuthorModel(e.ctx, *cur, iss, audit3.ID); got != "google/gemini-4-neon" {
+		t.Fatalf("resolveStageAuthorModel = %q, want google/gemini-4-neon (not antigravity)", got)
+	}
+}
+
 func insertAgentSession(t *testing.T, e *env, userID int64, cliID, agent, model string, ended bool) int64 {
 	t.Helper()
 	var endedAt any
@@ -3282,7 +3351,7 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 		}
 		rt, _ := g.bodies[0]["routing"].(map[string]any)
 		g.mu.Unlock()
-		if rt["weakest"] != trustedAuditBar || rt["paid"] != "allowed" {
+		if !weakestMatches(rt["weakest"], trustedAuditBar) || rt["paid"] != "allowed" {
 			t.Fatalf("stage arbiter gateway routing = %+v, want weakest=%q paid=allowed", rt, trustedAuditBar)
 		}
 
@@ -3322,6 +3391,10 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 			{"gemini-4-neon", "gpt-5.2-codex", "gemini-4-neon"},
 			{"vendor/qwen3-coder-480b", "gemini-4-neon", "gemini-4-neon"},
 			{"claude-haiku-4-5-high", "grok-4.7-medium", trustedAuditBar},
+			// Tier-1 reviewers use legacyReviewFloorBar ("deepseek-v4.1-flash"), not
+			// reviewFloorBar, so unranked qwen4-35b-a3b isn't invited and rejected (7131.4).
+			{"deepseek-v4.1-flash", "gemini-3-flash", legacyReviewFloorBar},
+			{"claude-haiku-5-5", "deepseek-v4.1-flash", legacyReviewFloorBar},
 		} {
 			t.Run(tc.reviewer, func(t *testing.T) {
 				a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
@@ -3358,7 +3431,7 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 				}
 				rt, _ := g.bodies[0]["routing"].(map[string]any)
 				g.mu.Unlock()
-				if rt["weakest"] != tc.wantBar {
+				if !weakestMatches(rt["weakest"], tc.wantBar) {
 					t.Fatalf("reviewer=%q: gateway routing.weakest = %v, want %q", tc.reviewer, rt["weakest"], tc.wantBar)
 				}
 				runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
@@ -3367,6 +3440,69 @@ func TestWP2521StageGateDeadlocks(t *testing.T) {
 				}
 			})
 		}
+
+		// When the gateway first answers below bar on a trustedAuditBar arbiter
+		// request, adjudicateStageMaxRounds must escalate the retry to
+		// strongVerifierBar (7385.3).
+		t.Run("weak_gateway_answer_at_trusted_bar_escalates_retry_to_strong_verifier_bar", func(t *testing.T) {
+			a, iss, _, audID := setupBlindMaxRound(t, planShipSpecs(), "claude-opus-5-5")
+			e := a.env
+			var mu sync.Mutex
+			var bodies []map[string]any
+			calls := 0
+			gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				calls++
+				n := calls
+				bodies = append(bodies, body)
+				mu.Unlock()
+				served := "deepseek-v4.1-flash"
+				if n >= 2 {
+					served = "gemini-4-neon"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(servedModelHeader, served)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]any{"content": `{"decision":"pass","claims_verified":true,"blocking_defects_remain":false,"reason":"Verified clean.","guidance":"","followups":[]}`}}},
+				})
+			}))
+			t.Cleanup(gw.Close)
+			e.s.LLM = gatewayClient()
+			if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+				t.Fatalf("EnsureLLMGateway: %v", err)
+			}
+			pid := e.s.gatewayID(e.ctx)
+			if err := e.s.SetAITask(e.ctx, e.admin, "review", pid, "review", nil); err != nil {
+				t.Fatalf("SetAITask review: %v", err)
+			}
+			aud, _ := e.s.auditRow(e.ctx, audID)
+			aud.Model = "cursor/grok-4.7-medium"
+			e.s.endAudit(e.ctx, aud, AuditDone, "", &auditAnswer{
+				Findings: []CodeAuditFinding{{Severity: "medium", Path: "a.go", Line: 1, Title: "Minor item"}},
+			})
+			e.s.Wait()
+
+			mu.Lock()
+			gotBodies := slices.Clone(bodies)
+			mu.Unlock()
+			if len(gotBodies) < 2 {
+				t.Fatalf("gateway calls = %d, want >= 2 (initial trustedAuditBar + strongVerifierBar retry)", len(gotBodies))
+			}
+			rt0, _ := gotBodies[0]["routing"].(map[string]any)
+			rt1, _ := gotBodies[1]["routing"].(map[string]any)
+			if !weakestMatches(rt0["weakest"], trustedAuditBar) {
+				t.Fatalf("attempt 1 routing.weakest = %v, want %q", rt0["weakest"], trustedAuditBar)
+			}
+			if !weakestMatches(rt1["weakest"], strongVerifierBar) {
+				t.Fatalf("attempt 2 routing.weakest = %v, want %q", rt1["weakest"], strongVerifierBar)
+			}
+			runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+			if runs[0].State != StructuredStageDone {
+				t.Fatalf("expected stage passed after strongVerifierBar retry, got %q", runs[0].State)
+			}
+		})
 	})
 
 	// 6. Permanent HTTP 404 config errors fail closed on attempt 1 (no silent bypass),

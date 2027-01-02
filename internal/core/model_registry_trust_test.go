@@ -946,11 +946,19 @@ func TestPeriodicSafetyFallbackUsesDiscoveredAntigravitySonnet(t *testing.T) {
 		t.Fatalf("periodicPrimaryChain still includes hardcoded claude-sonnet-5-5: %+v", prim)
 	}
 
+	// periodicVerifyChain runs confined JobReview jobs, so it must NEVER include
+	// non-confinable Antigravity models (even when discovered) and must include
+	// a confinable opencode fallback (WP-2865).
 	ver := s.periodicVerifyChain(ae.ctx, ae.admin.ID(), ae.p.ID, cfg, now)
-	if !slices.ContainsFunc(ver, func(m periodicreview.ModelChoice) bool {
-		return m.CLI == assessorCLI && m.Model == "claude-sonnet-5-7" && m.Effort == "low"
+	if slices.ContainsFunc(ver, func(m periodicreview.ModelChoice) bool {
+		return m.CLI == assessorCLI
 	}) {
-		t.Fatalf("periodicVerifyChain missing discovered claude-sonnet-5-7: %+v", ver)
+		t.Fatalf("periodicVerifyChain included non-confinable antigravity model: %+v", ver)
+	}
+	if !slices.ContainsFunc(ver, func(m periodicreview.ModelChoice) bool {
+		return m.CLI == "opencode" && m.Model == "openllms/review-verify"
+	}) {
+		t.Fatalf("periodicVerifyChain missing confinable opencode/openllms/review-verify fallback: %+v", ver)
 	}
 
 	// Exercise the periodic_review.go:1305 fallback call site directly:

@@ -139,13 +139,16 @@ func (l *logSink) acked(n int, text string, truncated bool) {
 }
 
 // logRetryDelay is the base retry backoff for failed log uploads (swapped in tests).
-var logRetryDelay = 2 * time.Second
+var (
+	logRetryDelay    = 2 * time.Second
+	logFlushInterval = time.Second
+)
 
 // run sends output until the sink is closed and empty, or ctx ends. send
 // returns whether the server wants the job stopped, and whether its cap was
 // reached; a failed send is tried again later (the caller backs off).
 func (l *logSink) run(ctx context.Context, send func(ctx context.Context, offset int64, text string) (cancel, truncated bool, err error), onCancel func()) {
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(logFlushInterval)
 	defer tick.Stop()
 	failures := 0
 	for {

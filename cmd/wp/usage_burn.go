@@ -460,6 +460,8 @@ type burnTree struct {
 	// Assumed maps each model id of no listed price to the row it was
 	// counted at (burnGuardPrice).
 	Assumed map[string]string `json:"assumed_as,omitempty"`
+	// Unpriced lists model ids with no listed or fallback price (counted at $0).
+	Unpriced map[string]bool `json:"unpriced,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -488,13 +490,19 @@ type burnMeta struct {
 
 // burnFile is one transcript to read.
 type burnFile struct {
-	path, id string
+	path, id   string
+	kind, desc string
+	depth      int
 }
 
-// burnFiles lists the transcripts of a session: the main one first, then
-// subagents/agent-*.jsonl in name order.
+// burnFiles lists the transcripts of a session: the main one first, then any
+// subagents (Claude Code subagents/agent-*.jsonl or Antigravity child
+// conversations from conversation_summaries.db).
 func burnFiles(main string) []burnFile {
 	fs := []burnFile{{path: main, id: "main"}}
+	if sub := antigravitySubagentFiles(main); len(sub) > 0 {
+		return append(fs, sub...)
+	}
 	dir := strings.TrimSuffix(main, ".jsonl") + string(filepath.Separator) + "subagents"
 	ents, _ := os.ReadDir(dir)
 	seen := map[string]bool{}
@@ -567,6 +575,10 @@ func (t *burnTree) agent(f burnFile) *burnAgent {
 	}
 	if !a.metaSet && f.id != "main" {
 		a.metaSet = true
+		if f.kind != "" {
+			a.Kind, a.Desc, a.Depth = f.kind, f.desc, f.depth
+			return a
+		}
 		var m burnMeta
 		if b, err := os.ReadFile(strings.TrimSuffix(f.path, ".jsonl") + ".meta.json"); err == nil && json.Unmarshal(b, &m) == nil { // #nosec G304 -- beside the transcript Claude Code gave us
 			a.Kind, a.Desc, a.Depth = m.AgentType, m.Description, m.SpawnDepth
@@ -692,14 +704,23 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 	t.recordBurn(a, model, ctx, cost, cr, ts)
 }
 
-// price is burnGuardPrice, noting the models whose price was assumed.
+// price is burnGuardPrice, noting the models whose price was assumed or unpriced.
 func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
 	p, basis := burnGuardPrice(prices, model)
-	if basis == burnFamily || basis == burnBlind {
+	switch basis {
+	case burnFamily, burnBlind:
 		if t.Assumed == nil {
 			t.Assumed = map[string]string{}
 		}
 		t.Assumed[model] = p.Model
+	case burnUnpriced:
+		_, _, _, deleted := burnPriceLookup(prices, model)
+		if deleted || !strength.IsFreeModel(model) {
+			if t.Unpriced == nil {
+				t.Unpriced = map[string]bool{}
+			}
+			t.Unpriced[model] = true
+		}
 	}
 	return p
 }
@@ -775,38 +796,26 @@ func (t *burnTree) recentRate(now time.Time) float64 {
 	return sum * 6
 }
 
-// transcriptOfSession finds <config>/projects/*/<id>.jsonl or an Antigravity
-// brain/<id>/.system_generated/logs/transcript.jsonl.
-func transcriptOfSession(id string) string {
-	m, _ := filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+".jsonl"))
-	if len(m) > 0 {
-		return m[0]
-	}
-	// compressed since: the same transcript, named by its .jsonl path
-	if m, _ = filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+transcriptGzExt)); len(m) > 0 {
-		return logicalTranscript(m[0])
-	}
-	if home, err := harnessHomeFn(); err == nil && home != "" && reSafeID.MatchString(id) && id != "." && id != ".." {
-		for _, brainDir := range antigravityBrainRoots(home) {
-			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
-				p := filepath.Join(brainDir, id, ".system_generated", "logs", name)
-				if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- id validated by reSafeID
-					return p
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // currentTranscript is the transcript burn reports on: --session (an id or
 // a path), the session this shell belongs to, the one the hooks recorded for
-// this directory, else the newest transcript for it.
+// this directory, else the newest transcript for it across all local harnesses.
 func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	pick := func(s string) string {
+		if dbPath, sid, ok := parseOpenCodeSessionRef(s); ok {
+			if openCodeSessionExists(dbPath, sid) {
+				return s
+			}
+			return ""
+		}
 		if _, _, ok := transcriptName(s); ok {
 			s = logicalTranscript(s)
 			if _, err := statTranscript(s); err == nil { // #nosec G703 -- the user named the transcript
+				return s
+			}
+			return ""
+		}
+		if strings.HasSuffix(s, ".json") {
+			if fi, err := os.Lstat(s); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- the user named the transcript
 				return s
 			}
 			return ""
@@ -817,13 +826,20 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 		if p := pick(session); p != "" {
 			return p, nil
 		}
-		return "", fmt.Errorf("no transcript for session %s under %s", session, claudeConfigDir())
+		return "", fmt.Errorf("no transcript for session %s (searched Claude Code, Antigravity, Codex, OpenCode, and Gemini CLI)", session)
 	}
 	if p := pick(os.Getenv("WAYPOINT_TRANSCRIPT")); os.Getenv("WAYPOINT_TRANSCRIPT") != "" && p != "" {
 		return p, nil
 	}
-	if s := os.Getenv("WAYPOINT_SESSION"); s != "" {
-		if p := transcriptOfSession(s); p != "" {
+	for _, env := range []string{"WAYPOINT_SESSION", "ANTIGRAVITY_CONVERSATION_ID", "GEMINI_SESSION_ID", "CODEX_THREAD_ID", "OPENCODE_SESSION_ID"} {
+		if s := os.Getenv(env); s != "" {
+			if p := transcriptOfSession(s); p != "" {
+				return p, nil
+			}
+		}
+	}
+	if envID, _ := harness.DetectEnvSessionID(os.Getenv); envID != "" {
+		if p := transcriptOfSession(envID); p != "" {
 			return p, nil
 		}
 	}
@@ -837,20 +853,10 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 			break
 		}
 	}
-	dir := filepath.Join(claudeConfigDir(), "projects", projectDirName(cwd))
-	ents, _ := os.ReadDir(dir)
-	var best string
-	var bt time.Time
-	for _, e := range ents {
-		stem, _, ok := transcriptName(e.Name())
-		if fi, err := e.Info(); err == nil && ok && fi.ModTime().After(bt) {
-			best, bt = filepath.Join(dir, stem+transcriptExt), fi.ModTime()
-		}
+	if best := newestHarnessSessionAtCwd(cwd); best != "" {
+		return best, nil
 	}
-	if best == "" {
-		return "", errors.New("no Claude Code transcript for this directory; pass --session ID")
-	}
-	return best, nil
+	return "", errors.New("no session transcript found for this directory across local harnesses; pass --session ID")
 }
 
 type burnRow struct {
@@ -876,6 +882,9 @@ type burnReport struct {
 	// AssumedPrices are the model ids of no listed price, each with the
 	// row it was counted at ("claude-opus-4-1 as claude-opus-4-8").
 	AssumedPrices []string `json:"assumed_prices,omitempty"`
+	// UnpricedModels are the model ids with no listed or fallback price, left
+	// out of dollar totals.
+	UnpricedModels []string `json:"unpriced_models,omitempty"`
 }
 
 func cmdBurn(c *cli, args []string) error {
@@ -890,7 +899,18 @@ func cmdBurn(c *cli, args []string) error {
 		return err
 	}
 	tree := newBurnTree()
-	tree.update(burnFiles(path), c.loadBurnPrices(true))
+	prices := c.loadBurnPrices(true)
+	if dbPath, sid, ok := parseOpenCodeSessionRef(path); ok {
+		if err := tree.readOpenCodeSession(dbPath, sid, prices); err != nil {
+			return err
+		}
+	} else if h := harnessOfTranscriptPath(path); h == "codex" || h == "gemini-cli" || h == "opencode" {
+		if err := tree.readHarnessSessionFile(path, h, prices); err != nil {
+			return err
+		}
+	} else {
+		tree.update(burnFiles(path), prices)
+	}
 	rep := tree.report(path)
 	if c.asJSON {
 		b, _ := json.Marshal(rep)
@@ -917,6 +937,10 @@ func (t *burnTree) report(path string) burnReport {
 		r.AssumedPrices = append(r.AssumedPrices, m+" as "+as)
 	}
 	sort.Strings(r.AssumedPrices)
+	for m := range t.Unpriced {
+		r.UnpricedModels = append(r.UnpricedModels, m)
+	}
+	sort.Strings(r.UnpricedModels)
 	return r
 }
 
@@ -937,6 +961,9 @@ func (r burnReport) text() string {
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
 	if len(r.AssumedPrices) > 0 {
 		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of its vendor", strings.Join(r.AssumedPrices, ", "))
+	}
+	if len(r.UnpricedModels) > 0 {
+		fmt.Fprintf(&b, "\nno price is listed for %s: left out of dollar totals", strings.Join(r.UnpricedModels, ", "))
 	}
 	return b.String()
 }
@@ -1149,6 +1176,91 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // Every harness runs it: the meter prices what it can read of the transcript
 // (Claude Code's and Antigravity's), and the quota guard's hold and hours
 // rules and the .live file for its pulse need no prices.
+// burnHookTarget resolves the root transcript path and burnFile list for a live
+// PostToolUse hook. On Antigravity subagent tool calls, hook_dispatch.go rewrites
+// in.SessionID to the root conversation and sets in.AgentID to the subagent ID
+// while leaving in.TranscriptPath pointing to the subagent's own transcript;
+// passing that path as burnFiles("main") would overwrite Agents["main"] and
+// Offsets["main"] in burn/<root>.json and double-count the subagent.
+func burnHookTarget(in *hookEventInput, savedPath string) (logicalMain string, files []burnFile) {
+	if brainDir, convID, ok := antigravityConvOfPath(in.TranscriptPath); ok && in.SessionID != "" {
+		if convID == in.SessionID || (strings.HasPrefix(in.SessionID, "agy-") && convID == strings.TrimPrefix(in.SessionID, "agy-")) {
+			return logicalTranscript(in.TranscriptPath), burnFiles(in.TranscriptPath)
+		}
+		candidates := []string{in.SessionID}
+		if trimmed, hasPrefix := strings.CutPrefix(in.SessionID, "agy-"); hasPrefix && trimmed != "" {
+			candidates = append(candidates, trimmed)
+		}
+		rootPath := ""
+		var fallback string
+		for _, cand := range candidates {
+			if !reSafeID.MatchString(cand) || cand == "." || cand == ".." {
+				continue
+			}
+			logsDir := filepath.Join(brainDir, cand, ".system_generated", "logs")
+			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+				p := filepath.Join(logsDir, name)
+				if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() { // #nosec G703 -- cand validated by reSafeID
+					if fi.Size() > 0 {
+						rootPath = p
+						break
+					}
+					if fallback == "" {
+						fallback = p
+					}
+				}
+			}
+			if rootPath != "" {
+				break
+			}
+		}
+		if rootPath == "" {
+			rootPath = fallback
+		}
+		if rootPath == "" && savedPath != "" {
+			if _, savedID, ok := antigravityConvOfPath(savedPath); ok {
+				for _, cand := range candidates {
+					if savedID == cand {
+						rootPath = savedPath
+						break
+					}
+				}
+			}
+		}
+		subID := cmpStr(in.AgentID, convID)
+		if rootPath != "" {
+			files = burnFiles(rootPath)
+			seen := make(map[string]bool, len(files))
+			for _, f := range files {
+				seen[f.id] = true
+			}
+			if !seen[subID] {
+				files = append(files, burnFile{path: in.TranscriptPath, id: subID, kind: "subagent", depth: 1})
+				seen[subID] = true
+			}
+			for _, sf := range antigravitySubagentFiles(in.TranscriptPath) {
+				if !seen[sf.id] {
+					files = append(files, sf)
+					seen[sf.id] = true
+				}
+			}
+			return logicalTranscript(rootPath), files
+		}
+		// Root transcript does not exist on disk yet: count the subagent under
+		// its own agent ID (never "main") and leave st.TranscriptPath untouched.
+		files = []burnFile{{path: in.TranscriptPath, id: subID, kind: "subagent", depth: 1}}
+		seen := map[string]bool{subID: true}
+		for _, sf := range antigravitySubagentFiles(in.TranscriptPath) {
+			if !seen[sf.id] {
+				files = append(files, sf)
+				seen[sf.id] = true
+			}
+		}
+		return "", files
+	}
+	return logicalTranscript(in.TranscriptPath), burnFiles(in.TranscriptPath)
+}
+
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
 	if in.SessionID == "" {
@@ -1163,15 +1275,14 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)
-	logicalPath := logicalTranscript(in.TranscriptPath)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		logicalPath, files := burnHookTarget(in, st.TranscriptPath)
 		pathChanged := false
-		if st.TranscriptPath != logicalPath {
+		if logicalPath != "" && st.TranscriptPath != logicalPath {
 			st.TranscriptPath = logicalPath
 			pathChanged = true
 		}
 		schedChanged := guardNoteScheduledTool(in, st, burnNow())
-		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false

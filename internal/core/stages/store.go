@@ -835,6 +835,20 @@ func (s *Store) StageByAuditID(ctx context.Context, auditID int64) (*StageRun, e
 	return st, err
 }
 
+// StageRunByAuditID returns the latest stage run linked to a specific
+// code_audits.id, whatever its state (reviewing, revising, failed, done),
+// or nil. Unlike StageByAuditID it also finds settled runs, whose audit_id
+// is retained — the live author of a settled stage must still resolve.
+func (s *Store) StageRunByAuditID(ctx context.Context, auditID int64) (*StageRun, error) {
+	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		WHERE audit_id = ? ORDER BY id DESC LIMIT 1`, auditID)
+	st, err := scanStage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return st, err
+}
+
 // ReconcilableReviewingStages returns reviewing stages whose linked code_audits
 // row has already reached a terminal state, so a sweep reconciles any missed
 // live events (2465.18).

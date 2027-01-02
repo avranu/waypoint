@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -344,14 +345,15 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 		}
 	})
 
-	t.Run("pre-deploy strong babysit rejection auto-unparks JobHunt#502-like PR while pre-deploy weak stays blocked", func(t *testing.T) {
+	t.Run("unrecorded legacy rejection stays fail-closed even during strong babysit window, and re-marking rejected clears hold and unparks needs_person", func(t *testing.T) {
 		be, pr, carriedID := setupCarried(t)
 		vid := insertVerifyAudit(t, be, pr, "gateway/numes/deepseek/deepseek-v4.1-flash:free", reviewFloorBar, "confirmed")
 		b := be.babysit()
 
-		// Simulate pre-deploy production state (like JobHunt#502 Audit #5728):
-		// decided_strength = '' / decided_model = '' / evidence != '' / decided_at inside
-		// a completed strong babysit runner_jobs window (even after a later babysit restart).
+		// Simulate a historical pre-WP-2741 rejection with empty decided_strength /
+		// decided_model even when a strong babysit job overlapped decided_at.
+		// Verifier qualification must fail closed rather than guessing strength from
+		// mutable job/session tables.
 		startMS := be.clockNow().Add(time.Minute).UnixMilli()
 		decidedMS := be.clockNow().Add(5 * time.Minute).UnixMilli()
 		endMS := be.clockNow().Add(10 * time.Minute).UnixMilli()
@@ -364,7 +366,7 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 				evidence = 'guard.go:180-257; fit_routing_test.go:16-50', decided_at = %d
 			WHERE audit_id = %d AND ordinal = 1`, decidedMS, vid))
 
-		// Also simulate a round-parked BabysitNeedsPerson with ParkedAuditVerify=true.
+		// Park the PR in BabysitNeedsPerson with ParkedAuditVerify=true.
 		b.Round = 1
 		b.JobID = 0
 		b.Rounds = []BabysitRound{{
@@ -387,11 +389,8 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 		}
 		be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, parkWait+b.Rounds[0].Question)
 
-		// With a weak pre-deploy job (haiku against opus), it MUST stay blocked!
-		be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'claude/opus', weakest = '' WHERE id = %d`, vid))
-		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET input = '{"cli":"claude","model":"claude-haiku-5-5","effort":"low"}' WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
 		if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-			t.Fatalf("pre-deploy weak babysit job falsely qualified verifying audit: %q", r)
+			t.Fatalf("unrecorded legacy rejection falsely qualified verifying audit: %q", r)
 		}
 
 		be.setClock(be.clockNow().Add(20 * time.Minute))
@@ -402,11 +401,26 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			t.Fatalf("park lifted while the verify hold still stood: state=%s round=%+v", got.State, lastRound(got))
 		}
 
-		// Restore strong gemini-4-neon-high job against deepseek-v4.1-flash:free -> MUST qualify and unpark on CheckBabysits!
-		be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'gateway/numes/deepseek/deepseek-v4.1-flash:free', weakest = '%s' WHERE id = %d`, reviewFloorBar, vid))
-		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET input = '{"cli":"antigravity","model":"gemini-4-neon-high","effort":"high"}' WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
+		// Re-marking the finding rejected with a qualifying strong agent records
+		// honest provenance, clears the hold, and auto-unparks needs_person on CheckBabysits.
+		sres, err := be.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at) VALUES (?, 'dev', 'cli-remark-unpark', 'gemini-4-neon-high', 5, 5)`, be.admin.User.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid, _ := sres.LastInsertId()
+		strong := *be.admin
+		strong.Agent, strong.Session = "google/antigravity", sid
+		if _, err := be.s.MarkAuditFindings(be.ctx, &strong, MarkFindings{
+			IDs:      []string{fmt.Sprintf("%d.1", vid)},
+			State:    "rejected",
+			Note:     "Duplicate of already-rejected finding",
+			Evidence: "guard.go:180-257; fit_routing_test.go:16-50",
+		}); err != nil {
+			t.Fatalf("re-rejection with strong agent failed: %v", err)
+		}
+		be.s.Wait()
 		if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-			t.Fatalf("pre-deploy strong babysit job did not qualify verifying audit: %q", r)
+			t.Fatalf("strong re-rejection with recorded provenance did not clear verify hold: %q", r)
 		}
 
 		be.setClock(be.clockNow().Add(20 * time.Minute))
@@ -479,31 +493,8 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 		}
 	})
 
-	t.Run("Audit 5827 hardening: rejecter identity, unknown own-round model, job window boundaries, weak external, refuted, and branch custom instructions", func(t *testing.T) {
-		t.Run("legacy fallback rejects weaker or mismatched decided_agent during strong babysit window", func(t *testing.T) {
-			be, pr, _ := setupCarried(t)
-			vid := insertVerifyAudit(t, be, pr, "cursor/grok-4.7-medium", reviewFloorBar, "confirmed")
-			b := be.babysit()
-			startMS := be.clockNow().Add(time.Minute).UnixMilli()
-			decidedMS := be.clockNow().Add(5 * time.Minute).UnixMilli()
-			endMS := be.clockNow().Add(10 * time.Minute).UnixMilli()
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"antigravity","model":"gemini-4-neon-high","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, startMS, startMS, endMS))
-
-			for _, agent := range []string{"", "claude-haiku-5-5", "anthropic/claude-code", "gemini-4-carbon-low"} {
-				be.exec(fmt.Sprintf(`UPDATE code_audit_findings
-					SET state = 'rejected', decided_by = NULL, decided_agent = '%s',
-						decided_model = '', decided_effort = '', decided_strength = '',
-						evidence = 'guard.go:237', decided_at = %d
-					WHERE audit_id = %d AND ordinal = 1`, agent, decidedMS, vid))
-				if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-					t.Fatalf("legacy fallback falsely accepted decided_agent=%q during strong antigravity job: %q", agent, r)
-				}
-			}
-		})
-
-		t.Run("unknown own-round rejecter records weaker strength and is never admitted by overlapping strong babysit job", func(t *testing.T) {
+	t.Run("hardening: unknown own-round model, weak external, refuted, branch custom instructions, and live job downgrade", func(t *testing.T) {
+		t.Run("unknown own-round rejecter records weaker strength and stays fail-closed", func(t *testing.T) {
 			be, pr, _ := setupCarried(t)
 			vid := insertVerifyAudit(t, be, pr, "cursor/grok-4.7-medium", reviewFloorBar, "confirmed")
 			b := be.babysit()
@@ -538,51 +529,6 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
 				t.Fatalf("unknown own-round rejection was falsely admitted via overlapping strong job: %q", r)
-			}
-		})
-
-		t.Run("babysit job window boundaries and overlapping unranked job", func(t *testing.T) {
-			be, pr, _ := setupCarried(t)
-			vid := insertVerifyAudit(t, be, pr, "gateway/numes/deepseek/deepseek-v4.1-flash:free", reviewFloorBar, "confirmed")
-			b := be.babysit()
-			t0 := be.clockNow().Add(time.Minute).UnixMilli()
-			t1 := t0 + 60_000
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"antigravity","model":"gemini-4-neon-high","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, t0, t0, t1))
-
-			setDecidedAt := func(at int64) {
-				be.exec(fmt.Sprintf(`UPDATE code_audit_findings
-					SET state = 'rejected', decided_by = NULL, decided_agent = 'google/gemini-4-neon-high',
-						decided_model = '', decided_effort = '', decided_strength = '',
-						evidence = 'guard.go:237', decided_at = %d
-					WHERE audit_id = %d AND ordinal = 1`, at, vid))
-			}
-
-			// Exact started_at and finished_at boundaries match.
-			for _, at := range []int64{t0, t1} {
-				setDecidedAt(at)
-				if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-					t.Fatalf("exact boundary at=%d failed to qualify: %q", at, r)
-				}
-			}
-			// After finished_at does NOT match.
-			setDecidedAt(t1 + 1)
-			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("rejection after finished_at falsely qualified: %q", r)
-			}
-			// Running job with NULL finished_at matches.
-			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'running', finished_at = NULL WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
-			setDecidedAt(t1 + 5_000)
-			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("running job with NULL finished_at failed to qualify: %q", r)
-			}
-			// Overlapping unranked job fails closed.
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
-				VALUES (%d, 'agent', '{"cli":"opencode","model":"openllms/code"}', 'running', '%s', %d, 3600, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, t0, t0))
-			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("overlapping unranked babysit job did not fail closed: %q", r)
 			}
 		})
 
@@ -712,6 +658,78 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 		})
 
+		t.Run("Audit 6042.1: haiku subagent Stop on parent session does not downgrade concrete opus or bare sonnet babysit job", func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				jobModel    string
+				parentModel string
+				wantFamily  string
+				wantMajor   int
+				wantMinor   int
+			}{
+				{"concrete opus job", "claude-opus-5-5", "claude-opus-5-5", "opus", 5, 5},
+				{"bare sonnet alias job", "sonnet", "claude-sonnet-5-6", "sonnet", 5, 6},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					be, pr, _ := setupCarried(t)
+					t56 := be.clockNow().Add(time.Minute)
+					be.s.observeModel(be.ctx, "claude-sonnet-5-6", "t3", t56)
+					be.setClock(t56.Add(time.Minute))
+					vid := insertVerifyAudit(t, be, pr, "claude/sonnet", "", "confirmed")
+					b := be.babysit()
+					nowMS := be.s.nowMS()
+
+					jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
+						VALUES (?, 'agent', ?, 'running', ?, ?, 3600, ?, ?)`,
+						be.admin.User.ID, fmt.Sprintf(`{"cli":"claude","model":%q,"effort":"high"}`, tc.jobModel), babysitSource, b.ID, nowMS, nowMS)
+					if err != nil {
+						t.Fatal(err)
+					}
+					jobID, _ := jres.LastInsertId()
+					be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, jobID, pr.ID))
+
+					round := *be.admin
+					round.Agent, round.RunnerJob = "anthropic/claude-code", jobID
+					// Parent session starts on the job's model, then a haiku subagent sends Stop sharing the parent session_id with agent_id set.
+					if _, err := be.s.SessionHook(be.ctx, &round, []HookEvent{
+						{Event: "SessionStart", SessionID: "cli-subagent-" + tc.wantFamily, Machine: "dev", CLI: "claude", Model: tc.parentModel},
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := be.s.SessionHook(be.ctx, &round, []HookEvent{
+						{Event: "Stop", SessionID: "cli-subagent-" + tc.wantFamily, Machine: "dev", CLI: "claude", AgentID: "sub-haiku-1", AgentType: "flash-worker", Model: "claude-haiku-5-5", Effort: "low"},
+					}); err != nil {
+						t.Fatal(err)
+					}
+
+					gotModel, err := rejecterModel(be.ctx, be.s.db.R, &round)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if gotModel.Family != tc.wantFamily || gotModel.Major != tc.wantMajor || gotModel.Minor != tc.wantMinor || gotModel.Effort != "high" {
+						t.Fatalf("rejecterModel after haiku subagent Stop = %+v, want %s %d.%d (high)", gotModel, tc.wantFamily, tc.wantMajor, tc.wantMinor)
+					}
+
+					if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+						IDs:      []string{fmt.Sprintf("%d.1", vid)},
+						State:    "rejected",
+						Note:     "Duplicate finding",
+						Evidence: "guard.go:237",
+					}); err != nil {
+						t.Fatalf("own-round rejection failed: %v", err)
+					}
+					be.s.Wait()
+					au, err := be.s.GetAudit(be.ctx, be.admin, vid)
+					if err != nil || len(au.Findings) != 1 || !strings.HasPrefix(au.Findings[0].DecidedStrength, "at_least: ") {
+						t.Fatalf("own-round rejection provenance = %+v (%v), want at_least", au, err)
+					}
+					if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
+						t.Fatalf("babysit job was blocked by haiku subagent Stop: %q", r)
+					}
+				})
+			}
+		})
+
 		t.Run("strength prefix without a recorded rejecter stays closed", func(t *testing.T) {
 			be, pr, _ := setupCarried(t)
 			vid := insertVerifyAudit(t, be, pr, "cursor/grok-4.7-medium", reviewFloorBar, "confirmed")
@@ -760,73 +778,188 @@ func TestVerifyingAuditWithAuthoritativeAgentRejectionClearsHoldAndUnparks(t *te
 			}
 		})
 
-		t.Run("legacy babysit fallback resolves bare aliases against model_alias_history at historical timestamps", func(t *testing.T) {
+		t.Run("live runner-job rejection without X-Waypoint-Session still downgrades bare alias via its hook-linked session", func(t *testing.T) {
 			be, pr, _ := setupCarried(t)
-			vid := insertVerifyAudit(t, be, pr, "claude-opus-5-6", "", "confirmed")
+			vid := insertVerifyAudit(t, be, pr, "claude-sonnet-5-6", "", "confirmed")
 			b := be.babysit()
 
-			tBefore := be.clockNow().Add(5 * time.Minute)
-			t56 := be.clockNow().Add(20 * time.Minute)
-			t57 := be.clockNow().Add(40 * time.Minute)
-			be.s.observeModel(be.ctx, "claude-opus-5-6", "t3", t56)
+			t56 := be.clockNow().Add(10 * time.Minute)
 			be.s.observeModel(be.ctx, "claude-sonnet-5-6", "t3", t56)
-			be.s.observeModel(be.ctx, "claude-sonnet-5-7", "t3", t57)
+			startMS := t56.Add(time.Minute).UnixMilli()
 
-			// 1. Historical bare "opus" job created before t56 resolves to 5.5,
-			// which is weaker than concrete claude-opus-5-6 -> must fail closed.
-			beforeStart := tBefore.UnixMilli()
-			beforeDecided := tBefore.Add(time.Minute).UnixMilli()
-			beforeEnd := tBefore.Add(2 * time.Minute).UnixMilli()
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"claude","model":"opus","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, beforeStart, beforeStart, beforeEnd))
-			be.exec(fmt.Sprintf(`UPDATE code_audit_findings
-				SET state = 'rejected', decided_by = NULL, decided_agent = 'claude/opus',
-					decided_model = '', decided_effort = '', decided_strength = '',
-					evidence = 'guard.go:237', decided_at = %d
-				WHERE audit_id = %d AND ordinal = 1`, beforeDecided, vid))
+			jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
+				VALUES (?, 'agent', '{"cli":"claude","model":"sonnet","effort":"high"}', 'running', ?, ?, 3600, ?, ?)`,
+				be.admin.User.ID, babysitSource, b.ID, startMS, startMS)
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobID, _ := jres.LastInsertId()
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, jobID, pr.ID))
+			// The round's session is linked as production links it: by the hooks
+			// its job token posts (agent_sessions.runner_job, Audit #5989.1).
+			round := *be.admin
+			round.Agent, round.RunnerJob, round.Session = "anthropic/sonnet", jobID, 0
+			if _, err := be.s.SessionHook(be.ctx, &round, []HookEvent{{Event: "SessionStart", SessionID: "cli-live-job-only", Machine: "dev", CLI: "claude", Model: "claude-sonnet-5-5"}}); err != nil {
+				t.Fatal(err)
+			}
+			var linked, spawned int
+			if err := be.s.db.R.QueryRow(`SELECT coalesce(runner_job, 0), coalesce(spawned_by_job, 0) FROM agent_sessions WHERE cli_id = 'cli-live-job-only'`).Scan(&linked, &spawned); err != nil || int64(linked) != jobID || spawned != 0 {
+				t.Fatalf("hook-linked session: runner_job = %d, spawned_by_job = %d (%v)", linked, spawned, err)
+			}
+
+			// Actor authenticates via RunnerJob token without Session set (Session == 0).
+			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Duplicate", Evidence: "guard.go:237",
+			}); err != nil {
+				t.Fatalf("own-round rejection failed: %v", err)
+			}
+			au, err := be.s.GetAudit(be.ctx, be.admin, vid)
+			if err != nil || len(au.Findings) != 1 || au.Findings[0].DecidedModel != "claude-sonnet-5-5" || !strings.HasPrefix(au.Findings[0].DecidedStrength, "weaker: ") {
+				t.Fatalf("own-round provenance without Session = %+v (%v), want claude-sonnet-5-5 recorded as weaker", au, err)
+			}
 			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("historical bare opus job before 5.6 cutover falsely qualified against claude-opus-5-6: %q", r)
+				t.Fatalf("weak own-round bare-alias rejection cleared verify hold: %q", r)
 			}
 
-			// 2. Post-cutover bare "opus" job created at t56 resolves to 5.6 >= 5.6
-			// and qualifies, clearing the hold.
-			after56Start := t56.UnixMilli()
-			after56Decided := t56.Add(time.Minute).UnixMilli()
-			after56End := t56.Add(2 * time.Minute).UnixMilli()
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"claude","model":"opus","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, after56Start, after56Start, after56End))
-			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after56Decided, vid))
-			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("post-cutover bare opus job at t56 failed to qualify against claude-opus-5-6: %q", r)
+			// Non-own-round rejection with RunnerJob != 0 and Session == 0 must also be refused as weaker.
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = NULL WHERE pr_id = %d`, pr.ID))
+			if _, err := be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Duplicate", Evidence: "guard.go:237",
+			}); err == nil || !strings.Contains(err.Error(), "sonnet 5.5") {
+				t.Fatalf("non-own-round RunnerJob rejection without Session bypassed job-session downgrade: err = %v", err)
+			}
+		})
+
+		t.Run("own-round provenance errors fail closed instead of silently writing empty provenance (Audits 5827.14, 5833.3, 6042.2)", func(t *testing.T) {
+			be, pr, _ := setupCarried(t)
+			vid := insertVerifyAudit(t, be, pr, "claude/sonnet", "", "confirmed")
+			b := be.babysit()
+
+			// Runner job with malformed JSON input causes rejecterModel -> runnerJobModel to error.
+			jres, err := be.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at)
+				VALUES (?, 'agent', '{not-json', 'running', ?, ?, 3600, ?, ?)`,
+				be.admin.User.ID, babysitSource, b.ID, be.s.nowMS(), be.s.nowMS())
+			if err != nil {
+				t.Fatal(err)
+			}
+			badJobID, _ := jres.LastInsertId()
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = %d WHERE pr_id = %d`, badJobID, pr.ID))
+			round := *be.admin
+			round.Agent, round.RunnerJob = "claude", badJobID
+
+			// Both own-round and non-own-round rejections return the runner job's input parse error.
+			_, err = be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
+			})
+			var syntaxErr *json.SyntaxError
+			if !errors.As(err, &syntaxErr) || !strings.Contains(err.Error(), fmt.Sprintf("runner job %d's input", badJobID)) {
+				t.Fatalf("own-round rejection err = %v, want the runner job's input parse error", err)
 			}
 
-			// 3. Same-day new release (claude-sonnet-5-7 observed at t57):
-			//    - concrete 5.7 job + bare "claude/sonnet" decided_agent before t57
-			//      resolves decided_agent to 5.6 < 5.7 -> fails closed.
-			//    - bare "sonnet" job + bare "claude/sonnet" decided_agent at t57
-			//      both resolve to 5.7 >= 5.7 -> qualifies with no hardcoded alias.
-			be.exec(fmt.Sprintf(`UPDATE code_audits SET model = 'claude-sonnet-5-7', weakest = '' WHERE id = %d`, vid))
-			be.exec(fmt.Sprintf(`DELETE FROM runner_jobs WHERE source = '%s' AND source_id = %d`, babysitSource, b.ID))
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"claude","model":"claude-sonnet-5-7","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, after56Start, after56Start, after56End))
-			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_agent = 'claude/sonnet', decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after56Decided, vid))
-			if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("bare sonnet decided_agent before 5.7 cutover falsely qualified against claude-sonnet-5-7: %q", r)
-			}
-
-			after57Start := t57.UnixMilli()
-			after57Decided := t57.Add(time.Minute).UnixMilli()
-			after57End := t57.Add(2 * time.Minute).UnixMilli()
-			be.exec(fmt.Sprintf(`INSERT INTO runner_jobs(owner_id, kind, input, state, source, source_id, timeout, created_at, started_at, finished_at)
-				VALUES (%d, 'agent', '{"cli":"claude","model":"sonnet","effort":"high"}', 'done', '%s', %d, 3600, %d, %d, %d)`,
-				be.admin.User.ID, babysitSource, b.ID, after57Start, after57Start, after57End))
-			be.exec(fmt.Sprintf(`UPDATE code_audit_findings SET decided_agent = 'claude/sonnet', decided_at = %d WHERE audit_id = %d AND ordinal = 1`, after57Decided, vid))
-			if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
-				t.Fatalf("post-cutover bare sonnet job and decided_agent at t57 failed to qualify against claude-sonnet-5-7: %q", r)
+			be.exec(fmt.Sprintf(`UPDATE babysits SET job_id = NULL WHERE pr_id = %d`, pr.ID))
+			_, err = be.s.MarkAuditFindings(be.ctx, &round, MarkFindings{
+				IDs: []string{fmt.Sprintf("%d.1", vid)}, State: "rejected", Note: "Disagree", Evidence: "guard.go:237",
+			})
+			if !errors.As(err, &syntaxErr) || !strings.Contains(err.Error(), fmt.Sprintf("runner job %d's input", badJobID)) {
+				t.Fatalf("non-own-round rejection err = %v, want the runner job's input parse error", err)
 			}
 		})
 	})
+}
+
+// TestRejecterModelTrustBoundaries verifies rejecterModel's job-authoritative
+// trust boundary: concrete jobs ignore session models (Audit #6042.1), bare
+// aliases downgrade only on same-family concrete versions/snapshots (WP-2677),
+// interactive sessions tie-break equal versions toward stricter known effort,
+// and unanchored snapshot-only sessions stay unknown (WP-2036, WP-2228).
+func TestRejecterModelTrustBoundaries(t *testing.T) {
+	e := newEnv(t)
+	s := e.s
+	now := e.clockNow()
+	s.observeModel(e.ctx, "claude-sonnet-5-6", "t3", now.Add(-time.Hour))
+	nowMS := now.UnixMilli()
+
+	// 1. Concrete strong runner job ignores a weaker linked session model/effort
+	//    (e.g. a haiku subagent Stop sharing the parent session_id).
+	jres, err := s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, source, source_id, state, input, timeout, created_at)
+		VALUES ('agent', ?, 'test', 0, 'running', '{"cli":"claude","model":"claude-opus-5-5","effort":"high"}', 60, ?)`,
+		e.admin.ID(), nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jres.LastInsertId()
+	if _, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, runner_job, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-concrete-opus', 'claude-haiku-5-5', ?, ?, ?)`,
+		e.admin.ID(), jobID, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	actor := *e.admin
+	actor.Agent, actor.RunnerJob = "claude", jobID
+	got, err := rejecterModel(e.ctx, s.db.R, &actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Family != "opus" || got.Major != 5 || got.Minor != 5 || got.Effort != "high" {
+		t.Fatalf("concrete opus job + haiku linked session = %+v, want opus 5.5 (high)", got)
+	}
+
+	// 2. Equal model with empty effort vs explicit embedded effort picks the
+	//    stricter known effort even when no separate effort rows exist.
+	sres2, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-effort-tiebreak', 'claude-sonnet-5-5', ?, ?)`,
+		e.admin.ID(), nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid2, _ := sres2.LastInsertId()
+	if _, err := s.db.W.Exec(`INSERT INTO session_observed(session_id, at, kind, value, source) VALUES (?, ?, 'model', 'claude-sonnet-5-5-low', 'test')`, sid2, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	actor2 := *e.admin
+	actor2.Agent, actor2.Session = "claude", sid2
+	got, err = rejecterModel(e.ctx, s.db.R, &actor2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Family != "sonnet" || got.Major != 5 || got.Minor != 5 || got.Effort != "low" {
+		t.Fatalf("sonnet-5-5 + sonnet-5-5-low = %+v, want sonnet 5.5 (low)", got)
+	}
+
+	// 3. Unanchored snapshot-only session stays unknown; linking it to a bare
+	//    alias job allows same-family concrete snapshot downgrade (and never upgrade).
+	sres3, err := s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, model, started_at, last_seen_at)
+		VALUES (?, 'dev', 'cli-snap-unanchored', '', ?, ?)`,
+		e.admin.ID(), nowMS, nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid3, _ := sres3.LastInsertId()
+	if _, err := s.db.W.Exec(`INSERT INTO session_snapshots(session_id, at, trigger_event, model) VALUES (?, ?, 'test', 'claude-sonnet-5-5')`, sid3, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	actor3 := *e.admin
+	actor3.Agent, actor3.Session = "claude", sid3
+	if got, err := rejecterModel(e.ctx, s.db.R, &actor3); err != nil || got.Known() || got.Name != "" {
+		t.Fatalf("unanchored snapshot-only session = %+v (%v), want unknown", got, err)
+	}
+	jres2, err := s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, source, source_id, state, input, timeout, created_at)
+		VALUES ('agent', ?, 'test', 0, 'running', '{"cli":"claude","model":"sonnet","effort":"high"}', 60, ?)`,
+		e.admin.ID(), nowMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID2, _ := jres2.LastInsertId()
+	if _, err := s.db.W.Exec(`UPDATE agent_sessions SET spawned_by_job = ? WHERE id = ?`, jobID2, sid3); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rejecterModel(e.ctx, s.db.R, &actor3); err != nil || got.Family != "sonnet" || got.Major != 5 || got.Minor != 5 || got.Effort != "high" {
+		t.Fatalf("bare sonnet job + weaker same-family snapshot = %+v (%v), want sonnet 5.5 (high)", got, err)
+	}
+	// Stronger or cross-family snapshots on the same session cannot raise or cross-downgrade it.
+	if _, err := s.db.W.Exec(`INSERT INTO session_snapshots(session_id, at, trigger_event, model) VALUES (?, ?, 'test', 'claude-fable-5-2'), (?, ?, 'test', 'claude-haiku-5-5')`, sid3, nowMS, sid3, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := rejecterModel(e.ctx, s.db.R, &actor3); err != nil || got.Family != "sonnet" || got.Major != 5 || got.Minor != 5 || got.Effort != "high" {
+		t.Fatalf("bare sonnet job after fable+haiku snapshots = %+v (%v), want sonnet 5.5 (high)", got, err)
+	}
 }

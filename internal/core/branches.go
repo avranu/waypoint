@@ -28,6 +28,7 @@ func (s *Service) onPush(ctx context.Context, f *Forge, ev *forgeEvent) {
 		if _, err := s.db.W.ExecContext(ctx, `DELETE FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND branch = ?`, f.ID, ev.repo, branch); err != nil {
 			s.log.WarnContext(ctx, "forget a deleted branch", "repo", ev.repo, "branch", branch, "err", err)
 		}
+		s.clearBaseBranchRed(ctx, f.ID, ev.repo, branch)
 		return
 	}
 	s.recordInstructionMarks(ctx, f, ev, branch)

@@ -1,18 +1,17 @@
 package api
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"strconv"
-
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 

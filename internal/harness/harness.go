@@ -40,6 +40,7 @@ const (
 	EventConfigChange       = "ConfigChange"
 	EventInstructionsLoaded = "InstructionsLoaded"
 	EventPostModelSwitch    = "PostModelSwitch"
+	EventPermission         = "PermissionEvaluate"
 )
 
 // Canonical tool names used by Waypoint's guard, nudge, gate, and event rules.
@@ -57,6 +58,8 @@ const (
 	ToolAskUserQuestion  = "AskUserQuestion"
 	ToolMonitor          = "Monitor"
 	ToolStructuredOutput = "StructuredOutput"
+	ToolWebFetch         = "WebFetch"
+	ToolWebSearch        = "WebSearch"
 )
 
 // HookKind names the logical Waypoint hook handler invoked by `wp hook run`.
@@ -68,6 +71,7 @@ const (
 	KindStop          = "stop"
 	KindSessionEnd    = "session-end"
 	KindProtectedDiff = "protected-diff"
+	KindPermission    = "permission"
 )
 
 // Capabilities describes what a harness's hook runtime natively supports so
@@ -105,9 +109,17 @@ type Capabilities struct {
 	NativeModelSwitch bool
 	// StopSystemMessage reports whether the harness's Stop hook wire schema
 	// supports displaying a passive systemMessage while allowing the turn to
-	// stop. Harnesses without it (Antigravity) only support decision+reason
-	// when continuing, and receive tool-time warnings via DeferredContextHook.
+	// stop. Harnesses without it (Antigravity, OpenCode) only support
+	// decision+reason when continuing, and receive tool-time warnings via
+	// DeferredContextHook or PostToolContext deferred notes.
 	StopSystemMessage bool
+	// PreToolClassifier reports whether `wp hook run --kind pre-tool` should
+	// invoke the user's configured permission classifier (WP_PERMISSION_CLASSIFIER /
+	// ~/.gemini/config/hooks/pre_tool_guard.py) to auto-allow safe calls or deny
+	// unsafe ones. True for Codex and Gemini CLI (Claude Code uses native autoMode,
+	// Antigravity runs its own PreToolUse classifier hook, and OpenCode runs the
+	// classifier via KindPermission from permission.evaluate).
+	PreToolClassifier bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
@@ -153,6 +165,16 @@ type Event struct {
 	InvocationNum   int   // Antigravity PreInvocation: step counter within turn
 	InitialNumSteps int   // Antigravity PreInvocation: step count at start of turn
 	FullyIdle       *bool // Antigravity Stop: false while background tasks run
+
+	// OpenCode permission.evaluate bridge (see opencode.go): the permission
+	// OpenCode is asking about, whether the plugin matched it to a prior
+	// tool.execute.before call (FromCache), and the decision Waypoint's own
+	// PreToolUse hook already made for the same call.
+	PermissionAction    string
+	PermissionResources []string
+	PermissionEffect    string
+	WPDecision          string
+	FromCache           bool
 }
 
 // EffortLevel extracts effort.level from EffortRaw when present.
@@ -541,7 +563,7 @@ func FillEventFromKind(a Adapter, ev *Event, kind string) {
 }
 
 // EnvSpec describes a harness recognized from shell environment variables,
-// even when it does not yet have a full hook Adapter (e.g. OpenCode, Cursor).
+// even when it does not yet have a full hook Adapter (e.g. Cursor).
 type EnvSpec struct {
 	Name          string
 	Label         string
@@ -555,6 +577,7 @@ var (
 		antigravityAdapter{},
 		geminiAdapter{},
 		codexAdapter{},
+		opencodeAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -785,8 +808,13 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 		}
 	}
 	if getenv != nil {
-		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS", "WP_OPENCODE_PLUGIN", "WP_PERMISSION_CLASSIFIER"} {
 			if s := strings.TrimSpace(getenv(envKey)); s != "" && p == filepath.Clean(s) {
+				return true
+			}
+		}
+		if d := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); d != "" {
+			if withinDir(filepath.Join(d, "opencode"), p) {
 				return true
 			}
 		}

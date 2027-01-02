@@ -2753,9 +2753,25 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 		t.Fatal("synthetic cooldown skips must not report cursorSpent")
 	}
 
-	// If the gateway runner goes offline during cooldown, the spent cursor
-	// model is NOT skipped (there is no runnable alternative).
+	// If the gateway runner goes offline during cooldown, an idle local model
+	// takes the spent cursor slot's place (audit #6821.1).
 	ae.runnerSeen(gw, false)
+	aLocal, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLocal := ae.takeOn(ae.box)
+	if job := agentJobOf(t, cLocal); job.CLI != claudeCLI {
+		t.Fatalf("offline gateway with claude idle should yield the spent cursor slot, got %+v", job)
+	}
+	ae.finish(cLocal.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(aLocal.ID); got.Status != AuditDone {
+		t.Fatalf("offline-gateway local audit status = %s", got.Status)
+	}
+
+	// With no local model to take its place either, the spent cursor model is
+	// NOT skipped (there is no runnable alternative).
+	ae.s.auditSpent.note(ae.clockNow(), ae.admin.User.ID, claudeCLI, "sonnet")
 	aOffline, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
 	if err != nil {
 		t.Fatal(err)
@@ -2769,6 +2785,7 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	if got := ae.audit(aOffline.ID); got.Status != AuditDone {
 		t.Fatalf("offline-gateway audit status = %s", got.Status)
 	}
+	ae.s.auditSpent.clear(ae.admin.User.ID, claudeCLI, "sonnet")
 	ae.runnerSeen(gw, true)
 
 	// Re-spend cursor, then verify a synthetic skip followed by

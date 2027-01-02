@@ -65,6 +65,7 @@ type Loaded struct {
 	ServiceFields int
 	ServiceMeths  int
 	TypeErrors    int
+	firstTypeErr  error
 }
 
 // Load type-checks the package in dir (as built for linux/amd64 without cgo,
@@ -81,13 +82,14 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 		t0 = time.Now()
 	}
 
-	out, err := goList(abs, "-json=ImportPath,GoFiles", ".")
+	out, err := goList(abs, "-json=ImportPath,GoFiles,Imports", ".")
 	if err != nil {
 		return nil, err
 	}
 	var info struct {
 		ImportPath string
 		GoFiles    []string
+		Imports    []string
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
@@ -99,14 +101,26 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 		return nil, fmt.Errorf("sizes: %w", err)
 	}
 
-	eout, err := goList(abs, "-export", "-deps", "-f", "{{.ImportPath}}|{{.Export}}", ".")
-	if err != nil {
-		return nil, err
-	}
+	// Only ask go list for export data of imported dependencies, never for "."
+	// itself: we parse and type-check the target package from source below, so
+	// compiling the target package would waste work on every edit to it.
 	exports := map[string]string{}
-	for _, ln := range strings.Split(strings.TrimSpace(string(eout)), "\n") {
-		if p, e, ok := strings.Cut(ln, "|"); ok && e != "" {
-			exports[p] = e
+	var imports []string
+	for _, p := range info.Imports {
+		if p != "C" {
+			imports = append(imports, p)
+		}
+	}
+	if len(imports) > 0 {
+		args := append([]string{"-export", "-deps", "-f", "{{.ImportPath}}|{{.Export}}", "--"}, imports...)
+		eout, err := goList(abs, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, ln := range strings.Split(strings.TrimSpace(string(eout)), "\n") {
+			if p, e, ok := strings.Cut(ln, "|"); ok && e != "" {
+				exports[p] = e
+			}
 		}
 	}
 	lap("export data")
@@ -139,6 +153,9 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 	ti := &types.Info{Uses: map[*ast.Ident]types.Object{}}
 	conf := types.Config{Importer: imp, Error: func(e error) {
 		ld.TypeErrors++
+		if ld.firstTypeErr == nil {
+			ld.firstTypeErr = e
+		}
 		if ld.TypeErrors <= 3 {
 			_, _ = fmt.Fprintln(log, "coremap: typecheck:", e)
 		}
@@ -160,23 +177,62 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 
 	owners := fieldOwners(pkg, files)
 	callees := calleePositions(files)
+	// Precompute file -> group once per file (instead of re-matching every glob
+	// in groups.txt on every identifier use) and cache declaration metadata per
+	// referenced object. Measured via `wp bench -n 5 --base origin/main` on
+	// TestNoNewUpwardReferences (2026-12-27): wall 19.3s -> 9.08s (53% faster,
+	// p=0.012), cpu 24.3s -> 14.4s (41% faster, p=0.012) (WP-2937).
+	fileGroup := make(map[string]string, len(ld.Files))
+	for _, f := range ld.Files {
+		fileGroup[f] = groups.Of(f)
+	}
+	baseNames := make(map[string]string, len(ld.Files))
+	baseOf := func(filename string) string {
+		if b, ok := baseNames[filename]; ok {
+			return b
+		}
+		b := filepath.Base(filename)
+		baseNames[filename] = b
+		return b
+	}
+	type declInfo struct {
+		sym   string
+		class string
+		file  string
+		line  int
+		group string
+		ok    bool
+	}
+	declCache := make(map[types.Object]declInfo)
 	for id, obj := range ti.Uses {
-		sym, class, ok := describe(pkg, obj, owners)
-		if !ok {
+		di, cached := declCache[obj]
+		if !cached {
+			sym, class, ok := describe(pkg, obj, owners)
+			if ok {
+				dp := fset.Position(obj.Pos())
+				df := baseOf(dp.Filename)
+				if tg, known := fileGroup[df]; known {
+					di = declInfo{sym: sym, class: class, file: df, line: dp.Line, group: tg, ok: true}
+				}
+			}
+			declCache[obj] = di
+		}
+		if !di.ok {
 			continue
 		}
-		rp, dp := fset.Position(id.Pos()), fset.Position(obj.Pos())
-		rf, df := filepath.Base(rp.Filename), filepath.Base(dp.Filename)
-		fg, tg := groups.Of(rf), groups.Of(df)
-		if _, known := ld.Lines[rf]; !known || fg == tg {
+		tf := fset.File(id.Pos())
+		if tf == nil {
 			continue
 		}
-		if _, known := ld.Lines[df]; !known {
+		rp := tf.Position(id.Pos())
+		rf := baseOf(rp.Filename)
+		fg, known := fileGroup[rf]
+		if !known || fg == di.group {
 			continue
 		}
-		ld.Refs = append(ld.Refs, Ref{FromGroup: fg, ToGroup: tg, File: rf, Line: rp.Line,
-			Symbol: sym, DeclFile: df, DeclLine: dp.Line, Class: class,
-			Call: callees[id.Pos()] && class != ClassType, col: rp.Column})
+		ld.Refs = append(ld.Refs, Ref{FromGroup: fg, ToGroup: di.group, File: rf, Line: rp.Line,
+			Symbol: di.sym, DeclFile: di.file, DeclLine: di.line, Class: di.class,
+			Call: callees[id.Pos()] && di.class != ClassType, col: rp.Column})
 	}
 	sort.Slice(ld.Refs, func(i, j int) bool {
 		a, b := ld.Refs[i], ld.Refs[j]

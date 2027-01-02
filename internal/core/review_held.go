@@ -1492,16 +1492,19 @@ func (s *Service) noAuditRunnerSince(ctx context.Context, userID, created int64)
 // roundHasFinishedAudit reports whether a review round already has a completed
 // reviewer audit so CLI-polled sessions can deliver its findings even if the
 // audit runner subsequently went offline.
+const roundHasFinishedAuditSQL = `SELECT EXISTS (
+	SELECT 1 FROM code_audits
+	WHERE (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?)) AND status = ?
+)`
+
 func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool {
 	if roundID == 0 {
 		return false
 	}
-	num := strconv.FormatInt(roundID, 10)
+	k1, k2, k3 := roundAuditKeys(roundID)
+	famLo, famHi := roundFamilyRange(roundID)
 	var exists bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits
-		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, roundHasFinishedAuditSQL, k1, k2, k3, famLo, famHi, AuditDone).Scan(&exists); err != nil {
 		s.log.WarnContext(ctx, "autopilot: check finished audit for round", "round", roundID, "err", err)
 	}
 	return exists

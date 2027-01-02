@@ -334,7 +334,16 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 	}
 	in := idList(len(ids))
 	// #nosec G202 -- in is placeholders only; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id, kind, bot, actor, count(*), max(created_at) FROM pr_events WHERE pr_id IN (`+in+`) GROUP BY pr_id, kind, bot, actor`, ids...)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.pr_id, e.kind, e.bot,
+		CASE WHEN fg.mirror_account != '' AND lower(fg.mirror_account) = lower(e.actor)
+			THEN CASE WHEN e.relayed_from NOT IN ('', 'mirror') THEN e.relay_author ELSE '' END
+			ELSE CASE WHEN e.relay_author != '' THEN e.relay_author ELSE e.actor END
+		END AS who,
+		count(*), max(e.created_at)
+		FROM pr_events e
+		JOIN pull_requests p ON p.id = e.pr_id
+		JOIN forges fg ON fg.id = p.forge_id
+		WHERE e.pr_id IN (`+in+`) GROUP BY e.pr_id, e.kind, e.bot, who`, ids...)
 	if err != nil {
 		return err
 	}
@@ -354,20 +363,20 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 		case "commented":
 			if bot {
 				p.Comments.Bots += n
-			} else {
+			} else if who != "" {
 				p.Comments.People += n
 			}
 		case "reviewed", "approved", "changes_requested":
 			if bot {
 				p.Reviews.Bots += n
-			} else {
+			} else if who != "" {
 				p.Reviews.People += n
-			}
-			if !bot && kind == "approved" && !slices.Contains(p.Approvals, who) {
-				p.Approvals = append(p.Approvals, who)
-			}
-			if !bot && kind == "changes_requested" {
-				p.ChangesRequested += n
+				if kind == "approved" && !slices.Contains(p.Approvals, who) {
+					p.Approvals = append(p.Approvals, who)
+				}
+				if kind == "changes_requested" {
+					p.ChangesRequested += n
+				}
 			}
 		}
 		if t := msTime(last); t.After(p.LastActivity) {
@@ -680,7 +689,7 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 		return nil, err
 	}
 
-	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, actor, bot, sha, url, body, created_at FROM pr_events WHERE pr_id = ? ORDER BY created_at, id LIMIT ?`, id, maxTimeline)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, actor, relay_author, relayed_from, bot, sha, url, body, created_at FROM pr_events WHERE pr_id = ? ORDER BY created_at, id LIMIT ?`, id, maxTimeline)
 	if err != nil {
 		return nil, err
 	}
@@ -694,13 +703,15 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 	}
 	for rows.Next() {
 		var it PRTimelineItem
+		var rawActor, relayAuthor, relayedFrom string
 		var at int64
-		if err := rows.Scan(&it.Kind, &it.Actor, &it.Bot, &it.SHA, &it.URL, &it.Body, &at); err != nil {
+		if err := rows.Scan(&it.Kind, &rawActor, &relayAuthor, &relayedFrom, &it.Bot, &it.SHA, &it.URL, &it.Body, &at); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		it.Actor = cmp(relayAuthor, rawActor)
 		it.At = msTime(at)
-		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.outside(ctx, s.db.R, it.Actor)) {
+		if it.Body != "" && actor.HidesDrafts() && (voice == nil || voice.screenStoredTimelineBody(ctx, s.db.R, rawActor, relayAuthor, relayedFrom, it.Body)) {
 			it.Body = ""
 		}
 		d.Timeline = append(d.Timeline, it)

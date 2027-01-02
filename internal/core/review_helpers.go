@@ -677,6 +677,20 @@ func (s *Service) panelOrder(ctx context.Context, checks []PanelCheck, round int
 // have a done answered run in an earlier round of the same run. Checking per
 // check (instead of all-or-nothing) ensures disabling one once-check does not
 // cause the remaining once-checks to re-run on every round (audit 2383.5).
+const (
+	onceHelpersRanInRunSQL = `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
+			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
+			OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
+		WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`
+	onceHelpersRanInLoopPrefixSQL = `SELECT DISTINCT h.check_name FROM work_log w CROSS JOIN code_audits a ON (a.request_key IN (
+			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
+			OR (a.request_key >= printf('review-round:%d:family:', w.id) AND a.request_key < printf('review-round:%d:family;', w.id)))
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
+		WHERE w.id IN `
+	onceHelpersRanInLoopSuffixSQL = ` AND h.check_name IN (SELECT value FROM json_each(?))`
+)
+
 func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (map[string]bool, error) {
 	ran := map[string]bool{}
 	var once []string
@@ -689,11 +703,7 @@ func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (ma
 	var rows *sql.Rows
 	var err error
 	if review.runID.Valid {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w JOIN code_audits a ON (a.request_key IN (
-				printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
-				OR a.request_key LIKE printf('review-round:%d:family:%%', w.id))
-			JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
-			WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`,
+		rows, err = s.db.R.QueryContext(ctx, onceHelpersRanInRunSQL,
 			review.runID.Int64, review.id, string(names))
 	} else if review.issueID == 0 && review.branch != "" {
 		loop, lerr := s.againLoopOf(ctx, review.id, 0)
@@ -701,11 +711,7 @@ func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (ma
 			return ran, lerr
 		}
 		// #nosec G202 -- loop.in is a list of row IDs read from the database
-		rows, err = s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w JOIN code_audits a ON (a.request_key IN (
-				printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
-				OR a.request_key LIKE printf('review-round:%d:family:%%', w.id))
-			JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
-			WHERE w.id IN `+loop.in+` AND h.check_name IN (SELECT value FROM json_each(?))`, string(names))
+		rows, err = s.db.R.QueryContext(ctx, onceHelpersRanInLoopPrefixSQL+loop.in+onceHelpersRanInLoopSuffixSQL, string(names))
 	} else {
 		return ran, nil
 	}
@@ -816,7 +822,7 @@ func (d *panelDeferrals) load(ctx context.Context) {
 	rows, err := d.q.QueryContext(ctx, `SELECT a.id, a.request_key FROM runner_jobs j
 		JOIN code_audits a ON a.job_id = j.id
 		WHERE j.state = 'running' AND j.cancel_requested = 0 AND coalesce(j.started_at, j.created_at) > ?
-			AND a.status = 'running' AND a.request_key LIKE 'review-round:%'
+			AND a.status = 'running' AND a.request_key >= 'review-round:' AND a.request_key < 'review-round;'
 			AND `+jobHasPanelSQL, cutoff)
 	if err != nil {
 		d.s.log.WarnContext(ctx, "read which sibling panels are running", "err", err)
@@ -837,12 +843,107 @@ func (d *panelDeferrals) load(ctx context.Context) {
 			d.holds[round] = append(d.holds[round], id)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		d.s.log.WarnContext(ctx, "read which sibling panels are running", "err", err)
+		d.holds = nil
+	}
 	_ = rows.Close()
 	for round := range d.holds {
-		if len(d.s.roundPanelRunsQ(ctx, d.q, round)) > 0 {
+		if d.s.hasRoundPanelRunsQ(ctx, d.q, round) {
 			delete(d.holds, round)
 		}
 	}
+}
+
+const (
+	jobPanelDeferredSQL = `SELECT EXISTS (
+		SELECT 1 FROM code_audits a
+		CROSS JOIN runner_jobs j ON j.id = a.job_id
+		WHERE (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+			AND a.id != ?
+			AND a.status = 'running'
+			AND j.state = 'running' AND j.cancel_requested = 0
+			AND coalesce(j.started_at, j.created_at) > ?
+			AND ` + jobHasPanelSQL + `
+	)`
+	hasRoundPanelRunsSQL = `SELECT EXISTS (
+		SELECT 1 FROM code_audits a
+		CROSS JOIN audit_helper_runs h ON h.audit_id = a.id
+		WHERE (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?))
+			AND h.state = 'done'
+			AND h.check_name NOT IN (?, ?)
+			AND h.answered = 0
+			AND h.from_sha != '' AND h.to_sha != ''
+	)`
+	roundPanelAuditsSQL = `SELECT id, key, status, job_state FROM (
+		SELECT a.id AS id, a.request_key AS key, a.status AS status,
+			CASE WHEN j.id IS NULL OR (a.status = ? AND j.state NOT IN ('queued', 'running')) THEN '' ELSE j.state END AS job_state,
+			a.helpers AS asked, j.input AS input
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?)) AND a.id != ?
+	) WHERE coalesce(CASE WHEN job_state = '' THEN json_extract(nullif(asked, ''), '$.panel') ELSE json_extract(input, '$.helpers.panel') END, '') NOT IN ('', '[]')
+	ORDER BY id`
+	settleRoundSiblingsSQL = `SELECT a.id, a.job_id FROM code_audits a CROSS JOIN runner_jobs j ON j.id = a.job_id
+		WHERE (a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?)) AND a.id != ? AND a.status = ? AND j.state IN ('done', 'failed', 'cancelled', 'expired') ORDER BY a.id`
+	roundRunsSQL                  = `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) OR (a.request_key >= ? AND a.request_key < ?) ORDER BY a.id`
+	roundHasActiveModelSiblingSQL = `SELECT model, models, slot, coalesce(to_sha, '') FROM code_audits
+		WHERE id != ? AND status IN ('queued','running')
+		  AND (request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`
+)
+
+// hasRoundPanelRunsQ reports whether round has at least one reusable finished
+// panel run (done, non-verify/combine, unanswered, with a commit range),
+// equivalent to len(roundPanelRunsQ(ctx, q, round)) > 0 without decoding JSON
+// lead blobs (WP-2874).
+func (s *Service) hasRoundPanelRunsQ(ctx context.Context, q queryer, round int64) bool {
+	k1, k2, k3 := roundAuditKeys(round)
+	famLo, famHi := roundFamilyRange(round)
+	var exists bool
+	if err := q.QueryRowContext(ctx, hasRoundPanelRunsSQL,
+		k1, k2, k3, famLo, famHi, helperVerify, helperCombine).Scan(&exists); err != nil {
+		return false
+	}
+	return exists
+}
+
+// jobPanelDeferredQ reports whether queued job jobID is a review-round audit
+// with a panel that must defer because a sibling audit of the SAME round is
+// currently running its panel (and no finished panel runs exist yet). Unlike
+// panelDeferrals.load, it inspects only jobID and its single round via
+// code_audits_request_key so claimRunnerJob's single-writer transaction never
+// scans all running jobs or all active rounds in the database (WP-2874).
+func (s *Service) jobPanelDeferredQ(ctx context.Context, q queryer, jobID int64) bool {
+	var kind, source, key string
+	var auditID, createdAt int64
+	var hasPanel bool
+	err := q.QueryRowContext(ctx, `SELECT j.kind, j.source, j.source_id, j.created_at, coalesce(a.request_key, ''),
+		`+jobHasPanelSQL+`
+		FROM runner_jobs j
+		LEFT JOIN code_audits a ON a.id = j.source_id
+		WHERE j.id = ? AND j.state = 'queued'`, jobID).Scan(&kind, &source, &auditID, &createdAt, &key, &hasPanel)
+	if err != nil || kind != JobAudit || source != auditSource || auditID == 0 || !hasPanel {
+		return false
+	}
+	if createdAt > 0 && s.nowMS()-createdAt >= siblingPanelDeferWindow.Milliseconds() {
+		return false
+	}
+	round := roundOfKey(key)
+	if round == 0 {
+		return false
+	}
+	cutoff := s.nowMS() - siblingPanelDeferWindow.Milliseconds()
+	k1, k2, k3 := roundAuditKeys(round)
+	famLo, famHi := roundFamilyRange(round)
+	var held bool
+	if err := q.QueryRowContext(ctx, jobPanelDeferredSQL,
+		k1, k2, k3, famLo, famHi, auditID, cutoff).Scan(&held); err != nil {
+		s.log.WarnContext(ctx, "read whether sibling panel is running for round", "round", round, "job", jobID, "err", err)
+		return false
+	}
+	if !held {
+		return false
+	}
+	return !s.hasRoundPanelRunsQ(ctx, q, round)
 }
 
 // defers reports whether queued job jobID is a reviewer audit with a panel,
@@ -882,21 +983,15 @@ func (p panelAudit) live() bool { return p.status == AuditQueued || p.status == 
 
 // roundPanelAuditsQ are the round's audits that have its Haiku panel, oldest
 // first, without the audit except. What a job ran is read from the input its
-// claim recorded (applyPriorPanelQ), so an audit whose job a runner took
-// without the panel isn't one, whatever the audit asked for. An audit between
-// attempts counts by what it asks for: its next job starts with that. Both
-// rules on who holds the panel read this one list: the claim's
+// claim recorded (stripPanelIfHeldElsewhereQ), so an audit whose job a runner
+// took without the panel isn't one, whatever the audit asked for. An audit
+// between attempts counts by what it asks for: its next job starts with that.
+// Both rules on who holds the panel read this one list: the claim's
 // (roundPanelHeldElsewhereQ) and, after it, the round's (panelHolder).
 func (s *Service) roundPanelAuditsQ(ctx context.Context, q queryer, round, except int64) ([]panelAudit, error) {
-	rows, err := q.QueryContext(ctx, `SELECT id, key, status, job_state FROM (
-		SELECT a.id AS id, a.request_key AS key, a.status AS status,
-			CASE WHEN j.id IS NULL OR (a.status = ? AND j.state NOT IN ('queued', 'running')) THEN '' ELSE j.state END AS job_state,
-			a.helpers AS asked, j.input AS input
-		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ?
-	) WHERE coalesce(CASE WHEN job_state = '' THEN json_extract(nullif(asked, ''), '$.panel') ELSE json_extract(input, '$.helpers.panel') END, '') NOT IN ('', '[]')
-	ORDER BY id`, AuditQueued,
-		fmt.Sprintf(reviewAuditKey, round), fmt.Sprintf(reviewerAuditKey, round), fmt.Sprintf(reviewOtherAuditKey, round), roundFamilyPrefix(round), except)
+	k1, k2, k3 := roundAuditKeys(round)
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := q.QueryContext(ctx, roundPanelAuditsSQL, AuditQueued, k1, k2, k3, famLo, famHi, except)
 	if err != nil {
 		return nil, err
 	}
@@ -941,13 +1036,13 @@ func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, audit
 	if round == 0 {
 		return false, nil
 	}
-	others, err := s.roundPanelAuditsQ(ctx, q, round, auditID)
-	if err != nil {
-		return false, err
-	}
 	reviewer := fmt.Sprintf(reviewerAuditKey, round)
 	if key != fmt.Sprintf(reviewAuditKey, round) && key != fmt.Sprintf(reviewOtherAuditKey, round) {
 		return false, nil
+	}
+	others, err := s.roundPanelAuditsQ(ctx, q, round, auditID)
+	if err != nil {
+		return false, err
 	}
 	return slices.ContainsFunc(others, func(p panelAudit) bool {
 		return p.key == reviewer && p.live() && p.jobState == "queued"
@@ -1139,10 +1234,10 @@ func (s *Service) settleRoundSiblings(ctx context.Context, auditID int64) {
 	if round == 0 {
 		return
 	}
-	num := strconv.FormatInt(round, 10)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.job_id FROM code_audits a JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND a.status = ? AND j.state IN ('done', 'failed', 'cancelled', 'expired') ORDER BY a.id`,
-		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, AuditRunning)
+	k1, k2, k3 := roundAuditKeys(round)
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := s.db.R.QueryContext(ctx, settleRoundSiblingsSQL,
+		k1, k2, k3, famLo, famHi, auditID, AuditRunning)
 	if err != nil {
 		return
 	}
@@ -1175,9 +1270,9 @@ func (s *Service) roundRuns(ctx context.Context, round int64) (runs []roundRun, 
 }
 
 func (s *Service) roundRunsQ(ctx context.Context, q queryer, round int64) (runs []roundRun, from, to string) {
-	num := strconv.FormatInt(round, 10)
-	rows, err := q.QueryContext(ctx, `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) OR a.request_key LIKE ? ORDER BY a.id`,
-		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round))
+	k1, k2, k3 := roundAuditKeys(round)
+	famLo, famHi := roundFamilyRange(round)
+	rows, err := q.QueryContext(ctx, roundRunsSQL, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		return nil, "", ""
 	}
@@ -1337,10 +1432,9 @@ func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, 
 		}
 	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot, coalesce(to_sha, '') FROM code_audits
-		WHERE id != ? AND status IN ('queued','running')
-		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
+	famLo, famHi := roundFamilyRange(roundID)
+	rows, err := s.db.R.QueryContext(ctx, roundHasActiveModelSiblingSQL,
+		a.ID, k1, k2, k3, famLo, famHi)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "check active sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)
@@ -2289,6 +2383,7 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 				continue
 			}
 			k1, k2, k3 := roundAuditKeys(round)
+			famLo, famHi := roundFamilyRange(round)
 			var existingSessions string
 			_ = t.QueryRowContext(ctx, `SELECT coalesce(session_ids, '[]') FROM audit_helper_runs WHERE id = ?`, r.Row).Scan(&existingSessions)
 			var mergedSessions []string
@@ -2303,12 +2398,12 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 				cache_read_tokens = cache_read_tokens + ?, cache_write_5m_tokens = cache_write_5m_tokens + ?,
 				cache_write_1h_tokens = cache_write_1h_tokens + ?, llm_calls = llm_calls + ?,
 				det_skipped = det_skipped + ?, session_ids = ?
-				WHERE id = ? AND audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+				WHERE id = ? AND audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR (request_key >= ? AND request_key < ?))`,
 				answered, asJSON(r.Leads), answered, asJSON(r.Cut), answered, r.Dropped, max(r.CostUSD, 0), answered,
 				max(r.InputTokens, 0), max(r.OutputTokens, 0), max(r.CacheReadTokens, 0),
 				max(r.CacheWrite5mTokens, 0), max(r.CacheWrite1hTokens, 0), max(r.LLMCalls, 0),
 				max(r.DetSkipped, 0), asSessionsJSON(mergedSessions),
-				r.Row, k1, k2, k3, roundFamilyPrefix(round))
+				r.Row, k1, k2, k3, famLo, famHi)
 			if err != nil {
 				return err
 			}

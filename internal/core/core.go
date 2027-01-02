@@ -236,6 +236,13 @@ type Service struct {
 	gwHealth                gatewayHealth
 	staleChecksRead         sync.Map
 
+	// auditLandingCache caches recent finished audit durations per CLI for
+	// auditLandingChance (WP-2888), invalidated on finished audit jobs.
+	auditLandingMu      sync.Mutex
+	auditLandingCache   map[string]auditLandingSample
+	auditLandingGen     uint64
+	onAuditLandingQuery func() // test seam run after DB read and before cache store
+
 	footprintUnknown sync.Map
 
 	baseMerged               sync.Map
@@ -263,7 +270,7 @@ type Service struct {
 	verifiedCarries      sync.Map     // "prID:headSHA:fromSHA:storedHash" -> positively verified legitimate carry (invalidateFalseCarry)
 	verifiedCarriesCount atomic.Int64 // bounded cap for verifiedCarries
 
-	bg sync.WaitGroup
+	bg bgGroup
 
 	assistants assistantClients
 
@@ -605,11 +612,12 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 // SetClock replaces the clock; for tests.
 func (s *Service) SetClock(f func() time.Time) { s.k.SetClock(f) }
 
-// Close stops queued background work (AI estimates); in-flight deliveries
-// still finish, so call Wait after it.
+// Close stops queued background work (AI estimates) and pending ship-wait
+// timers; in-flight deliveries still finish, so call Wait after it.
 func (s *Service) Close() {
 	s.jobs.stop()
 	s.bgCancel()
+	s.shipWaits.close()
 }
 
 // Wait blocks until background deliveries finish.
@@ -628,6 +636,51 @@ func (s *Service) BaseURL() string { return strings.TrimRight(s.cfg.BaseURL, "/"
 func (s *Service) now() time.Time { return s.k.Now() }
 
 func (s *Service) nowMS() int64 { return s.k.NowMS() }
+
+// bgGroup tracks background goroutines for Service. Unlike sync.WaitGroup,
+// Add(1) from zero is safe concurrently with Wait so timer callbacks and
+// concurrent request handlers can start background work while Wait runs
+// without triggering a WaitGroup Add/Wait data race (WP-2639).
+type bgGroup struct {
+	mu     sync.Mutex
+	n      int
+	ch     chan struct{} // non-nil while n > 0; closed when n returns to 0
+	onWait func()        // test seam: called just before blocking in Wait
+}
+
+func (g *bgGroup) Add(delta int) {
+	g.mu.Lock()
+	if g.n == 0 && delta > 0 {
+		g.ch = make(chan struct{})
+	}
+	g.n += delta
+	if g.n < 0 {
+		g.mu.Unlock()
+		panic("core: negative bgGroup counter")
+	}
+	if g.n == 0 && g.ch != nil {
+		close(g.ch)
+		g.ch = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *bgGroup) Done() { g.Add(-1) }
+
+func (g *bgGroup) Wait() {
+	for {
+		g.mu.Lock()
+		ch, onWait := g.ch, g.onWait
+		g.mu.Unlock()
+		if ch == nil {
+			return
+		}
+		if onWait != nil {
+			onWait()
+		}
+		<-ch
+	}
+}
 
 func (s *Service) goBG(f func()) {
 	s.bg.Add(1)
@@ -690,13 +743,13 @@ const escapeMachinePlacesSQL = `SELECT s.pid, s.repo, s.cwd
 	FROM (
 		SELECT project_id AS pid, repo, cwd, last_seen_at
 		FROM agent_sessions
-		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND lower(machine) = lower(?) AND project_id IS NOT NULL
+		WHERE user_id = ? AND worktree = 0 AND cwd != '' AND machine = ? COLLATE NOCASE AND project_id IS NOT NULL
 		UNION ALL
 		SELECT i.project_id AS pid, y.repo, y.cwd, y.last_seen_at
 		FROM agent_sessions y
 		JOIN agent_runs r ON r.session_id = y.id
 		JOIN issues i ON i.id = r.issue_id
-		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND lower(y.machine) = lower(?)
+		WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != '' AND y.machine = ? COLLATE NOCASE
 	) s
 	GROUP BY s.pid, lower(s.repo), s.cwd
 	ORDER BY max(s.last_seen_at) DESC

@@ -113,6 +113,9 @@ func TestRelayedVerdictReplies(t *testing.T) {
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'mirror', NULL)`, be.f.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id) VALUES (?, 'octo', ?)`, be.f.ID, be.admin.User.ID); err != nil {
+		t.Fatal(err)
+	}
 	be.sg.setNotes(
 		PRNote{ID: "702", Kind: "comment", Author: "mirror", Body: crReview, At: at},
 		PRNote{ID: "703", Kind: "comment", Author: "mirror", Body: crLine, At: at},

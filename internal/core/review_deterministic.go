@@ -27,42 +27,155 @@ type PreflightShipInput struct {
 	Change  *ChangeFacts `json:"change"`
 }
 
-// PreflightShip runs the resolved 3-tier deterministic pre-ship gates without
-// recording check_runs (OpenPullRequest records the authoritative run).
-func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightShipInput) (*pipeline.DeterministicReport, error) {
+// ShipBaseSyncInput is what wp ship sends before mutating HEAD to check
+// whether the branch has an existing PR base or an active/completed pre-PR
+// review round that locks headSHA.
+type ShipBaseSyncInput struct {
+	Project string `json:"project"`
+	Repo    string `json:"repo"`
+	Head    string `json:"head"`
+	HeadSHA string `json:"head_sha"`
+}
+
+// ShipBaseSyncInfo reports server-side base-sync eligibility for wp ship.
+type ShipBaseSyncInfo struct {
+	ExistingBase string `json:"existing_base,omitempty"`
+	SkipBaseSync bool   `json:"skip_base_sync,omitempty"`
+}
+
+// ShipBaseSync resolves whether wp ship may auto-merge base into headSHA and
+// which base branch an existing open PR for head already targets, without
+// evaluating quality gates (which run after any clean base merge).
+func (s *Service) ShipBaseSync(ctx context.Context, actor *Actor, in ShipBaseSyncInput) (*ShipBaseSyncInfo, error) {
+	_, repo, forgeID, err := s.resolveShipPreflightRepo(ctx, actor, in.Project, in.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return s.shipBaseSyncInfo(ctx, forgeID, repo, in.Head, in.HeadSHA), nil
+}
+
+func (s *Service) resolveShipPreflightRepo(ctx context.Context, actor *Actor, projectRef, rawRepo string) (*Project, string, int64, error) {
 	if actor == nil || actor.User == nil {
-		return nil, ErrUnauthorized
+		return nil, "", 0, ErrUnauthorized
 	}
 	if err := actor.Need(PermPullsWrite); err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
-	p, err := s.projectByRef(ctx, s.db.R, in.Project)
+	p, err := s.projectByRef(ctx, s.db.R, projectRef)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
-	repo := strings.TrimSpace(in.Repo)
+	repo := strings.TrimSpace(rawRepo)
 	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
+	var forgeID int64
 	if repo == "" {
 		if len(repos) == 1 {
 			repo = repos[0].Repo
+			forgeID = repos[0].ForgeID
 		}
 	} else {
 		matched := ""
 		for _, r := range repos {
 			if strings.EqualFold(r.Repo, repo) {
 				matched = r.Repo
+				forgeID = r.ForgeID
 				break
 			}
 		}
 		repo = matched
 	}
-	return s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
+	return p, repo, forgeID, nil
+}
+
+func (s *Service) shipBaseSyncInfo(ctx context.Context, forgeID int64, repo, head, headSHA string) *ShipBaseSyncInfo {
+	info := &ShipBaseSyncInfo{}
+	headBranch := strings.TrimSpace(head)
+	if repo == "" || headBranch == "" {
+		return info
+	}
+	if forgeID > 0 {
+		var existingBase string
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT base_ref FROM pull_requests
+			WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft')
+			  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+			ORDER BY id DESC LIMIT 1`, forgeID, repo, headBranch).Scan(&existingBase); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) && readFault(qerr) {
+			s.log.WarnContext(ctx, "read existing pull request base for preflight", "repo", repo, "head", headBranch, "err", qerr)
+		}
+		info.ExistingBase = strings.TrimSpace(existingBase)
+	}
+	info.SkipBaseSync = s.reviewLocksHeadForBaseSync(ctx, repo, headBranch, headSHA)
+	return info
+}
+
+// PreflightShip runs the resolved 3-tier deterministic pre-ship gates without
+// recording check_runs (OpenPullRequest records the authoritative run).
+func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightShipInput) (*pipeline.DeterministicReport, error) {
+	p, repo, forgeID, err := s.resolveShipPreflightRepo(ctx, actor, in.Project, in.Repo)
+	if err != nil {
+		return nil, err
+	}
+	rep, err := s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
+	if err != nil {
+		return nil, err
+	}
+	if rep != nil {
+		syncInfo := s.shipBaseSyncInfo(ctx, forgeID, repo, in.Head, in.HeadSHA)
+		rep.ExistingBase = syncInfo.ExistingBase
+		rep.SkipBaseSync = syncInfo.SkipBaseSync
+	}
+	return rep, nil
+}
+
+// reviewLocksHeadForBaseSync reports whether repo/branch has a non-closed
+// pre-PR review round that owns or has already reviewed headSHA (or is still
+// pending/running on this branch), so wp ship / wp pr open must not auto-merge
+// base and move the reviewed head before posting OpenPullRequest.
+func (s *Service) reviewLocksHeadForBaseSync(ctx context.Context, repo, branch, headSHA string) bool {
+	if repo == "" || branch == "" {
+		return false
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	var found int
+	err := s.db.R.QueryRowContext(ctx, `SELECT 1 FROM work_log w
+		WHERE w.kind = 'review'
+		  AND w.state IN ('pending', 'running', 'done')
+		  AND w.before_pr != ''
+		  AND json_valid(w.before_pr)
+		  AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE
+		  AND `+roundBranchSQL("w")+` = ?
+		  AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		  AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pull_requests p
+		      WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
+		        AND p.head_ref = ?
+		        AND p.state IN ('merged', 'closed')
+		        AND p.updated_at >= w.created_at
+		  )
+		  AND (
+		      (w.state IN ('pending', 'running') AND (? = '' OR coalesce(json_extract(w.before_pr, '$.head_sha'), '') = '' OR lower(json_extract(w.before_pr, '$.head_sha')) = lower(?)))
+		      OR (? != '' AND (
+		          lower(coalesce(json_extract(w.before_pr, '$.head_sha'), '')) = lower(?)
+		          OR lower(coalesce(json_extract(w.before_pr, '$.decided_head_sha'), '')) = lower(?)
+		          OR EXISTS (SELECT 1 FROM code_audits a WHERE `+reviewRoundKeyMatchSQL+` AND a.to_sha != '' AND lower(a.to_sha) = lower(?))
+		      ))
+		  )
+		LIMIT 1`,
+		repo, branch, branch, headSHA, headSHA, headSHA, headSHA, headSHA, headSHA).Scan(&found)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && readFault(err) {
+			s.log.WarnContext(ctx, "read active review round for preflight", "repo", repo, "head", branch, "err", err)
+			return true
+		}
+		return false
+	}
+	return found == 1
 }
 
 // evalShipDeterministic evaluates all configured deterministic pre-ship gates

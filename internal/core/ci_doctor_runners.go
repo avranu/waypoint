@@ -16,7 +16,12 @@ const (
 	doctorSlowRuns    = 5
 	doctorSlowFactor  = 1.6
 	doctorSlowMargin  = 60.0
-	doctorTimeLimits  = 24 * time.Hour
+	// doctorSlowOutlierRatio controls when a multi-job host_slow headline adds
+	// "(median; up to X.Xx)" — only when the slowest single job is at least
+	// 25% above the host's median ratio so near-uniform ratios stay concise
+	// while outlier jobs are clearly distinguished from typical slowness.
+	doctorSlowOutlierRatio = 1.25
+	doctorTimeLimits       = 24 * time.Hour
 )
 
 // ciHostRun is a job a host ran, as it reported; ended is 0 while it runs,
@@ -133,14 +138,14 @@ func noProgressFindings(runs []ciHostRun, hosts map[int64][]CIHost, pool CIDocto
 				Title:  fmt.Sprintf("CI host %s has made no progress: %d job%s running, the oldest for %s, and none has ended in over %s", h.Name, len(list), plural(len(list)), ShortDuration(oldest), ShortDuration(doctorNoProgress)),
 				Detail: detail + ". Every one has run far longer than that job usually takes.",
 				Next:   "wp ci status -v; a host needs a person or a single-purpose tool, so file a draft task for the project that owns it",
-				key:    "host_no_progress:" + k.host})
+				Key:    fmt.Sprintf("host_no_progress:%d:%s", forge, k.host)})
 		}
 	}
 	if pool.Waiting > 0 && time.Duration(pool.OldestWait)*time.Second >= doctorNoProgress && poolEnd > 0 && now.Sub(msTime(poolEnd)) >= doctorNoProgress {
 		out = append(out, CIFinding{Level: "problem", Kind: "pool_no_progress",
 			Title: fmt.Sprintf("The CI pool has made no progress: %d job%s waiting, the oldest for %s, and no job has ended anywhere for %s", pool.Waiting, plural(pool.Waiting), ShortDuration(secs(float64(pool.OldestWait))), ShortDuration(now.Sub(msTime(poolEnd)))),
 			Next:  "wp ci status -v",
-			key:   "pool_no_progress"})
+			Key:   "pool_no_progress"})
 	}
 	return out
 }
@@ -216,10 +221,20 @@ func slowHostFindings(runs []ciHostRun, show func(int64, string) bool) []CIFindi
 			}
 			lines = append(lines, l.text)
 		}
-		out = append(out, CIFinding{Level: "warn", Kind: "host_slow",
-			Title:  fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than the other hosts", host, len(list), plural(len(list)), list[0].ratio),
-			Detail: strings.Join(lines, "\n") + "\nA job near its time limit fails here and passes elsewhere.",
-			Next:   "file a draft task for the project that owns the host", key: "host_slow:" + strings.ToLower(host)})
+		ratios := make([]float64, len(list))
+		for i, l := range list {
+			ratios[i] = l.ratio
+		}
+		medRatio := percentile(ratios, 50)
+		maxRatio := list[0].ratio
+		title := fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than other hosts", host, len(list), plural(len(list)), medRatio)
+		if len(list) > 1 && maxRatio >= medRatio*doctorSlowOutlierRatio {
+			title = fmt.Sprintf("CI host %s runs %d job%s %.1f times slower than other hosts (median; up to %.1fx)", host, len(list), plural(len(list)), medRatio, maxRatio)
+		}
+		out = append(out, CIFinding{Level: "info", Kind: "host_slow",
+			Title:  title,
+			Detail: strings.Join(lines, "\n") + "\nHost speed differences are secondary unless jobs are timing out on this host or the runner pool is saturated; check PR flow and pipeline stages before treating host speed as the bottleneck.",
+			Key:    "host_slow:" + strings.ToLower(host)})
 	}
 	return out
 }
@@ -299,7 +314,7 @@ func (s *Service) timeLimitFindings(ctx context.Context, now time.Time, show fun
 		}
 		out = append(out, CIFinding{Level: "warn", Kind: "job_time_limit", Repo: g.repo,
 			Title:  fmt.Sprintf("%s %s hit its time limit %d time%s in the last day", g.repo, g.name, g.n, plural(g.n)),
-			Detail: detail, URL: g.url, key: "job_time_limit:" + k})
+			Detail: detail, URL: g.url, Key: "job_time_limit:" + k})
 	}
 	return out, nil
 }
@@ -316,7 +331,7 @@ const (
 // ciNotifyKinds are the findings worth a notification: a CI job or line
 // that won't move by itself, or a host that is unfit. The rest wait on the
 // board and `wp ci doctor`.
-var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true, "gateway_audit_stalled": true}
+var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true, "gateway_audit_stalled": true, "urgent_lane_missed": true}
 
 // SweepCIHealth reads the doctor's findings on a clock and tells the admins
 // about the ones nobody would otherwise notice (WP-838).
@@ -343,7 +358,7 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 	}
 	var due []CIFinding
 	for _, f := range d.Findings {
-		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress") {
+		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress" || f.Kind == "urgent_lane_missed") {
 			continue
 		}
 		if f.Level == "problem" && ciNotifyKinds[f.Kind] {
@@ -356,7 +371,7 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 			for _, h := range hosts[forge] {
 				if h.Health == "stale" && now.Sub(h.ReportedAt) >= ciHostSilent {
 					due = append(due, CIFinding{Kind: "host_silent", Title: "CI host " + h.Name + " has stopped reporting: " + h.Why,
-						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", key: "host_silent:" + strings.ToLower(h.Name)})
+						Detail: "Its reporter or the host is down, and the pool leaves it out until it reports again.", Key: fmt.Sprintf("host_silent:%d:%s", forge, strings.ToLower(h.Name))})
 				}
 			}
 		}
@@ -385,7 +400,7 @@ func (s *Service) notifyCIHealth(ctx context.Context, admins []int64, due []CIFi
 	rows.Close()
 	seen := map[string]bool{}
 	for _, f := range due {
-		k := ciNotifiedKey + stringOr(f.key, f.Kind+"|"+f.Repo+"|"+f.Title)
+		k := ciNotifiedKey + stringOr(f.Key, f.Kind+"|"+f.Repo+"|"+f.Title)
 		seen[k] = true
 		if at, ok := last[k]; ok && now.Sub(msTime(at)) < ciNotifyEvery {
 			continue

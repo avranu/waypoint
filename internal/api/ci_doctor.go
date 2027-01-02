@@ -144,7 +144,7 @@ func ciDoctorText(d *core.CIDoctor, repo string, verbose bool) string {
 			}
 		}
 		if st := l.Stacks; st.Tried > 0 {
-			fmt.Fprintf(&o, "  stacked places 6h: %d, %d passed, %s", st.Tried, st.Passed, core.StackFates(st))
+			fmt.Fprintf(&o, "  merge-queue candidates 6h: %d, %d passed, %s", st.Tried, st.Passed, core.StackFates(st))
 			if st.Running > 0 {
 				fmt.Fprintf(&o, ", %d running", st.Running)
 			}
@@ -263,6 +263,58 @@ func ciDoctorText(d *core.CIDoctor, repo string, verbose bool) string {
 		}
 	}
 
+	var pipe []core.CIPipelineHealth
+	for _, p := range d.Pipeline {
+		if match(p.Repo) {
+			pipe = append(pipe, p)
+		}
+	}
+	if len(pipe) > 0 {
+		o.WriteString("\nPipeline health (open PR stacking [all open], candidate yield & babysit rounds [7d]):\n")
+		for _, p := range pipe {
+			fmt.Fprintf(&o, "  %s:", p.Repo)
+			var parts []string
+			if p.OpenPRs > 0 {
+				s := fmt.Sprintf("%d/%d open PRs git-stacked", p.StackedPRs, p.OpenPRs)
+				if p.StackedPRs > 0 {
+					s += fmt.Sprintf(" (max depth %d", p.MaxStackDepth)
+					if p.OpenHoursTotal > 0 {
+						s += fmt.Sprintf(", %.0f%% open hours", 100*p.OpenHoursStacked/p.OpenHoursTotal)
+					}
+					if p.OpenPushesTotal > 0 {
+						s += fmt.Sprintf(", %d%% pushes", 100*p.OpenPushesStacked/p.OpenPushesTotal)
+					}
+					if p.StackedBlockedByParent > 0 {
+						s += fmt.Sprintf(", %d behind unsettled parent", p.StackedBlockedByParent)
+					}
+					s += ")"
+				}
+				parts = append(parts, s)
+			}
+			if p.CandEnded > 0 {
+				s := fmt.Sprintf("merge-queue candidates %d/%d merged on (%d%%)", p.CandMergedOn, p.CandEnded, 100*p.CandMergedOn/p.CandEnded)
+				if p.CandBatchEnded > 0 {
+					s += fmt.Sprintf(" [batches %d/%d]", p.CandBatchMergedOn, p.CandBatchEnded)
+				}
+				if p.TopCancelReason != "" {
+					s += fmt.Sprintf(", top cancel: %s (%d)", p.TopCancelReason, p.TopCancelCount)
+				}
+				parts = append(parts, s)
+			}
+			if p.RoundsTotal > 0 {
+				s := fmt.Sprintf("%d babysit rounds", p.RoundsTotal)
+				if p.RoundsClassed > 0 {
+					s += fmt.Sprintf(" (%d%% nothing pushed, %d%% repeat, %d%% caused by last)",
+						100*p.RoundsNothingPushed/p.RoundsClassed,
+						100*p.RoundsRepeat/p.RoundsClassed,
+						100*p.RoundsCausedByLast/p.RoundsClassed)
+				}
+				parts = append(parts, s)
+			}
+			fmt.Fprintf(&o, " %s\n", strings.Join(parts, "; "))
+		}
+	}
+
 	o.WriteString("\nArmed pull requests that work on CI:\n")
 	n := 0
 	for _, w := range d.CIWork {
@@ -289,6 +341,9 @@ func ciDoctorText(d *core.CIDoctor, repo string, verbose bool) string {
 	if hidden {
 		o.WriteString("\nMore detail: -v\n")
 	}
+	o.WriteString("\nNote: wp ci doctor is a rule-based snapshot of merge-line, runner, and pipeline heuristics — not an exhaustive root-cause diagnosis. " +
+		"Treat individual warnings (especially secondary host-speed info) as leads to verify, not automatic top priorities. " +
+		"For end-to-end bottleneck analysis, also inspect where PR wall-clock time actually goes: `wp pr flow`, `wp report ci line`, `wp pr rounds`, and `wp report ai`.\n")
 	return o.String()
 }
 

@@ -10,7 +10,7 @@ declare -A seconds=(
   [cmd/waypoint-sandboxd]=5
   [cmd/wplint]=5
   [internal/api]=205
-  [internal/cilint]=45
+  [internal/cilint]=65
   [internal/codeindex]=75
   [internal/core/email]=5
   [internal/core/email/emailtest]=5
@@ -22,11 +22,12 @@ declare -A seconds=(
   [internal/core/quota]=5
   [internal/core/searchquery]=5
   [internal/core/stages]=5
-  [internal/core/strength]=5
-  [internal/core/udiff]=45
+  [internal/core/strength]=15
+  [internal/core/transcriptreview]=15
+  [internal/core/udiff]=55
   [internal/core/users]=5
-  [internal/coremap]=5
-  [internal/db]=50
+  [internal/coremap]=55
+  [internal/db]=155
   [internal/depage]=5
   [internal/harness]=5
   [internal/hermes]=5
@@ -185,7 +186,11 @@ trap cleanup EXIT
 # shellcheck disable=SC2329 # invoked by pool_run helpers below
 flags() {
   if [ -n "${EVIDENCE:-}" ]; then
-    echo -json "-coverprofile=$tmp/$1.cov"
+    if [ -n "${NO_COVER:-}" ]; then
+      echo -json
+    else
+      echo -json "-coverprofile=$tmp/$1.cov"
+    fi
   fi
 }
 
@@ -269,7 +274,7 @@ for idx in "${!argv[@]}"; do
     ;;
   esac
 done
-if [ -n "${EVIDENCE:-}" ] && [ "$has_cover" -eq 0 ]; then
+if [ -n "${EVIDENCE:-}" ] && [ "$has_cover" -eq 0 ] && [ -z "${NO_COVER:-}" ]; then
   build_flags+=(-cover)
 fi
 if [ "$has_timeout" -eq 0 ]; then
@@ -352,7 +357,11 @@ pool_drain() {
 run_chunk() {
   local pkg_dir=$1 bin=$2 pat=$3 out=$4 cov=$5 ok_mark=$6 c_rc=0
   if [ -n "${EVIDENCE:-}" ]; then
-    (cd "$pkg_dir" && go tool test2json -p "$mod/$pkg_dir" -t "$bin" -test.paniconexit0 -test.v=test2json "-test.coverprofile=$cov" ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
+    local -a cov_flag=()
+    if [ -z "${NO_COVER:-}" ]; then
+      cov_flag=("-test.coverprofile=$cov")
+    fi
+    (cd "$pkg_dir" && go tool test2json -p "$mod/$pkg_dir" -t "$bin" -test.paniconexit0 -test.v=test2json ${cov_flag[@]+"${cov_flag[@]}"} ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
   else
     (cd "$pkg_dir" && "$bin" -test.paniconexit0 ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
   fi

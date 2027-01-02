@@ -1,6 +1,7 @@
 package wplint
 
 import (
+	"go/ast"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +26,7 @@ var CoreLayers = &analysis.Analyzer{
 // may import those before it. Those with a line in internal/coremap/groups.txt
 // are in its relative order; the others' places are kept here alone
 // (TestCoreOrderMatchesCoremapGroups).
-var coreOrder = []string{"numbering", "strength", "modelselect", "auditreject", "udiff", "meaning", "egress", "users", "bugreports", "project", "email", "escape", "views", "slot", "pipeline", "decide", "alignment"}
+var coreOrder = []string{"numbering", "strength", "modelselect", "auditreject", "withdrawassess", "udiff", "meaning", "egress", "users", "bugreports", "project", "email", "escape", "views", "slot", "pipeline", "decide", "alignment"}
 
 // coreDomain is the domain of a package path under internal/core ("pr" for
 // …/internal/core/pr/sub), or "" for package core and anything elsewhere.
@@ -48,7 +49,7 @@ func runCoreLayers(pass *analysis.Pass) (any, error) {
 	dom := coreDomain(self)
 	at := slices.Index(coreOrder, dom)
 	r := newReporter(pass)
-	for _, f := range pass.Files {
+	checkFile := func(f *ast.File) {
 		for _, imp := range f.Imports {
 			p, _ := strconv.Unquote(imp.Path.Value)
 			switch {
@@ -70,6 +71,14 @@ func runCoreLayers(pass *analysis.Pass) (any, error) {
 				}
 			}
 		}
+	}
+	hasTests := false
+	for _, f := range pass.Files {
+		hasTests = hasTests || isTestFile(pass, f)
+		checkFile(f)
+	}
+	if !hasTests && fastTestScanEnabled() {
+		scanTestFilesForCoreLayers(pass, r, checkFile)
 	}
 	return nil, nil
 }
