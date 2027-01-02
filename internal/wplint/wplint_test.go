@@ -22,7 +22,7 @@ func TestAnalyzers(t *testing.T) {
 	t.Cleanup(wplint.SetCoreOrder("forge", "pr", "merge", "top"))
 	cases := map[string][]string{
 		"apidb":         {"apidb/internal/api", "apidb/internal/core"},
-		"writeclosure":  {"writeclosure/internal/core", "writeclosure/internal/core/kernel", "writeclosure/internal/core/dom"},
+		"writeclosure":  {"writeclosure/internal/core", "writeclosure/internal/core/kernel", "writeclosure/internal/core/sub", "writeclosure/internal/core/dom"},
 		"actorused":     {"actorused/internal/core", "actorused/internal/core/kernel", "actorused/internal/core/dom"},
 		"clock":         {"clock/internal/core", "clock/internal/core/kernel", "clock/internal/core/dom"},
 		"logctx":        {"logctx/internal/core", "logctx/internal/core/sub"},

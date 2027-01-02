@@ -12,21 +12,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
-var (
-	ErrNotFound     = kernel.ErrNotFound
-	ErrForbidden    = kernel.ErrForbidden
-	ErrUnauthorized = kernel.ErrUnauthorized
-	ErrConflict     = kernel.ErrConflict
-	ErrUnavailable  = kernel.ErrUnavailable
-)
-
-type (
-	InvalidError   = kernel.InvalidError
-	forbiddenError = kernel.ForbiddenError
-)
-
-// IsInvalid reports whether err is a validation error.
-func IsInvalid(err error) bool { return kernel.IsInvalid(err) }
+type forbiddenError = kernel.ForbiddenError
 
 func invalid(format string, args ...any) error   { return kernel.Invalid(format, args...) }
 func forbidden(format string, args ...any) error { return kernel.Forbidden(format, args...) }

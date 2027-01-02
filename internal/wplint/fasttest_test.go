@@ -2,9 +2,11 @@ package wplint_test
 
 import (
 	"fmt"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -69,10 +71,29 @@ func TestFastTestScanParity(t *testing.T) {
 				t.Fatalf("packages.Load: %v", err)
 			}
 			got := map[string][]string{}
+			type factKey struct {
+				obj types.Object
+				typ reflect.Type
+			}
+			facts := map[factKey]analysis.Fact{}
+			targetSet := map[string]bool{}
 			for _, pkg := range pkgs {
+				targetSet[pkg.PkgPath] = true
+			}
+			visited := map[*packages.Package]bool{}
+			var runPkg func(pkg *packages.Package)
+			runPkg = func(pkg *packages.Package) {
+				if visited[pkg] {
+					return
+				}
+				visited[pkg] = true
+				for _, imp := range pkg.Imports {
+					runPkg(imp)
+				}
 				if len(pkg.Errors) > 0 {
 					t.Fatalf("load %s: %v", pkg.PkgPath, pkg.Errors)
 				}
+				record := targetSet[pkg.PkgPath]
 				pass := &analysis.Pass{
 					Analyzer:  tc.analyzer,
 					Fset:      pkg.Fset,
@@ -80,15 +101,32 @@ func TestFastTestScanParity(t *testing.T) {
 					Pkg:       pkg.Types,
 					TypesInfo: pkg.TypesInfo,
 					Report: func(d analysis.Diagnostic) {
+						if !record {
+							return
+						}
 						p := pkg.Fset.Position(d.Pos)
 						k := fmt.Sprintf("%s:%d", p.Filename, p.Line)
 						got[k] = append(got[k], d.Message)
+					},
+					ExportObjectFact: func(obj types.Object, fact analysis.Fact) {
+						facts[factKey{obj: obj, typ: reflect.TypeOf(fact)}] = fact
+					},
+					ImportObjectFact: func(obj types.Object, fact analysis.Fact) bool {
+						f, ok := facts[factKey{obj: obj, typ: reflect.TypeOf(fact)}]
+						if !ok {
+							return false
+						}
+						reflect.ValueOf(fact).Elem().Set(reflect.ValueOf(f).Elem())
+						return true
 					},
 					ReadFile: os.ReadFile,
 				}
 				if _, err := tc.analyzer.Run(pass); err != nil {
 					t.Fatalf("%s on %s: %v", tc.analyzer.Name, pkg.PkgPath, err)
 				}
+			}
+			for _, pkg := range pkgs {
+				runPkg(pkg)
 			}
 
 			for _, p := range tc.pkgs {
@@ -426,6 +464,102 @@ func llmSchemas(t *testing.T) map[string]any {
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("expected diagnostic %q, got:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Listed is sent to a model") {
+		t.Errorf("unexpected diagnostic for Listed:\n%s", got)
+	}
+}
+
+// TestCmdWplintCrossPackageWriteClosureAndSchemaChain verifies end-to-end that
+// cmd/wplint propagates writeclosure and schemachain facts across packages
+// under internal/core (WP-2042).
+func TestCmdWplintCrossPackageWriteClosureAndSchemaChain(t *testing.T) {
+	bin := buildWplintForTest(t)
+
+	mod := t.TempDir()
+	writeModFile(t, mod, "go.mod", "module example.com/wpcheck\n\ngo 1.24\n")
+	writeModFile(t, mod, "internal/core/kernel/kernel.go", `package kernel
+
+import "context"
+
+type Actor struct{}
+type Tx struct{}
+func (t *Tx) Audit() {}
+type Kernel struct{}
+func (k *Kernel) Write(ctx context.Context, a *Actor, f func(*Tx) error) error { return f(&Tx{}) }
+func (k *Kernel) Audit(ctx context.Context, a *Actor) { _ = k.Write(ctx, a, func(t *Tx) error { t.Audit(); return nil }) }
+`)
+	writeModFile(t, mod, "internal/core/ai/ai.go", `package ai
+
+type Client struct{}
+func (c *Client) RunChain(prompt string, schema map[string]any) error { return nil }
+func (c *Client) Ask(schema map[string]any) error { return c.RunChain("p", schema) }
+`)
+	writeModFile(t, mod, "internal/core/sub/sub.go", `package sub
+
+import (
+	"context"
+	"net"
+
+	"example.com/wpcheck/internal/core/kernel"
+)
+
+func DialOut() { _, _ = net.Dial("tcp", "example.invalid:80") }
+func NestedAudit(ctx context.Context, k *kernel.Kernel) { k.Audit(ctx, nil) }
+`)
+	writeModFile(t, mod, "internal/core/core.go", `package core
+
+import (
+	"context"
+
+	"example.com/wpcheck/internal/core/ai"
+	"example.com/wpcheck/internal/core/kernel"
+	"example.com/wpcheck/internal/core/sub"
+)
+
+var Listed = map[string]any{}
+var Unlisted = map[string]any{}
+
+type Service struct {
+	k  *kernel.Kernel
+	ai *ai.Client
+}
+
+func (s *Service) UseAI() error {
+	_ = s.ai.RunChain("p", Listed)
+	return s.ai.Ask(Unlisted)
+}
+
+func (s *Service) UseWrite(ctx context.Context) error {
+	return s.k.Write(ctx, nil, func(t *kernel.Tx) error {
+		sub.DialOut()
+		sub.NestedAudit(ctx, s.k)
+		return nil
+	})
+}
+`)
+	writeModFile(t, mod, "internal/core/schema_test.go", `package core
+
+import "testing"
+
+func llmSchemas(t *testing.T) map[string]any { return map[string]any{"listed": Listed} }
+`)
+
+	cmd := exec.Command(bin, "./...")
+	cmd.Dir = mod
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected cross-package violations, got exit 0:\n%s", out)
+	}
+	got := string(out)
+	for _, want := range []string{
+		"Unlisted is sent to a model but isn't in llmSchemas",
+		"DialOut reaches a network dial (DialOut → Dial) inside Kernel.Write",
+		"NestedAudit opens a nested write (NestedAudit → Kernel.Audit) inside Kernel.Write",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("expected output to contain %q, got:\n%s", want, got)
 		}
 	}
 	if strings.Contains(got, "Listed is sent to a model") {

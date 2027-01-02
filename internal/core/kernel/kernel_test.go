@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,4 +247,37 @@ func TestClockIsInjectable(t *testing.T) {
 	if len(seen) != 1 || !seen[0].At.Equal(at) {
 		t.Errorf("an emitted event is stamped %v, want %v", seen[0].At, at)
 	}
+}
+
+func TestKernelGoAndWait(t *testing.T) {
+	k := newKernel(t)
+	// Wait returns immediately when nothing is running.
+	k.Wait()
+
+	var done atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	k.Go(func() {
+		close(started)
+		<-release
+		// Spawn nested work while Wait is already blocking.
+		k.Go(func() {
+			done.Add(1)
+		})
+		done.Add(1)
+	})
+	<-started
+
+	waited := make(chan struct{})
+	go func() {
+		k.Wait()
+		close(waited)
+	}()
+	close(release)
+	<-waited
+	if got := done.Load(); got != 2 {
+		t.Fatalf("done = %d, want 2", got)
+	}
+	// Second Wait after drain returns immediately.
+	k.Wait()
 }

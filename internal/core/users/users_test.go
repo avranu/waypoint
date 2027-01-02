@@ -1,8 +1,10 @@
 package users
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -515,5 +517,330 @@ func TestAccountChangesAreAudited(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s audit rows = %d, want 1", action, n)
 		}
+	}
+}
+
+func TestUpdateUserDisableIsAtomic(t *testing.T) {
+	r := newRig(t, Hooks{})
+	u, tok := r.person(t, "robin")
+	if _, err := r.st.SessionUser(r.Ctx, tok); err != nil {
+		t.Fatalf("initial session: %v", err)
+	}
+	// Inject a failure during session revocation to verify UpdateUser rolls back
+	// the users.disabled update and writes no audit entry on failure.
+	if _, err := r.K.DB.W.Exec(`CREATE TRIGGER fail_session_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'injected session delete failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	off := true
+	if _, err := r.svc.UpdateUser(r.Ctx, r.admin, u.ID, UserPatch{Disabled: &off}); err == nil {
+		t.Fatal("expected UpdateUser to fail when session delete fails")
+	}
+	got, err := r.st.UserByID(r.Ctx, u.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Disabled {
+		t.Error("users.disabled committed despite session delete failure")
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM sessions WHERE user_id = ?`, u.ID); n != 1 {
+		t.Errorf("sessions count after failed disable = %d, want 1", n)
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM audit_log WHERE action = 'user.update' AND target_id = ?`, u.ID); n != 0 {
+		t.Errorf("audit_log rows after failed disable = %d, want 0", n)
+	}
+
+	if _, err := r.K.DB.W.Exec(`DROP TRIGGER fail_session_delete`); err != nil {
+		t.Fatal(err)
+	}
+	got, err = r.svc.UpdateUser(r.Ctx, r.admin, u.ID, UserPatch{Disabled: &off})
+	if err != nil {
+		t.Fatalf("UpdateUser after dropping trigger: %v", err)
+	}
+	if !got.Disabled {
+		t.Error("user not disabled after atomic update")
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM sessions WHERE user_id = ?`, u.ID); n != 0 {
+		t.Errorf("sessions remaining after disable = %d, want 0", n)
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM audit_log WHERE action = 'user.update' AND target_id = ?`, u.ID); n != 1 {
+		t.Errorf("audit_log rows after disable = %d, want 1", n)
+	}
+}
+
+func TestUpdateAPIToken(t *testing.T) {
+	r := newRig(t, Hooks{})
+	_, tok := r.person(t, "robin")
+	person, err := r.st.SessionActor(r.Ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, made, err := r.svc.CreateToken(r.Ctx, person, TokenSpec{Name: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := r.st.TokenActor(r.Ctx, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.Agent = "anthropic/claude-code"
+
+	// Non-person/agent actor cannot update tokens.
+	renamed := "renamed"
+	if _, err := r.svc.UpdateAPIToken(r.Ctx, agent, made.ID, TokenPatch{Name: &renamed}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("agent UpdateAPIToken: %v, want ErrForbidden", err)
+	}
+	// Another user gets ErrNotFound.
+	if _, err := r.svc.UpdateAPIToken(r.Ctx, r.User("sam", false), made.ID, TokenPatch{Name: &renamed}); !errors.Is(err, kernel.ErrNotFound) {
+		t.Errorf("other user UpdateAPIToken: %v, want ErrNotFound", err)
+	}
+	// Empty name is invalid.
+	blank := "   "
+	if _, err := r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{Name: &blank}); !kernel.IsInvalid(err) {
+		t.Errorf("blank name: %v, want invalid", err)
+	}
+	// Unknown permission is invalid.
+	if _, err := r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{SetPermissions: true, Permissions: []kernel.Permission{"nope.perm"}}); !kernel.IsInvalid(err) {
+		t.Errorf("unknown perm: %v, want invalid", err)
+	}
+
+	// Rename only does not write a token.permissions audit entry.
+	upd, err := r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{Name: &renamed})
+	if err != nil || upd.Name != "renamed" || upd.ReadOnly || upd.Permissions != nil {
+		t.Fatalf("rename: %+v %v", upd, err)
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM audit_log WHERE action = 'token.permissions' AND target_id = ?`, made.ID); n != 0 {
+		t.Errorf("rename wrote %d permission audit rows, want 0", n)
+	}
+
+	// Switch to read-only.
+	ro := true
+	upd, err = r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{ReadOnly: &ro})
+	if err != nil || !upd.ReadOnly || upd.Permissions != nil {
+		t.Fatalf("read-only: %+v %v", upd, err)
+	}
+	// Set explicit permissions: clears ReadOnly, sorts and deduplicates.
+	upd, err = r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{
+		SetPermissions: true,
+		Permissions:    []kernel.Permission{kernel.PermIssuesEdit, kernel.PermIssuesRead, kernel.PermIssuesRead},
+	})
+	if err != nil || upd.ReadOnly || !slices.Equal(upd.Permissions, []kernel.Permission{kernel.PermIssuesEdit, kernel.PermIssuesRead}) {
+		t.Fatalf("set perms: %+v %v", upd, err)
+	}
+	// Grant one and remove one permission.
+	upd, err = r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{
+		SetPermissions: true,
+		Permissions:    []kernel.Permission{kernel.PermIssuesRead, kernel.PermSearch},
+	})
+	if err != nil || !slices.Equal(upd.Permissions, []kernel.Permission{kernel.PermIssuesRead, kernel.PermSearch}) {
+		t.Fatalf("diff perms: %+v %v", upd, err)
+	}
+	// Restore unrestricted access.
+	upd, err = r.svc.UpdateAPIToken(r.Ctx, person, made.ID, TokenPatch{SetPermissions: true, Permissions: nil})
+	if err != nil || upd.Permissions != nil || upd.ReadOnly {
+		t.Fatalf("unrestricted: %+v %v", upd, err)
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM audit_log WHERE action = 'token.permissions' AND target_id = ?`, made.ID); n != 4 {
+		t.Errorf("token.permissions audit rows = %d, want 4", n)
+	}
+}
+
+func TestRevokeSessionRollbackAndSingleRevoke(t *testing.T) {
+	fail := errors.New("push unsubscribe failed")
+	var hookErr error
+	r := newRig(t, Hooks{CredentialsChanged: func(context.Context, *kernel.Tx, int64) error { return hookErr }})
+	u, tok1 := r.person(t, "robin")
+	tok2, _, err := r.st.Login(r.Ctx, "robin", goodPassword, "other-browser", "10.0.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a1, err := r.st.SessionActor(r.Ctx, tok1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hookErr = fail
+	if err := r.svc.RevokeSession(r.Ctx, a1, "others"); !errors.Is(err, fail) {
+		t.Fatalf("RevokeSession(others) with failing hook: %v, want %v", err, fail)
+	}
+	if n := count(t, r, `SELECT COUNT(*) FROM sessions WHERE user_id = ?`, u.ID); n != 2 {
+		t.Errorf("sessions after rollback = %d, want 2", n)
+	}
+	if _, err := r.st.SessionUser(r.Ctx, tok2); err != nil {
+		t.Errorf("other session was not rolled back: %v", err)
+	}
+
+	hookErr = nil
+	if err := r.svc.RevokeSession(r.Ctx, a1, "others"); err != nil {
+		t.Fatalf("RevokeSession(others): %v", err)
+	}
+	if _, err := r.st.SessionUser(r.Ctx, tok1); err != nil {
+		t.Errorf("current session revoked: %v", err)
+	}
+	if _, err := r.st.SessionUser(r.Ctx, tok2); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("other session still valid: %v", err)
+	}
+
+	// Single-session revoke validation and success.
+	if err := r.svc.RevokeSession(r.Ctx, a1, "short"); !errors.Is(err, kernel.ErrNotFound) {
+		t.Errorf("short id: %v, want ErrNotFound", err)
+	}
+	if err := r.svc.RevokeSession(r.Ctx, a1, "0000000000000000"); !errors.Is(err, kernel.ErrNotFound) {
+		t.Errorf("missing id: %v, want ErrNotFound", err)
+	}
+	sessions, err := r.svc.ListSessions(r.Ctx, a1)
+	if err != nil || len(sessions) != 1 {
+		t.Fatalf("ListSessions: %+v %v", sessions, err)
+	}
+	if err := r.svc.RevokeSession(r.Ctx, a1, sessions[0].ID); err != nil {
+		t.Fatalf("RevokeSession(id): %v", err)
+	}
+	if _, err := r.st.SessionUser(r.Ctx, tok1); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("revoked session still valid: %v", err)
+	}
+}
+
+func TestSetAvatarAndAvatar(t *testing.T) {
+	r := newRig(t, Hooks{})
+	u, tok := r.person(t, "robin")
+	robin, err := r.st.SessionActor(r.Ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sam := r.User("sam", false)
+
+	// Non-admin cannot change another user's avatar; agent cannot change avatars.
+	pngBytes := append([]byte("\x89PNG\r\n\x1a\n"), []byte("payload")...)
+	if err := r.svc.SetAvatar(r.Ctx, sam, u.ID, pngBytes); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("other user SetAvatar: %v, want ErrForbidden", err)
+	}
+	if err := r.svc.SetAvatar(r.Ctx, &kernel.Actor{User: robin.User, Agent: "anthropic/claude-code"}, u.ID, pngBytes); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("agent SetAvatar: %v, want ErrForbidden", err)
+	}
+	if err := r.svc.SetAvatar(r.Ctx, robin, u.ID, []byte("not an image")); !kernel.IsInvalid(err) {
+		t.Errorf("invalid image: %v, want invalid", err)
+	}
+	if err := r.svc.SetAvatar(r.Ctx, robin, u.ID, make([]byte, maxAvatarBytes+1)); !kernel.IsInvalid(err) {
+		t.Errorf("oversized avatar: %v, want invalid", err)
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"png", pngBytes, "image/png"},
+		{"jpeg", []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}, "image/jpeg"},
+		{"gif", []byte("GIF89a12345"), "image/gif"},
+		{"webp", []byte("RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp"},
+	}
+	for i, tc := range cases {
+		if err := r.svc.SetAvatar(r.Ctx, robin, u.ID, tc.data); err != nil {
+			t.Fatalf("%s SetAvatar: %v", tc.name, err)
+		}
+		got, ct, err := r.st.Avatar(r.Ctx, u.ID)
+		if err != nil || ct != tc.want || !bytes.Equal(got, tc.data) {
+			t.Fatalf("%s Avatar: ct=%q len=%d err=%v", tc.name, ct, len(got), err)
+		}
+		loaded, err := r.st.UserByID(r.Ctx, u.ID)
+		if err != nil || loaded.AvatarVersion != int64(i+1) || loaded.AvatarURL == "" {
+			t.Fatalf("%s UserByID: version=%d url=%q err=%v", tc.name, loaded.AvatarVersion, loaded.AvatarURL, err)
+		}
+	}
+
+	// Admin can clear another user's avatar.
+	if err := r.svc.SetAvatar(r.Ctx, r.admin, u.ID, nil); err != nil {
+		t.Fatalf("clear avatar: %v", err)
+	}
+	if _, _, err := r.st.Avatar(r.Ctx, u.ID); !errors.Is(err, kernel.ErrNotFound) {
+		t.Errorf("Avatar after clear: %v, want ErrNotFound", err)
+	}
+	loaded, err := r.st.UserByID(r.Ctx, u.ID)
+	if err != nil || loaded.AvatarVersion != 0 || loaded.AvatarURL != "" {
+		t.Errorf("cleared user avatar state: version=%d url=%q err=%v", loaded.AvatarVersion, loaded.AvatarURL, err)
+	}
+}
+
+func TestCalendarToken(t *testing.T) {
+	r := newRig(t, Hooks{})
+	if _, err := r.svc.CalendarToken(r.Ctx, nil, false); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("nil actor CalendarToken: %v, want ErrUnauthorized", err)
+	}
+	if _, err := r.svc.CalendarToken(r.Ctx, &kernel.Actor{}, false); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("actor with nil User CalendarToken: %v, want ErrUnauthorized", err)
+	}
+
+	u, tok := r.person(t, "robin")
+	robin, err := r.st.SessionActor(r.Ctx, tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal1, err := r.svc.CalendarToken(r.Ctx, robin, false)
+	if err != nil || len(cal1) < 20 {
+		t.Fatalf("CalendarToken: %q %v", cal1, err)
+	}
+	cal2, err := r.svc.CalendarToken(r.Ctx, robin, false)
+	if err != nil || cal2 != cal1 {
+		t.Fatalf("CalendarToken stable read: %q vs %q, %v", cal2, cal1, err)
+	}
+	gotU, err := r.st.ByCalendarToken(r.Ctx, cal1)
+	if err != nil || gotU.ID != u.ID {
+		t.Fatalf("ByCalendarToken: %+v %v", gotU, err)
+	}
+	if _, err := r.st.ByCalendarToken(r.Ctx, "too-short"); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("short token: %v, want ErrUnauthorized", err)
+	}
+	if _, err := r.svc.CalendarToken(r.Ctx, &kernel.Actor{User: robin.User, ReadOnly: true}, true); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("read-only rotate: %v, want ErrForbidden", err)
+	}
+	rotated, err := r.svc.CalendarToken(r.Ctx, robin, true)
+	if err != nil || rotated == cal1 || len(rotated) < 20 {
+		t.Fatalf("rotate CalendarToken: %q (prev %q) %v", rotated, cal1, err)
+	}
+	if _, err := r.st.ByCalendarToken(r.Ctx, cal1); !errors.Is(err, kernel.ErrUnauthorized) {
+		t.Errorf("old token still valid: %v", err)
+	}
+	if gotU, err := r.st.ByCalendarToken(r.Ctx, rotated); err != nil || gotU.ID != u.ID {
+		t.Fatalf("rotated ByCalendarToken: %+v %v", gotU, err)
+	}
+}
+
+func TestLoginAccountIDAndSignedInFrom(t *testing.T) {
+	r := newRig(t, Hooks{})
+	u, _ := r.person(t, "robin")
+
+	for _, login := range []string{"robin", " robin ", "ROBIN", "robin@example.com", "ROBIN@EXAMPLE.COM"} {
+		id, err := r.st.LoginAccountID(r.Ctx, login)
+		if err != nil || id != u.ID {
+			t.Errorf("LoginAccountID(%q) = %d, %v; want %d", login, id, err, u.ID)
+		}
+	}
+	if id, err := r.st.LoginAccountID(r.Ctx, "nobody"); err != nil || id != 0 {
+		t.Errorf("LoginAccountID(nobody) = %d, %v; want 0, nil", id, err)
+	}
+
+	// r.person signed in from 127.0.0.1; also create an IPv6 session with uppercase/zone spelling.
+	if _, err := r.st.CreateSession(r.Ctx, u.ID, "ipv6-client", "FE80::1%eth0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		uid  int64
+		ip   string
+		want bool
+	}{
+		{u.ID, "127.0.0.1", true},
+		{u.ID, "::ffff:127.0.0.1", true},
+		{u.ID, "fe80::1", true},
+		{u.ID, "10.0.0.99", false},
+		{u.ID, "", false},
+		{0, "127.0.0.1", false},
+	} {
+		got, err := r.st.SignedInFrom(r.Ctx, tc.uid, tc.ip)
+		if err != nil || got != tc.want {
+			t.Errorf("SignedInFrom(%d, %q) = %t, %v; want %t", tc.uid, tc.ip, got, err, tc.want)
+		}
+	}
+	r.Advance(sessionTTL + time.Hour)
+	if got, err := r.st.SignedInFrom(r.Ctx, u.ID, "127.0.0.1"); err != nil || got {
+		t.Errorf("SignedInFrom after session expiry = %t, %v; want false", got, err)
 	}
 }
