@@ -33,9 +33,13 @@ const (
 	EvExternalPRMerged   = "external.pr_merged"
 	EvExternalPRClosed   = "external.pr_closed"
 	EvExternalIssueClose = "external.issue_closed"
-	EvSprintStarted      = "sprint.started"
-	EvSprintClosed       = "sprint.closed"
-	EvSprintUpdated      = "sprint.updated"
+	// evPRStateEnded is a private internal event emitted by recordPR whenever a
+	// pull request transitions from open/draft to merged or closed, regardless of
+	// project attachment or Outside status (WP-2737).
+	evPRStateEnded  = "pr.state_ended"
+	EvSprintStarted = "sprint.started"
+	EvSprintClosed  = "sprint.closed"
+	EvSprintUpdated = "sprint.updated"
 	// Time-based automation triggers; they only reach automations.
 	EvDueSoon        = "schedule.due_soon"
 	EvStale          = "schedule.stale"

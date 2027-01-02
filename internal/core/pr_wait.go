@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -187,36 +188,81 @@ func (s *Service) prWaitRefresh(ctx context.Context, pr *PullRequest) {
 	s.prWaitRead(ctx, pr, false)
 }
 
-// armedReconcileEvery and armedReconcileMax bound CheckArmedHeads.
+// armedReconcileEvery, armedReconcileMax, and prMergeReconcileMax bound CheckArmedHeads.
+// Merge-subscribed PRs use their own budget so stale armed PRs cannot starve
+// missed-merge webhook reconciliation (Audit 5842.7).
 const (
 	armedReconcileEvery = 10 * time.Minute
 	armedReconcileMax   = 30
+	prMergeReconcileMax = 30
 )
 
-// CheckArmedHeads reads armed open pull requests that nothing has refreshed
-// for ten minutes from the forge, oldest first: a missed push webhook would
-// otherwise leave one on an old head for hours (WP-163).
-func (s *Service) CheckArmedHeads(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE state = 'open' AND armed_at IS NOT NULL AND updated_at < ?
-		ORDER BY updated_at LIMIT ?`, s.nowMS()-armedReconcileEvery.Milliseconds(), armedReconcileMax)
-	if err != nil {
-		return
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
+// reconcilePRBucket refreshes up to limit pull requests selected by query from
+// the forge, advancing cursor past each visited PR ID so repeated forge errors
+// on older PRs cannot starve later ones (WP-163, WP-2737, c12233).
+func (s *Service) reconcilePRBucket(ctx context.Context, cursor *atomic.Int64, limit int, seen map[int64]bool, query string, args ...any) {
+	queryPage := func(after int64) ([]int64, bool) {
+		qargs := append(append([]any{}, args...), after, limit)
+		rows, err := s.db.R.QueryContext(ctx, query, qargs...)
+		if err != nil {
+			s.log.WarnContext(ctx, "check armed heads: query", "err", err)
+			return nil, false
+		}
+		defer rows.Close()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if serr := rows.Scan(&id); serr != nil {
+				s.log.WarnContext(ctx, "check armed heads: scan", "err", serr)
+				continue
+			}
 			ids = append(ids, id)
 		}
+		if rerr := rows.Err(); rerr != nil {
+			s.log.WarnContext(ctx, "check armed heads: iterate", "err", rerr)
+		}
+		return ids, true
 	}
-	rows.Close()
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	startAfter := cursor.Load()
+	ids, ok := queryPage(startAfter)
+	if !ok {
+		return
+	}
+	if len(ids) == 0 && startAfter > 0 {
+		cursor.Store(0)
+		ids, ok = queryPage(0)
+		if !ok {
 			return
 		}
-		if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
-			s.prWaitRead(ctx, pr, true)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	var lastDone int64
+	for i, id := range ids {
+		if ctx.Err() != nil {
+			if i > 0 {
+				cursor.Store(lastDone)
+			}
+			return
 		}
+		if !seen[id] {
+			seen[id] = true
+			pr, err := s.prByID(ctx, s.db.R, id)
+			if err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					s.log.WarnContext(ctx, "check armed heads: load pull request", "pr", id, "err", err)
+				}
+			} else {
+				s.prWaitRead(ctx, pr, true)
+			}
+		}
+		lastDone = id
+	}
+	if len(ids) < limit {
+		cursor.Store(0)
+	} else {
+		cursor.Store(lastDone)
 	}
 }
 

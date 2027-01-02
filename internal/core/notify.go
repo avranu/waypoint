@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -63,15 +64,68 @@ func (s *Service) watchers(ctx context.Context, issueID int64) []int64 {
 }
 
 func dataInt(e *Event, key string) int64 {
-	switch v := e.Data[key].(type) {
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	case float64:
-		return int64(v)
+	if e == nil || e.Data == nil {
+		return 0
 	}
-	return 0
+	n, _ := dataIntValue(e.Data[key])
+	return n
+}
+
+func dataIntValue(raw any) (int64, bool) {
+	switch v := raw.(type) {
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return 0, false
+		}
+		return int64(v), true
+	case json.Number:
+		n, err := v.Int64()
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// dataIntSlice extracts integer IDs from e.Data[key], accepting []int64, []int,
+// and []any (e.g. after JSON round-trips). ok is false when a non-nil payload
+// has an unexpected container or element type.
+func dataIntSlice(e *Event, key string) (ids []int64, ok bool) {
+	if e == nil || e.Data == nil {
+		return nil, true
+	}
+	raw, exists := e.Data[key]
+	if !exists || raw == nil {
+		return nil, true
+	}
+	switch v := raw.(type) {
+	case []int64:
+		return slices.Clone(v), true
+	case []int:
+		out := make([]int64, len(v))
+		for i, n := range v {
+			out[i] = int64(n)
+		}
+		return out, true
+	case []any:
+		out := make([]int64, 0, len(v))
+		allOK := true
+		for _, elem := range v {
+			n, elemOK := dataIntValue(elem)
+			if !elemOK {
+				allOK = false
+				continue
+			}
+			out = append(out, n)
+		}
+		return out, allOK
+	default:
+		return nil, false
+	}
 }
 
 // notifyFor creates notifications for an event.

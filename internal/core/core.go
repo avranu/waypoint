@@ -79,6 +79,16 @@ type Config struct {
 	DecideURL, DecideToken string
 }
 
+// pendingEventWakeup tracks an in-memory retry for an event-driven wakeup
+// (safety release, stage abort, stage handoff, request decision) that hit a
+// transient DB fault before queueing a session_messages row (WP-2737, Audit 5923.2).
+type pendingEventWakeup struct {
+	key       string
+	createdAt int64
+	tries     int
+	run       func(ctx context.Context) bool
+}
+
 // emailService is the email domain's operations; Service embeds it, so their
 // methods are the facade's.
 type emailService = email.Service
@@ -204,6 +214,25 @@ type Service struct {
 	// enqueueSessionBatch's holder re-check + 'sending' claim so AwaitShipNews
 	// and push delivery never double-deliver the same message (WP-2361).
 	shipClaimMu sync.Mutex
+	// pendingWakeups queues event-driven wakeups (safety release, stage abort,
+	// stage handoff, request decision) that hit a transient DB error so
+	// repostQueuedNews retries them once the DB recovers (WP-2737, Audit 5923.2).
+	pendingWakeupsMu sync.Mutex
+	pendingWakeups   []pendingEventWakeup
+	// orphanDecisionAfterID is the last request id retryOrphanedDecisions
+	// checked.
+	orphanDecisionAfterID atomic.Int64
+	// threadWakeupAfterID, worktreeWakeupAfterID, and worktreeWatchAfterID are
+	// the last ids checked by rehomeThreadWakeups, rehomeWorktreeWakeups, and
+	// rehomeWorktreeMergeWatches so mismatched-task rows on ended sessions
+	// cannot starve later rows (Audit 6044.1, Audit 6062.3).
+	threadWakeupAfterID   atomic.Int64
+	worktreeWakeupAfterID atomic.Int64
+	worktreeWatchAfterID  atomic.Int64
+	// prMergeReconcileAfterID advances CheckArmedHeads past PRs whose forge
+	// refresh fails so broken/flaky PRs cannot starve later merge-subscribed
+	// PRs (WP-2737, c12233).
+	prMergeReconcileAfterID atomic.Int64
 
 	rnd             func() float64
 	beta            func(a, b float64) float64

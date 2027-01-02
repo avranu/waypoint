@@ -264,6 +264,7 @@ kernel>structured
 kernel>task
 kernel>transcripts
 kernel>usage
+kernel>wakeups
 kernel>webhooks
 kernel>work
 kit>requests

@@ -36,6 +36,11 @@ const (
 	StateAborted   = "aborted"
 )
 
+// IsActive reports whether state is an in-flight stage execution state.
+func IsActive(state string) bool {
+	return state == StatePending || state == StateWorking || state == StateReviewing || state == StateRevising
+}
+
 // AutoRecoveredStageReasonPrefix marks structured stage batches that were
 // autonomously archived when a fresh session reclaimed a stale failed stage (WP-2353).
 const AutoRecoveredStageReasonPrefix = "auto-recovered stale failed stage"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -397,26 +398,135 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 }
 
 // tellDecision hands a decision made in the web to the agent's session
-// (WP-D22) by way of its batch (WP-209): when it sits idle and its person's
-// runner on that machine can post to its inbox socket, the agent starts a
-// turn with the answer, instead of finding it at its next prompt. An answer
-// it is blocked on goes within minutes; others go with its next wake-up, or
-// just before its prompt cache cools. The request counts as delivered while
-// the job runs, so a prompt that arrives with it doesn't repeat it; if the
-// job fails it is undelivered again, for the hooks.
+// (WP-D22) by way of its batch (WP-209) or directly to a bound T3 thread
+// (WP-2737): when a session is bound to a T3 thread, a person's waking decision
+// wakes the thread immediately rather than waiting for prompt-cache or 24h cold
+// batching; when the asking session has ended, a live successor session in the
+// same worktree or bound to the same issue receives the decision once.
 func (s *Service) tellDecision(ctx context.Context, id int64) {
+	if !s.tryTellDecision(ctx, id) {
+		retryKey := fmt.Sprintf("request_decision:%d", id)
+		s.enqueuePendingWakeup(retryKey, func(rctx context.Context) bool {
+			return s.tryTellDecision(rctx, id)
+		})
+	}
+}
+
+func (s *Service) tryTellDecision(ctx context.Context, id int64) bool {
 	list, err := s.loadRequests(ctx, SystemActor(), true, `r.id = ?`, id)
-	if err != nil || len(list) == 0 {
-		return
+	if err != nil {
+		s.log.WarnContext(ctx, "request decision wakeup: load request failed; will retry", "request", id, "err", err)
+		return false
+	}
+	if len(list) == 0 {
+		return true
 	}
 	r := list[0]
-	if !r.sessionID.Valid || r.DeliveredAt != nil || !slices.Contains(decidedStates, r.State) || r.Via != "" || !r.wakes() {
-		return
+	if r.DeliveredAt != nil || !slices.Contains(decidedStates, r.State) || r.Via != "" || !r.wakes() {
+		return true
 	}
-	s.batchOrTell(ctx, r.sessionID.Int64, 0, r.Blocking, func(until int64) error {
-		_, err := s.db.W.ExecContext(ctx, `UPDATE requests SET batch_until = ? WHERE id = ? AND delivered_at IS NULL`, until, id)
-		return err
-	})
+	if r.sessionID.Valid {
+		sid := r.sessionID.Int64
+		st, serr := s.readSessionWakeState(ctx, sid)
+		if serr != nil {
+			s.log.WarnContext(ctx, "request decision wakeup: read session wake state failed; will retry", "request", r.ID, "session", sid, "err", serr)
+			return false
+		}
+		if st.pushLive {
+			if st.t3Thread != "" {
+				s.releaseBatchWaiting(ctx, sid, true)
+				return true
+			}
+			s.batchOrTell(ctx, sid, 0, r.Blocking, func(until int64) error {
+				_, err := s.db.W.ExecContext(ctx, `UPDATE requests SET batch_until = ? WHERE id = ? AND delivered_at IS NULL`, until, id)
+				return err
+			})
+			return true
+		}
+		// Only hand off to a successor session when the asking session is
+		// explicitly ended (or gone), or is an un-ended superseded T3 session
+		// that was NOT explicitly marked leave-alone; an active non-superseded
+		// session or an open leave-alone session keeps delivered_at NULL so its
+		// own hooks/resume handle delivery (Audit 5842.4, Audit 6265.2).
+		if !st.ended && (st.leftAlone || !st.superseded) {
+			return true
+		}
+	}
+	successorID, serr := s.findRequestSuccessorSession(ctx, r)
+	if serr != nil {
+		s.log.WarnContext(ctx, "request decision wakeup: lookup successor session failed; will retry", "request", r.ID, "err", serr)
+		return false
+	}
+	if successorID == 0 {
+		return true
+	}
+	// The rule a kept wakeup is moved by: not to someone who may no longer read it.
+	current, _, cerr := s.threadWakeupCurrent(ctx, r.userID, fmt.Sprintf("request:%d", r.ID))
+	if cerr != nil {
+		s.log.WarnContext(ctx, "request decision wakeup: check access failed; will retry", "request", r.ID, "err", cerr)
+		return false
+	}
+	if !current {
+		return true
+	}
+	body := DecisionsText([]*Request{r})
+	if strings.TrimSpace(body) == "" {
+		return true
+	}
+	var fromBy int64
+	if r.DecidedBy != nil && r.DecidedBy.ID > 0 {
+		fromBy = r.DecidedBy.ID
+	}
+	// Include decided_at so a re-run command request that fails a second time
+	// (resetting delivered_at = NULL with a newer decided_at) is not silently
+	// dropped by session_messages_step uniqueness (c11782).
+	var decidedMS int64
+	if r.DecidedAt != nil {
+		decidedMS = r.DecidedAt.UnixMilli()
+	}
+	stepKey := fmt.Sprintf("request:%d:decided:%d", r.ID, decidedMS)
+	now := s.nowMS()
+	queued := false
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		// Claim the exact decision version (state + decided_at) used to build
+		// body so a delayed attempt cannot mark a newer re-run decision as
+		// delivered while inserting the older result (c12234).
+		var res sql.Result
+		var err error
+		if r.DecidedAt != nil {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at = ?`,
+				now, r.ID, r.State, decidedMS)
+		} else {
+			res, err = t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL
+				WHERE id = ? AND delivered_at IS NULL AND state = ? AND decided_at IS NULL`,
+				now, r.ID, r.State)
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		mres, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages
+			(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
+			VALUES (?, ?, ?, ?, ?, 0, '', NULL)`,
+			successorID, body, stepKey, nullUser(fromBy), now)
+		if err != nil {
+			return err
+		}
+		if mn, _ := mres.RowsAffected(); mn > 0 {
+			queued = true
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "request decision successor wakeup: write failed; will retry", "request", r.ID, "session", successorID, "err", err)
+		return false
+	}
+	if queued {
+		s.releaseBatchWaiting(ctx, successorID, true)
+	}
+	return true
 }
 
 // decisionJobFinished (the request_decision jobs before WP-209): a
