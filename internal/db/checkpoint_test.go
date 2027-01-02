@@ -611,3 +611,83 @@ func TestCheckpointTickDoesNotWarnOnTinyTrailingReaderOverlap(t *testing.T) {
 		t.Fatalf("tiny trailing overlap fired false-positive starvation warning: %+v", got)
 	}
 }
+
+func TestCheckpointTickRetriesToDrainLargeWALWithShortReader(t *testing.T) {
+	ctx := context.Background()
+	origPages := checkpointWarnPages
+	origDelay := checkpointDrainDelay
+	t.Cleanup(func() {
+		checkpointWarnPages = origPages
+		checkpointDrainDelay = origDelay
+	})
+	// Match production proportions: logPages >= checkpointDrainPages (2000),
+	// well below checkpointWarnPages*4, with only a few uncheckpointed trailing
+	// frames held by a short reader that exits during the drain retry window.
+	checkpointWarnPages = 8000
+	checkpointDrainDelay = 25 * time.Millisecond
+
+	d := openProdForTest(t, time.Hour)
+	if _, err := d.W.ExecContext(ctx, `CREATE TABLE wal_drain (id INTEGER PRIMARY KEY, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+
+	blob := bytes.Repeat([]byte("d"), 4000)
+	for b := 0; b < 21; b++ {
+		tx, err := d.W.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 100; i++ {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO wal_drain(payload) VALUES (?)`, blob); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Start a short reader before committing 2 trailing pages so PASSIVE stops
+	// with uncheckpointed == 2 while logPages > checkpointDrainPages.
+	rtx, err := d.R.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := rtx.QueryRowContext(ctx, `SELECT count(*) FROM wal_drain`).Scan(&n); err != nil {
+		_ = rtx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO wal_drain(payload) VALUES (?)`, blob); err != nil {
+		_ = rtx.Rollback()
+		t.Fatal(err)
+	}
+
+	// Release the short reader halfway through the first drain retry delay.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(checkpointDrainDelay / 2)
+		_ = rtx.Rollback()
+	}()
+
+	var lastWarn time.Time
+	d.checkpointTick(ctx, &lastWarn)
+	<-done
+
+	// If checkpointTick retried and fully drained the WAL (checkpointed == logPages)
+	// before returning, the next write wraps the WAL back to frame 1 so logPages
+	// drops from >2000 to just a handful of pages. If checkpointTick bailed out
+	// on i == 0, the WAL could not wrap and logPages stays >2000.
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO wal_drain(payload) VALUES (?)`, blob); err != nil {
+		t.Fatal(err)
+	}
+	_, logPages, _, err := d.Checkpoint(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if logPages >= checkpointDrainPages {
+		t.Fatalf("WAL did not wrap after checkpointTick (logPages=%d >= %d): drain retry loop failed to drain short reader overlap", logPages, checkpointDrainPages)
+	}
+}

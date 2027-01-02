@@ -581,31 +581,38 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 			actor.User.ID, createdCutoff).Scan(&n)
 		return n, err
 	}
-	// Pre-check on the read pool before taking the single SQLite write lock so
-	// cap-refused callers never queue behind or saturate the writer. The write
+	// Pre-check on a single read-only WAL snapshot before taking the single
+	// SQLite write lock so cap-refused callers never queue behind or saturate
+	// the writer, and concurrent writes for the same session at cap-1 observe a
+	// consistent snapshot across the row lookup and cap counts. The write
 	// transaction re-checks authoritatively before inserting or reviving.
-	var preID, preSeen int64
-	var preState string
-	var preEnded sql.NullInt64
-	preErr := s.db.R.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
-		actor.User.ID, machine, cliID).Scan(&preID, &preState, &preEnded, &preSeen)
-	preExists := preErr == nil && preID != 0
-	preActive := preExists && !preEnded.Valid && preState != SessionIdle && preState != SessionEnded && preSeen > activeCutoff
-	if !preActive && (preErr == nil || errors.Is(preErr, sql.ErrNoRows)) {
-		if n, rerr := countActiveOn(s.db.R); rerr == nil && n >= maxActiveCLISessionsPerUser {
-			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
-				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser, "reason", activeCapErr)
-			actor.SessionErr = activeCapErr
-			return 0
-		}
-		if !preExists {
-			if created, rerr := countCreatedOn(s.db.R); rerr == nil && created >= maxCLISessionsCreatedPerDay {
-				msg := fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
-				s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
-					"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxCLISessionsCreatedPerDay, "reason", msg)
-				actor.SessionErr = msg
-				return 0
+	if rtx, rerr := s.db.R.BeginTx(ctx, &sql.TxOptions{ReadOnly: true}); rerr == nil {
+		var preID, preSeen int64
+		var preState string
+		var preEnded sql.NullInt64
+		preErr := rtx.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`,
+			actor.User.ID, machine, cliID).Scan(&preID, &preState, &preEnded, &preSeen)
+		preExists := preErr == nil && preID != 0
+		preActive := preExists && !preEnded.Valid && preState != SessionIdle && preState != SessionEnded && preSeen > activeCutoff
+		var preCapErr string
+		var preCapLimit int
+		if !preActive && (preErr == nil || errors.Is(preErr, sql.ErrNoRows)) {
+			if n, cerr := countActiveOn(rtx); cerr == nil && n >= maxActiveCLISessionsPerUser {
+				preCapErr = activeCapErr
+				preCapLimit = maxActiveCLISessionsPerUser
+			} else if !preExists {
+				if created, cerr := countCreatedOn(rtx); cerr == nil && created >= maxCLISessionsCreatedPerDay {
+					preCapErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
+					preCapLimit = maxCLISessionsCreatedPerDay
+				}
 			}
+		}
+		_ = rtx.Rollback()
+		if preCapErr != "" {
+			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", preCapLimit, "reason", preCapErr)
+			actor.SessionErr = preCapErr
+			return 0
 		}
 	}
 	agent := agentLabel(actor, cliName)

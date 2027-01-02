@@ -269,7 +269,10 @@ func (d *DB) checkpointTick(ctx context.Context, lastWarn *time.Time) {
 		// reader (e.g. 15541/15543 checkpointed) is normal WAL overlap, not
 		// reader starvation.
 		starved := uncheckpointed >= checkpointWarnPages || (uncheckpointed > 0 && logPages >= checkpointWarnPages*4)
-		if uncheckpointed <= 0 || (uncheckpointed < checkpointDrainPages && !starved) {
+		// Keep retrying while logPages >= checkpointDrainPages so a large WAL
+		// blocked by a brief reader overlap can finish draining and wrap to
+		// frame 0; only emit a starvation warning when starved is true.
+		if uncheckpointed <= 0 || (logPages < checkpointDrainPages && !starved) {
 			return
 		}
 		if i == checkpointDrainMaxRetry {
