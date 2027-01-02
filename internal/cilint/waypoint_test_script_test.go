@@ -629,3 +629,292 @@ func TestMakefileSastConcurrencyBound(t *testing.T) {
 		})
 	}
 }
+
+// TestWaypointTestTrimpathAndTestOnlyPassPruning verifies WP-2810 and WP-2550:
+//  1. .waypoint/test exports GOFLAGS containing -trimpath (preserving caller
+//     flags and honoring WP_TRIMPATH=0 / -trimpath=false).
+//  2. Test-only edits in cmd/wp/*_test.go skip both gosec (sast) and
+//     windows/darwin cross-check compiles, while non-test Go edits run both.
+func TestWaypointTestTrimpathAndTestOnlyPassPruning(t *testing.T) {
+	script := requireWaypointTestScript(t)
+
+	runWith := func(t *testing.T, changed string, extraEnv ...string) (trace []string, goflags string) {
+		t.Helper()
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte(changed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmp := t.TempDir()
+		goflagsOut := filepath.Join(tmp, "goflags.txt")
+		env, traceFile := stubLintEnv(t, true, append([]string{"WP_TEST_CHANGED=" + list, "WP_GOFLAGS_OUT=" + goflagsOut}, extraEnv...)...)
+		// Wrap stub go to also record GOFLAGS seen by `go build`.
+		for _, kv := range env {
+			if pathVal, ok := strings.CutPrefix(kv, "PATH="); ok {
+				binDir := strings.Split(pathVal, string(os.PathListSeparator))[0]
+				goPath := filepath.Join(binDir, "go")
+				orig, err := os.ReadFile(goPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				patched := strings.Replace(string(orig), `printf 'go %s\n' "$*" >> "$WP_TRACE"`,
+					`if [ "${1:-}" = "build" ]; then printf '%s' "${GOFLAGS-<unset>}" > "$WP_GOFLAGS_OUT"; fi`+"\n"+`printf 'go %s\n' "$*" >> "$WP_TRACE"`, 1)
+				if err := os.WriteFile(goPath, []byte(patched), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		cmd := exec.Command("sh", script)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf(".waypoint/test failed: %v\n%s", err, out)
+		}
+		gf, _ := os.ReadFile(goflagsOut)
+		return readTraceLines(t, traceFile), string(gf)
+	}
+
+	t.Run("exports -trimpath and skips sast + cross-check on cmd/wp test-only edit", func(t *testing.T) {
+		lines, gf := runWith(t, "cmd/wp/slot_test.go\n")
+		if gf != "-trimpath" {
+			t.Errorf("GOFLAGS seen by go build = %q, want -trimpath", gf)
+		}
+		if gosecLines := filterLines(lines, "gosec "); len(gosecLines) != 0 {
+			t.Errorf("test-only edit ran gosec unexpectedly: %q", gosecLines)
+		}
+		for _, l := range lines {
+			if strings.Contains(l, "go build -trimpath -o /dev/null ./cmd/wp") {
+				t.Errorf("test-only edit ran cross-check unexpectedly: %q", l)
+			}
+		}
+	})
+
+	t.Run("preserves existing GOFLAGS and respects WP_TRIMPATH=0, --trimpath=false, and tab whitespace", func(t *testing.T) {
+		_, gf := runWith(t, "cmd/wp/slot_test.go\n", "GOFLAGS=-tags=foo")
+		if gf != "-tags=foo -trimpath" {
+			t.Errorf("GOFLAGS with existing flag = %q, want '-tags=foo -trimpath'", gf)
+		}
+		_, gf = runWith(t, "cmd/wp/slot_test.go\n", "GOFLAGS=")
+		if gf != "-trimpath" {
+			t.Errorf("explicit empty GOFLAGS = %q, want '-trimpath'", gf)
+		}
+		_, gf = runWith(t, "cmd/wp/slot_test.go\n", "GOFLAGS=-trimpath=false")
+		if gf != "-trimpath=false" {
+			t.Errorf("GOFLAGS with -trimpath=false = %q, want '-trimpath=false'", gf)
+		}
+		_, gf = runWith(t, "cmd/wp/slot_test.go\n", "GOFLAGS=--trimpath=false")
+		if gf != "--trimpath=false" {
+			t.Errorf("GOFLAGS with --trimpath=false = %q, want '--trimpath=false'", gf)
+		}
+		_, gf = runWith(t, "cmd/wp/slot_test.go\n", "GOFLAGS=-mod=readonly\t-trimpath=false")
+		if gf != "-mod=readonly\t-trimpath=false" {
+			t.Errorf("GOFLAGS with tab-separated -trimpath=false = %q, want unchanged", gf)
+		}
+		_, gf = runWith(t, "cmd/wp/slot_test.go\n", "WP_TRIMPATH=0")
+		if gf != "<unset>" {
+			t.Errorf("GOFLAGS with WP_TRIMPATH=0 = %q, want <unset>", gf)
+		}
+	})
+
+	t.Run("WP_TEST_ALL=1 exports GOFLAGS=-trimpath to make check-all", func(t *testing.T) {
+		tmp := t.TempDir()
+		trace := filepath.Join(tmp, "make.log")
+		stubMake := filepath.Join(tmp, "make")
+		if err := os.WriteFile(stubMake, []byte("#!/bin/sh\nprintf 'make GOFLAGS=%s %s\\n' \"${GOFLAGS-<unset>}\" \"$*\" >> \"$WP_TRACE\"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", script)
+		cmd.Env = []string{"PATH=" + tmp + ":/usr/bin:/bin", "WP_TEST_ALL=1", "WP_TRACE=" + trace, "HOME=" + tmp}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf(".waypoint/test with WP_TEST_ALL=1 failed: %v\n%s", err, out)
+		}
+		lines := readTraceLines(t, trace)
+		if len(lines) != 1 || lines[0] != "make GOFLAGS=-trimpath check-all" {
+			t.Errorf("WP_TEST_ALL=1 trace = %q, want make check-all with GOFLAGS=-trimpath", lines)
+		}
+	})
+
+	t.Run("mixed test and non-test edits scope gosec to non-test packages only", func(t *testing.T) {
+		lines, _ := runWith(t, "internal/core/issues_test.go\ncmd/wp/slot.go\n")
+		gosecLines := filterLines(lines, "gosec ")
+		if len(gosecLines) != 1 || !strings.Contains(gosecLines[0], "./cmd/wp") || strings.Contains(gosecLines[0], "./internal/core") {
+			t.Errorf("mixed edit gosec = %q, want only ./cmd/wp", gosecLines)
+		}
+	})
+
+	t.Run("runs sast and cross-check on non-test cmd/wp Go edit", func(t *testing.T) {
+		lines, gf := runWith(t, "cmd/wp/slot.go\n")
+		if gf != "-trimpath" {
+			t.Errorf("GOFLAGS = %q, want -trimpath", gf)
+		}
+		if gosecLines := filterLines(lines, "gosec "); len(gosecLines) != 1 {
+			t.Errorf("non-test edit should run gosec once, got %q", gosecLines)
+		}
+		crossCount := 0
+		for _, l := range lines {
+			if l == "go build -trimpath -o /dev/null ./cmd/wp" {
+				crossCount++
+			}
+		}
+		if crossCount != 2 {
+			t.Errorf("non-test cmd/wp edit should run 2 cross-check builds with -trimpath, got %d in %q", crossCount, lines)
+		}
+	})
+}
+
+// TestWaypointPrePushSlotsAndTrimpath verifies WP-2550 and WP-2810 for
+// .waypoint/pre-push and direct Makefile prepush-go:
+//  1. .waypoint/pre-push exports GOFLAGS=-trimpath and wraps `make prepush-go`
+//     in `wp slot run tests --` when wp is available and tests is not yet held.
+//  2. When WAYPOINT_SLOTS_HELD already holds tests, .waypoint/pre-push runs
+//     `make prepush-go` directly without double-wrapping.
+//  3. Direct `make prepush-go` with wp on PATH (and no slot held) slots
+//     go vet, golangci-lint, and both wplint calls.
+func TestWaypointPrePushSlotsAndTrimpath(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prePushScript := filepath.Join(repoRoot, ".waypoint", "pre-push")
+	if _, err := os.Stat(prePushScript); os.IsNotExist(err) {
+		t.Skip("this checkout has no .waypoint/pre-push")
+	}
+
+	runPrePushStub := func(t *testing.T, extraEnv ...string) []string {
+		t.Helper()
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		gopathBin := filepath.Join(tmp, "gopath", "bin")
+		for _, d := range []string{binDir, gopathBin} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		trace := filepath.Join(tmp, "trace.log")
+		write := func(p, body string) {
+			t.Helper()
+			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(filepath.Join(binDir, "git"), `#!/bin/sh
+case "$1" in
+  rev-parse) exit 0 ;;
+  merge-base) echo deadbeef; exit 0 ;;
+  diff) echo cmd/wp/slot.go; exit 0 ;;
+  status) exit 0 ;;
+esac
+exit 0
+`)
+		write(filepath.Join(binDir, "go"), `#!/bin/sh
+if [ "${1:-}" = "env" ] && [ "${2:-}" = "GOPATH" ]; then
+  printf '%s\n' "`+filepath.Join(tmp, "gopath")+`"
+  exit 0
+fi
+exit 0
+`)
+		write(filepath.Join(gopathBin, "golangci-lint"), "#!/bin/sh\nexit 0\n")
+		write(filepath.Join(binDir, "wp"), `#!/bin/sh
+if [ "${1:-}" = "slot" ] && [ "${2:-}" = "-h" ]; then exit 0; fi
+printf 'wp GOFLAGS=%s %s\n' "${GOFLAGS-<unset>}" "$*" >> "$WP_TRACE"
+exit 0
+`)
+		write(filepath.Join(binDir, "make"), `#!/bin/sh
+printf 'make GOFLAGS=%s %s\n' "${GOFLAGS-<unset>}" "$*" >> "$WP_TRACE"
+exit 0
+`)
+		cmd := exec.Command("sh", prePushScript)
+		cmd.Env = append([]string{
+			"PATH=" + binDir + ":/usr/bin:/bin",
+			"HOME=" + tmp,
+			"WP_TRACE=" + trace,
+		}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf(".waypoint/pre-push failed: %v\n%s", err, out)
+		}
+		return readTraceLines(t, trace)
+	}
+
+	t.Run("pre-push wraps make prepush-go in wp slot and exports -trimpath", func(t *testing.T) {
+		lines := runPrePushStub(t)
+		if len(lines) != 1 || lines[0] != "wp GOFLAGS=-trimpath slot run tests -- make prepush-go" {
+			t.Errorf("got %q, want one slotted make prepush-go with GOFLAGS=-trimpath", lines)
+		}
+	})
+
+	t.Run("pre-push skips double slot when WAYPOINT_SLOTS_HELD has tests", func(t *testing.T) {
+		lines := runPrePushStub(t, "WAYPOINT_SLOTS_HELD=tests=/tmp@1")
+		if len(lines) != 1 || lines[0] != "make GOFLAGS=-trimpath prepush-go" {
+			t.Errorf("got %q, want direct make prepush-go with GOFLAGS=-trimpath", lines)
+		}
+	})
+
+	t.Run("pre-push falls back cleanly when wp is absent", func(t *testing.T) {
+		tmp := t.TempDir()
+		binDir := filepath.Join(tmp, "bin")
+		gopathBin := filepath.Join(tmp, "gopath", "bin")
+		for _, d := range []string{binDir, gopathBin} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		trace := filepath.Join(tmp, "trace.log")
+		write := func(p, body string) {
+			t.Helper()
+			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(filepath.Join(binDir, "git"), "#!/bin/sh\ncase \"$1\" in merge-base) echo deadbeef;; diff) echo cmd/wp/slot.go;; esac; exit 0\n")
+		write(filepath.Join(binDir, "go"), "#!/bin/sh\nif [ \"${1:-}\" = env ] && [ \"${2:-}\" = GOPATH ]; then printf '%s\\n' \""+filepath.Join(tmp, "gopath")+"\"; fi; exit 0\n")
+		write(filepath.Join(gopathBin, "golangci-lint"), "#!/bin/sh\nexit 0\n")
+		write(filepath.Join(binDir, "make"), "#!/bin/sh\nprintf 'make GOFLAGS=%s %s\\n' \"${GOFLAGS-<unset>}\" \"$*\" >> \"$WP_TRACE\"\nexit 0\n")
+		cmd := exec.Command("sh", prePushScript)
+		cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin", "HOME=" + tmp, "WP_TRACE=" + trace}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf(".waypoint/pre-push without wp failed: %v\n%s", err, out)
+		}
+		lines := readTraceLines(t, trace)
+		if len(lines) != 1 || lines[0] != "make GOFLAGS=-trimpath prepush-go" {
+			t.Errorf("without wp got %q, want direct make prepush-go with GOFLAGS=-trimpath", lines)
+		}
+	})
+
+	t.Run("direct make prepush-go slots go vet and wplint when wp is on PATH", func(t *testing.T) {
+		env, traceFile := stubLintEnv(t, true)
+		// Drop WAYPOINT_SLOTS_HELD so Makefile computes SLOT = wp slot run tests --.
+		var envNoHeld []string
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, "WAYPOINT_SLOTS_HELD=") {
+				envNoHeld = append(envNoHeld, kv)
+			}
+		}
+		cmd := exec.Command("make", "prepush-go")
+		cmd.Dir = repoRoot
+		cmd.Env = envNoHeld
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("make prepush-go failed: %v\n%s", err, out)
+		}
+		lines := readTraceLines(t, traceFile)
+		wpCalls := filterLines(lines, "wp slot run tests -- ")
+		for _, wantSub := range []string{
+			"wp slot run tests -- go vet ./cmd/... ./internal/... ./web",
+			"wp slot run tests -- golangci-lint run ",
+			"wp slot run tests -- go run ./cmd/wplint ./cmd/... ./internal/...",
+			"wp slot run tests -- go run ./cmd/wplint repo -base origin/main",
+		} {
+			found := false
+			for _, l := range wpCalls {
+				if strings.Contains(l, wantSub) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("direct make prepush-go missing slotted %q in %q", wantSub, wpCalls)
+			}
+		}
+	})
+}
