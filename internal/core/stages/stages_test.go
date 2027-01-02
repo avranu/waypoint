@@ -1745,4 +1745,22 @@ func TestCarryOverSessionTxUpdatedAndScopedWP2679(t *testing.T) {
 	if len(failedAfter[0].Reflexion) != 1 || failedAfter[0].Reflexion[0].Model != "reviewer" {
 		t.Fatalf("reflexion_json must keep only genuine review entries, got %+v", failedAfter[0].Reflexion)
 	}
+
+	// EffectiveAuthorSessionID prefers AuthorSessionID over SessionID and falls back cleanly.
+	zero := int64(0)
+	if got := (StageRun{}).EffectiveAuthorSessionID(); got != 0 {
+		t.Fatalf("empty StageRun EffectiveAuthorSessionID = %d, want 0", got)
+	}
+	if got := (StageRun{SessionID: &sessFrom}).EffectiveAuthorSessionID(); got != sessFrom {
+		t.Fatalf("SessionID-only EffectiveAuthorSessionID = %d, want %d", got, sessFrom)
+	}
+	if got := (StageRun{AuthorSessionID: &sessTo}).EffectiveAuthorSessionID(); got != sessTo {
+		t.Fatalf("AuthorSessionID-only EffectiveAuthorSessionID = %d, want %d", got, sessTo)
+	}
+	if got := (StageRun{SessionID: &sessFrom, AuthorSessionID: &sessTo}).EffectiveAuthorSessionID(); got != sessTo {
+		t.Fatalf("AuthorSessionID+SessionID EffectiveAuthorSessionID = %d, want %d", got, sessTo)
+	}
+	if got := (StageRun{SessionID: &sessFrom, AuthorSessionID: &zero}).EffectiveAuthorSessionID(); got != sessFrom {
+		t.Fatalf("zero AuthorSessionID fallback EffectiveAuthorSessionID = %d, want %d", got, sessFrom)
+	}
 }

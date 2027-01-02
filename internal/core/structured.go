@@ -1214,8 +1214,8 @@ func (s *Service) settleStageFromAudit(ctx context.Context, cur *StructuredStage
 		return
 	}
 	var authorAgent, authorModel string
-	if cur.SessionID != nil && *cur.SessionID > 0 {
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorAgent, &authorModel)
+	if authSess := cur.EffectiveAuthorSessionID(); authSess > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, authSess).Scan(&authorAgent, &authorModel)
 	}
 	if authorModel == "" {
 		authorModel = strings.TrimSpace(a.authorModel)
@@ -2725,16 +2725,9 @@ func (s *Service) actorFailedStageTx(ctx context.Context, q queryer, actor *Acto
 	if failed.SessionID != nil && *failed.SessionID > 0 {
 		boundSess = *failed.SessionID
 	}
-	authorSess := int64(0)
-	if failed.AuthorSessionID != nil && *failed.AuthorSessionID > 0 {
-		authorSess = *failed.AuthorSessionID
-	}
-	knownSess := authorSess
-	if knownSess == 0 {
-		knownSess = boundSess
-	}
+	knownSess := failed.EffectiveAuthorSessionID()
 	if actor.Session > 0 {
-		if boundSess == actor.Session || authorSess == actor.Session {
+		if boundSess == actor.Session || knownSess == actor.Session {
 			return true
 		}
 		if knownSess > 0 {

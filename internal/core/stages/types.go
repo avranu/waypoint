@@ -210,6 +210,19 @@ type StageRun struct {
 	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
+// EffectiveAuthorSessionID returns the session ID that authored or submitted
+// this stage: AuthorSessionID when recorded (surviving unbind during reviewing
+// or failed states), falling back to SessionID (WP-2679).
+func (r StageRun) EffectiveAuthorSessionID() int64 {
+	if r.AuthorSessionID != nil && *r.AuthorSessionID > 0 {
+		return *r.AuthorSessionID
+	}
+	if r.SessionID != nil && *r.SessionID > 0 {
+		return *r.SessionID
+	}
+	return 0
+}
+
 // ActiveWorktree identifies a worktree/branch currently owned by an active
 // structured workflow stage so sweep/tidy preserves it between clean sessions.
 type ActiveWorktree struct {

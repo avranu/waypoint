@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -6806,6 +6807,214 @@ func TestStructuredStageTakeoverAndLiveProtectionWP2679(t *testing.T) {
 		runs, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
 		if runs[0].SessionID == nil || *runs[0].SessionID != actor2.Session {
 			t.Fatalf("sweepStranded wiped live failed-stage holder %d, got %v", actor2.Session, runs[0].SessionID)
+		}
+	})
+
+	t.Run("unbound_stage_author_lookups_use_author_session_id", func(t *testing.T) {
+		// Audit 7641.1: after a reviewing/failed stage is unbound (session_id NULL,
+		// author_session_id populated), auditAuthorFamilies, resolveStageAuthorModel,
+		// and settleStageFromAudit must all still resolve the submitting author.
+		a := newAPEnv(t)
+		registerAuditRunner(a)
+		e := a.env
+		attachTestRepo(t, e, a.p, "robin/app")
+		setupShipForge(t, a)
+
+		cfg := stages.DefaultConfig()
+		cfg.Mode = StrategyStructured
+		cfg.Stages = []StructuredStageSpec{
+			{ID: "tdd_tests", Name: "Failing TDD Tests", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 2, AllowRedTests: true},
+			{ID: "ship", Name: "Verify & Ship", Enabled: true, Blind: true, ReviewEnabled: false},
+		}
+		if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+			t.Fatalf("save config: %v", err)
+		}
+		iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "AuthorSessionID lookup test", Agent: "any"})
+		sess1 := insertAgentSession(t, e, e.admin.User.ID, "cli-author-7641", "my-harness", "", false)
+		actor1 := &Actor{User: e.admin.User, Agent: "my-harness", Session: sess1}
+
+		if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err != nil {
+			t.Fatalf("AgentTake: %v", err)
+		}
+		if _, err := e.s.FinishStructuredStage(e.ctx, actor1, a.p.Key, iss.Key, StageFinishInput{
+			Branch: "feat/author-7641", RedTestsOK: true, Summary: "Submitted with empty model",
+		}); err != nil {
+			t.Fatalf("FinishStructuredStage: %v", err)
+		}
+		audID := activeStageAuditID(t, e, iss.ID)
+		e.s.Wait()
+
+		// Model reported after launch, claim cleared, and stage unbound.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, sess1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE code_audits SET author_model = '' WHERE id = ?`, audID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ?`, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.stages.UnbindSession(e.ctx, SystemActor(), iss.ID, sess1); err != nil {
+			t.Fatalf("UnbindSession: %v", err)
+		}
+
+		runs, err := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if err != nil || len(runs) == 0 {
+			t.Fatalf("GetIssueStageRuns: %+v err=%v", runs, err)
+		}
+		if runs[0].SessionID != nil {
+			t.Fatalf("expected unbound session_id, got %d", *runs[0].SessionID)
+		}
+		if runs[0].AuthorSessionID == nil || *runs[0].AuthorSessionID != sess1 {
+			t.Fatalf("expected author_session_id=%d, got %v", sess1, runs[0].AuthorSessionID)
+		}
+
+		// 1. auditAuthorFamilies resolves ["claude"] via AuthorSessionID.
+		fams, err := e.s.auditAuthorFamilies(e.ctx, audID, AuditStageReview, "")
+		if err != nil {
+			t.Fatalf("auditAuthorFamilies: %v", err)
+		}
+		if !slices.Contains(fams, "claude") {
+			t.Fatalf("auditAuthorFamilies = %v, want to contain \"claude\"", fams)
+		}
+
+		// 2. resolveStageAuthorModel resolves "claude-opus-5-5" via AuthorSessionID.
+		freshIss, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+		if err != nil {
+			t.Fatalf("GetIssue: %v", err)
+		}
+		if got := e.s.resolveStageAuthorModel(e.ctx, runs[0], freshIss.Issue, audID); got != "claude-opus-5-5" {
+			t.Fatalf("resolveStageAuthorModel = %q, want claude-opus-5-5", got)
+		}
+
+		// 3. settleStageFromAudit resolves authorAgent="my-harness" via AuthorSessionID
+		// and refuses a same-agent cross-family rejection when claimed_by is empty.
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE code_audits SET author_model = 'gemini-4-neon', status = ? WHERE id = ?`, AuditDone, audID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audit_findings
+			(audit_id, ordinal, severity, path, line, title, problem, state, evidence, decided_agent, decided_model, decided_strength)
+			VALUES (?, 1, 'high', 'a_test.go', 12, 'Blocking defect', 'Still broken', 'rejected', 'checked code', 'my-harness', 'claude-sonnet-5-6', 'verified_cross_family: claude-sonnet-5-6')`,
+			audID); err != nil {
+			t.Fatalf("insert finding: %v", err)
+		}
+		e.s.settleStageFromAudit(e.ctx, &runs[0], audID)
+		after, err := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, iss.Key)
+		if err != nil {
+			t.Fatalf("GetIssueStageRuns after settle: %v", err)
+		}
+		if after[0].State == StructuredStageDone {
+			t.Fatalf("settleStageFromAudit passed stage despite same-agent rejection by my-harness; AuthorSessionID was ignored")
+		}
+		if after[0].State != StructuredStageRevising {
+			t.Fatalf("expected stage 0 to move to revising on refused same-agent rejection, got %q", after[0].State)
+		}
+	})
+
+	t.Run("sessionless_renew_and_take_detach_dead_held_for_review_run", func(t *testing.T) {
+		// Audit 7641.2 & c13281: when an ended session's open agent_run is held
+		// for pre-PR review (runHeldForReview), a sessionless same-agent caller
+		// renewing (AgentNext/renewClaim) or reclaiming (AgentTake) must detach
+		// the dead session_id to NULL so the review stays open AND issueClaimLive
+		// returns true, blocking another agent from stealing the claim as dead.
+		for _, mode := range []string{"renew_via_next", "reclaim_via_take"} {
+			t.Run(mode, func(t *testing.T) {
+				a := newAPEnv(t)
+				e := a.env
+				iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Held review dead session " + mode, Agent: "any"})
+				sess1 := insertAgentSession(t, e, e.admin.User.ID, "cli-held-1-"+mode, "anthropic/claude-opus-5-5", "claude-opus-5-5", false)
+				sess2 := insertAgentSession(t, e, e.admin.User.ID, "cli-held-2-"+mode, "google/antigravity", "gemini-4-neon", false)
+				actor1 := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: sess1}
+				actor1Sessionless := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5"}
+				actor2 := &Actor{User: e.admin.User, Agent: "google/antigravity", Session: sess2}
+
+				if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err != nil {
+					t.Fatalf("actor1 AgentTake: %v", err)
+				}
+				var runID int64
+				if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`,
+					iss.ID, actor1.Agent).Scan(&runID); err != nil {
+					t.Fatalf("query open run: %v", err)
+				}
+				now := e.s.nowMS()
+				if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, kind, state, session_id, run_id, user_id, agent, prompt, before_pr, started_at, created_at, updated_at)
+					VALUES (?, 'review', 'running', ?, ?, ?, ?, 'review', '{"branch":"feat/held"}', ?, ?, ?)`,
+					iss.ID, sess1, runID, e.admin.User.ID, actor1.Agent, now, now, now); err != nil {
+					t.Fatalf("insert held work_log: %v", err)
+				}
+				// Session 1 ends while the held-for-review run remains open.
+				if _, err := e.s.SessionHook(e.ctx, actor1, []HookEvent{hook("box", "cli-held-1-"+mode, "SessionEnd", func(h *HookEvent) {
+					h.EndReason = "exit"
+				})}); err != nil {
+					t.Fatalf("SessionEnd actor1: %v", err)
+				}
+				beforeIss, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+				if err != nil {
+					t.Fatalf("GetIssue before: %v", err)
+				}
+				if e.s.issueClaimLive(e.ctx, beforeIss.Issue) {
+					t.Fatalf("expected issueClaimLive false while holding run belongs to ended session %d", sess1)
+				}
+
+				if mode == "renew_via_next" {
+					got, err := e.s.AgentNext(e.ctx, actor1Sessionless, AgentQuery{Project: a.p.Key})
+					if err != nil || got == nil || got.Issue.Key != iss.Key {
+						t.Fatalf("sessionless AgentNext = %+v err=%v, want %s", got, err, iss.Key)
+					}
+				} else {
+					if _, err := e.s.AgentTake(e.ctx, actor1Sessionless, iss.Key, ""); err != nil {
+						t.Fatalf("sessionless AgentTake: %v", err)
+					}
+				}
+
+				// The held-for-review run must stay open with session_id detached (NULL).
+				var sessAfter, endedAfter sql.NullInt64
+				if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT session_id, ended_at FROM agent_runs WHERE id = ?`, runID).
+					Scan(&sessAfter, &endedAfter); err != nil {
+					t.Fatalf("query held run after: %v", err)
+				}
+				if endedAfter.Valid {
+					t.Fatalf("held-for-review run %d was wrongly ended at %d", runID, endedAfter.Int64)
+				}
+				if sessAfter.Valid {
+					t.Fatalf("held-for-review run %d still bound to dead session %d after sessionless %s", runID, sessAfter.Int64, mode)
+				}
+
+				afterIss, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+				if err != nil {
+					t.Fatalf("GetIssue after: %v", err)
+				}
+				if !e.s.issueClaimLive(e.ctx, afterIss.Issue) {
+					t.Fatalf("issueClaimLive must be true after sessionless %s detached dead session", mode)
+				}
+				if _, err := e.s.AgentTake(e.ctx, actor2, iss.Key, ""); err == nil {
+					t.Fatalf("another agent must NOT steal claim via deadClaimTakeover after sessionless %s", mode)
+				}
+			})
+		}
+	})
+
+	t.Run("held_elsewhere_tx_fails_closed_on_db_error", func(t *testing.T) {
+		// c13280: heldElsewhereTx must return non-ErrNoRows DB errors instead of
+		// returning "" (fail-open) and allowing agentResume to proceed.
+		a := newAPEnv(t)
+		e := a.env
+		iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "heldElsewhere fail-closed", Agent: "any"})
+		sess1 := insertAgentSession(t, e, e.admin.User.ID, "cli-he-1", "anthropic/claude-opus-5-5", "claude-opus-5-5", false)
+		sess2 := insertAgentSession(t, e, e.admin.User.ID, "cli-he-2", "anthropic/claude-opus-5-5", "claude-opus-5-5", false)
+		actor1 := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: sess1}
+		actor2 := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: sess2}
+		if _, err := e.s.AgentTake(e.ctx, actor1, iss.Key, ""); err != nil {
+			t.Fatalf("AgentTake: %v", err)
+		}
+
+		canceled, cancel := context.WithCancel(e.ctx)
+		cancel()
+		if _, err := e.s.heldElsewhereTx(canceled, e.s.db.R, actor2, iss.ID, actor2.Agent, e.s.nowMS()); err == nil {
+			t.Fatalf("heldElsewhereTx must return DB/context error instead of failing open")
+		}
+		if _, err := e.s.AgentResume(canceled, actor2, iss.Key, ""); err == nil {
+			t.Fatalf("AgentResume must fail closed when DB/context fails")
 		}
 	})
 }
