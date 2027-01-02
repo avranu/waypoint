@@ -1384,8 +1384,13 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
 			}
-			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, r, c.id, c.needs, openLLMsRunners) {
+			if c.isAudit && s.auditHelperDefersToOpenLLMsRunner(ctx, s.db.R, qHold, r, c.id, c.projectID, c.needs, openLLMsRunners) {
 				continue
+			}
+			if c.isAudit {
+				if _, def := s.auditHelperDeferredByInFlightQ(ctx, s.db.R, qHold, r, c.id, c.projectID, c.needs.cli); def {
+					continue
+				}
 			}
 			if c.isBabysit {
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, c.id); deferring {
@@ -1551,7 +1556,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var err error
 		deferrals := s.panelDeferralsQ(s.db.R)
 		qHold := s.newClaudeQuotaCache(s.db.R, r.Owner.ID)
-		openLLMsRunners := s.openLLMsHelperRunnersFor(ctx, r)
+		openLLMsRunners := s.openLLMsHelperRunnersFor(ctx, qHold, r)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
 				var defPRs []int64
@@ -1583,7 +1588,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var claim *RunnerClaim
 		var claimIsAudit bool
 		var claimAuditID int64
+		var claimProjectID int64
 		var claimStrippedPanel bool
+		var claimOmittedHelpers bool
 		deferred := false
 		var txNudgePRs []int64
 		err = s.write(ctx, actor, func(t *tx) error {
@@ -1591,13 +1598,29 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			txNudgePRs = nil
 			claimIsAudit = false
 			claimAuditID = 0
+			claimProjectID = 0
 			claimStrippedPanel = false
+			claimOmittedHelpers = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
-			inTxOpenLLMs := s.openLLMsHelperRunnersForQ(ctx, t, r)
+			var inTxOpenLLMsLoaded bool
+			var inTxOpenLLMs []*Runner
+			getInTxOpenLLMs := func() []*Runner {
+				if !inTxOpenLLMsLoaded {
+					inTxOpenLLMs = s.openLLMsHelperRunnersForCachedQ(ctx, t, inTxHold, r)
+					inTxOpenLLMsLoaded = true
+				}
+				return inTxOpenLLMs
+			}
 			for _, id := range ids {
-				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
+				if hold, err := s.jobQuotaHoldInfoQ(ctx, t, inTxHold, id); err == nil && hold != nil {
 					deferred = true
-					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota", "job", id, "owner", r.Owner.ID)
+					metricKind := hold.Kind
+					if hold.InFlight {
+						metricKind = "in_flight"
+					}
+					claudeQuotaHoldActionsTotal.WithLabelValues("claim_defer", cmp(metricKind, "limit")).Inc()
+					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota",
+						"job", id, "owner", r.Owner.ID, "kind", hold.Kind, "in_flight", hold.InFlight, "in_flight_count", hold.InFlightCount, "reason", hold.Reason)
 					continue
 				}
 				if s.jobPanelDeferredQ(ctx, t, id) {
@@ -1605,9 +1628,16 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue
 				}
-				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, r, id, inTxOpenLLMs) {
+				if s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, inTxHold, r, id, getInTxOpenLLMs) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring audit claim to online OpenLLMs helper runner", "job", id, "runner", r.ID)
+					continue
+				}
+				if hold, def := s.auditHelperDeferredByInFlightByID(ctx, t, inTxHold, r, id); def {
+					deferred = true
+					claudeQuotaHoldActionsTotal.WithLabelValues("helper_in_flight_defer", "in_flight").Inc()
+					s.log.InfoContext(ctx, "deferring non-Claude audit with Claude helpers while Claude job is in flight",
+						"job", id, "owner", r.Owner.ID, "runner", r.ID, "in_flight_count", hold.InFlightCount, "reason", hold.Reason)
 					continue
 				}
 				if prID, deferring := s.claimDeferredByLiveSession(ctx, t, id); deferring {
@@ -1656,6 +1686,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if c.Kind == JobAudit && source == auditSource {
 					claimIsAudit = true
 					claimAuditID = sid
+					claimProjectID = project.Int64
 					if sid != 0 {
 						updated, strippedPanel := s.stripPanelIfHeldElsewhereQ(ctx, t, c.Input, sid)
 						if strippedPanel {
@@ -1667,6 +1698,32 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 							}
 							c.Input = updated
 						}
+					}
+					if updated, omitKind, omitted := s.omitQuotaHeldClaudeHelpersQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, r, c.Input); omitted {
+						claimOmittedHelpers = true
+						claudeQuotaHoldActionsTotal.WithLabelValues("helper_omit_claim", cmp(omitKind, "limit")).Inc()
+						s.log.InfoContext(ctx, "omitting Claude audit helpers at claim: Claude quota held or exhausted and runner lacks OpenLLMs helpers",
+							"job", c.ID, "audit", sid, "owner", r.Owner.ID, "project", claimProjectID, "kind", omitKind)
+						// Persist the truthful helper omission so ranWithoutPanel
+						// does not assume this job ran the panel under a Claude hold.
+						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+							return err
+						}
+						c.Input = updated
+					} else if updated, changed, divertReason := s.applyAuditHelpersForRunnerCachedQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, c.ID, r, c.Input); changed {
+						// Persist rewritten helper CLI only when helpers actually
+						// diverted off Claude so in-flight Claude-helper accounting
+						// and quota_guard stay accurate without extra DB writes on
+						// healthy FallbackCLI-only adjustments.
+						if divertReason != "" {
+							if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+								return err
+							}
+							claudeQuotaHoldActionsTotal.WithLabelValues("helper_reroute", divertReason).Inc()
+							s.log.InfoContext(ctx, "rerouted audit helpers off Claude at claim",
+								"job", c.ID, "audit", sid, "owner", r.Owner.ID, "project", claimProjectID, "reason", divertReason)
+						}
+						c.Input = updated
 					}
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {
@@ -1724,13 +1781,12 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		}
 		if err == nil && claim != nil && claimIsAudit {
 			updated := claim.Input
-			if !claimStrippedPanel {
+			if !claimStrippedPanel && !claimOmittedHelpers {
 				updated = s.attachPriorPanel(ctx, updated, claimAuditID)
 			}
 			if !slices.Contains(r.Features, FeatureTieredHelpers) {
 				updated = stripTieredJudgeChecks(updated)
 			}
-			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, r, updated)
 			claim.Input = updated
 		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {
