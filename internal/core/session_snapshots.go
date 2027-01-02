@@ -322,9 +322,26 @@ func (s *Service) observeValue(ctx context.Context, t *tx, sid, at int64, kind, 
 	return err
 }
 
-// observeAlways adds a row each time, up to observedPerSession a session; the
-// rest are counted as dropped.
+// observeAlways adds a row when (value, detail) differs from the latest row
+// of the same kind at or before the event's time (ties by id), up to
+// observedPerSession rows a session; the rest are counted as dropped.
 func (s *Service) observeAlways(ctx context.Context, t *tx, actor *Actor, machine string, sid, at int64, kind, value, source string, detail map[string]string) error {
+	d, err := json.Marshal(detail)
+	if err != nil {
+		return fmt.Errorf("observed detail: %w", err)
+	}
+	if detail == nil {
+		d = []byte("{}")
+	}
+	detailStr := string(d)
+	var prevVal, prevDetail string
+	err = t.QueryRowContext(ctx, `SELECT value, detail FROM session_observed WHERE session_id = ? AND kind = ? AND at <= ? ORDER BY at DESC, id DESC LIMIT 1`, sid, kind, at).Scan(&prevVal, &prevDetail)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && prevVal == value && canonicalSnapshotJSON(prevDetail) == detailStr {
+		return nil
+	}
 	var n int64
 	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM session_observed WHERE session_id = ? AND kind = ?`, sid, kind).Scan(&n); err != nil {
 		return err
@@ -332,13 +349,85 @@ func (s *Service) observeAlways(ctx context.Context, t *tx, actor *Actor, machin
 	if n >= observedPerSession {
 		return s.addDrop(ctx, t, actor, machine, "server_cap", kind, 1, at)
 	}
-	d, err := json.Marshal(detail)
-	if err != nil {
-		return fmt.Errorf("observed detail: %w", err)
-	}
 	_, err = t.ExecContext(ctx, `INSERT INTO session_observed(session_id, at, kind, value, source, detail) VALUES (?,?,?,?,?,?)`,
-		sid, at, kind, value, source, string(d))
+		sid, at, kind, value, source, detailStr)
 	return err
+}
+
+func strPtrVal(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func sameNullStr(prev sql.NullString, next *string) bool {
+	return prev.String == strPtrVal(next)
+}
+
+func sameNullInt(prev sql.NullInt64, next *int64) bool {
+	if !prev.Valid {
+		return next == nil
+	}
+	return next != nil && prev.Int64 == *next
+}
+
+func sameNullBool(prev sql.NullInt64, next *bool) bool {
+	if !prev.Valid {
+		return next == nil
+	}
+	return next != nil && (prev.Int64 != 0) == *next
+}
+
+func canonicalSnapshotJSON(raw string) string {
+	if raw == "" {
+		return "{}"
+	}
+	return canonicalJSON(json.RawMessage(raw))
+}
+
+func (s *Service) latestSnapshotMatches(ctx context.Context, t *tx, sid int64, ev *HookEvent, inv, srcJSON, missJSON string) (bool, error) {
+	sn := ev.Snapshot
+	var (
+		trigEvent                                               string
+		trigSource, h, e, hv, wv, m, ef, pm, rm, re, rp, gh, gb sql.NullString
+		wt, mf, mb, mi                                          sql.NullInt64
+		prevInv, prevSrc, prevMiss                              string
+	)
+	err := t.QueryRowContext(ctx, `SELECT trigger_event, trigger_source, harness, entrypoint, harness_version, wp_version,
+		model, effort, permission_mode, requested_model, requested_effort, requested_permission_mode, git_head, git_branch, git_worktree,
+		memory_files, memory_bytes, memory_index_bytes, inventory, sources, missing
+		FROM session_snapshots WHERE session_id = ? ORDER BY id DESC LIMIT 1`, sid).Scan(
+		&trigEvent, &trigSource, &h, &e, &hv, &wv, &m, &ef, &pm, &rm, &re, &rp, &gh, &gb, &wt, &mf, &mb, &mi,
+		&prevInv, &prevSrc, &prevMiss,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return trigEvent == ev.Event &&
+		trigSource.String == ev.Source &&
+		sameNullStr(h, sn.Harness) &&
+		sameNullStr(e, sn.Entrypoint) &&
+		sameNullStr(hv, sn.HarnessVersion) &&
+		sameNullStr(wv, sn.WPVersion) &&
+		sameNullStr(m, sn.Model) &&
+		sameNullStr(ef, sn.Effort) &&
+		sameNullStr(pm, sn.PermissionMode) &&
+		sameNullStr(rm, sn.RequestedModel) &&
+		sameNullStr(re, sn.RequestedEffort) &&
+		sameNullStr(rp, sn.RequestedPermissionMode) &&
+		sameNullStr(gh, sn.GitHead) &&
+		sameNullStr(gb, sn.GitBranch) &&
+		sameNullBool(wt, sn.GitWorktree) &&
+		sameNullInt(mf, sn.MemoryFiles) &&
+		sameNullInt(mb, sn.MemoryBytes) &&
+		sameNullInt(mi, sn.MemoryIndexBytes) &&
+		canonicalSnapshotJSON(prevInv) == canonicalSnapshotJSON(inv) &&
+		canonicalSnapshotJSON(prevSrc) == canonicalSnapshotJSON(srcJSON) &&
+		canonicalSnapshotJSON(prevMiss) == canonicalSnapshotJSON(missJSON), nil
 }
 
 func (s *Service) storeSnapshot(ctx context.Context, t *tx, actor *Actor, machine string, sid, at int64, ev *HookEvent) error {
@@ -369,6 +458,13 @@ func (s *Service) storeSnapshot(ctx context.Context, t *tx, actor *Actor, machin
 	missJSON, err := json.Marshal(missing)
 	if err != nil {
 		return fmt.Errorf("snapshot missing: %w", err)
+	}
+	same, err := s.latestSnapshotMatches(ctx, t, sid, ev, inv, string(srcJSON), string(missJSON))
+	if err != nil {
+		return err
+	}
+	if same {
+		return nil
 	}
 	var trig any
 	if ev.Source != "" {

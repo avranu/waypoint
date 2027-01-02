@@ -14,9 +14,10 @@ func TestSnapshotCapsKeepFirstAndNewestAndCountWhatGoes(t *testing.T) {
 	model := "claude-opus-5"
 	for i := 0; i < snapshotsPerSession+7; i++ {
 		build := int64(i)
+		head := fmt.Sprintf("head-%d", i)
 		if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{hook("box", "cap-1", "ConfigChange", func(ev *HookEvent) {
 			ev.Source, ev.At = "user_settings", e.s.nowMS()+int64(i)
-			ev.Snapshot = &HookSnapshot{Model: &model, BuildMS: &build}
+			ev.Snapshot = &HookSnapshot{Model: &model, GitHead: &head, BuildMS: &build}
 		})}); err != nil {
 			t.Fatal(err)
 		}
@@ -29,12 +30,181 @@ func TestSnapshotCapsKeepFirstAndNewestAndCountWhatGoes(t *testing.T) {
 	if len(snaps) != snapshotsPerSession {
 		t.Fatalf("kept %d snapshots, want %d", len(snaps), snapshotsPerSession)
 	}
+	if *snaps[0].GitHead != "head-0" || *snaps[len(snaps)-1].GitHead != fmt.Sprintf("head-%d", snapshotsPerSession+6) {
+		t.Errorf("first/last git_head = %s/%s: the first and newest must stay", *snaps[0].GitHead, *snaps[len(snaps)-1].GitHead)
+	}
 	if *snaps[0].BuildMS != 0 || *snaps[len(snaps)-1].BuildMS != int64(snapshotsPerSession+6) {
 		t.Errorf("first/last build_ms = %d/%d: the first and newest must stay", *snaps[0].BuildMS, *snaps[len(snaps)-1].BuildMS)
 	}
 	drops, err := e.s.HookDrops(e.ctx, e.admin)
 	if err != nil || len(drops) != 1 || drops[0].Reason != "server_cap" || drops[0].Event != "snapshot" || drops[0].Dropped != 7 {
 		t.Errorf("drops = %+v, %v", drops, err)
+	}
+}
+
+func TestSessionSnapshotDedupSkipsIdenticalAndVolatileOnlyChanges(t *testing.T) {
+	e := newEnv(t)
+	model := "claude-opus-5"
+	headA, headB := "aaa111", "bbb222"
+	empty := ""
+	f := false
+	zero := int64(0)
+	baseAt := e.s.nowMS()
+
+	send := func(event, source string, at int64, snap *HookSnapshot) {
+		t.Helper()
+		if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{hook("box", "dedup-1", event, func(ev *HookEvent) {
+			ev.Source, ev.At, ev.Snapshot = source, at, snap
+		})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Send more than snapshotsPerSession identical ConfigChange snapshots differing
+	// only in BuildMS, At, and inventory JSON key order/whitespace.
+	for i := 0; i < snapshotsPerSession+10; i++ {
+		build := int64(i * 3)
+		inv := json.RawMessage(`{"b": 2, "a": 1}`)
+		if i%2 == 1 {
+			inv = json.RawMessage(`{ "a":1, "b":2 }`)
+		}
+		send("ConfigChange", "user_settings", baseAt+int64(i), &HookSnapshot{
+			Model:     &model,
+			GitHead:   &headA,
+			Inventory: inv,
+			BuildMS:   &build,
+		})
+	}
+	// NULL vs "" on optional string fields is normalized and skipped.
+	build := int64(999)
+	send("ConfigChange", "user_settings", baseAt+500, &HookSnapshot{
+		Model:          &model,
+		GitHead:        &headA,
+		GitBranch:      &empty,
+		PermissionMode: &empty,
+		Inventory:      json.RawMessage(`{"a":1,"b":2}`),
+		BuildMS:        &build,
+	})
+
+	x := sessionsFor(t, e, e.admin, AgentSessionQuery{})[0]
+	snaps, err := e.s.SessionSnapshots(e.ctx, e.admin, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 1 {
+		t.Fatalf("kept %d identical snapshots, want 1", len(snaps))
+	}
+	if drops, err := e.s.HookDrops(e.ctx, e.admin); err != nil || len(drops) != 0 {
+		t.Fatalf("drops = %+v, %v; want none", drops, err)
+	}
+
+	// Changing trigger_event records a new row even with identical payload.
+	send("SessionStart", "user_settings", baseAt+600, &HookSnapshot{
+		Model:     &model,
+		GitHead:   &headA,
+		Inventory: json.RawMessage(`{"a":1,"b":2}`),
+	})
+	// Real field changes record new rows, including NULL vs false / 0.
+	send("ConfigChange", "user_settings", baseAt+700, &HookSnapshot{
+		Model:     &model,
+		GitHead:   &headB,
+		Inventory: json.RawMessage(`{"a":1,"b":2}`),
+	})
+	send("ConfigChange", "user_settings", baseAt+750, &HookSnapshot{
+		Model:       &model,
+		GitHead:     &headB,
+		Inventory:   json.RawMessage(`{"a":1,"b":2}`),
+		GitWorktree: &f,
+	})
+	send("ConfigChange", "user_settings", baseAt+800, &HookSnapshot{
+		Model:       &model,
+		GitHead:     &headB,
+		Inventory:   json.RawMessage(`{"a":1,"b":2}`),
+		GitWorktree: &f,
+		MemoryFiles: &zero,
+	})
+	// Returning to an earlier (non-latest) snapshot payload records a new row.
+	send("ConfigChange", "user_settings", baseAt+900, &HookSnapshot{
+		Model:     &model,
+		GitHead:   &headA,
+		Inventory: json.RawMessage(`{"a":1,"b":2}`),
+	})
+
+	snaps, err = e.s.SessionSnapshots(e.ctx, e.admin, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 6 {
+		t.Fatalf("kept %d snapshots after distinct changes, want 6", len(snaps))
+	}
+	if drops, err := e.s.HookDrops(e.ctx, e.admin); err != nil || len(drops) != 0 {
+		t.Errorf("drops = %+v, %v; want none", drops, err)
+	}
+}
+
+func TestObserveAlwaysDedupAndOutboxReplay(t *testing.T) {
+	e := newEnv(t)
+	baseAt := e.s.nowMS() - 10_000
+	send := func(event, source, file, loadReason string, at int64) {
+		t.Helper()
+		if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{hook("box", "oa-1", event, func(ev *HookEvent) {
+			ev.Source, ev.File, ev.LoadReason, ev.At = source, file, loadReason, at
+		})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Send more than observedPerSession identical ConfigChange rows.
+	for i := 0; i < observedPerSession+10; i++ {
+		send("ConfigChange", "user_settings", "/home/u/.claude/settings.json", "", baseAt+int64(i))
+	}
+	x := sessionsFor(t, e, e.admin, AgentSessionQuery{})[0]
+	obs, err := e.s.SessionObserved(e.ctx, e.admin, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs) != 1 || obs[0].Kind != "config_change" {
+		t.Fatalf("observed = %+v, want 1 config_change row", obs)
+	}
+	if drops, err := e.s.HookDrops(e.ctx, e.admin); err != nil || len(drops) != 0 {
+		t.Fatalf("drops = %+v, %v; want none", drops, err)
+	}
+
+	// Changing detail (config source) or value (file) records new rows.
+	send("ConfigChange", "project_settings", "/home/u/.claude/settings.json", "", baseAt+1000)
+	send("ConfigChange", "project_settings", "/work/app/.claude/settings.json", "", baseAt+2000)
+	// Replaying the first event at its original timestamp matches at <= eventAt and is skipped.
+	send("ConfigChange", "user_settings", "/home/u/.claude/settings.json", "", baseAt)
+	// A later event returning to the first value/detail after a different row IS recorded.
+	send("ConfigChange", "user_settings", "/home/u/.claude/settings.json", "", baseAt+3000)
+
+	obs, err = e.s.SessionObserved(e.ctx, e.admin, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(obs) != 4 {
+		t.Fatalf("observed %d rows, want 4: %+v", len(obs), obs)
+	}
+	if drops, err := e.s.HookDrops(e.ctx, e.admin); err != nil || len(drops) != 0 {
+		t.Errorf("drops = %+v, %v; want none", drops, err)
+	}
+
+	// InstructionsLoaded dedups identical consecutive (file, memory_type, load_reason).
+	send("InstructionsLoaded", "", "/work/app/AGENTS.md", "nested_traversal", baseAt+4000)
+	send("InstructionsLoaded", "", "/work/app/AGENTS.md", "nested_traversal", baseAt+4001)
+	send("InstructionsLoaded", "", "/work/app/AGENTS.md", "session_start", baseAt+4002)
+	obs, err = e.s.SessionObserved(e.ctx, e.admin, x.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inst int
+	for _, o := range obs {
+		if o.Kind == "instruction_file" {
+			inst++
+		}
+	}
+	if inst != 2 {
+		t.Errorf("instruction_file rows = %d, want 2", inst)
 	}
 }
 
