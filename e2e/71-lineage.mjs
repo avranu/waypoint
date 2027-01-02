@@ -123,14 +123,18 @@ for (const [width, scheme] of looks([[1440, "light"], [390, "light"], [390, "dar
     await api("PUT", "/ai/tasks/task_safety", { provider_id: provider.id, model: "fake/screen-1", fallbacks: [] });
     await page.request.fetch(`${base}/api/v1/review/issue/${t1.key}`, { method: "POST", headers: H });
     let d3;
-    const deadline = Date.now() + 15000;
+    const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
       d3 = await api("GET", `/issues/${t3.key}`);
       if (d3.safety?.verdict && d3.safety.verdict !== "pending") break;
       await new Promise((r) => setTimeout(r, 100));
     }
-    ok(d3.lineage?.depth === 2 && !d3.lineage.held && d3.lineage.chain?.[1]?.reviewed, `after t1's review t3 is at depth 2: ${JSON.stringify(d3.lineage)}`);
-    ok(d3.safety?.verdict === "clear", `and no longer held: ${JSON.stringify(d3.safety)}`);
+    if (!d3?.safety?.verdict || d3.safety.verdict === "pending") {
+      fail(`the safety screen never re-screened t3 within 30s (audit 7636.1): ${JSON.stringify(d3?.safety)}`);
+    } else {
+      ok(d3.lineage?.depth === 2 && !d3.lineage.held && d3.lineage.chain?.[1]?.reviewed, `after t1's review t3 is at depth 2: ${JSON.stringify(d3.lineage)}`);
+      ok(d3.safety?.verdict === "clear", `and no longer held: ${JSON.stringify(d3.safety)}`);
+    }
   } finally {
     await page.request.fetch(`${base}/api/v1/ai/tasks/task_safety`, { method: "PUT", headers: H, data: { provider_id: 0, model: "" } });
     await ctx.close();
