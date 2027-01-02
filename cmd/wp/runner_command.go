@@ -144,6 +144,10 @@ type agentJob struct {
 	// a sibling of the checkout directory. Local-only (never deserialized from
 	// server job JSON).
 	SchemaFile string `json:"-"`
+	// JobID is the active runner job's ID for proxying opencode/openllms/*
+	// requests through Waypoint server when no local OpenLLMs config is set.
+	// Local-only (never deserialized from server job JSON; WP-3057).
+	JobID int64 `json:"-"`
 }
 
 // perm is the permission level the job runs at: read-only (files can be

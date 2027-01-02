@@ -98,7 +98,7 @@ func helperHasOpenLLMsFallback(h *AuditHelpers) bool {
 }
 
 func helperAllowsGatewayProxy(h *AuditHelpers) bool {
-	return h != nil && (h.CLI == GatewayCLI || helperHasOpenLLMsFallback(h))
+	return h != nil && (h.CLI == GatewayCLI || h.CLI == helperFallbackCLI || helperHasOpenLLMsFallback(h))
 }
 
 // openLLMsHelperReady reports whether online runner r can run OpenLLMs audit

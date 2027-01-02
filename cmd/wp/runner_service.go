@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -951,6 +952,7 @@ type runnerInfo struct {
 		Name     string `json:"name"`
 		SignedIn *bool  `json:"signed_in"`
 	} `json:"clis"`
+	Features   []string   `json:"features"`
 	Online     bool       `json:"online"`
 	LastSeenAt *time.Time `json:"last_seen_at"`
 	Running    int        `json:"running"`
@@ -1058,7 +1060,11 @@ func cmdRunnerStatus(c *cli, args []string) error {
 			}
 			fmt.Fprintf(&b, "  allowed: %s\n", orDash(strings.Join(r.AllowedDirs, ", ")))
 			var clis []string
+			hasOpencode := false
 			for _, cl := range r.CLIs {
+				if cl.Name == "opencode" {
+					hasOpencode = true
+				}
 				mark := "?"
 				if cl.SignedIn != nil {
 					mark = map[bool]string{true: "signed in", false: "signed out"}[*cl.SignedIn]
@@ -1066,6 +1072,9 @@ func cmdRunnerStatus(c *cli, args []string) error {
 				clis = append(clis, cl.Name+" ("+mark+")")
 			}
 			fmt.Fprintf(&b, "  CLIs:    %s\n", orDash(strings.Join(clis, ", ")))
+			if hasOpencode && !slices.Contains(r.Features, core.FeatureOpenLLMs) {
+				fmt.Fprintf(&b, "  warning: opencode is installed without OpenLLMs (FeatureOpenLLMs missing; configure Waypoint's LLM gateway or local openllms-url/openllms-key, or upgrade wp)\n")
+			}
 			if r.Running > 0 {
 				fmt.Fprintf(&b, "  running: %d job%s\n", r.Running, pluralS(r.Running))
 			}

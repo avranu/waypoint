@@ -426,12 +426,17 @@ func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *help
 		}
 	case "opencode":
 		switch {
+		case e.openLLMsBin != "" && e.openLLMsConfigured:
+			e.useOpenLLMs.Store(true)
+		case e.gatewayProxyReady && p != nil && p.hasServerOpenLLMsProxy():
+			// Route server-proxied opencode helpers through /gateway/chat (WP-2742)
+			// rather than /openllms/* so helpers keep paid="never", role-specific
+			// capability bars, and the single helper call budget (audit #7487.2, #7487.3).
+			e.useGatewayProxy.Store(true)
 		case e.openLLMsBin == "":
 			e.skip = "opencode isn't installed on this runner"
-		case !e.openLLMsConfigured:
-			e.skip = "OpenLLMs isn't configured on this runner"
 		default:
-			e.useOpenLLMs.Store(true)
+			e.skip = "OpenLLMs isn't configured on this runner"
 		}
 	case "claude":
 		path, err := exec.LookPath(cliBinaries["claude"])
