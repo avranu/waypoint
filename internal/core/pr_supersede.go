@@ -191,6 +191,20 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 			if err := curRule.allows(cur, curReplacements); err != nil {
 				return err
 			}
+			// Never let automated overlap consolidation close a ci-urgent PR into
+			// a non-urgent PR without an explicit prerequisite (WP-2906, 7456.4).
+			// Checked inside this write transaction so concurrent labelPRUrgent
+			// and forge-webhook recordPR writes are strictly ordered without an
+			// extra mutex that could deadlock with babysitLocks.
+			if actor.Agent == "waypoint/pr-reconcile" && cur.urgent() {
+				for _, other := range curReplacements {
+					if !other.urgent() {
+						if why := s.prBlockedForAutoParentQ(ctx, t, other, cur); why != "" {
+							return &urgentConsolidateBlockedError{why: why}
+						}
+					}
+				}
+			}
 			rule = curRule
 		}
 		prState = cur.State

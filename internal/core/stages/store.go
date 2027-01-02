@@ -404,6 +404,10 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 			if st.ReviewEnabled && maxR <= 0 {
 				maxR = DefaultMaxReviewRounds
 			}
+			var rowSess *int64
+			if i <= startIdx {
+				rowSess = sessionID
+			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO structured_stage_runs
 				(project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
 				 fresh_session, blind, allow_red_tests, non_diff_review, from_workflow, stage_agent, review_enabled,
@@ -413,7 +417,7 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 				projectID, issueID, decisionID, normRepo, i, st.ID, st.Name, state,
 				boolInt(st.FreshSession), boolInt(st.Blind), boolInt(st.AllowRedTests), boolInt(st.NonDiffReview), boolInt(st.FromWorkflow), st.StageAgent, boolInt(st.ReviewEnabled),
 				st.FirstReviewModel, st.FollowupReviewModel, st.DoneCondition, st.Instructions,
-				0, maxR, sessionID, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, finishedAt, now); err != nil {
+				0, maxR, rowSess, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, finishedAt, now); err != nil {
 				return err
 			}
 		}
@@ -435,11 +439,29 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 	return runs, created, err
 }
 
+type stageQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // ListStages returns the latest structured workflow batch of stage runs for an issue.
 func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, error) {
+	return s.listStages(ctx, s.k.DB.R, issueID)
+}
+
+// ListStagesTx returns the latest structured workflow batch of stage runs
+// inside an existing write transaction (or s.k.DB.R when t is nil).
+func (s *Store) ListStagesTx(ctx context.Context, t *kernel.Tx, issueID int64) ([]StageRun, error) {
+	if t == nil {
+		return s.listStages(ctx, s.k.DB.R, issueID)
+	}
+	return s.listStages(ctx, t, issueID)
+}
+
+func (s *Store) listStages(ctx context.Context, q stageQueryer, issueID int64) ([]StageRun, error) {
 	var latestID int64
 	var decID sql.NullInt64
-	err := s.k.DB.R.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
+	err := q.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
 		WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, issueID).Scan(&latestID, &decID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return []StageRun{}, nil
@@ -449,16 +471,55 @@ func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, erro
 	}
 	var rows *sql.Rows
 	if decID.Valid {
-		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		rows, err = q.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 			WHERE issue_id = ? AND decision_id = ? ORDER BY stage_index ASC, id ASC`, issueID, decID.Int64)
 	} else {
-		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		rows, err = q.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 			WHERE issue_id = ? AND decision_id IS NULL ORDER BY stage_index ASC, id ASC`, issueID)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return scanStages(rows)
+}
+
+// HeldStage returns the stage run in the issue's latest batch that can be held
+// by a session: the active (working, reviewing, or revising) stage if one
+// exists, otherwise the failed stage, or nil if none (WP-2679).
+func (s *Store) HeldStage(ctx context.Context, issueID int64) (*StageRun, error) {
+	return s.HeldStageTx(ctx, nil, issueID)
+}
+
+// HeldStageTx is HeldStage inside an existing write transaction (or s.k.DB.R
+// when t is nil) (WP-2679).
+func (s *Store) HeldStageTx(ctx context.Context, t *kernel.Tx, issueID int64) (*StageRun, error) {
+	runs, err := s.ListStagesTx(ctx, t, issueID)
+	if err != nil || len(runs) == 0 {
+		return nil, err
+	}
+	var failed *StageRun
+	for i := range runs {
+		if IsActiveState(runs[i].State) {
+			st := runs[i]
+			return &st, nil
+		}
+		if runs[i].State == StateFailed && failed == nil {
+			st := runs[i]
+			failed = &st
+		}
+	}
+	return failed, nil
+}
+
+func resolveReviewingSession(curState string, curSessID sql.NullInt64, desired *int64) *int64 {
+	if curState != StateReviewing || desired == nil {
+		return desired
+	}
+	if !curSessID.Valid {
+		return nil
+	}
+	v := curSessID.Int64
+	return &v
 }
 
 // FailStage marks a stage run as failed (optimistically guarding its current
@@ -476,18 +537,16 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 	now := s.k.NowMS()
 	updated := false
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		var (
-			res sql.Result
-			err error
-		)
-		if len(expectedStates) > 0 {
-			var curState string
-			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
-				return err
+		var curState string
+		var curSessID, curAuthorSessID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, session_id, author_session_id FROM structured_stage_runs WHERE id = ?`, st.ID).
+			Scan(&curState, &curSessID, &curAuthorSessID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
 			}
+			return err
+		}
+		if len(expectedStates) > 0 {
 			matched := false
 			for _, es := range expectedStates {
 				if curState == es {
@@ -499,9 +558,35 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 				return nil
 			}
 		}
-		res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET
-			state = ?, last_summary = ?, reflexion_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
-			WHERE id = ?`, StateFailed, strings.TrimSpace(reason), string(refJSON), now, now, st.ID)
+		// Preserve the submitting/failing session in author_session_id for
+		// anti-self-reset even when session_id is unbound (WP-2679).
+		var effectiveAuthor *int64
+		switch {
+		case curSessID.Valid && curSessID.Int64 > 0:
+			v := curSessID.Int64
+			effectiveAuthor = &v
+		case curAuthorSessID.Valid && curAuthorSessID.Int64 > 0:
+			v := curAuthorSessID.Int64
+			effectiveAuthor = &v
+		case st.AuthorSessionID != nil && *st.AuthorSessionID > 0:
+			v := *st.AuthorSessionID
+			effectiveAuthor = &v
+		case st.SessionID != nil && *st.SessionID > 0:
+			v := *st.SessionID
+			effectiveAuthor = &v
+		}
+		// Never rebind or overwrite session_id from a caller's possibly stale
+		// StageRun on failure: clear session_id when the caller explicitly passed
+		// nil (lapsed session), otherwise preserve the row's current DB session_id
+		// so a concurrent unbind (NULL) or rebind is never reverted (WP-2679).
+		var effectiveSess *int64
+		if st.SessionID != nil && curSessID.Valid && curSessID.Int64 > 0 {
+			v := curSessID.Int64
+			effectiveSess = &v
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			state = ?, session_id = ?, author_session_id = ?, last_summary = ?, reflexion_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+			WHERE id = ?`, StateFailed, effectiveSess, effectiveAuthor, strings.TrimSpace(reason), string(refJSON), now, now, st.ID)
 		if err != nil {
 			return err
 		}
@@ -572,13 +657,14 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 	updated := false
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var prevState string
-		if len(expectedStates) > 0 {
-			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&prevState); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
-				return err
+		var curSessID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, session_id FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&prevState, &curSessID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
 			}
+			return err
+		}
+		if len(expectedStates) > 0 {
 			matched := false
 			for _, es := range expectedStates {
 				if prevState == es {
@@ -626,12 +712,13 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			if nextShipStage.StartedAt != nil {
 				startedMS = nextShipStage.StartedAt.UnixMilli()
 			}
+			shipSess := resolveReviewingSession(prevState, curSessID, nextShipStage.SessionID)
 			nres, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
 				reflexion_json = ?, session_id = ?, started_at = ?, finished_at = NULL, updated_at = ?
 				WHERE id = ? AND state = ?`,
 				StateWorking, NormalizeRepo(nextShipStage.Repo), strings.TrimSpace(nextShipStage.Branch), strings.TrimSpace(nextShipStage.Worktree),
-				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, nextCur)
+				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), shipSess, startedMS, now, nextShipStage.ID, nextCur)
 			if err != nil {
 				return err
 			}
@@ -691,8 +778,21 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 // CountAutoRecoveredBatches counts distinct structured workflow batches on
 // issueID that were autonomously archived on stale failed-stage reclaim (WP-2353).
 func (s *Store) CountAutoRecoveredBatches(ctx context.Context, issueID int64) (int, error) {
+	return s.countAutoRecoveredBatches(ctx, s.k.DB.R, issueID)
+}
+
+// CountAutoRecoveredBatchesTx is CountAutoRecoveredBatches inside an existing
+// write transaction (or s.k.DB.R when t is nil).
+func (s *Store) CountAutoRecoveredBatchesTx(ctx context.Context, t *kernel.Tx, issueID int64) (int, error) {
+	if t == nil {
+		return s.countAutoRecoveredBatches(ctx, s.k.DB.R, issueID)
+	}
+	return s.countAutoRecoveredBatches(ctx, t, issueID)
+}
+
+func (s *Store) countAutoRecoveredBatches(ctx context.Context, q stageQueryer, issueID int64) (int, error) {
 	var count int
-	err := s.k.DB.R.QueryRowContext(ctx, `SELECT count(DISTINCT coalesce(decision_id, -id))
+	err := q.QueryRowContext(ctx, `SELECT count(DISTINCT coalesce(decision_id, -id))
 		FROM structured_stage_runs
 		WHERE issue_id = ? AND state = ? AND last_summary LIKE ?`,
 		issueID, StateAborted, AutoRecoveredStageReasonPrefix+"%").Scan(&count)
@@ -734,7 +834,8 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 	advanced := false
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var curState string
-		if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, doneStage.ID).Scan(&curState); err != nil {
+		var curSessID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, session_id FROM structured_stage_runs WHERE id = ?`, doneStage.ID).Scan(&curState, &curSessID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -743,6 +844,7 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 		if expectedDoneState != "" && curState != expectedDoneState {
 			return nil
 		}
+		doneSess := resolveReviewingSession(curState, curSessID, doneStage.SessionID)
 		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 			state = ?, review_enabled = ?, first_review_model = ?, followup_review_model = ?, max_rounds = ?,
 			review_round = ?, audit_id = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
@@ -750,7 +852,7 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 			WHERE id = ?`,
 			StateDone, boolInt(doneStage.ReviewEnabled), doneStage.FirstReviewModel, doneStage.FollowupReviewModel, doneStage.MaxRounds,
 			doneStage.ReviewRound, doneStage.AuditID, NormalizeRepo(doneStage.Repo), doneStage.Branch, doneStage.Worktree,
-			doneStage.ArtifactRef, doneStage.LastSummary, string(doneRef), doneStage.SessionID, timePtrMS(doneStage.FinishedAt), now, doneStage.ID)
+			doneStage.ArtifactRef, doneStage.LastSummary, string(doneRef), doneSess, timePtrMS(doneStage.FinishedAt), now, doneStage.ID)
 		if err != nil {
 			return err
 		}
@@ -765,12 +867,20 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 			if nextCur != StatePending {
 				return kernel.Invalid("next stage %q changed state concurrently", nextStage.StageName)
 			}
+			nextSess := nextStage.SessionID
+			if curState == StateReviewing && nextSess != nil {
+				if doneSess == nil {
+					nextSess = nil
+				} else {
+					nextSess = doneSess
+				}
+			}
 			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
 				reflexion_json = ?, session_id = ?, started_at = ?, updated_at = ?
 				WHERE id = ? AND state = ?`,
 				StateWorking, NormalizeRepo(nextStage.Repo), nextStage.Branch, nextStage.Worktree,
-				nextStage.ArtifactRef, string(nextRef), nextStage.SessionID, timePtrMS(nextStage.StartedAt), now, nextStage.ID, StatePending); err != nil {
+				nextStage.ArtifactRef, string(nextRef), nextSess, timePtrMS(nextStage.StartedAt), now, nextStage.ID, StatePending); err != nil {
 				return err
 			}
 			t.Emit(&kernel.Event{
@@ -796,25 +906,127 @@ func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage
 	return advanced, err
 }
 
-// UnbindSession clears session_id on active structured stages for an issue when
-// the session releases the task (2525.1).
+// UnbindSession clears session_id on active or failed structured stages for an
+// issue when the session releases or ends the task (2525.1, WP-2679).
 func (s *Store) UnbindSession(ctx context.Context, actor *kernel.Actor, issueID, sessionID int64) error {
 	if issueID == 0 || sessionID == 0 {
 		return nil
 	}
-	now := s.k.NowMS()
 	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
-			WHERE issue_id = ? AND session_id = ? AND state IN (?, ?, ?)`,
-			now, issueID, sessionID, StateWorking, StateReviewing, StateRevising)
-		return err
+		return s.UnbindSessionTx(ctx, t, issueID, sessionID)
 	})
+}
+
+// UnbindSessionTx clears session_id on active or failed structured stages
+// inside an existing write transaction. Pass issueID=0 to unbind every stage
+// held by sessionID (e.g. on SessionEnd), or sessionID=0 to unbind every stage
+// on issueID (e.g. when stranding a task without a recorded session).
+// For StateReviewing and StateFailed rows, the unbound session_id is preserved
+// in author_session_id in the same SQL UPDATE so anti-self-reset still
+// identifies the submitting/failing session after unbind (WP-2679).
+func (s *Store) UnbindSessionTx(ctx context.Context, t *kernel.Tx, issueID, sessionID int64) error {
+	if issueID == 0 && sessionID == 0 {
+		return nil
+	}
+	now := s.k.NowMS()
+	const setClause = `author_session_id = CASE WHEN state IN (?, ?) THEN coalesce(session_id, author_session_id) ELSE author_session_id END, session_id = NULL, updated_at = ?`
+	switch {
+	case issueID > 0 && sessionID > 0:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET `+setClause+`
+			WHERE issue_id = ? AND session_id = ? AND state IN (?, ?, ?, ?)`,
+			StateReviewing, StateFailed, now, issueID, sessionID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	case sessionID > 0:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET `+setClause+`
+			WHERE session_id = ? AND state IN (?, ?, ?, ?)`,
+			StateReviewing, StateFailed, now, sessionID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	default:
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET `+setClause+`
+			WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?, ?)`,
+			StateReviewing, StateFailed, now, issueID, StateWorking, StateReviewing, StateRevising, StateFailed)
+		return err
+	}
+}
+
+// CarryOverSessionTx migrates structured stage session ownership and author
+// attribution from an ended /clear session to its successor session in a single
+// indexed SQL update across working, reviewing, revising, and failed stages
+// (2525.7, WP-2679).
+func (s *Store) CarryOverSessionTx(ctx context.Context, t *kernel.Tx, fromSessionID, toSessionID int64) error {
+	if fromSessionID <= 0 || toSessionID <= 0 || fromSessionID == toSessionID {
+		return nil
+	}
+	now := s.k.NowMS()
+	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+		session_id = CASE WHEN session_id = ? THEN ? ELSE session_id END,
+		author_session_id = CASE
+			WHEN author_session_id = ? OR (session_id = ? AND state IN (?, ?)) THEN ?
+			ELSE author_session_id
+		END,
+		updated_at = ?
+		WHERE state IN (?, ?, ?, ?) AND (session_id = ? OR author_session_id = ?)`,
+		fromSessionID, toSessionID,
+		fromSessionID, fromSessionID, StateReviewing, StateFailed, toSessionID,
+		now,
+		StateWorking, StateReviewing, StateRevising, StateFailed, fromSessionID, fromSessionID)
+	return err
+}
+
+// UnbindLapsedIssueTx clears session_id on working, revising, or failed stages
+// of issueID when its claim lease expires, preserving author_session_id on
+// StateFailed rows in the same SQL UPDATE. When lapsedSessionID > 0, only that
+// session's binding is cleared (preserving it if seen after idleCutoff or
+// waiting after waitingCutoff). When lapsedSessionID == 0 (no session on the
+// lapsed claim), any non-ended session seen after strandedCutoff (or waiting
+// after waitingCutoff) is preserved so a replacement session that took over
+// directly via FinishStructuredStage retains full strandedIdle protection (WP-2679).
+func (s *Store) UnbindLapsedIssueTx(ctx context.Context, t *kernel.Tx, issueID, lapsedSessionID, waitingCutoff, idleCutoff, strandedCutoff int64) error {
+	if issueID == 0 {
+		return nil
+	}
+	now := s.k.NowMS()
+	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+		author_session_id = CASE WHEN state = ? THEN coalesce(session_id, author_session_id) ELSE author_session_id END,
+		session_id = NULL,
+		updated_at = ?
+		WHERE issue_id = ? AND session_id IS NOT NULL AND state IN (?, ?, ?)
+		  AND (? = 0 OR session_id = ?)
+		  AND NOT EXISTS (
+			SELECT 1 FROM agent_sessions x
+			WHERE x.id = structured_stage_runs.session_id
+			  AND x.ended_at IS NULL AND x.state != 'ended'
+			  AND (
+				(x.state = 'waiting' AND x.last_seen_at > ?)
+				OR (? > 0 AND x.last_seen_at > ?)
+				OR (? = 0 AND x.last_seen_at > ?)
+			  )
+		  )`,
+		StateFailed, now, issueID, StateWorking, StateRevising, StateFailed,
+		lapsedSessionID, lapsedSessionID,
+		waitingCutoff, lapsedSessionID, idleCutoff, lapsedSessionID, strandedCutoff)
+	return err
 }
 
 // ActiveStage returns the currently active (working, reviewing, or revising)
 // stage run for an issue, or nil if none is active.
 func (s *Store) ActiveStage(ctx context.Context, issueID int64) (*StageRun, error) {
-	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+	return s.activeStage(ctx, s.k.DB.R, issueID)
+}
+
+// ActiveStageTx returns the currently active stage run inside an existing
+// write transaction (or s.k.DB.R when t is nil).
+func (s *Store) ActiveStageTx(ctx context.Context, t *kernel.Tx, issueID int64) (*StageRun, error) {
+	if t == nil {
+		return s.activeStage(ctx, s.k.DB.R, issueID)
+	}
+	return s.activeStage(ctx, t, issueID)
+}
+
+func (s *Store) activeStage(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, issueID int64) (*StageRun, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
 		WHERE issue_id = ? AND state IN (?, ?, ?) ORDER BY stage_index ASC, id ASC LIMIT 1`,
 		issueID, StateWorking, StateReviewing, StateRevising)
 	st, err := scanStage(row)
@@ -973,14 +1185,16 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 	}
 	updated := false
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		if len(expectedStates) > 0 {
-			var curState string
-			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil
-				}
-				return err
+		var curState string
+		var curSessID, curAuthorSessID sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, session_id, author_session_id FROM structured_stage_runs WHERE id = ?`, st.ID).
+			Scan(&curState, &curSessID, &curAuthorSessID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
 			}
+			return err
+		}
+		if len(expectedStates) > 0 {
 			matched := false
 			for _, es := range expectedStates {
 				if curState == es {
@@ -992,14 +1206,29 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 				return nil
 			}
 		}
+		effectiveSess := resolveReviewingSession(curState, curSessID, st.SessionID)
+		var effectiveAuthor *int64
+		if curAuthorSessID.Valid && curAuthorSessID.Int64 > 0 {
+			v := curAuthorSessID.Int64
+			effectiveAuthor = &v
+		}
+		switch {
+		case curState != StateReviewing && st.State == StateReviewing:
+			effectiveAuthor = effectiveSess
+		case curState == StateReviewing && st.State == StateReviewing:
+			if curSessID.Valid && curSessID.Int64 > 0 {
+				v := curSessID.Int64
+				effectiveAuthor = &v
+			}
+		}
 		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 			repo = ?, state = ?, review_enabled = ?, first_review_model = ?, followup_review_model = ?,
-			review_round = ?, max_rounds = ?, audit_id = ?, session_id = ?,
+			review_round = ?, max_rounds = ?, audit_id = ?, session_id = ?, author_session_id = ?,
 			branch = ?, worktree = ?, artifact_ref = ?, last_summary = ?,
 			reflexion_json = ?, started_at = ?, finished_at = ?, updated_at = ?
 			WHERE id = ?`,
 			NormalizeRepo(st.Repo), st.State, boolInt(st.ReviewEnabled), st.FirstReviewModel, st.FollowupReviewModel,
-			st.ReviewRound, st.MaxRounds, st.AuditID, st.SessionID,
+			st.ReviewRound, st.MaxRounds, st.AuditID, effectiveSess, effectiveAuthor,
 			strings.TrimSpace(st.Branch), strings.TrimSpace(st.Worktree), strings.TrimSpace(st.ArtifactRef),
 			strings.TrimSpace(st.LastSummary), string(refJSON), startedMS, finishedMS, now, st.ID)
 		if err != nil {
@@ -1028,10 +1257,29 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 // is still in state. It writes no other column, so a caller's stale copy of
 // the stage can't undo another writer's change.
 func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRun, sessionID int64, state string) error {
-	now := s.k.NowMS()
 	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
-			WHERE id = ? AND state = ?`, sessionID, now, st.ID, state)
+		return s.BindSessionTx(ctx, t, st, sessionID, state)
+	})
+}
+
+// TransferStageSessionTx atomically rebinds (newSessionID > 0) or unbinds
+// (newSessionID == 0) a single stage row inside an existing write transaction,
+// optimistically guarding (id, state, session_id) so a stale view never
+// clobbers a concurrent transition or new owner. When unbinding a reviewing or
+// failed row, the prior session is preserved in author_session_id for
+// anti-self-reset before session_id is cleared (WP-2679).
+func (s *Store) TransferStageSessionTx(ctx context.Context, t *kernel.Tx, st StageRun, expectedSessionID, newSessionID int64) error {
+	now := s.k.NowMS()
+	if newSessionID > 0 {
+		if st.State == StateReviewing || st.State == StateFailed {
+			return nil
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			session_id = ?,
+			author_session_id = CASE WHEN author_session_id = ? THEN author_session_id ELSE NULL END,
+			updated_at = ?
+			WHERE id = ? AND state = ? AND coalesce(session_id, 0) = ?`,
+			newSessionID, newSessionID, now, st.ID, st.State, expectedSessionID)
 		if err != nil {
 			return err
 		}
@@ -1043,11 +1291,44 @@ func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRu
 			ProjectID: st.ProjectID,
 			IssueID:   st.IssueID,
 			Field:     "bind_session",
-			New:       state,
+			New:       st.State,
 			Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound},
 		})
 		return nil
+	}
+	if expectedSessionID <= 0 {
+		return nil
+	}
+	_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+		author_session_id = CASE WHEN state IN (?, ?) THEN coalesce(session_id, author_session_id) ELSE author_session_id END,
+		session_id = NULL,
+		updated_at = ?
+		WHERE id = ? AND state = ? AND session_id = ?`,
+		StateReviewing, StateFailed, now, st.ID, st.State, expectedSessionID)
+	return err
+}
+
+// BindSessionTx records sessionID as the session working a stage inside an
+// existing write transaction, if the stage is still in state (WP-2679).
+func (s *Store) BindSessionTx(ctx context.Context, t *kernel.Tx, st StageRun, sessionID int64, state string) error {
+	now := s.k.NowMS()
+	res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
+		WHERE id = ? AND state = ?`, sessionID, now, st.ID, state)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	t.Emit(&kernel.Event{
+		Kind:      EvStageUpdated,
+		ProjectID: st.ProjectID,
+		IssueID:   st.IssueID,
+		Field:     "bind_session",
+		New:       state,
+		Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound},
 	})
+	return nil
 }
 
 // AbortStages transitions every active, pending, failed, or skipped stage of
@@ -1134,18 +1415,18 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 const stageCols = `id, project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
 	fresh_session, blind, allow_red_tests, non_diff_review, from_workflow, stage_agent, review_enabled,
 	first_review_model, followup_review_model, done_condition, instructions,
-	review_round, max_rounds, audit_id, session_id, branch, worktree, artifact_ref,
+	review_round, max_rounds, audit_id, session_id, author_session_id, branch, worktree, artifact_ref,
 	last_summary, reflexion_json, started_at, finished_at, updated_at`
 
 const prefixedStageCols = `s.id, s.project_id, s.issue_id, s.decision_id, s.repo, s.stage_index, s.stage_id, s.stage_name, s.state,
 	s.fresh_session, s.blind, s.allow_red_tests, s.non_diff_review, s.from_workflow, s.stage_agent, s.review_enabled,
 	s.first_review_model, s.followup_review_model, s.done_condition, s.instructions,
-	s.review_round, s.max_rounds, s.audit_id, s.session_id, s.branch, s.worktree, s.artifact_ref,
+	s.review_round, s.max_rounds, s.audit_id, s.session_id, s.author_session_id, s.branch, s.worktree, s.artifact_ref,
 	s.last_summary, s.reflexion_json, s.started_at, s.finished_at, s.updated_at`
 
 func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
 	var st StageRun
-	var decID, audID, sessID, startMS, finMS sql.NullInt64
+	var decID, audID, sessID, authorSessID, startMS, finMS sql.NullInt64
 	var fresh, blind, red, nonDiff, fromWF, revEn int
 	var refJSON string
 	var updMS int64
@@ -1153,7 +1434,7 @@ func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
 		&st.ID, &st.ProjectID, &st.IssueID, &decID, &st.Repo, &st.StageIndex, &st.StageID, &st.StageName, &st.State,
 		&fresh, &blind, &red, &nonDiff, &fromWF, &st.StageAgent, &revEn,
 		&st.FirstReviewModel, &st.FollowupReviewModel, &st.DoneCondition, &st.Instructions,
-		&st.ReviewRound, &st.MaxRounds, &audID, &sessID, &st.Branch, &st.Worktree, &st.ArtifactRef,
+		&st.ReviewRound, &st.MaxRounds, &audID, &sessID, &authorSessID, &st.Branch, &st.Worktree, &st.ArtifactRef,
 		&st.LastSummary, &refJSON, &startMS, &finMS, &updMS,
 	); err != nil {
 		return nil, err
@@ -1175,6 +1456,10 @@ func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
 	if sessID.Valid {
 		v := sessID.Int64
 		st.SessionID = &v
+	}
+	if authorSessID.Valid {
+		v := authorSessID.Int64
+		st.AuthorSessionID = &v
 	}
 	if startMS.Valid {
 		t := time.UnixMilli(startMS.Int64).UTC()

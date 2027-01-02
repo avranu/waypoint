@@ -319,6 +319,9 @@ type agentCLIAttempt struct {
 // required) return resumeFailReason so execAgent can evict the warm lease and
 // fall back once to a fresh cold checkout + session.
 func (p *runnerProc) runAgentCLI(ctx context.Context, run *jobRun, in agentJob, bin, path, bare, work string, env []string, baseSHA, workStartSHA string, clock *jobClock, preConflict *preRoundConflict, pushed *bool, allowResumeFallback bool) agentCLIAttempt {
+	if run != nil && run.id > 0 {
+		in.JobID = run.id
+	}
 	drv, err := p.buildDriver(ctx, in, path, work)
 	if err != nil {
 		o := failed("%v", err)
@@ -533,6 +536,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		in.Helpers = nil
 		in.WarmKey, in.ResumeSession, in.WarmTTLSecs = "", "", 0
 	}
+	if run != nil && run.id > 0 {
+		in.JobID = run.id
+	}
 	if kind == "review" || kind == "audit" {
 		in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", "read"
 	}
@@ -569,7 +575,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		openLLMsOpencode := in.CLI == "opencode" && opencode.IsOpenLLMs(in.Model)
 		if !openLLMsOpencode && in.CLI == "opencode" && strings.TrimSpace(in.Model) == "" {
 			_, oerr := resolveOpenLLMsConfig()
-			openLLMsOpencode = oerr == nil
+			openLLMsOpencode = oerr == nil || (p.hasServerOpenLLMsProxy() && run != nil && run.id > 0)
 		}
 		if !openLLMsOpencode {
 			if c := p.cliInfo(in.CLI); c != nil && c.SignedIn != nil && !*c.SignedIn {
