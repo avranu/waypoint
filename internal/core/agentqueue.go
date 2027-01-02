@@ -164,6 +164,7 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 	mine := func(agent string) bool {
 		return slices.ContainsFunc(ids, func(id string) bool { return normalizeAgent(id) == normalizeAgent(agent) })
 	}
+	var candidates []*queuedIssue
 	for _, i := range all {
 		held := i.ClaimedBy != "" && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now
 		if held && (ids == nil || mine(i.ClaimedBy)) {
@@ -224,43 +225,177 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 		case children[i.ID] > 0:
 			qi.reason = WaitSubtasks
 			qi.detail = fmt.Sprintf("Its sub-issues come first (%d of %d open for agents); it is handed out once they are done.", children[i.ID], i.ChildCount)
-		default:
-			ts, err := s.IssueSafety(ctx, s.db.R, i.ID)
-			d, held := safetyDetail(i.Key, ts)
-			if err != nil {
-				d, held = "Waiting for the safety screen: "+err.Error(), false
-			}
-			if d != "" {
-				qi.reason, qi.detail, qi.held = WaitSafety, d, held
-				if !held {
-					s.queueScreen(i.ID)
-				}
-			}
 		}
 		switch {
 		case qi.reason == "":
-			ready = append(ready, qi)
-		case qi.held:
-			waiting = append(waiting, qi)
-		case !i.Delegated() && qi.reason != WaitReleased && (!q.ScreenWaits || (qi.reason != WaitSafety && qi.reason != WaitHold)):
+			candidates = append(candidates, qi)
+		case !i.Delegated() && qi.reason != WaitReleased && (!q.ScreenWaits || qi.reason != WaitHold):
 		default:
 			waiting = append(waiting, qi)
 		}
 	}
-	planned, err := s.plannedIssues(ctx, ready)
+	planned, err := s.plannedIssues(ctx, candidates)
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, qi := range ready {
+	for _, qi := range candidates {
 		qi.planned = planned[qi.issue.ID]
 	}
-	if err := s.scoreQueue(ctx, actor, ready); err != nil {
+	if err := s.scoreQueue(ctx, actor, candidates); err != nil {
 		return nil, nil, err
 	}
 	today := s.now().UTC().Format(dateLayout)
 	custom := strings.Contains(q.Query, "order:") || strings.Contains(q.Query, "sort:")
-	slices.SortStableFunc(ready, func(a, b *queuedIssue) int { return autoOrder(a, b, today, custom) })
+	slices.SortStableFunc(candidates, func(a, b *queuedIssue) int { return autoOrder(a, b, today, custom) })
+
+	// Check safety after sorting so Limit evaluates only the top candidates in
+	// exact mergePinned order, and cache screenConfigured once per call.
+	var cfg safetyConfig
+	checkSafety := func(qi *queuedIssue, preloaded map[int64]*safetyRow, commentCheck func(int64) (bool, error)) (detail string, held bool) {
+		i := qi.issue
+		if !i.Unreviewed {
+			hasComment, err := commentCheck(i.ID)
+			if err != nil {
+				return "Waiting for the safety screen: " + err.Error(), false
+			}
+			if !hasComment {
+				return "", false
+			}
+		}
+		var row *safetyRow
+		hasRow := preloaded != nil
+		if hasRow {
+			row = preloaded[i.ID]
+		}
+		ts, err := s.issueSafetyWith(ctx, s.db.R, i.ID, &cfg, row, hasRow)
+		if err != nil {
+			return "Waiting for the safety screen: " + err.Error(), false
+		}
+		return safetyDetail(i.Key, ts)
+	}
+	record := func(qi *queuedIssue, detail string, held bool) bool {
+		if detail == "" {
+			ready = append(ready, qi)
+			return true
+		}
+		qi.reason, qi.detail, qi.held = WaitSafety, detail, held
+		if !held && !q.NoQueueScreen {
+			s.queueScreen(qi.issue.ID)
+		}
+		if qi.held || qi.issue.Delegated() || q.ScreenWaits {
+			waiting = append(waiting, qi)
+		}
+		return false
+	}
+
+	if q.Limit > 0 {
+		var pinned, unpinned []*queuedIssue
+		for _, qi := range candidates {
+			if _, ok := pinOf(qi.issue); ok {
+				pinned = append(pinned, qi)
+			} else {
+				unpinned = append(unpinned, qi)
+			}
+		}
+		slices.SortFunc(pinned, func(a, b *queuedIssue) int {
+			pa, _ := pinOf(a.issue)
+			pb, _ := pinOf(b.issue)
+			if pa.ahead != pb.ahead {
+				return cmpInt(int64(pa.ahead), int64(pb.ahead))
+			}
+			if pa.rank != pb.rank {
+				if pa.rank < pb.rank {
+					return -1
+				}
+				return 1
+			}
+			return cmpInt(a.issue.ID, b.issue.ID)
+		})
+		commentCheck := func(id int64) (bool, error) {
+			var ok bool
+			err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM comments WHERE issue_id = ? AND agent != '' AND reviewed_at IS NULL)`, id).Scan(&ok)
+			return ok, err
+		}
+		pIdx, uIdx, unpinnedClear := 0, 0, 0
+		for len(ready) < q.Limit && (pIdx < len(pinned) || uIdx < len(unpinned)) {
+			var qi *queuedIssue
+			var isPinned bool
+			if pIdx < len(pinned) {
+				pa, _ := pinOf(pinned[pIdx].issue)
+				if uIdx >= len(unpinned) || pa.ahead <= unpinnedClear {
+					qi, isPinned = pinned[pIdx], true
+					pIdx++
+				}
+			}
+			if qi == nil {
+				qi = unpinned[uIdx]
+				uIdx++
+			}
+			d, held := checkSafety(qi, nil, commentCheck)
+			if record(qi, d, held) && !isPinned {
+				unpinnedClear++
+			}
+		}
+		if len(pinned) > 0 && len(ready) > 1 {
+			slices.SortStableFunc(ready, func(a, b *queuedIssue) int { return autoOrder(a, b, today, custom) })
+		}
+		return ready, waiting, nil
+	}
+
+	var checkCommentIDs []int64
+	for _, qi := range candidates {
+		if !qi.issue.Unreviewed {
+			checkCommentIDs = append(checkCommentIDs, qi.issue.ID)
+		}
+	}
+	hasUnrevComment, err := s.issuesWithUnreviewedComments(ctx, checkCommentIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var needSafetyIDs []int64
+	for _, qi := range candidates {
+		if qi.issue.Unreviewed || hasUnrevComment[qi.issue.ID] {
+			needSafetyIDs = append(needSafetyIDs, qi.issue.ID)
+		}
+	}
+	var safetyRows map[int64]*safetyRow
+	if len(needSafetyIDs) > 0 {
+		safetyRows, err = s.loadSafetyRows(ctx, s.db.R, needSafetyIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	commentCheck := func(id int64) (bool, error) { return hasUnrevComment[id], nil }
+	for _, qi := range candidates {
+		d, held := checkSafety(qi, safetyRows, commentCheck)
+		record(qi, d, held)
+	}
 	return ready, waiting, nil
+}
+
+func (s *Service) issuesWithUnreviewedComments(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool)
+	for chunk := range slices.Chunk(ids, 500) {
+		marks, args := placeholders(len(chunk)), int64Args(chunk)
+		// #nosec G202 -- marks are placeholders; values are bound
+		rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT issue_id FROM comments WHERE agent != '' AND reviewed_at IS NULL AND issue_id IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // autoOrder is the automatic order of the queue: the higher queueScore
@@ -877,7 +1012,7 @@ func (s *Service) AgentQueueFor(ctx context.Context, actor *Actor, spec, project
 	if ids != nil {
 		out.Covers, out.Exact = ids, len(ids) == 1
 	}
-	q := AgentQuery{Project: project}
+	q := AgentQuery{Project: project, NoQueueScreen: true}
 	ready, waiting, err := s.agentWork(ctx, actor, ids, q)
 	if err != nil {
 		return nil, err
@@ -1140,7 +1275,7 @@ func (s *Service) MoveInQueue(ctx context.Context, actor *Actor, m QueueMove) er
 	if err != nil {
 		return err
 	}
-	auto, _, err := s.agentWorkAuto(ctx, actor, ids, AgentQuery{Project: m.Project})
+	auto, _, err := s.agentWorkAuto(ctx, actor, ids, AgentQuery{Project: m.Project, NoQueueScreen: true})
 	if err != nil {
 		return err
 	}

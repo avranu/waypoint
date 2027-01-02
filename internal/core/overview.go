@@ -217,7 +217,7 @@ func (s *Service) overviewQueue(ctx context.Context, actor *Actor, q OverviewQue
 	if err != nil {
 		return err
 	}
-	ready, _, err := s.agentWork(ctx, actor, ids, AgentQuery{Project: q.Project})
+	ready, _, err := s.agentWork(ctx, actor, ids, AgentQuery{Project: q.Project, NoQueueScreen: true})
 	if err != nil {
 		return err
 	}
