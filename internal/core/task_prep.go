@@ -235,6 +235,8 @@ func (s *Service) PrepDue(ctx context.Context, a *Actor, machine string, limit i
 		ready []*queuedIssue
 	}
 	var queues []queue
+	depth := 0
+	depthSet := false
 	for _, pl := range places {
 		if !strings.EqualFold(pl.Runner, machine) {
 			continue
@@ -243,16 +245,22 @@ func (s *Service) PrepDue(ctx context.Context, a *Actor, machine string, limit i
 		if err != nil || !p.Settings.AutoPrep {
 			continue
 		}
-		ready, _, err := s.agentWork(ctx, a, nil, AgentQuery{Project: pl.ProjectKey})
+		if !depthSet {
+			depthSet = true
+			if s.surplusAllowed(ctx) {
+				depth = s.prepAheadDepth(ctx)
+			}
+		}
+		ready, _, err := s.agentWork(ctx, a, nil, AgentQuery{
+			Project:       pl.ProjectKey,
+			NoQueueScreen: true,
+			Limit:         prepPerProject + depth,
+		})
 		if err != nil {
 			s.log.Info("prep: queue unreadable", "project", pl.ProjectKey, "err", err)
 			continue
 		}
 		queues = append(queues, queue{pl, ready})
-	}
-	depth := 0
-	if len(queues) > 0 && s.surplusAllowed(ctx) {
-		depth = s.prepAheadDepth(ctx)
 	}
 	for pass := range 2 {
 		for _, q := range queues {
@@ -305,6 +313,15 @@ func (s *Service) prepIsDue(ctx context.Context, i *Issue, now time.Time, front 
 	switch state {
 	case "pending", "failed":
 		return !prepWaitsOut(state, age) || (state == "failed" && front && priority == prioritySurplus), nil
+	}
+	if i.UpdatedAt.UnixMilli() < updated {
+		var maxComment int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(updated_at), 0) FROM comments WHERE issue_id = ?`, i.ID).Scan(&maxComment); err != nil {
+			return false, err
+		}
+		if maxComment < updated {
+			return false, nil
+		}
 	}
 	_, _, _, cur, err := s.prepText(ctx, i.ID)
 	if err != nil {

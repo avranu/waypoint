@@ -170,27 +170,39 @@ func (in *screenInput) hasVerifiedHumanPrompts() bool {
 // server-verified human prompts attached to the issue or its unreviewed agent
 // comments (WP-2352).
 func (s *Service) screenText(ctx context.Context, q queryer, issueID int64) (*screenInput, error) {
+	in, _, err := s.readScreenText(ctx, q, issueID, nil, false)
+	return in, err
+}
+
+// readScreenText is screenText with an optional pre-loaded task_safety row.
+// When hasRow is true and row is nil, the issue has no row in task_safety; when
+// hasRow is false, task_safety is queried at most once and returned so callers
+// like IssueSafety never look up the same row twice.
+func (s *Service) readScreenText(ctx context.Context, q queryer, issueID int64, row *safetyRow, hasRow bool) (*screenInput, *safetyRow, error) {
 	in := &screenInput{}
 	var reviewed, issueHP sql.NullInt64
 	if err := q.QueryRowContext(ctx, `SELECT title, description, text_agent, reviewed_at, human_prompt_id FROM issues WHERE id = ?`, issueID).
 		Scan(&in.title, &in.desc, &in.textAgent, &reviewed, &issueHP); err != nil {
-		return nil, err
+		return nil, row, err
 	}
 	if reviewed.Valid {
 		in.textAgent = ""
 	}
 	if in.textAgent != "" {
-		var stamped, rawScreen string
-		err := q.QueryRowContext(ctx, `SELECT template_hash, template_screen FROM task_safety WHERE issue_id = ?`, issueID).Scan(&stamped, &rawScreen)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+		if !hasRow {
+			var err error
+			row, err = s.loadSafetyRow(ctx, q, issueID)
+			if err != nil {
+				return nil, nil, err
+			}
+			hasRow = true
 		}
-		if stamped != "" && stamped == templateHash(in.title, in.desc) {
-			if rawScreen == "" {
+		if row != nil && row.templateHash != "" && row.templateHash == templateHash(in.title, in.desc) {
+			if row.templateScreen == "" {
 				in.textAgent, in.template = "", true
 			} else {
 				var ts templateScreen
-				if err := json.Unmarshal([]byte(rawScreen), &ts); err != nil || !validTemplateScreen(&ts) {
+				if err := json.Unmarshal([]byte(row.templateScreen), &ts); err != nil || !validTemplateScreen(&ts) {
 					s.log.WarnContext(ctx, "safety screen: invalid template_screen; falling back to full text", "issue", issueID, "err", err)
 				} else {
 					in.templateScreen = &ts
@@ -216,17 +228,17 @@ func (s *Service) screenText(ctx context.Context, q queryer, issueID int64) (*sc
 	if in.textAgent != "" {
 		var err error
 		if in.issuePrompt, err = loadHP(issueHP); err != nil {
-			return nil, err
+			return nil, row, err
 		}
 		chain, extra, err := lineageWalk(ctx, q, issueID)
 		if err != nil {
-			return nil, err
+			return nil, row, err
 		}
 		in.lineage = lineageRule(lineageDepth(chain, extra))
 	}
 	rows, err := q.QueryContext(ctx, `SELECT id, agent, body, human_prompt_id FROM comments WHERE issue_id = ? AND agent != '' AND reviewed_at IS NULL ORDER BY created_at, id`, issueID)
 	if err != nil {
-		return nil, err
+		return nil, row, err
 	}
 	defer rows.Close()
 	h := sha256.New()
@@ -249,18 +261,18 @@ func (s *Service) screenText(ctx context.Context, q queryer, issueID int64) (*sc
 	for rows.Next() {
 		var rc rawComment
 		if err := rows.Scan(&rc.id, &rc.agent, &rc.body, &rc.hpID); err != nil {
-			return nil, err
+			return nil, row, err
 		}
 		rawComments = append(rawComments, rc)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, row, err
 	}
 	rows.Close()
 	for _, rc := range rawComments {
 		hp, err := loadHP(rc.hpID)
 		if err != nil {
-			return nil, err
+			return nil, row, err
 		}
 		in.comments = append(in.comments, screenComment{agent: rc.agent, body: rc.body, prompt: hp})
 		_, _ = fmt.Fprintf(h, "\x00%d\x00%s", rc.id, rc.body)
@@ -270,8 +282,14 @@ func (s *Service) screenText(ctx context.Context, q queryer, issueID int64) (*sc
 	}
 	if in.textAgent != "" || len(in.comments) > 0 {
 		in.hash = hex.EncodeToString(h.Sum(nil))[:24]
+		if !hasRow {
+			row, err = s.loadSafetyRow(ctx, q, issueID)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
-	return in, nil
+	return in, row, nil
 }
 
 // templateHash marks a task's title and description as Waypoint filed them.
@@ -916,26 +934,88 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	return err
 }
 
-// safetyOf is an issue's latest screen, nil when it has none.
-func (s *Service) safetyOf(ctx context.Context, q queryer, issueID int64) (*TaskSafety, string, error) {
-	var ts TaskSafety
-	var hash, flags, rules string
-	var at int64
-	var releasedBy, releasedAt sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT text_hash, verdict, flags, rules, reason, model, updated_at, released_by, released_at FROM task_safety WHERE issue_id = ?`, issueID).
-		Scan(&hash, &ts.Verdict, &flags, &rules, &ts.Reason, &ts.Model, &at, &releasedBy, &releasedAt)
+// safetyConfig caches screenConfigured across a batch of IssueSafety calls.
+type safetyConfig struct {
+	loaded     bool
+	configured bool
+	err        error
+}
+
+func (s *Service) loadSafetyConfig(ctx context.Context) safetyConfig {
+	ok, err := s.screenConfigured(ctx)
+	return safetyConfig{loaded: true, configured: ok, err: err}
+}
+
+// safetyRow holds the columns of a task_safety row needed by both screenText
+// and IssueSafety so the same row is never queried twice for one issue.
+type safetyRow struct {
+	textHash       string
+	verdict        string
+	flags          string
+	rules          string
+	reason         string
+	model          string
+	updatedAt      int64
+	releasedBy     sql.NullInt64
+	releasedAt     sql.NullInt64
+	templateHash   string
+	templateScreen string
+}
+
+func (r *safetyRow) toTaskSafety(ctx context.Context, q queryer, s *Service) *TaskSafety {
+	ts := &TaskSafety{
+		Verdict: r.verdict,
+		Reason:  r.reason,
+		Model:   r.model,
+		At:      msTime(r.updatedAt),
+	}
+	_ = json.Unmarshal([]byte(r.flags), &ts.Flags)
+	_ = json.Unmarshal([]byte(r.rules), &ts.Rules)
+	ts.ReleasedBy = s.userRefPtr(ctx, q, ptrInt(r.releasedBy))
+	ts.ReleasedAt = ptrTime(r.releasedAt)
+	return ts
+}
+
+// loadSafetyRow loads a single issue's task_safety row, nil when absent.
+func (s *Service) loadSafetyRow(ctx context.Context, q queryer, issueID int64) (*safetyRow, error) {
+	var r safetyRow
+	err := q.QueryRowContext(ctx, `SELECT text_hash, verdict, flags, rules, reason, model, updated_at, released_by, released_at, template_hash, template_screen FROM task_safety WHERE issue_id = ?`, issueID).
+		Scan(&r.textHash, &r.verdict, &r.flags, &r.rules, &r.reason, &r.model, &r.updatedAt, &r.releasedBy, &r.releasedAt, &r.templateHash, &r.templateScreen)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	_ = json.Unmarshal([]byte(flags), &ts.Flags)
-	_ = json.Unmarshal([]byte(rules), &ts.Rules)
-	ts.At = msTime(at)
-	ts.ReleasedBy = s.userRefPtr(ctx, q, ptrInt(releasedBy))
-	ts.ReleasedAt = ptrTime(releasedAt)
-	return &ts, hash, nil
+	return &r, nil
+}
+
+// loadSafetyRows batch-loads task_safety rows for ids in chunks of 500.
+func (s *Service) loadSafetyRows(ctx context.Context, q queryer, ids []int64) (map[int64]*safetyRow, error) {
+	out := make(map[int64]*safetyRow, len(ids))
+	for chunk := range slices.Chunk(ids, 500) {
+		marks, args := placeholders(len(chunk)), int64Args(chunk)
+		// #nosec G202 -- marks are placeholders; values are bound
+		rows, err := q.QueryContext(ctx, `SELECT issue_id, text_hash, verdict, flags, rules, reason, model, updated_at, released_by, released_at, template_hash, template_screen
+			FROM task_safety WHERE issue_id IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id int64
+			var r safetyRow
+			if err := rows.Scan(&id, &r.textHash, &r.verdict, &r.flags, &r.rules, &r.reason, &r.model, &r.updatedAt, &r.releasedBy, &r.releasedAt, &r.templateHash, &r.templateScreen); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = &r
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // ReleaseSafetyScreen releases an issue's safety screen for its current
@@ -1031,23 +1111,36 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 // IssueSafety is what the screen says about an issue's text now: nil when
 // nothing an agent wrote waits on a person.
 func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*TaskSafety, error) {
-	in, err := s.screenText(ctx, q, issueID)
+	cfg := s.loadSafetyConfig(ctx)
+	return s.issueSafetyWith(ctx, q, issueID, &cfg, nil, false)
+}
+
+// issueSafetyWith evaluates IssueSafety using a cached safetyConfig and an
+// optional pre-loaded task_safety row (when hasRow is true and row is nil, the
+// issue has no row in task_safety). If cfg is unloaded, screenConfigured is
+// fetched only when the issue actually has unreviewed agent text.
+func (s *Service) issueSafetyWith(ctx context.Context, q queryer, issueID int64, cfg *safetyConfig, row *safetyRow, hasRow bool) (*TaskSafety, error) {
+	in, row, err := s.readScreenText(ctx, q, issueID, row, hasRow)
 	if err != nil || in.hash == "" {
 		return nil, err
 	}
-	ts, hash, err := s.safetyOf(ctx, q, issueID)
-	if err != nil {
-		return nil, err
+	if !cfg.loaded {
+		*cfg = s.loadSafetyConfig(ctx)
 	}
-	configured, cfgErr := s.screenConfigured(ctx)
+	var ts *TaskSafety
+	var hash string
+	if row != nil {
+		hash = row.textHash
+		ts = row.toTaskSafety(ctx, q, s)
+	}
 	switch {
 	case ts != nil && hash == in.hash && ts.Verdict != SafetyPending:
 		ts.Current = true
 		ts.Hash = in.hash
 		return ts, nil
-	case cfgErr != nil:
+	case cfg.err != nil:
 		return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
-	case !configured:
+	case !cfg.configured:
 		rules := in.rules()
 		ts = &TaskSafety{Verdict: screenVerdict(rules, nil), Rules: rules, Reason: strings.Join(rules, "; "), At: s.now(), Current: true, Hash: in.hash}
 		return ts, nil

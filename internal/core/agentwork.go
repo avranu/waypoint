@@ -31,6 +31,13 @@ type AgentQuery struct {
 	// ScreenWaits: list anyone's tasks that wait for the safety screen too,
 	// not only delegated ones (for a peek that says why nothing is ready).
 	ScreenWaits bool `json:"-"`
+	// NoQueueScreen keeps read-only callers (PrepDue, queue/overview GETs)
+	// from enqueueing background safety screens as a side effect.
+	NoQueueScreen bool `json:"-"`
+	// Limit stops safety evaluation once Limit ready items (in final
+	// mergePinned order) have been found. 0 evaluates all candidates.
+	// Callers that set Limit must not rely on waiting being complete.
+	Limit int `json:"-"`
 	// CrossProject is why this claim reaches outside the session's project.
 	CrossProject string `json:"cross_project"`
 	// Within is WQL for the session's project: without CrossProject, batch
