@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"path"
 	"slices"
 	"strings"
@@ -174,10 +175,17 @@ const FeatureStaggerDrain = "stagger_drain"
 // keeps its own.
 const FeatureEscalatedModel = "escalated_model"
 
-// FeatureOpenLLMs: the runner's wp has OpenLLMs configured (URL + API key) and
-// supports capability-bar routing (routing.weakest / routing.paid) for
-// opencode-backed openllms/* jobs and audit helpers (WP-2538).
+// FeatureOpenLLMs: the runner's wp has OpenLLMs configured (local URL + API key
+// or Waypoint server OpenLLMs proxy via FeatureOpenLLMsProxy) and supports
+// capability-bar routing (routing.weakest / routing.paid) for opencode-backed
+// openllms/* jobs and audit helpers (WP-2538, WP-3057).
 const FeatureOpenLLMs = "openllms"
+
+// FeatureOpenLLMsProxy: the runner's wp can proxy opencode/openllms/* jobs
+// through Waypoint server's authenticated OpenLLMs proxy
+// (/api/v1/runner/jobs/{id}/openllms/*) without local OpenLLMs credentials
+// (WP-3057).
+const FeatureOpenLLMsProxy = "openllms_proxy"
 
 // FeatureGatewayHelpers: the runner's wp can run provider-agnostic OpenLLMs
 // audit helpers through Waypoint server's authenticated OpenLLMs gateway proxy
@@ -195,7 +203,7 @@ const FeatureUnreported = "unreported"
 // session can inspect PR diffs larger than the inline prompt cap (WP-2862).
 const FeatureReviewDiff = "review_diff"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureOpenLLMsProxy, FeatureGatewayHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -204,6 +212,7 @@ type runnerState struct {
 	wake               chan struct{}
 	lastEmit           map[int64]time.Time
 	gatewayHelperCalls map[int64]int
+	openLLMsProxyCalls map[int64]int
 	pruned             time.Time
 	capacity           map[int64]RunnerCapacity
 	drainLeases        map[int64]drainLease
@@ -458,7 +467,80 @@ func (s *Service) runnerByID(ctx context.Context, q queryer, id int64) (*Runner,
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, notFound("runner")
 	}
-	return r, err
+	if err != nil {
+		return nil, err
+	}
+	if runnerNeedsOpenLLMsProxy(r) {
+		applyOpenLLMsProxyFeature(r, s.hasOpenLLMsProxyQ(ctx, q))
+	}
+	return r, nil
+}
+
+// openLLMsProxyLLM is implemented by httpLLM to forward streaming
+// OpenAI-compatible requests to the server's configured LLM gateway.
+type openLLMsProxyLLM interface {
+	OpenLLMsProxy(ctx context.Context, p *AIProvider, method, subPath, accept string, body []byte) (*http.Response, error)
+}
+
+func runnerHasOpencode(r *Runner) bool {
+	return r != nil && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "opencode" })
+}
+
+func runnerNeedsOpenLLMsProxy(r *Runner) bool {
+	return runnerHasOpencode(r) && slices.Contains(r.Features, FeatureOpenLLMsProxy) && !slices.Contains(r.Features, FeatureOpenLLMs)
+}
+
+// HasOpenLLMsProxy reports whether Waypoint server has an OpenAI-compatible
+// LLM gateway configured and can proxy opencode/openllms/* runner jobs
+// without requiring local OpenLLMs credentials on the runner (WP-3057, c13108).
+func (s *Service) HasOpenLLMsProxy(ctx context.Context, actor *Actor) (bool, error) {
+	if err := actor.Need(PermRunnersHost); err != nil {
+		return false, err
+	}
+	if err := runnerActor(actor); err != nil {
+		return false, err
+	}
+	return s.hasOpenLLMsProxyQ(ctx, s.db.R), nil
+}
+
+func (s *Service) hasOpenLLMsProxyQ(ctx context.Context, q queryer) bool {
+	if _, ok := s.LLM.(openLLMsProxyLLM); !ok {
+		return false
+	}
+	// Literal setting keys keep runner below gateway in internal/coremap/groups.txt
+	// (WP-ADR151) while resolving gateway readiness in a single SQL query (audit #7487.17, #7487.20).
+	// OpenLLMs proxying requires both "routes" (named openllms/* routes like code/free)
+	// and "routing" (paid="never"/weakest/priority/families enforcement).
+	var id int64
+	var kind, baseURL, exts string
+	err := q.QueryRowContext(ctx, `SELECT a.id, a.kind, a.base_url,
+		coalesce((SELECT value FROM server_settings WHERE key = 'llm_gateway_extensions'), '')
+		FROM server_settings p
+		JOIN ai_providers a ON a.id = CAST(p.value AS INTEGER)
+		WHERE p.key = 'llm_gateway_provider'`).Scan(&id, &kind, &baseURL, &exts)
+	if err != nil || id == 0 || kind != "openai" || strings.TrimSpace(baseURL) == "" {
+		return false
+	}
+	var hasRoutes, hasRouting bool
+	for x := range strings.SplitSeq(exts, ",") {
+		switch strings.TrimSpace(x) {
+		case "routes":
+			hasRoutes = true
+		case "routing":
+			hasRouting = true
+		}
+	}
+	return hasRoutes && hasRouting
+}
+
+// applyOpenLLMsProxyFeature grants effective FeatureOpenLLMs to a runner that
+// has opencode installed and advertises FeatureOpenLLMsProxy when Waypoint
+// server has an OpenLLMs gateway configured (WP-3057).
+func applyOpenLLMsProxyFeature(r *Runner, serverProxy bool) {
+	if !serverProxy || !runnerNeedsOpenLLMsProxy(r) {
+		return
+	}
+	r.Features = append(r.Features, FeatureOpenLLMs)
 }
 
 // RegisterRunner records the machine the caller's `wp runner` runs on (the
@@ -557,16 +639,27 @@ func (s *Service) ListRunners(ctx context.Context, actor *Actor, all bool) ([]*R
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []*Runner{}
 	for rows.Next() {
 		r, err := s.scanRunner(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if slices.ContainsFunc(out, runnerNeedsOpenLLMsProxy) {
+		hasProxy := s.hasOpenLLMsProxyQ(ctx, s.db.R)
+		for _, r := range out {
+			applyOpenLLMsProxyFeature(r, hasProxy)
+		}
+	}
+	return out, nil
 }
 
 // GetRunner returns one runner: its owner's, or any for an admin.

@@ -248,31 +248,59 @@ func DetectOverlap(a, b PRSummary, relations []RelationSignal, diffA, diffB stri
 	}
 }
 
+// relationParentPRID returns the PR ID that r requires to land first, or 0 for
+// non-directional relations (such as relates or duplicates).
+// Convention in RelationSignal:
+//   - blocks: SourceIssue blocks TargetIssue => SourcePRID lands first
+//   - supersedes: SourceIssue supersedes TargetIssue => SourcePRID lands first
+//   - follows: SourceIssue follows TargetIssue => TargetPRID lands first
+//   - parent: SourceIssue has parent TargetIssue => TargetPRID lands first
+func relationParentPRID(r RelationSignal) int64 {
+	switch r.Kind {
+	case "blocks", "supersedes":
+		return r.SourcePRID
+	case "follows", "parent":
+		return r.TargetPRID
+	default:
+		return 0
+	}
+}
+
+// HasExplicitPrerequisite reports whether relations contains an explicit
+// directional issue dependency requiring parentID to land before childID
+// (blocks, supersedes, follows, or parent; non-directional relates is ignored).
+func HasExplicitPrerequisite(relations []RelationSignal, parentID, childID int64) bool {
+	if parentID == 0 || childID == 0 || parentID == childID {
+		return false
+	}
+	for _, r := range relations {
+		wantParent := relationParentPRID(r)
+		if wantParent == 0 {
+			continue
+		}
+		var otherID int64
+		if wantParent == r.SourcePRID {
+			otherID = r.TargetPRID
+		} else {
+			otherID = r.SourcePRID
+		}
+		if wantParent == parentID && otherID == childID {
+			return true
+		}
+	}
+	return false
+}
+
 // SuggestStackOrder picks a natural (parent, child) stacking order for two
-// overlapping PRs using explicit directional issue relations first, then PR
-// progress (approved gate > open over draft > green CI > earlier opened > lower
-// PR number).
+// overlapping PRs using explicit directional issue relations first, then
+// ci-urgent priority (WP-2906), then PR progress (approved gate > open over
+// draft > green CI > earlier opened > lower PR number).
 func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, childID int64, reason string) {
-	// 1. Directional issue relations:
-	//    - A blocks B   => A is parent, B stacks on A
-	//    - B follows A  => A is parent, B stacks on A (SourcePR=B, TargetPR=A)
-	//    - A is parent of B => A is parent, B stacks on A (SourcePR=B, TargetPR=A for parent? We normalize on Kind)
-	// Convention in RelationSignal:
-	//   blocks: SourceIssue blocks TargetIssue  => SourcePRID should land first (parent)
-	//   follows: SourceIssue follows TargetIssue => TargetPRID should land first (parent)
-	//   parent: SourceIssue has parent TargetIssue => TargetPRID should land first (parent)
-	//   supersedes: SourceIssue supersedes TargetIssue => SourcePRID takes precedence (parent)
+	// 1. Directional issue relations (see relationParentPRID).
 	aFirstVotes, bFirstVotes := 0, 0
 	var aWhy, bWhy string
 	for _, r := range relations {
-		var wantParent int64
-		switch r.Kind {
-		case "blocks", "supersedes":
-			wantParent = r.SourcePRID
-		case "follows", "parent":
-			wantParent = r.TargetPRID
-		}
-		switch wantParent {
+		switch relationParentPRID(r) {
 		case a.ID:
 			aFirstVotes++
 			if aWhy == "" {
@@ -292,7 +320,16 @@ func SuggestStackOrder(a, b PRSummary, relations []RelationSignal) (parentID, ch
 		return b.ID, a.ID, bWhy
 	}
 
-	// 2. Review gate approved wins.
+	// 2. Urgent CI lane (ci-urgent) takes precedence over non-urgent PRs unless
+	// any explicit directional relation above weighs in (WP-2906).
+	if aFirstVotes == 0 && bFirstVotes == 0 && a.Urgent != b.Urgent {
+		if a.Urgent {
+			return a.ID, b.ID, fmt.Sprintf("#%d is ci-urgent while #%d is non-urgent", a.Number, b.Number)
+		}
+		return b.ID, a.ID, fmt.Sprintf("#%d is ci-urgent while #%d is non-urgent", b.Number, a.Number)
+	}
+
+	// 3. Review gate approved wins.
 	aApproved := a.GateState == "approved"
 	bApproved := b.GateState == "approved"
 	if aApproved != bApproved {
