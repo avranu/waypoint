@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -66,16 +67,18 @@ type waitRec struct {
 
 // queueRec is the content of NAME.PID.queue while a run waits.
 type queueRec struct {
-	Since     int64  `json:"since"`
-	SinceNS   int64  `json:"since_ns,omitempty"` // Since to the nanosecond, to order waiters that came in the same second
-	WD        string `json:"wd,omitempty"`
-	Cmd       string `json:"cmd,omitempty"`
-	Class     string `json:"class,omitempty"`
-	Repo      string `json:"repo,omitempty"`
-	BehindOwn bool   `json:"behind_own,omitempty"`
-	Session   string `json:"session,omitempty"`
-	Order     []int  `json:"order,omitempty"`  // slots this waiter may take (empty while behind_own or from legacy wp)
-	Locked    bool   `json:"locked,omitempty"` // true when written under an exclusive flock
+	Since       int64  `json:"since"`
+	SinceNS     int64  `json:"since_ns,omitempty"` // Since to the nanosecond, to order waiters that came in the same second
+	WD          string `json:"wd,omitempty"`
+	Cmd         string `json:"cmd,omitempty"`
+	Class       string `json:"class,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	BehindOwn   bool   `json:"behind_own,omitempty"`
+	Session     string `json:"session,omitempty"`
+	Order       []int  `json:"order,omitempty"`        // slots this waiter may take (empty while behind_own or from legacy wp)
+	HostOrder   []int  `json:"host_order,omitempty"`   // shared host heavy slots this waiter may take (WP-2551)
+	HostWaiting bool   `json:"host_waiting,omitempty"` // true while actively waiting on the host pool (not blocked on own named pool)
+	Locked      bool   `json:"locked,omitempty"`       // true when written under an exclusive flock
 }
 
 // queuedHold is a slot taken through the per-worktree queue.
@@ -148,6 +151,10 @@ func slotCmdOf(args []string) string {
 // are lost, so shown is never made from key.
 type slotRun struct {
 	key, shown string
+	// argv preserves exact command argument boundaries (when known) so
+	// slotIsHeavyInitialRun can inspect `sh -c <script>` intact without
+	// losing quoting or hitting slotStoreKey's 200-byte truncation (WP-2551).
+	argv []string
 	// narrowed: the run is a go test narrowed to the diff (key and shown end in
 	// narrowedMark). all: it was asked to run everything though it could have
 	// been narrowed. whole: it runs a whole heavy package or ./... with no -run
@@ -158,12 +165,12 @@ type slotRun struct {
 // slotRunOf is the run of argv, whichever of wp testsum, wp ship --check or
 // wp slot run asked for it.
 func slotRunOf(argv []string) slotRun {
-	return slotRun{key: slotKey(argv), shown: slotShown(goTestJSON(argv))}
+	return slotRun{key: slotKey(argv), shown: slotShown(goTestJSON(argv)), argv: slices.Clone(argv)}
 }
 
 // slotRunFor is the run of a hold that is several runs of argv (slotKeyFor).
 func slotRunFor(kind string, argv []string) slotRun {
-	return slotRun{key: slotKeyFor(kind, argv), shown: kind + ": " + slotShown(goTestJSON(argv))}
+	return slotRun{key: slotKeyFor(kind, argv), shown: kind + ": " + slotShown(goTestJSON(argv)), argv: slices.Clone(argv)}
 }
 
 // slotRunOfArgs is the run of a wp command line (os.Args[1:]): what follows
@@ -173,7 +180,7 @@ func slotRunOfArgs(args []string) slotRun {
 	if i := slices.Index(args, "--"); i >= 0 {
 		shown = args[i+1:]
 	}
-	return slotRun{key: slotCmdOf(args), shown: slotShown(shown)}
+	return slotRun{key: slotCmdOf(args), shown: slotShown(shown), argv: slices.Clone(shown)}
 }
 
 // slotShown is argv shell-quoted with secrets blanked per argument, each
@@ -334,16 +341,229 @@ func slotIsScopedCmd(cmd string) bool {
 // heavy package or ./... with no -run in a repository with
 // .waypoint/heavy-tests (long on its first run, whatever the history says,
 // WP-1877); and run.narrowed (a narrowed go test, which stays short).
-// Everything else follows its history (WP-ADR150). median and runs are the
-// history's either way.
+// Bundled or whole-repo heavy invocations without enough history (<3 runs)
+// start in long so a one-off `bash -c "wp testsum ...; golangci-lint ..."`
+// cannot occupy a reserved short slot for 20+ minutes (WP-2551); once history
+// exists, its real median decides.
 func slotClassFor(recs []waitRec, name, repo, cmd string, run slotRun) (class string, median float64, runs int) {
 	class, median, runs = classifyRunStats(recs, name, repo, cmd)
-	if run.whole {
+	switch {
+	case run.whole:
 		class = slotClassLong
-	} else if run.narrowed {
+	case run.narrowed:
 		class = slotClassShort
+	case runs < slotClassMinRuns && !slotIsScopedCmd(cmd) && slotIsHeavyInitialRun(cmd, run.argv):
+		class = slotClassLong
 	}
 	return class, median, runs
+}
+
+// slotIsHeavyInitialRun reports whether a run with insufficient wait history
+// (< slotClassMinRuns) is an obviously heavy bundled or unscoped lint command:
+// either a shell bundle combining 2+ heavy test/lint/build invocations (e.g.
+// `bash -c "wp testsum ...; go vet ...; golangci-lint ..."`), or a direct
+// `golangci-lint` without `--new-from-rev` (WP-2551). When argv is available,
+// it inspects argv directly so quoting and scripts longer than 200 bytes stay
+// intact; otherwise it falls back to parsing cmd.
+func slotIsHeavyInitialRun(cmd string, argv []string) bool {
+	if len(argv) > 0 {
+		hc, wl := countHeavyShellWords(argv, 0)
+		return wl || hc >= 2
+	}
+	if strings.TrimSpace(cmd) == "" {
+		return false
+	}
+	hc, wl := countHeavyShellCmds(parseShell(cmd), 0)
+	return wl || hc >= 2
+}
+
+// slotUnwrapWords strips leading env assignments and common process wrappers
+// (env, nice, timeout, nohup, time, ionice, sudo) without touching guard's
+// command table (avoiding package-init cycles).
+func slotUnwrapWords(words []string) []string {
+	for range 6 {
+		for len(words) > 0 && isAssignment(words[0]) {
+			words = words[1:]
+		}
+		if len(words) == 0 {
+			return nil
+		}
+		switch path.Base(words[0]) {
+		case "env":
+			i := 1
+			for i < len(words) {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if strings.HasPrefix(a, "-") {
+					if a == "-u" || a == "-C" || a == "-S" || a == "--unset" || a == "--chdir" {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if isAssignment(a) {
+					i++
+					continue
+				}
+				break
+			}
+			words = words[min(i, len(words)):]
+		case "nice", "nohup", "ionice", "setsid":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-n" || a == "-c" || a == "-p" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			words = words[min(i, len(words)):]
+		case "time":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-o" || a == "-f" || a == "--output" || a == "--format" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			words = words[min(i, len(words)):]
+		case "timeout":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-k" || a == "-s" || a == "--kill-after" || a == "--signal" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if i < len(words) {
+				i++ // skip DURATION
+			}
+			words = words[min(i, len(words)):]
+		case "sudo", "doas", "run0":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-u" || a == "-g" || a == "-C" || a == "-D" || a == "-h" || a == "-p" || a == "-r" || a == "-t" || a == "-T" || a == "-U" {
+					i += 2
+				} else {
+					i++
+				}
+			}
+			words = words[min(i, len(words)):]
+		default:
+			return words
+		}
+	}
+	return words
+}
+
+func countHeavyShellCmds(cmds []*guardCmd, depth int) (heavyCount int, wholeHeavy bool) {
+	if depth > 6 {
+		return 0, false
+	}
+	for _, c := range cmds {
+		for _, sub := range c.Subs {
+			hc, wh := countHeavyShellCmds(sub, depth+1)
+			heavyCount += hc
+			wholeHeavy = wholeHeavy || wh
+		}
+		hc, wh := countHeavyShellWords(c.Words, depth)
+		heavyCount += hc
+		wholeHeavy = wholeHeavy || wh
+	}
+	return heavyCount, wholeHeavy
+}
+
+func countHeavyShellWords(raw []string, depth int) (heavyCount int, wholeHeavy bool) {
+	if depth > 6 {
+		return 0, false
+	}
+	words := slotUnwrapWords(raw)
+	if len(words) == 0 {
+		return 0, false
+	}
+	if bodies := shellBodies(words); len(bodies) > 0 {
+		for _, body := range bodies {
+			hc, wh := countHeavyShellCmds(body, depth+1)
+			heavyCount += hc
+			wholeHeavy = wholeHeavy || wh
+		}
+		return heavyCount, wholeHeavy
+	}
+	bin := path.Base(words[0])
+	args := words[1:]
+	switch bin {
+	case "golangci-lint":
+		heavyCount++
+		if !slices.ContainsFunc(args, func(a string) bool {
+			return a == "--new-from-rev" || strings.HasPrefix(a, "--new-from-rev=")
+		}) {
+			wholeHeavy = true
+		}
+	case "gosec":
+		heavyCount++
+	case "go":
+		if len(args) > 0 {
+			switch args[0] {
+			case "test", "vet", "build":
+				heavyCount++
+			}
+		}
+	case "wp":
+		if len(args) > 0 {
+			switch args[0] {
+			case "test", "testsum":
+				heavyCount++
+			}
+		}
+	case "make":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
+				continue
+			}
+			switch {
+			case a == "check-all", a == "test-all", a == "lint", a == "golint", a == "e2e", a == "e2e-webkit",
+				a == "prepush", strings.HasPrefix(a, "prepush-"),
+				a == "check", a == "test", a == "sast", a == "wplint", a == "wplint-code", a == "cross-check":
+				heavyCount++
+			}
+		}
+	case "cargo":
+		if len(args) > 0 {
+			switch args[0] {
+			case "test", "build", "clippy", "check", "bench":
+				heavyCount++
+			}
+		}
+	case "vitest", "pytest":
+		heavyCount++
+	}
+	return heavyCount, wholeHeavy
 }
 
 // slotClassOf is the class a run gets from the run times (secs) of its latest
@@ -553,6 +773,7 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 	order := slotOrder(class, n)
 	actx := context.WithValue(ctx, slotCtxKeyT{}, etaCmd)
 	actx = context.WithValue(actx, slotArrivalKeyT{}, start)
+	actx = context.WithValue(actx, slotHostNKeyT{}, n)
 	actx = context.WithValue(actx, slotWaiterKeyT{}, &slotWaiterState{wf: wf, q: q})
 	hold, err := acquireSlotIn(actx, name, order, func() {
 		_, _ = fmt.Fprintf(c.err, "wp slot: waiting for a free %q slot (%d on this host; wp slot ls shows who has them)\n", name, n)

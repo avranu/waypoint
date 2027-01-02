@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/url"
 	"os/exec"
@@ -313,15 +314,22 @@ func proveDue(ctx context.Context, c *cli, due []proofDue, machine string, dirOf
 			note(ferr)
 			continue
 		}
-		slot, err := acquireSlot(withSlotRepo(ctx, slotRepoKeyInCtx(ctx, dir)), "tests", defaultSlots(), nil)
+		bound, _ := slotBoundKind()
+		slotCtx := context.WithValue(withSlotRepo(ctx, slotRepoKeyInCtx(ctx, dir)), slotBoundKeyT{}, bound)
+		slot, err := acquireSlot(slotCtx, "tests", defaultSlots(), nil)
 		if err != nil {
 			note(err)
 			continue
 		}
+		ran := &slotRan{set: slot.write}
 		logf("proving %s#%d: running its tests with and without the fix", d.Repo, d.Number)
 		pr, err := codeindex.ProveFix(ctx, dir, codeindex.ProveInput{
 			Fix:   codeindex.FixInput{Merge: d.Merge, Head: d.Head, Base: d.Base, Commits: d.Commits, FiledAt: time.UnixMilli(d.FiledAt)},
 			Intro: d.Intro,
+			RunCmd: func(tctx context.Context, tdir string, env, argv []string, stdout, stderr io.Writer) (int, error) {
+				tctx = context.WithValue(tctx, slotRanKeyT{}, ran)
+				return runSlotCmdIn(tctx, tdir, env, argv, nil, stdout, stderr)
+			},
 		})
 		slot.release()
 		if err != nil {

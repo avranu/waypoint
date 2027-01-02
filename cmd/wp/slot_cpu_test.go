@@ -137,12 +137,12 @@ func TestCgroupBounded(t *testing.T) {
 func TestScopeArgv(t *testing.T) {
 	got := scopeArgv("/usr/bin/systemd-run", "waypoint-slot-1-1.scope", 200, []string{"go", "test", "./x"})
 	want := []string{"/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=waypoint-tests.slice",
-		"--unit=waypoint-slot-1-1.scope", "-p", "CPUQuota=200%", "--", "/bin/sh", "-c", slotScopeMarker, "sh", "go", "test", "./x"}
+		"--unit=waypoint-slot-1-1.scope", "-p", "CPUQuota=200%", "-p", "CPUWeight=20", "--", "/bin/sh", "-c", slotScopeMarker, "sh", "go", "test", "./x"}
 	if !slices.Equal(got, want) {
 		t.Errorf("argv\n got %q\nwant %q", got, want)
 	}
-	if got := scopeArgv("s", "", 350, []string{"x"}); !slices.Contains(got, "CPUQuota=350%") || slices.Contains(got, "--unit=") {
-		t.Errorf("quota not used: %q", got)
+	if got := scopeArgv("s", "", 350, []string{"x"}); !slices.Contains(got, "CPUQuota=350%") || !slices.Contains(got, "CPUWeight=20") || slices.Contains(got, "--unit=") {
+		t.Errorf("quota/weight not used: %q", got)
 	}
 }
 

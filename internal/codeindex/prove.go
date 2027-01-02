@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -57,6 +58,9 @@ const (
 type ProveInput struct {
 	Fix   FixInput
 	Intro string // the change the trace blamed most; "" for none
+	// RunCmd, when non-nil, executes each `go test` invocation (e.g. under
+	// wp slot's CPU bound, WP-2541) and returns its exit code and launch error.
+	RunCmd func(ctx context.Context, dir string, env, argv []string, stdout, stderr io.Writer) (int, error)
 }
 
 // FixProof is what proving one fix found.
@@ -91,7 +95,7 @@ func testID(dir, test string) string {
 // means nothing should be recorded: the next round tries again.
 func ProveFix(ctx context.Context, root string, in ProveInput) (*FixProof, error) {
 	start := time.Now()
-	r := &fixRepo{root: root, chains: map[string]map[string]bool{}, sizes: map[string]int{}}
+	r := &fixRepo{root: root, chains: map[string]map[string]bool{}, sizes: map[string]int{}, runCmd: in.RunCmd}
 	if _, err := r.git("rev-parse", "--git-dir"); err != nil {
 		return nil, fmt.Errorf("not a git checkout: %w", err)
 	}
@@ -154,7 +158,7 @@ func ProveFix(ctx context.Context, root string, in ProveInput) (*FixProof, error
 		for _, t := range p.tests {
 			res.Tests = append(res.Tests, testID(p.dir, t))
 		}
-		out, err := goTest(ctx, filepath.Join(head, filepath.FromSlash(p.dir)), p.tests)
+		out, err := r.goTest(ctx, filepath.Join(head, filepath.FromSlash(p.dir)), p.tests)
 		if err != nil {
 			return nil, err
 		}
@@ -197,7 +201,7 @@ func ProveFix(ctx context.Context, root string, in ProveInput) (*FixProof, error
 	var baseNotes []string
 	for _, p := range passing {
 		dir := filepath.Join(base, filepath.FromSlash(p.dir))
-		out, err := goTest(ctx, dir, p.tests)
+		out, err := r.goTest(ctx, dir, p.tests)
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +219,7 @@ func ProveFix(ctx context.Context, root string, in ProveInput) (*FixProof, error
 		if len(failed) == 0 {
 			continue
 		}
-		again, err := goTest(ctx, dir, failed)
+		again, err := r.goTest(ctx, dir, failed)
 		if err != nil {
 			return nil, err
 		}
@@ -266,7 +270,7 @@ func (r *fixRepo) checkIntro(ctx context.Context, intro string, proving []goPkgT
 		}
 		anyBuilt, anyFailed := false, false
 		for _, p := range proving {
-			out, err := goTest(ctx, filepath.Join(dir, filepath.FromSlash(p.dir)), p.tests)
+			out, err := r.goTest(ctx, filepath.Join(dir, filepath.FromSlash(p.dir)), p.tests)
 			if err != nil {
 				return false, false, err
 			}
@@ -283,7 +287,7 @@ func (r *fixRepo) checkIntro(ctx context.Context, intro string, proving []goPkgT
 			if len(failed) == 0 {
 				continue
 			}
-			again, err := goTest(ctx, filepath.Join(dir, filepath.FromSlash(p.dir)), failed)
+			again, err := r.goTest(ctx, filepath.Join(dir, filepath.FromSlash(p.dir)), failed)
 			if err != nil {
 				return false, false, err
 			}
@@ -623,7 +627,7 @@ func goTestEnv() []string {
 // fails, panics or times out is failed, and so is every test of a binary
 // that fails before running one; a package that doesn't compile (or isn't
 // there) didn't build. Only a missing go or a cancelled context is an error.
-func goTest(ctx context.Context, dir string, tests []string) (*goTestResult, error) {
+func (r *fixRepo) goTest(ctx context.Context, dir string, tests []string) (*goTestResult, error) {
 	res := &goTestResult{passed: map[string]bool{}, failed: map[string]bool{}}
 	if _, err := os.Stat(dir); err != nil {
 		res.tail = "the package isn't there"
@@ -635,18 +639,32 @@ func goTest(ctx context.Context, dir string, tests []string) (*goTestResult, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, proveTestTimeout+time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "-json", "-timeout", proveTestTimeout.String(), "-run", "^("+strings.Join(quoted, "|")+")$", ".") // #nosec G204 -- go test in our temp tree; the pattern is quoted test names
-	cmd.Dir, cmd.Env = dir, goTestEnv()
-	cmd.WaitDelay = 10 * time.Second
+	argv := []string{"go", "test", "-count=1", "-json", "-timeout", proveTestTimeout.String(), "-run", "^(" + strings.Join(quoted, "|") + ")$", "."}
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	var ee *exec.ExitError
-	if err != nil && !errors.As(err, &ee) {
-		return nil, fmt.Errorf("go test: %w", err)
+	var failedExit bool
+	if r != nil && r.runCmd != nil {
+		code, err := r.runCmd(ctx, dir, goTestEnv(), argv, &stdout, &stderr)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("go test: %w", err)
+		}
+		failedExit = code != 0
+	} else {
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // #nosec G204 -- go test in our temp tree; the pattern is quoted test names
+		cmd.Dir, cmd.Env = dir, goTestEnv()
+		cmd.WaitDelay = 10 * time.Second
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var ee *exec.ExitError
+		if err != nil && !errors.As(err, &ee) {
+			return nil, fmt.Errorf("go test: %w", err)
+		}
+		failedExit = err != nil
 	}
 	ran, pkgFailed := false, false
 	brokenBuild := false
@@ -680,8 +698,8 @@ func goTest(ctx context.Context, dir string, tests []string) (*goTestResult, err
 			res.failed[ev.Test] = true
 		}
 	}
-	res.built = !brokenBuild && (ran || err == nil || pkgFailed)
-	res.crashed = res.built && !ran && err != nil
+	res.built = !brokenBuild && (ran || !failedExit || pkgFailed)
+	res.crashed = res.built && !ran && failedExit
 	if res.crashed {
 		for _, t := range tests {
 			res.failed[t] = true

@@ -141,31 +141,97 @@ func defaultSlotsFor(cores int) int { return max(1, cores/2) }
 // would hide what the quota does (WP-1876).
 func defaultSlots() int { return defaultSlotsFor(runtime.NumCPU()) }
 
-// slotHold is a held slot.
+// slotHold is a held slot (plus an optional host heavy-slot lock).
 type slotHold struct {
-	f      *os.File
-	idx    int
-	since  int64
-	ctxKey string
-	repo   string
-	freed  func() // notes the release for the runner (noteSlotWait)
+	f        *os.File
+	idx      int
+	hostFile *os.File
+	since    int64
+	ctxKey   string
+	repo     string
+	freed    func() // notes the release for the runner (noteSlotWait)
 }
 
-// write puts the holder line in the lock file: pid, start, folder, arguments,
-// session, run key, the CPU bound the run has ("" until known), and (when set)
-// the repo key.
+// slotHostPoolName is the shared host-wide heavy-slot pool coordinated across
+// distinct slot names (tests, lint, build, e2e, etc.) so separate slot names
+// cannot oversubscribe the host together (WP-2551).
+const (
+	slotHostPoolName = "host"
+	slotHostMaxEnv   = "WAYPOINT_SLOT_HOST_MAX"
+)
+
+// slotUsesHostPool reports whether slot name draws from the shared host-wide
+// heavy-slot budget. Lightweight non-CPU mutexes such as autopush do not.
+func slotUsesHostPool(name string) bool {
+	if name == "" || name == slotHostPoolName || name == "autopush" {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv(slotHostMaxEnv)), "off")
+}
+
+// hostSlotLimit returns the host-wide heavy-slot concurrency budget. An
+// explicit positive WAYPOINT_SLOT_HOST_MAX wins; otherwise it defaults to at
+// least defaultSlots() (and honors an explicit larger per-call n).
+func hostSlotLimit(n int) int {
+	if v := strings.TrimSpace(os.Getenv(slotHostMaxEnv)); v != "" && !strings.EqualFold(v, "off") {
+		if m, err := strconv.Atoi(v); err == nil && m > 0 {
+			return m
+		}
+	}
+	return max(defaultSlots(), n)
+}
+
+// hostSlotHeld reports whether this process tree already holds a host heavy
+// slot in the active slotDir() (or, for backwards compatibility with older
+// parent wp binaries, any live heavy slot in the same slotDir()).
+func hostSlotHeld() bool {
+	dir, err := slotDir()
+	if err != nil {
+		return false
+	}
+	escapedDir := url.PathEscape(dir)
+	for _, h := range strings.Split(os.Getenv(slotHeldEnv), ",") {
+		base, pidStr, ok := strings.Cut(h, "@")
+		if !ok {
+			continue
+		}
+		heldName, heldDir, ok := strings.Cut(base, "=")
+		if !ok || heldDir != escapedDir {
+			continue
+		}
+		if heldName != slotHostPoolName && !slotUsesHostPool(heldName) {
+			continue
+		}
+		if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 && slotPidAlive(pid) {
+			return true
+		}
+	}
+	return false
+}
+
+// write puts the holder line in the lock file (and host lock file, if any):
+// pid, start, folder, arguments, session, run key, the CPU bound the run has
+// ("" until known), and (when set) the repo key.
 func (h *slotHold) write(bound string) {
 	wd, _ := os.Getwd()
-	_ = h.f.Truncate(0)
 	line := fmt.Sprintf("%d\t%d\t%s\t%s\t%s\t%s\t%s", os.Getpid(), h.since, slotField(wd), slotField(strings.Join(os.Args[1:], " ")), slotField(slotSession()), slotField(h.ctxKey), bound)
 	if h.repo != "" {
 		line += "\t" + slotField(h.repo)
 	}
-	_, _ = h.f.WriteAt([]byte(line+"\n"), 0)
+	data := []byte(line + "\n")
+	_ = h.f.Truncate(0)
+	_, _ = h.f.WriteAt(data, 0)
+	if h.hostFile != nil {
+		_ = h.hostFile.Truncate(0)
+		_, _ = h.hostFile.WriteAt(data, 0)
+	}
 }
 
 func (h *slotHold) release() {
 	_ = h.f.Close()
+	if h.hostFile != nil {
+		_ = h.hostFile.Close()
+	}
 	if h.freed != nil {
 		h.freed()
 	}
@@ -183,6 +249,10 @@ func acquireSlot(ctx context.Context, name string, n int, notify func()) (*slotH
 }
 
 // acquireSlotIn is acquireSlot trying only the slots in order, in that order.
+// For heavy slot names (slotUsesHostPool), it also atomically acquires a slot
+// from the shared host-wide heavy-slot pool (host.*.lock) via try-lock-both
+// with immediate release on partial failure, preventing cross-name CPU
+// oversubscription without deadlock or head-of-line blocking (WP-2551).
 func acquireSlotIn(ctx context.Context, name string, order []int, notify func()) (*slotHold, error) {
 	ended, free := noteSlotWait(name)
 	held := false
@@ -197,16 +267,25 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 	start := time.Now()
 	notified := false
 	me := slotArrival(ctx, start)
+	needHost := slotUsesHostPool(name) && !hostSlotHeld()
+	var hostOrder []int
 	// Registered before the first try, so a run that comes later can't take a
 	// slot this one may use (WP-1876).
 	var wf *slotWaiterFile
+	var q queueRec
 	myRepo := ""
 	if st, ok := ctx.Value(slotWaiterKeyT{}).(*slotWaiterState); ok && st != nil {
-		q := st.q
+		q = st.q
 		myRepo = q.Repo
 		q.BehindOwn = false
 		q.Order = order
 		q.Session = slotSession()
+		if needHost {
+			hostN := hostSlotLimit(slotNFromCtx(ctx, order))
+			hostOrder = slotOrder(q.Class, hostN)
+			q.HostOrder = hostOrder
+			q.HostWaiting = false
+		}
 		if st.wf != nil {
 			st.wf.replace(q)
 			wf = st.wf
@@ -218,21 +297,40 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 			myRepo = slotField(r)
 		}
 		wd, _ := os.Getwd()
-		wf = slotOpenWaiter(dir, name, queueRec{
-			Since:   me.Unix(),
-			SinceNS: me.UnixNano(),
-			WD:      slotField(wd),
-			Cmd:     slotField(strings.Join(slotOSArgs[1:], " ")),
-			Repo:    myRepo,
-			Session: slotSession(),
-			Order:   order,
-		})
+		if needHost {
+			hostN := hostSlotLimit(slotNFromCtx(ctx, order))
+			hostOrder = slotOrder(slotClassShort, hostN)
+		}
+		q = queueRec{
+			Since:     me.Unix(),
+			SinceNS:   me.UnixNano(),
+			WD:        slotField(wd),
+			Cmd:       slotField(strings.Join(slotOSArgs[1:], " ")),
+			Repo:      myRepo,
+			Session:   slotSession(),
+			Order:     order,
+			HostOrder: hostOrder,
+		}
+		wf = slotOpenWaiter(dir, name, q)
 	}
 	defer wf.close()
+	setHostWaiting := func(v bool) {
+		if !needHost || q.HostWaiting == v {
+			return
+		}
+		q.HostWaiting = v
+		wf.replace(q)
+	}
 	poll := slotPoll
 	for {
 		slotTouchWaiter(dir, name)
-		blocked := slotBlockedSlotsFor(dir, name, myRepo, me.UnixNano(), time.Now())
+		now := time.Now()
+		blocked := slotBlockedSlotsFor(dir, name, myRepo, me.UnixNano(), now)
+		var hostBlocked func(int) bool
+		if needHost {
+			hostBlocked = slotBlockedHostSlotsFor(dir, myRepo, me.UnixNano(), now)
+		}
+		hostStarved := false
 		for _, i := range order {
 			if blocked(i) {
 				continue
@@ -246,14 +344,51 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 				_ = f.Close()
 				return nil, err
 			}
-			if ok {
+			if !ok {
+				_ = f.Close()
+				continue
+			}
+			if !needHost {
 				h := &slotHold{f: f, idx: i, since: time.Now().Unix(), ctxKey: slotCtxKey(ctx), repo: myRepo, freed: free}
 				h.write(slotBoundOf(ctx))
 				held = true
 				return h, nil
 			}
+			var hf *os.File
+			for _, j := range hostOrder {
+				if hostBlocked(j) {
+					continue
+				}
+				cand, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%s.%d.lock", slotHostPoolName, j)), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- fixed pool name
+				if err != nil {
+					_ = f.Close()
+					return nil, err
+				}
+				hok, herr := slotTryLock(cand)
+				if herr != nil {
+					_ = cand.Close()
+					_ = f.Close()
+					return nil, herr
+				}
+				if hok {
+					hf = cand
+					break
+				}
+				_ = cand.Close()
+			}
+			if hf != nil {
+				h := &slotHold{f: f, idx: i, hostFile: hf, since: time.Now().Unix(), ctxKey: slotCtxKey(ctx), repo: myRepo, freed: free}
+				h.write(slotBoundOf(ctx))
+				held = true
+				return h, nil
+			}
+			// Release the named slot immediately so we never hold NAME.i
+			// while waiting on the shared host pool (deadlock-free).
 			_ = f.Close()
+			hostStarved = true
+			break
 		}
+		setHostWaiting(hostStarved)
 		if !notified && time.Since(start) > slotWaitNotice {
 			notified = true
 			if notify != nil {
@@ -274,7 +409,24 @@ type (
 	slotBoundKeyT   struct{}
 	slotWaiterKeyT  struct{}
 	slotRepoKeyT    struct{}
+	slotHostNKeyT   struct{}
 )
+
+// slotNFromCtx returns the caller's configured slot count n (when supplied on
+// ctx), else derives it from order so direct acquireSlot/acquireSlotIn callers
+// still size the host pool cleanly.
+func slotNFromCtx(ctx context.Context, order []int) int {
+	if n, ok := ctx.Value(slotHostNKeyT{}).(int); ok && n > 0 {
+		return n
+	}
+	n := len(order)
+	for _, idx := range order {
+		if idx+1 > n {
+			n = idx + 1
+		}
+	}
+	return max(1, n)
+}
 
 // withSlotRepo attaches repo to ctx so direct acquireSlot callers (such as
 // escapes.go) record their repo on the lock and queue files for per-repo
@@ -609,6 +761,7 @@ func runSlotPlain(ctx context.Context, dir string, env, argv []string, in io.Rea
 	cmd.Env = env
 	cmd.Stdin = in
 	cmd.Stdout, cmd.Stderr = out, errw
+	setSlotWaitDelay(cmd, out, errw)
 	grouped := !isTerminalReader(in)
 	defer slotLockOSThread(grouped)()
 	setSlotProcGroup(cmd, grouped)
@@ -690,7 +843,12 @@ func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func
 	}
 	var ee *exec.ExitError
 	switch {
-	case err == nil:
+	case err == nil || errors.Is(err, exec.ErrWaitDelay):
+		// On WaitDelay expiry the command already exited 0, only a detached
+		// grandchild kept the output pipe open; reap any group stragglers.
+		if errors.Is(err, exec.ErrWaitDelay) && grouped && runtime.GOOS != "windows" {
+			signalSlotProc(cmd, pid, grouped, syscall.SIGKILL)
+		}
 		return 0, nil
 	case errors.As(err, &ee):
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
@@ -699,6 +857,23 @@ func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func
 		return ee.ExitCode(), nil
 	}
 	return 1, err
+}
+
+// setSlotWaitDelay bounds how long Wait waits for leaked grandchildren to
+// close stdout/stderr pipes after the command itself exits (matching
+// codeindex.goTest's 10s WaitDelay, WP-2541), only when at least one stream
+// is a non-*os.File pipe writer.
+func setSlotWaitDelay(cmd *exec.Cmd, out, errw io.Writer) {
+	isPipe := func(w io.Writer) bool {
+		if w == nil {
+			return false
+		}
+		_, isFile := w.(*os.File)
+		return !isFile
+	}
+	if isPipe(out) || isPipe(errw) {
+		cmd.WaitDelay = 10 * time.Second
+	}
 }
 
 func cmdSlotRun(c *cli, args []string) error {
@@ -717,6 +892,9 @@ func cmdSlotRun(c *cli, args []string) error {
 	}
 	if !validSlotName(pos[0]) {
 		return c.usage("NAME is letters, digits, - and _")
+	}
+	if pos[0] == slotHostPoolName {
+		return c.usage("%q is reserved for the shared host heavy-slot pool; pick another slot name", slotHostPoolName)
 	}
 	if *n < 0 {
 		return c.usage("-n must be positive")
@@ -768,12 +946,22 @@ func cmdSlotLs(c *cli, args []string) error {
 		_, _ = fmt.Fprintf(c.out, "no slots in use yet (%d per name by default; %s)\n", defaultSlots(), dir)
 		return nil
 	}
+	hostHeld, hostSeen := 0, 0
 	for _, p := range files {
+		label := strings.TrimSuffix(filepath.Base(p), ".lock")
 		f, err := os.OpenFile(p, os.O_RDWR, 0o600) // #nosec G304 -- from our own directory
 		if err != nil {
 			continue
 		}
-		label := strings.TrimSuffix(filepath.Base(p), ".lock")
+		if strings.HasPrefix(label, slotHostPoolName+".") {
+			hostSeen++
+			ok, err := slotTryLock(f)
+			if err != nil || !ok {
+				hostHeld++
+			}
+			_ = f.Close()
+			continue
+		}
 		ok, err := slotTryLock(f)
 		if err == nil && ok {
 			_, _ = fmt.Fprintf(c.out, "%-12s free\n", label)
@@ -796,6 +984,10 @@ func cmdSlotLs(c *cli, args []string) error {
 			bound = " [cpu bound: " + parts[6] + "]"
 		}
 		_, _ = fmt.Fprintf(c.out, "%-12s held pid %s for %s in %s: wp %s%s\n", label, parts[0], since, parts[2], parts[3], bound)
+	}
+	if hostSeen > 0 {
+		budget := max(hostSlotLimit(defaultSlots()), hostHeld)
+		_, _ = fmt.Fprintf(c.out, "host heavy slots: %d/%d in use\n", hostHeld, budget)
 	}
 	c.slotQueueLs(dir)
 	return nil
@@ -862,11 +1054,19 @@ func (c *cli) takeSlotRun(ctx context.Context, name string, n int, run slotRun, 
 	if err != nil {
 		return slotTaken{}, err
 	}
-	held := name
-	if dir, err := slotDir(); err == nil {
-		held += "=" + url.PathEscape(dir)
+	dir, dirErr := slotDir()
+	pidStr := strconv.Itoa(os.Getpid())
+	entry := func(slotName string) string {
+		e := slotName
+		if dirErr == nil {
+			e += "=" + url.PathEscape(dir)
+		}
+		return e + "@" + pidStr
 	}
-	held += "@" + strconv.Itoa(os.Getpid())
+	held := entry(name)
+	if hold.slot != nil && hold.slot.hostFile != nil {
+		held += "," + entry(slotHostPoolName)
+	}
 	if prev := os.Getenv(slotHeldEnv); prev != "" {
 		held = prev + "," + held
 	}
