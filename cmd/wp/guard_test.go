@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -920,7 +921,7 @@ func TestGuardLog(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(b), &e); err != nil {
 		t.Fatalf("%v: %q", err, b)
 	}
-	if e["session_id"] != "sess-9" || e["rule"] != ruleRoot || e["tool"] != "Bash" || e["time"] == "" || e["what"] != "sudo "+strings.Repeat("x", 500) ||
+	if e["v"] != float64(guardLogSchemaVersion) || e["session_id"] != "sess-9" || e["rule"] != ruleRoot || e["tool"] != "Bash" || e["time"] == "" || e["what"] != "sudo ***" ||
 		!strings.HasPrefix(e["matched"].(string), "sudo") || e["reason"] == "" || e["cwd"] != repo || e["task"] != "WP-1" {
 		t.Errorf("log line %v", e)
 	}
@@ -933,8 +934,8 @@ func TestGuardLog(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &e); err != nil {
 		t.Fatal(err)
 	}
-	if w, _ := e["what"].(string); len(w) != guardLogWhatMax || e["what_bytes"] != float64(guardLogWhatMax+5) {
-		t.Errorf("long call: %d bytes kept, what_bytes %v", len(w), e["what_bytes"])
+	if w, _ := e["what"].(string); w != "sudo ***" || e["what_bytes"] != float64(guardLogWhatMax+5) {
+		t.Errorf("long call: what=%q what_bytes=%v", w, e["what_bytes"])
 	}
 	old := strings.Repeat(`{"n":1}`+"\n", guardLogMax/8+1)
 	writeFile(t, filepath.Join(cfg, "guard.log"), old)
@@ -1898,4 +1899,234 @@ func TestGuardForeignGitWriteVerbs(t *testing.T) {
 	} {
 		check("git -C "+other+" "+ro, "")
 	}
+}
+
+func TestGuardLogRecordsProtectedPreToolDenials(t *testing.T) {
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WP_ALLOW_PROTECTED_EDITS", "")
+	t.Setenv("CLAUDE_ALLOW_PROTECTED_EDITS", "")
+
+	repo := initProtectedTestRepo(t)
+	agentsPath := filepath.Join(repo, "AGENTS.md")
+
+	t.Run("deny mode", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "")
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		in, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-deny",
+			"tool_name":  "Edit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_path": agentsPath},
+		})
+		var out bytes.Buffer
+		hookClaudeGuard(c, bytes.NewReader(in), &out)
+		if !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+			t.Fatalf("expected deny reply, got: %s", out.String())
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatalf("protected-file denial was not logged to guard.log: %v", err)
+		}
+		var row guardLogRow
+		if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
+			t.Fatalf("invalid guard.log JSON: %v\n%s", err, raw)
+		}
+		if row.Mode != "deny" || row.Rule != "protected" || row.Tool != "Edit" || row.Matched != "AGENTS.md" || row.What != agentsPath || row.Reason == "" {
+			t.Errorf("unexpected protected denial log row: %+v", row)
+		}
+		rep, err := readGuardStats(cfg, 7, 10, time.Now().UTC())
+		if err != nil || rep.Total != 1 {
+			t.Fatalf("readGuardStats = %+v (%v), want total 1", rep, err)
+		}
+	})
+
+	t.Run("warn mode", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "warn")
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		in, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-warn",
+			"tool_name":  "Write",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_path": agentsPath},
+		})
+		var out bytes.Buffer
+		hookClaudeGuard(c, bytes.NewReader(in), &out)
+		if !strings.Contains(out.String(), "Waypoint protected-file guard") {
+			t.Fatalf("expected warn context reply, got: %s", out.String())
+		}
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatalf("protected-file warning was not logged to guard.log: %v", err)
+		}
+		var row guardLogRow
+		if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
+			t.Fatalf("invalid guard.log JSON: %v\n%s", err, raw)
+		}
+		if row.Mode != "warn" || row.Rule != "protected" || row.Matched != "AGENTS.md" {
+			t.Errorf("unexpected protected warning log row: %+v", row)
+		}
+	})
+
+	t.Run("path containing ' is ' is not truncated", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "")
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		weirdPath := filepath.Join(repo, "docs", "this is notes", "AGENTS.md")
+		in, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-is",
+			"tool_name":  "Edit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_path": weirdPath},
+		})
+		hookClaudeGuard(c, bytes.NewReader(in), &bytes.Buffer{})
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row guardLogRow
+		if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
+			t.Fatal(err)
+		}
+		if row.Matched != "docs/this is notes/AGENTS.md" {
+			t.Errorf("matched = %q, want %q", row.Matched, "docs/this is notes/AGENTS.md")
+		}
+	})
+
+	t.Run("NotebookEdit and MultiEdit what fields logged", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "")
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		nbPath := filepath.Join(repo, ".github", "workflows", "ci.ipynb")
+		nbIn, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-nb",
+			"tool_name":  "NotebookEdit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"notebook_path": nbPath},
+		})
+		hookClaudeGuard(c, bytes.NewReader(nbIn), &bytes.Buffer{})
+		mePaths := []string{filepath.Join(repo, "main.go"), agentsPath}
+		meIn, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-me",
+			"tool_name":  "MultiEdit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_paths": mePaths},
+		})
+		hookClaudeGuard(c, bytes.NewReader(meIn), &bytes.Buffer{})
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("got %d log lines, want 2:\n%s", len(lines), raw)
+		}
+		var r1, r2 guardLogRow
+		if err := json.Unmarshal([]byte(lines[0]), &r1); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(lines[1]), &r2); err != nil {
+			t.Fatal(err)
+		}
+		if r1.What != nbPath || r1.Matched != ".github/workflows/ci.ipynb" {
+			t.Errorf("NotebookEdit row = %+v", r1)
+		}
+		if !strings.Contains(r2.What, agentsPath) || r2.Matched != "AGENTS.md" {
+			t.Errorf("MultiEdit row = %+v", r2)
+		}
+	})
+
+	t.Run("warn mode dual hit logs protected and guard rules", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "warn")
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		in, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-dual",
+			"tool_name":  "MultiEdit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_paths": []string{agentsPath, "/etc/hosts"}},
+		})
+		hookClaudeGuard(c, bytes.NewReader(in), &bytes.Buffer{})
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("got %d log lines, want 2:\n%s", len(lines), raw)
+		}
+		var r1, r2 guardLogRow
+		_ = json.Unmarshal([]byte(lines[0]), &r1)
+		_ = json.Unmarshal([]byte(lines[1]), &r2)
+		if r1.Rule != "protected" || r2.Rule != ruleHost {
+			t.Errorf("dual hit rules = (%q, %q), want (protected, %q)", r1.Rule, r2.Rule, ruleHost)
+		}
+	})
+
+	t.Run("fail-closed could not verify protected paths logs reason and fallback matched", func(t *testing.T) {
+		t.Setenv("WP_GUARD", "")
+		t.Setenv("PATH", t.TempDir())
+		cfg := t.TempDir()
+		c := &cli{dir: cfg}
+		target := filepath.Join(repo, "main.go")
+		in, _ := json.Marshal(map[string]any{
+			"session_id": "sess-prot-nogit",
+			"tool_name":  "Edit",
+			"cwd":        repo,
+			"tool_input": map[string]any{"file_path": target},
+		})
+		hookClaudeGuard(c, bytes.NewReader(in), &bytes.Buffer{})
+		raw, err := os.ReadFile(filepath.Join(cfg, "guard.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var row guardLogRow
+		if err := json.Unmarshal(bytes.TrimSpace(raw), &row); err != nil {
+			t.Fatal(err)
+		}
+		if row.Rule != "protected" || row.Reason != "could not verify repo protected paths" || row.Matched != target {
+			t.Errorf("fail-closed row = %+v", row)
+		}
+	})
+}
+
+func initProtectedTestRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	writeFile := func(rel, body string) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("AGENTS.md", "# Repo Instructions\n")
+	writeFile("CLAUDE.md", "@AGENTS.md\n")
+	writeFile(".github/workflows/ci.yml", "name: ci\n")
+	writeFile(".forgejo/workflows/ci.yml", "name: forgejo-ci\n")
+	writeFile(".waypoint/pre-push", "#!/bin/sh\nexit 0\n")
+	writeFile("main.go", "package main\n")
+	git("add", ".")
+	git("commit", "-q", "-m", "initial")
+	return repo
 }
