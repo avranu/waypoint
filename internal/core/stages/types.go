@@ -163,16 +163,15 @@ type StrategyDecision struct {
 // ReflexionEntry is one private review-round record persisted on a stage run
 // and injected back into the revision prompt when the stage loops.
 type ReflexionEntry struct {
-	Round         int      `json:"round"`
-	Kind          string   `json:"kind,omitempty"`     // "", "arbiter", or "arbiter_wait" (transient backoff metadata)
-	Decision      string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
-	Model         string   `json:"model,omitempty"`
-	AuditID       int64    `json:"audit_id,omitempty"`
-	Findings      int      `json:"findings"`
-	Notes         []string `json:"notes,omitempty"`
-	At            int64    `json:"at"`
-	RetryAfter    int64    `json:"retry_after,omitempty"`    // unix ms before retrying an arbiter_wait entry
-	AuthorSession int64    `json:"author_session,omitempty"` // bound session ID at failure time for anti-self-reset after unbind (WP-2679)
+	Round      int      `json:"round"`
+	Kind       string   `json:"kind,omitempty"`     // "", "arbiter", or "arbiter_wait" (transient backoff metadata)
+	Decision   string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
+	Model      string   `json:"model,omitempty"`
+	AuditID    int64    `json:"audit_id,omitempty"`
+	Findings   int      `json:"findings"`
+	Notes      []string `json:"notes,omitempty"`
+	At         int64    `json:"at"`
+	RetryAfter int64    `json:"retry_after,omitempty"` // unix ms before retrying an arbiter_wait entry
 }
 
 // StageRun is one persisted stage row for an issue's structured workflow.
@@ -201,6 +200,7 @@ type StageRun struct {
 	MaxRounds           int              `json:"max_rounds"`
 	AuditID             *int64           `json:"audit_id,omitempty"`
 	SessionID           *int64           `json:"session_id,omitempty"`
+	AuthorSessionID     *int64           `json:"author_session_id,omitempty"`
 	Branch              string           `json:"branch,omitempty"`
 	Worktree            string           `json:"worktree,omitempty"`
 	ArtifactRef         string           `json:"artifact_ref,omitempty"`
@@ -213,6 +213,19 @@ type StageRun struct {
 	StartedAt  *time.Time `json:"started_at,omitempty"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+// EffectiveAuthorSessionID returns the session ID that authored or submitted
+// this stage: AuthorSessionID when recorded (surviving unbind during reviewing
+// or failed states), falling back to SessionID (WP-2679).
+func (r StageRun) EffectiveAuthorSessionID() int64 {
+	if r.AuthorSessionID != nil && *r.AuthorSessionID > 0 {
+		return *r.AuthorSessionID
+	}
+	if r.SessionID != nil && *r.SessionID > 0 {
+		return *r.SessionID
+	}
+	return 0
 }
 
 // ActiveWorktree identifies a worktree/branch currently owned by an active

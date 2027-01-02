@@ -423,13 +423,14 @@ func (s *Service) strandOnEnd(ctx context.Context, t *tx, x *AgentSession, ev *H
 		if i.ClaimedBy != "" && i.ClaimedBy != h.agent && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now {
 			continue
 		}
-		if held, serr := s.liveHeldStageTx(ctx, t, i, x.ID, now); serr != nil {
-			return serr
-		} else if held != nil {
-			continue
-		}
 		w := pickWork(i.Key, len(list), ws, func(k string) bool { return s.taskExists(ctx, t, k) })
 		if w == nil {
+			continue
+		}
+		if held, serr := s.liveHeldStageTx(ctx, t, i, x.ID, now); serr != nil {
+			s.log.WarnContext(ctx, "stranded on end: check held stage", "issue", i.ID, "err", serr)
+			continue
+		} else if held != nil {
 			continue
 		}
 		w.At, w.Why, w.Agent, w.Machine = msTime(at), cmp(ev.EndReason, "other"), h.agent, x.Machine

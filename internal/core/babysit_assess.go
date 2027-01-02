@@ -477,14 +477,18 @@ func (s *Service) heldByAgent(ctx context.Context, b *Babysit, pr *PullRequest) 
 	return refs
 }
 
-// heldComments are the open review comments waiting for a person.
+// heldComments are the open review comments explicitly marked VerdictNeedsPerson,
+// excluding safety-held bot comments (whose unapproved text must neither wake an
+// assessor round nor be quoted verbatim into a human request; WP-2710, audit 7658.2).
 func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest) []*PRReviewComment {
 	comments, err := s.reviewComments(ctx, s.db.R, pr.ID)
 	if err != nil {
 		return nil
 	}
 	_, _, person := s.commentWork(ctx, pr, b, comments)
-	return slices.DeleteFunc(comments, func(rc *PRReviewComment) bool { return !slices.Contains(person, rc.Ref) })
+	return slices.DeleteFunc(comments, func(rc *PRReviewComment) bool {
+		return !slices.Contains(person, rc.Ref) || rc.Verdict != VerdictNeedsPerson || s.botHeld(ctx, pr.ID, rc)
+	})
 }
 
 // parkBabysit takes a pull request out of its merge line: Waypoint's rounds
@@ -1160,6 +1164,9 @@ func (s *Service) commentsAskedAbout(ctx context.Context, pr *PullRequest, r *Ba
 		return !slices.ContainsFunc(comments, func(rc *PRReviewComment) bool { return rc.Ref == ref && !rc.Gone })
 	})
 	return slices.DeleteFunc(comments, func(rc *PRReviewComment) bool {
+		if s.botHeld(ctx, pr.ID, rc) {
+			return true
+		}
 		if len(named) > 0 {
 			return rc.Dealt || rc.Gone || !slices.Contains(named, rc.Ref)
 		}

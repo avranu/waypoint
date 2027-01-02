@@ -90,14 +90,15 @@ func (s *Service) onLeftoverEvent(ctx context.Context, e *Event) {
 		return
 	}
 	merged := e.Kind == EvPRActivity && e.New == "merged"
+	approved := e.Kind == EvPRActivity && e.New == "outside_approved"
 	due := s.leftoverDue(ctx, prID)
-	nits := merged || s.nitpicksDue(ctx, prID)
+	nits := merged || approved || s.nitpicksDue(ctx, prID)
 	if !due && !nits {
 		return
 	}
 	s.goBG(func() {
 		bg := context.Background()
-		if merged {
+		if merged || approved {
 			if pr, err := s.prByID(bg, s.db.R, prID); err == nil && !pr.Outside {
 				c, cancel := context.WithTimeout(bg, 30*time.Second)
 				if _, err := s.syncReviewComments(c, pr); err != nil {
@@ -138,23 +139,68 @@ func (s *Service) nitpicksDue(ctx context.Context, prID int64) bool {
 	return due
 }
 
+const nitpickRetryMaxAttempts = 6
+
+func nitpickRetryBackoff(attempt int) time.Duration {
+	switch {
+	case attempt <= 0:
+		return 5 * time.Minute
+	case attempt == 1:
+		return 15 * time.Minute
+	case attempt == 2:
+		return 45 * time.Minute
+	case attempt == 3:
+		return 2 * time.Hour
+	case attempt == 4:
+		return 6 * time.Hour
+	default:
+		return 12 * time.Hour
+	}
+}
+
 // retryNitpickSweeps sweeps again the merged pull requests whose sweep
-// skipped a comment on a failed safety screen: nothing else need ever happen
-// to a merged pull request (WP-2710, c12655).
+// skipped a comment on a transient safety-screen failure or after task_safety
+// was newly configured, with exponential backoff and a bounded attempt cap
+// (WP-2710, c12655, audit 7658.4).
 func (s *Service) retryNitpickSweeps(ctx context.Context) {
-	ids, err := queryIDs(ctx, s.db.R, `SELECT id FROM pull_requests WHERE nitpicks_retry_at IS NOT NULL ORDER BY nitpicks_retry_at, id LIMIT 20`)
+	now := s.nowMS()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, nitpicks_retry_attempts FROM pull_requests
+		WHERE nitpicks_retry_at IS NOT NULL AND nitpicks_retry_at <= ?
+		ORDER BY nitpicks_retry_at, id LIMIT 20`, now)
 	if err != nil {
 		s.log.WarnContext(ctx, "list the nitpick sweeps to retry", "err", err)
 		return
 	}
-	for _, id := range ids {
-		// To the back of the line first, so one that can't finish doesn't keep the rest out.
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = ? WHERE id = ?`, s.nowMS(), id); err != nil {
-			s.log.WarnContext(ctx, "queue a nitpick sweep again", "pr", id, "err", err)
+	type retryItem struct {
+		id       int64
+		attempts int
+	}
+	var items []retryItem
+	for rows.Next() {
+		var it retryItem
+		if err := rows.Scan(&it.id, &it.attempts); err != nil {
+			rows.Close()
+			s.log.WarnContext(ctx, "scan nitpick sweep retry row", "err", err)
+			return
+		}
+		items = append(items, it)
+	}
+	rows.Close()
+	for _, it := range items {
+		nextAttempt := it.attempts + 1
+		var nextAt sql.NullInt64
+		if nextAttempt < nitpickRetryMaxAttempts {
+			nextAt = sql.NullInt64{Int64: s.nowMS() + nitpickRetryBackoff(nextAttempt).Milliseconds(), Valid: true}
+		}
+		// Advance attempt count and backoff before sweeping so persistent
+		// errors (e.g. missing leftoverOwner) still back off and eventually stop.
+		if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET nitpicks_retry_at = ?, nitpicks_retry_attempts = ? WHERE id = ?`,
+			nextAt, nextAttempt, it.id); err != nil {
+			s.log.WarnContext(ctx, "queue a nitpick sweep again", "pr", it.id, "err", err)
 			continue
 		}
-		if _, err := s.sweepNitpicks(ctx, id); err != nil {
-			s.log.WarnContext(ctx, "sweep the nitpicks left open", "pr", id, "err", err)
+		if _, err := s.sweepNitpicks(ctx, it.id); err != nil {
+			s.log.WarnContext(ctx, "sweep the nitpicks left open", "pr", it.id, "err", err)
 		}
 	}
 }

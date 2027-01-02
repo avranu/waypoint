@@ -399,6 +399,7 @@ func SanitizeBlindStage(r StructuredStageRun) StructuredStageRun {
 	r.FollowupReviewModel = ""
 	r.MaxRounds = 0
 	r.AuditID = nil
+	r.AuthorSessionID = nil
 	r.ReviewRound = 0
 	r.Reflexion = nil
 	// A failed or fallback stage's summary is Waypoint's own account of the review/arbiter.
@@ -1213,8 +1214,8 @@ func (s *Service) settleStageFromAudit(ctx context.Context, cur *StructuredStage
 		return
 	}
 	var authorAgent, authorModel string
-	if cur.SessionID != nil && *cur.SessionID > 0 {
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorAgent, &authorModel)
+	if authSess := cur.EffectiveAuthorSessionID(); authSess > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(agent, ''), coalesce(model, '') FROM agent_sessions WHERE id = ?`, authSess).Scan(&authorAgent, &authorModel)
 	}
 	if authorModel == "" {
 		authorModel = strings.TrimSpace(a.authorModel)
@@ -1461,7 +1462,8 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 							if retryAt.IsZero() || !retryAt.After(now) {
 								retryAt = now.Add(defaultArbiterRetryBackoff)
 							}
-							waitEntry := stages.ReflexionEntry{
+							cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
+							cur.Reflexion = append(cur.Reflexion, stages.ReflexionEntry{
 								Round:      cur.ReviewRound,
 								Kind:       stages.ReflexionKindArbiterWait,
 								Model:      verdict.model,
@@ -1469,13 +1471,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 								Notes:      []string{verdict.why},
 								At:         now.UnixMilli(),
 								RetryAfter: retryAt.UnixMilli(),
-							}
-							origSID := cur.SessionID
-							cur.SessionID = s.liveStageSessionID(ctx, iss, cur)
-							if cur.SessionID == nil && origSID != nil && *origSID > 0 {
-								waitEntry.AuthorSession = *origSID
-							}
-							cur.Reflexion = append(cur.Reflexion, waitEntry)
+							})
 							ok, err := s.stages.UpdateStage(ctx, actor, cur, "arbiter_wait", stages.StateReviewing)
 							if err != nil {
 								return nil, err
@@ -1902,7 +1898,7 @@ func (s *Service) launchStageReviewAudit(ctx context.Context, actor *Actor, p *P
 	if len(cur.Reflexion) > 0 {
 		var notes strings.Builder
 		for _, r := range cur.Reflexion {
-			if stages.IsInternalReflexionKind(r.Kind) {
+			if r.Kind == stages.ReflexionKindArbiterWait {
 				continue
 			}
 			fmt.Fprintf(&notes, "- Round %d (%s): %s\n", r.Round, kernel.FirstNonEmpty(r.Model, "reviewer"), strings.Join(r.Notes, "; "))
@@ -3301,13 +3297,9 @@ func (s *Service) actorFailedStageTx(ctx context.Context, q queryer, actor *Acto
 	if failed.SessionID != nil && *failed.SessionID > 0 {
 		boundSess = *failed.SessionID
 	}
-	authorSess := stages.LastAuthorSession(failed.Reflexion)
-	knownSess := authorSess
-	if knownSess == 0 {
-		knownSess = boundSess
-	}
+	knownSess := failed.EffectiveAuthorSessionID()
 	if actor.Session > 0 {
-		if boundSess == actor.Session || authorSess == actor.Session {
+		if boundSess == actor.Session || knownSess == actor.Session {
 			return true
 		}
 		if knownSess > 0 {

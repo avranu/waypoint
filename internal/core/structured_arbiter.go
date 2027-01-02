@@ -194,8 +194,8 @@ func hasArbiterRetry(reflexion []stages.ReflexionEntry) bool {
 
 func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredStageRun, iss *Issue, auditID int64) string {
 	var authorModel string
-	if cur.SessionID != nil && *cur.SessionID > 0 {
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorModel)
+	if authSess := cur.EffectiveAuthorSessionID(); authSess > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, authSess).Scan(&authorModel)
 		authorModel = strings.TrimSpace(authorModel)
 	}
 	if authorModel == "" && auditID > 0 {
@@ -585,7 +585,7 @@ func (s *Service) buildStageArbiterPrompt(ctx context.Context, p *Project, iss *
 	if len(cur.Reflexion) > 0 {
 		var refBuf strings.Builder
 		for _, r := range cur.Reflexion {
-			if stages.IsInternalReflexionKind(r.Kind) {
+			if r.Kind == stages.ReflexionKindArbiterWait {
 				continue
 			}
 			kind := r.Kind

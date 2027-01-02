@@ -122,10 +122,10 @@ export function AutopilotTab({ filters }: HubTabProps) {
         <p className="mt-1.5">
           <b>Limits</b> track quota across both <b>Claude Code</b> and <b>Antigravity / Gemini</b>,
           showing each pool and their combined weekly pace, and pause autopilot on the active
-          model’s quota pool as well as the last hour’s spend at list price. While a quota limit
-          pauses it you can turn the quota limits off for a while; the hourly one still holds.{' '}
-          <b>Merge wait</b> decides whether the next task waits for the session’s unmerged pull
-          request: only a task that builds on it (auto), always, or never. Every finished task
+          model’s quota pool as well as the last hour’s Claude Code spend at list price. While a
+          quota limit pauses it you can turn the quota limits off for a while; the hourly one still
+          holds. <b>Merge wait</b> decides whether the next task waits for the session’s unmerged
+          pull request: only a task that builds on it (auto), always, or never. Every finished task
           leaves a <b>summary</b> to read below.
         </p>
         <p className="mt-1.5">
@@ -135,7 +135,11 @@ export function AutopilotTab({ filters }: HubTabProps) {
         </p>
       </Explainer>
 
-      <Readings meter={data.meter} limits={data.effective} />
+      <Readings
+        meter={data.meter}
+        limits={data.effective}
+        anyEnabled={(data.projects ?? []).some((p) => p.enabled)}
+      />
       <Activity />
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_30rem] 2xl:grid-cols-[minmax(0,1fr)_36rem] xl:items-start">

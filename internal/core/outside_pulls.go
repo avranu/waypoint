@@ -834,6 +834,9 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 		}
 		t.audit(AuditEntry{Action: "outside.approve", Category: AuditApproval, ProjectID: pid, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: "approved " + what + " from outside"})
+		if o.kind != OutsidePull && pr.State == "merged" {
+			t.emit(&Event{Kind: EvPRActivity, ProjectID: pid, New: "outside_approved", Data: map[string]any{"pr_id": pr.ID}})
+		}
 		return nil
 	})
 	if err != nil {
