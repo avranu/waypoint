@@ -76,10 +76,12 @@ var (
 func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	p := &streamParser{
-		opts:         opts,
-		pending:      newPendingCalls(),
-		agyStepCalls: map[int]int{},
-		ocMsgRoles:   map[string]string{},
+		opts:           opts,
+		pending:        newPendingCalls(),
+		agyStepCalls:   map[int]int{},
+		ocMsgRoles:     map[string]string{},
+		ocSeenParts:    map[string]bool{},
+		ocReasoningSeq: map[string]int{},
 	}
 	for {
 		line, err := readBoundedLine(br, maxParseLineBytes)
@@ -150,12 +152,14 @@ type streamParser struct {
 	pending     pendingCalls // tool_use_id / call_id -> the call awaiting its result
 	// agyStepCalls is how many of a planner step's tool calls are recorded:
 	// Antigravity re-emits a step with its earlier calls and new ones.
-	agyStepCalls map[int]int
-	ocMsgRoles   map[string]string // opencode message_id -> role
-	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
-	cwd          string            // the session's working directory, when its records say
-	root         string            // the first of them: see setCwd
-	shell        transcript.ShellSession
+	agyStepCalls   map[int]int
+	ocMsgRoles     map[string]string // opencode message_id -> role
+	ocSeenParts    map[string]bool   // opencode settled part ids (for append-only delta logs)
+	ocReasoningSeq map[string]int    // opencode text/reasoning part id -> recorded Event.Seq (last-wins dedupe)
+	agyActive      *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
+	cwd            string            // the session's working directory, when its records say
+	root           string            // the first of them: see setCwd
+	shell          transcript.ShellSession
 }
 
 func (p *streamParser) effectiveAt(atMS int64) int64 {
@@ -203,17 +207,17 @@ func (p *streamParser) addCore(ev Event) *Event {
 	return e
 }
 
-func (p *streamParser) addReasoning(ev Event) {
+func (p *streamParser) addReasoning(ev Event) int {
 	at := p.effectiveAt(ev.AtMS)
 	ev.AtMS = at
 	if !p.inWindow(at) || strings.TrimSpace(ev.Text) == "" {
-		return
+		return 0
 	}
 	p.seq++
 	ev.Seq = p.seq
 	if len(p.headReason) < maxHeadReasoning {
 		p.headReason = append(p.headReason, ev)
-		return
+		return ev.Seq
 	}
 	// Keep sliding tail of latest reasoning turns, promoting displaced
 	// cue-matching turns into midReason so middle assumptions/deferrals survive.
@@ -223,9 +227,34 @@ func (p *streamParser) addReasoning(ev Event) {
 		if hasSignalCue(oldest.Text) && len(p.midReason) < maxMiddleSignalTurns {
 			p.midReason = append(p.midReason, oldest)
 		}
-		return
+		return ev.Seq
 	}
 	p.tailReason = append(p.tailReason, ev)
+	return ev.Seq
+}
+
+// upsertOpenCodeReasoning updates an existing reasoning event in place when
+// an append-only OpenCode log streams another update for the same part ID
+// (last-wins-by-ID, preventing duplicate KindReasoning events; 6229.9).
+func (p *streamParser) upsertOpenCodeReasoning(partKey string, ev Event) {
+	if partKey != "" {
+		if prevSeq, ok := p.ocReasoningSeq[partKey]; ok && prevSeq > 0 {
+			for _, slice := range [][]Event{p.headReason, p.midReason, p.tailReason} {
+				for i := range slice {
+					if slice[i].Seq == prevSeq {
+						slice[i].Text = ev.Text
+						if ev.AtMS > 0 {
+							slice[i].AtMS = ev.AtMS
+						}
+						return
+					}
+				}
+			}
+		}
+	}
+	if seq := p.addReasoning(ev); seq > 0 && partKey != "" {
+		p.ocReasoningSeq[partKey] = seq
+	}
 }
 
 func (p *streamParser) addToolError(ev Event) {
@@ -302,6 +331,10 @@ type rawEnvelope struct {
 	// OpenCode fields
 	ID          string          `json:"id"`
 	MessageID   string          `json:"message_id"`
+	Role        string          `json:"role"`
+	MsgType     string          `json:"msg_type"`
+	PartType    string          `json:"part_type"`
+	Directory   string          `json:"directory"`
 	TimeCreated int64           `json:"time_created"`
 	Data        json.RawMessage `json:"data"`
 }
@@ -315,6 +348,10 @@ func (p *streamParser) parseLine(line []byte) {
 		return
 	}
 	switch {
+	case env.Type == "opencode_session" || env.Type == "opencode_session_init" || env.Type == "opencode_session_meta":
+		if env.Directory != "" {
+			p.setCwd(env.Directory)
+		}
 	case env.Type == "opencode_part" || env.Type == "opencode_message":
 		p.parseOpenCode(env)
 	case env.Type == "response_item" && len(env.Payload) > 0:
@@ -648,25 +685,60 @@ type openCodeMessage struct {
 
 type openCodePart struct {
 	Type  string `json:"type"`
+	ID    string `json:"id"`
 	Text  string `json:"text"`
 	Tool  string `json:"tool"`
+	Name  string `json:"name"`
 	State *struct {
 		Status   string          `json:"status"`
 		Input    json.RawMessage `json:"input"`
 		Output   string          `json:"output"`
-		Error    string          `json:"error"`
+		Content  json.RawMessage `json:"content"`
+		Error    json.RawMessage `json:"error"`
 		Metadata struct {
 			Exit *int `json:"exit"` // the bash tool's exit code
 		} `json:"metadata"`
 	} `json:"state"`
 }
 
+func openCodeStateError(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Type    string `json:"type"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(firstNonEmpty(obj.Message, obj.Error, obj.Type))
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 func (p *streamParser) parseOpenCode(env rawEnvelope) {
 	if env.Type == "opencode_message" {
-		if env.ID != "" && len(env.Data) > 0 {
-			var msg openCodeMessage
-			if json.Unmarshal(env.Data, &msg) == nil && msg.Role != "" {
-				p.ocMsgRoles[env.ID] = strings.ToLower(strings.TrimSpace(msg.Role))
+		if env.ID != "" {
+			var role string
+			if len(env.Data) > 0 {
+				var msg openCodeMessage
+				if json.Unmarshal(env.Data, &msg) == nil && msg.Role != "" {
+					role = msg.Role
+				}
+			}
+			if role == "" {
+				role = firstNonEmpty(env.Role, env.MsgType)
+			}
+			if role != "" {
+				p.ocMsgRoles[env.ID] = strings.ToLower(strings.TrimSpace(role))
 			}
 		}
 		return
@@ -682,10 +754,12 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 	if json.Unmarshal(env.Data, &part) != nil {
 		return
 	}
-	switch part.Type {
+	partKey := firstNonEmpty(env.ID, part.ID)
+	partType := strings.ToLower(strings.TrimSpace(firstNonEmpty(part.Type, env.PartType)))
+	switch partType {
 	case "reasoning":
 		if txt := strings.TrimSpace(part.Text); txt != "" {
-			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
+			p.upsertOpenCodeReasoning(partKey, Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
 		}
 	case "text":
 		// Only record assistant text as agent reasoning; skip user prompts!
@@ -693,25 +767,47 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 			return
 		}
 		if txt := strings.TrimSpace(part.Text); txt != "" {
-			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
+			p.upsertOpenCodeReasoning(partKey, Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "opencode"})
 		}
 	case "tool":
 		if part.State == nil {
 			return
 		}
-		// OpenCode keeps a tool call and its result in one part, so the
-		// failure is settled here, plain shell commands included (PR #756).
-		call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
-		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
-		if st := strings.ToLower(strings.TrimSpace(part.State.Status)); st == "pending" || st == "running" {
-			// A part saved before its tool finished holds no result.
-			settleUnknown(call)
+		toolName := firstNonEmpty(part.Tool, part.Name)
+		if partKey != "" && p.ocSeenParts[partKey] {
 			return
 		}
-		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
+		st := strings.ToLower(strings.TrimSpace(part.State.Status))
+		if st == "pending" || st == "running" {
+			// In append-only delta logs, a part may arrive running first and
+			// later be appended again as completed with the same part ID.
+			if partKey != "" {
+				if _, already := p.pending.byID[partKey]; !already {
+					p.recordToolUse("opencode", at, partKey, toolName, part.State.Input)
+				}
+			} else {
+				call, _ := p.recordToolUse("opencode", at, "", toolName, part.State.Input)
+				settleUnknown(call)
+			}
+			return
+		}
+		var call *pendingCall
+		if partKey != "" {
+			if existing, ok := p.pending.take(partKey); ok {
+				call = existing
+			}
+			p.ocSeenParts[partKey] = true
+		}
+		if call == nil {
+			call, _ = p.recordToolUse("opencode", at, "", toolName, part.State.Input)
+		}
+		errStr := openCodeStateError(part.State.Error)
+		outStr := firstNonEmpty(part.State.Output, extractContentText(part.State.Content))
+		outText := strings.TrimSpace(firstNonEmpty(errStr, outStr))
+		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || errStr != "" || outputIndicatesFailure(outText, false)
 		// "error" is the tool's own failure (a refused permission, an abort),
 		// not a test outcome; a command that ran is "completed" with its exit.
-		ended := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
+		ended := strings.EqualFold(part.State.Status, "completed") && errStr == ""
 		exit := part.State.Metadata.Exit
 		p.settle(call, callEnd{failed: failed || exit != nil && *exit != 0,
 			run: testOutcome(outText, runEnd{exit: exit, ended: ended}), summary: failureSummary(outText, exit), text: outText})
@@ -873,15 +969,15 @@ func openCodeCall(toolName string, raw json.RawMessage) (string, map[string]any)
 	_ = json.Unmarshal(raw, &in)
 	str := func(k string) string { s, _ := in[k].(string); return s }
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "bash":
+	case "bash", "shell":
 		return harness.ToolBash, map[string]any{"command": str("command")}
 	case "edit", "multiedit":
-		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("path"), str("filePath"), str("file_path"))}
 	case "write":
-		return harness.ToolWrite, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+		return harness.ToolWrite, map[string]any{"file_path": firstNonEmpty(str("path"), str("filePath"), str("file_path"))}
 	case "patch", "apply_patch":
 		var paths []any
-		if f := firstNonEmpty(str("filePath"), str("file_path")); f != "" {
+		if f := firstNonEmpty(str("path"), str("filePath"), str("file_path")); f != "" {
 			paths = append(paths, f)
 		}
 		for _, f := range harness.ExtractPatchPaths(firstNonEmpty(str("patchText"), str("patch"), str("input"))) {

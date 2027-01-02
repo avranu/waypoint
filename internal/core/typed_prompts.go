@@ -2,30 +2,26 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
-	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
-// Kinds of text Waypoint types into a session.
+// Kinds of text Waypoint types into a session (re-exported from kernel).
 const (
-	TypedReview   = "review"
-	TypedCompact  = "compact"
-	TypedKeepWarm = "keep_warm"
-	TypedMessage  = "message"
-	TypedInbox    = "inbox"
-	TypedKickoff  = "kickoff"
-	TypedStart    = "start"
-	TypedExit     = "exit"
+	TypedReview   = kernel.TypedReview
+	TypedCompact  = kernel.TypedCompact
+	TypedKeepWarm = kernel.TypedKeepWarm
+	TypedMessage  = kernel.TypedMessage
+	TypedInbox    = kernel.TypedInbox
+	TypedKickoff  = kernel.TypedKickoff
+	TypedStart    = kernel.TypedStart
+	TypedExit     = kernel.TypedExit
 )
 
 // typedSlack is how long after its job's own timeout a typed prompt may
@@ -39,145 +35,20 @@ const typedSlack = 5 * time.Minute
 // human prompt.
 const typedKickoffTTL = 2 * time.Hour
 
-// typedKinds is the one table of who owns the words of each kind of text
-// Waypoint types: true carries a person's words (a message or decision a
-// person wrote, or the text a session was started with, which a person may
-// have composed), false is Waypoint's own. Core and the CLI both read it
-// (TypedCarriesPerson, TypedWaypointAlone); a kind not in it is read as a
-// person's, so a new kind has to be put here to count as Waypoint's.
-var typedKinds = map[string]bool{
-	TypedReview:   false,
-	TypedCompact:  false,
-	TypedKeepWarm: false,
-	TypedKickoff:  false,
-	TypedExit:     false,
-	TypedMessage:  true,
-	TypedInbox:    true,
-	TypedStart:    true,
-}
-
 // TypedCarriesPerson: Waypoint typed it, but the words are a person's.
-func TypedCarriesPerson(kind string) bool {
-	carries, known := typedKinds[kind]
-	return kind != "" && (carries || !known)
-}
+func TypedCarriesPerson(kind string) bool { return kernel.TypedCarriesPerson(kind) }
 
 // TypedWaypointAlone: Waypoint typed it and no person's words are in it.
-func TypedWaypointAlone(kind string) bool {
-	carries, known := typedKinds[kind]
-	return known && !carries
-}
+func TypedWaypointAlone(kind string) bool { return kernel.TypedWaypointAlone(kind) }
 
-var (
-	pasteOpen       = lazyre.New(`^<pasted_content(?:\s[^>]*)?>`)
-	pasteEnd        = lazyre.New(`</pasted_content(?:\s[^>]*)?>$`)
-	t3UserRequestRE = lazyre.New(`^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?<user_request>(.*?)</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?$`)
-	ansiSeq         = lazyre.New("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[ -/]*[0-~]?)")
-	ansiEscape      = "\x1b"
-)
+// NormalisePrompt delegates to kernel.NormalisePrompt (WP-2845).
+func NormalisePrompt(text string) string { return kernel.NormalisePrompt(text) }
 
-// NormalisePrompt is a prompt as Waypoint compares it, the one function both
-// sides use (recording what is typed, and recognising what a hook reports),
-// so they can't disagree: paste wrappers round the whole text (every layer)
-// are removed, escape sequences (CSI, OSC, bracketed-paste markers), byte
-// order marks and every other format character (Unicode Cf, zero-width
-// ones among them) are dropped, invalid UTF-8 becomes a space, every run of
-// whitespace becomes one space, and the ends are trimmed. Idempotent.
-func NormalisePrompt(text string) string {
-	for {
-		n := normalisePromptOnce(text)
-		if n == text {
-			return n
-		}
-		text = n
-	}
-}
+// PromptSum delegates to kernel.PromptSum (WP-2845).
+func PromptSum(text string) string { return kernel.PromptSum(text) }
 
-func normalisePromptOnce(text string) string {
-	if !utf8.ValidString(text) {
-		var b strings.Builder
-		for i := 0; i < len(text); {
-			r, size := utf8.DecodeRuneInString(text[i:])
-			if r == utf8.RuneError && size == 1 {
-				b.WriteByte(' ')
-			} else {
-				b.WriteString(text[i : i+size])
-			}
-			i += size
-		}
-		text = b.String()
-	}
-	text = ansiSeq.ReplaceAllString(text, "")
-	text = strings.ReplaceAll(text, ansiEscape, "")
-	text = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, text)
-	text = strings.Join(strings.Fields(text), " ")
-	for {
-		inner, ok := unwrapPasted(text)
-		if !ok {
-			return text
-		}
-		text = inner
-	}
-}
-
-// PromptSum is the SHA-256 (hex) of a prompt's whole normalised text; "" for
-// text that normalises to nothing.
-func PromptSum(text string) string {
-	n := NormalisePrompt(text)
-	if n == "" {
-		return ""
-	}
-	h := sha256.Sum256([]byte(n))
-	return hex.EncodeToString(h[:])
-}
-
-// PromptSums are the digests a prompt may be recorded under: its own
-// (PromptSum) first, then those of the text with its paste wrappers taken
-// off layer by layer without checking that they balance. Waypoint records the
-// text it types as it is, and Claude Code may wrap it in <pasted_content>;
-// when the text itself holds an unbalanced tag, NormalisePrompt leaves the
-// wrapper on (it is not one round the whole text), so the wrapped prompt's
-// own digest is not the record's.
-func PromptSums(text string) []string {
-	n := NormalisePrompt(text)
-	if n == "" {
-		return nil
-	}
-	sum := func(x string) string { h := sha256.Sum256([]byte(x)); return hex.EncodeToString(h[:]) }
-	out := []string{sum(n)}
-	addPasted := func(start string) {
-		for cur := start; ; {
-			open, end := pasteOpen.FindString(cur), pasteEnd.FindStringIndex(cur)
-			if open == "" || end == nil || end[0] < len(open) {
-				return
-			}
-			cur = NormalisePrompt(cur[len(open):end[0]])
-			if cur == "" {
-				return
-			}
-			if x := sum(cur); !slices.Contains(out, x) {
-				out = append(out, x)
-			}
-		}
-	}
-	addPasted(n)
-	// T3 Code wraps thread prompts in <t3_code_instructions>…<user_request>BODY</user_request><runtime_info>….
-	// Include the unwrapped user_request body so T3 autopilot kickoffs match their TypedKickoff record.
-	if m := t3UserRequestRE.FindStringSubmatch(n); len(m) == 2 {
-		if inner := NormalisePrompt(m[1]); inner != "" {
-			if x := sum(inner); !slices.Contains(out, x) {
-				out = append(out, x)
-			}
-			addPasted(inner)
-		}
-	}
-	return out
-}
+// PromptSums delegates to kernel.PromptSums (WP-2845).
+func PromptSums(text string) []string { return kernel.PromptSums(text) }
 
 // recordTyped notes that text is being handed to a runner to type into
 // session, good until now+ttl. Call it in the write that hands it over.

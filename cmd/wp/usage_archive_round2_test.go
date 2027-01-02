@@ -36,7 +36,7 @@ func TestRedactionCountsByRule(t *testing.T) {
 		}
 	}
 	r := redactCount{Total: 3, Key: 2, Pattern: 1}
-	if m := r.rules(); len(m) != 2 || m["secret_key"] != 2 || m["pattern"] != 1 {
+	if m := r.Rules(); len(m) != 2 || m["secret_key"] != 2 || m["pattern"] != 1 {
 		t.Errorf("rules %v", m)
 	}
 }

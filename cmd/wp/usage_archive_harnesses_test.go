@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func TestArchiveNonClaudeHarnesses(t *testing.T) {
@@ -110,7 +113,7 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	if strings.Contains(ocText, fakeGH) || !strings.Contains(ocText, "***") {
 		t.Fatalf("opencode redaction failed:\n%s", ocText)
 	}
-	for _, want := range []string{`"type":"opencode_session"`, `"type":"opencode_message"`, `"type":"opencode_part"`, `"investigate"`} {
+	for _, want := range []string{`"type":"opencode_session_init"`, `"type":"opencode_message"`, `"type":"opencode_part"`, `"investigate"`} {
 		if !strings.Contains(ocText, want) {
 			t.Fatalf("opencode transcript missing %q:\n%s", want, ocText)
 		}
@@ -144,6 +147,14 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	}
 	if got := archived(t, e, me, "opencode-ses_oc1", "opencode/session.jsonl"); !strings.Contains(got, `"msg_2"`) {
 		t.Fatalf("opencode update missing:\n%s", got)
+	}
+	// Verify OpenCode delta appended into the SAME gen (0) without minting a new generation.
+	ocFiles, err := e.svc.TranscriptFiles(context.Background(), me, core.TranscriptQuery{Session: "opencode-ses_oc1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ocFiles) != 1 || ocFiles[0].Gen != 0 || ocFiles[0].Pieces != 2 {
+		t.Fatalf("opencode append-only check: files=%+v, want 1 file at gen=0 with 2 pieces", ocFiles)
 	}
 
 	// Touching OpenCode session.time_updated without changing content skips redundant upload

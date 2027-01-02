@@ -1091,3 +1091,23 @@ func TestAntigravityNormalizeFinishTool(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityMCPNameUnchangedAndLargeIntPreserved(t *testing.T) {
+	// MCP server names may contain underscores; NormalizeTool must leave raw
+	// mcp_* names unchanged rather than guessing a first-underscore split (c12426).
+	raw := json.RawMessage(`{"id":9007199254740993}`)
+	for _, name := range []string{"mcp_my_server_tool", "mcp_t3-code_pull_request_list", "mcp__x__y"} {
+		gotTool, gotArgs := NormalizeTool("antigravity", name, raw)
+		if gotTool != name {
+			t.Errorf("NormalizeTool(antigravity, %q) = %q, want %q", name, gotTool, name)
+		}
+		if string(gotArgs) != string(raw) {
+			t.Errorf("NormalizeTool(antigravity, %q) args = %s, want %s", name, gotArgs, raw)
+		}
+	}
+	// OpenCode read offset/limit must preserve >2^53 integers without float64 rounding (c12427).
+	ocTool, ocArgs := NormalizeTool("opencode", "read", json.RawMessage(`{"filePath":"a.go","offset":9007199254740993,"limit":10}`))
+	if ocTool != ToolRead || !strings.Contains(string(ocArgs), "9007199254740993") {
+		t.Fatalf("NormalizeTool(opencode, read) = (%q, %s), want ToolRead with exact offset", ocTool, ocArgs)
+	}
+}

@@ -10,10 +10,32 @@
 // appears, so a store can keep it once per session.
 package transcript
 
-// ParserVersion is stored on every row the parser produced; a bump re-derives
-// every archived file. Change it whenever the parser would produce different
-// rows from the same bytes.
+// ParserVersion is stored on every Claude Code row the parser produced; a bump
+// re-derives every archived Claude file. Keep Claude at 8 when only non-Claude
+// wire derivation changes so production does not re-derive unchanged Claude
+// transcripts.
 const ParserVersion = 8 // 8: api-request-route, context_sections, auto_mode_rules, pdf_reference
+
+// ParserVersions maps each harness to its independent fact parser version so
+// bumping one harness (e.g. Codex or OpenCode) only re-derives that harness's
+// archives and never forces re-derivation of other harnesses.
+var ParserVersions = map[string]int{
+	"claude":      ParserVersion,
+	"antigravity": 9,
+	"codex":       9,
+	"opencode":    9,
+}
+
+// ParserVersionFor returns the current parser version for harness.
+func ParserVersionFor(harness string) int {
+	if harness == "" {
+		return ParserVersion
+	}
+	if v, ok := ParserVersions[harness]; ok {
+		return v
+	}
+	return ParserVersion
+}
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -54,6 +76,7 @@ type Result struct {
 	Injected    []InjectedFile
 	Spawns      []Spawn
 	Settings    []Setting
+	Meta        *SessionMeta `json:"-"`
 }
 
 // UnknownTotal is the number of records not understood.

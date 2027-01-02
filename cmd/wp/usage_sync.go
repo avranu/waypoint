@@ -39,6 +39,9 @@ type usageSyncOptions struct {
 	// transcripts, and in the archive pass no 30-day discovery and no backlog
 	// from earlier passes (the end of a job sends the job's sessions only).
 	OnlyFiles bool
+	// OpenCodeSession restricts OpenCode archiving to one session ID (used by
+	// runner keepTranscripts on OnlyFiles passes for OpenCode jobs).
+	OpenCodeSession string
 }
 
 // ctx is o.Ctx, or the background context when there is none.
@@ -466,9 +469,17 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 				add(af)
 				continue
 			}
+			if _, ok := harnessFileOfPath(p); ok {
+				// Non-Claude harnesses without usage parsing (Codex) are archived
+				// directly by usageArchive; do not parse them as Claude sessions.
+				continue
+			}
 			addSession(p)
 		}
 		return files, nil
+	}
+	if root == "" {
+		return nil, nil
 	}
 	projects := filepath.Join(root, "projects")
 	if _, err := os.Stat(projects); err != nil {
@@ -504,6 +515,9 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 // how far it got. Only files already synced count: a transcript never
 // uploaded still waits for --all (the archive pass counts those: older_files).
 func outdatedTranscripts(root string, st *usageState, have []usageFile) []usageFile {
+	if root == "" {
+		return nil
+	}
 	under := filepath.Join(root, "projects") + string(filepath.Separator)
 	old := map[string]bool{}
 	for p, s := range st.Files {
@@ -654,8 +668,20 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 	res := &usageSyncResult{Machine: machineName(), DryRun: o.DryRun}
 	release := func() {}
 	root := claudeDir(o.Dir)
+	if root != "" && o.Dir == "" {
+		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+			root = ""
+		}
+	}
+	includeHarnesses := shouldArchiveHarnesses(o, root)
 	if root == "" {
-		return nil, errors.New("can't find Claude Code's config directory; use --dir")
+		hasOnlyHarnessFiles := o.OnlyFiles && (o.OpenCodeSession != "" || slices.ContainsFunc(o.Files, func(p string) bool {
+			_, ok := harnessFileOfPath(p)
+			return ok
+		}))
+		if !hasOnlyHarnessFiles && (!includeHarnesses || !hasHarnessTranscriptSources()) {
+			return nil, errors.New("can't find Claude Code's config directory; use --dir")
+		}
 	}
 	if !o.DryRun {
 		if c.server() == "" || c.token() == "" {
@@ -671,15 +697,17 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 	var files []usageFile
 	if !o.OnlyFiles || len(o.Files) > 0 {
 		var err error
-		files, err = discoverTranscripts(root, o.Since, o.Files)
+		if root != "" || len(o.Files) > 0 {
+			files, err = discoverTranscripts(root, o.Since, o.Files)
+		}
 		var agyFiles []usageFile
-		if len(o.Files) == 0 && shouldArchiveHarnesses(o, root) {
+		if len(o.Files) == 0 && includeHarnesses {
 			if home, herr := harnessHomeFn(); herr == nil && home != "" {
 				agyFiles = discoverAntigravityUsageFiles(home, o.Since)
 			}
 		}
 		if err != nil {
-			if len(agyFiles) == 0 && (!shouldArchiveHarnesses(o, root) || !hasHarnessTranscriptSources()) {
+			if len(agyFiles) == 0 && (!includeHarnesses || !hasHarnessTranscriptSources()) {
 				return nil, err
 			}
 			files = nil

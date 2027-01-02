@@ -238,7 +238,7 @@ func canonicalAntigravityUsagePath(p string) string {
 func antigravityUsageFileOfPath(p string) (usageFile, bool) {
 	p = canonicalAntigravityUsagePath(p)
 	hf, ok := harnessFileOfPath(p)
-	if !ok || (hf.Kind != "antigravity" && hf.Kind != "antigravity_compact") {
+	if !ok || (hf.Kind != "antigravity" && hf.Kind != "antigravity_compact" && hf.Kind != "antigravity_subagent") {
 		return usageFile{}, false
 	}
 	brainDir, convID, ok := antigravityConvOfPath(p)
