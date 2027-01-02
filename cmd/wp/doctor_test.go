@@ -317,3 +317,35 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 		t.Fatalf("claude dry-run after uninstall should have legacyDrift=false: %+v (%v)", dryAfterUninstall, err)
 	}
 }
+
+func TestSetupDoctorChecksCodeqlImage(t *testing.T) {
+	oldDocker := codeqlDockerClient
+	t.Cleanup(func() { codeqlDockerClient = oldDocker })
+
+	run := func(runnerInstalled bool) []doctorCheck {
+		var got []doctorCheck
+		checkCodeql(runnerInstalled, func(state, name, format string, a ...any) {
+			got = append(got, doctorCheck{state, name, fmt.Sprintf(format, a...)})
+		})
+		return got
+	}
+
+	t.Setenv("WP_CODEQL_IMAGE", "")
+	if got := run(false); len(got) != 0 {
+		t.Errorf("unset without runner = %+v, want none", got)
+	}
+	if got := run(true); len(got) != 1 || got[0].State != checkInfo || !strings.Contains(got[0].Detail, "WP_CODEQL_IMAGE is not set") {
+		t.Errorf("unset with runner = %+v", got)
+	}
+
+	t.Setenv("WP_CODEQL_IMAGE", "codeql-job:2.27.2-2")
+	codeqlDockerClient = &fakeDocker{missing: codeqlUnavailable{`docker has no image "codeql-job:2.27.2-2"`}}
+	if got := run(true); len(got) != 1 || got[0].State != checkWarn || !strings.Contains(got[0].Detail, "codeql-job:2.27.2-2") {
+		t.Errorf("missing image = %+v", got)
+	}
+
+	codeqlDockerClient = &fakeDocker{}
+	if got := run(true); len(got) != 1 || got[0].State != checkOK || !strings.Contains(got[0].Detail, "available in docker") {
+		t.Errorf("present image = %+v", got)
+	}
+}

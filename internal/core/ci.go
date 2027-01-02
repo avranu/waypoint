@@ -179,6 +179,21 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 		if err != nil && ctx.Err() == nil {
 			s.log.Debug("read failed job logs", "repo", repo, "sha", short(sha), "err", err)
 		}
+		if reports := s.checkReports.Load(); reports != nil {
+			for _, c := range need {
+				if logs[c.Name] != "" || c.URL == "" || !reports.Match(c.URL) {
+					continue
+				}
+				if report, rerr := reports.Fetch(ctx, c.URL); rerr == nil && report != "" {
+					if logs == nil {
+						logs = map[string]string{}
+					}
+					logs[c.Name] = keepReportPrefix(report, maxLogTail)
+				} else if rerr != nil && ctx.Err() == nil {
+					s.log.Debug("read failed check report", "repo", repo, "sha", short(sha), "check", c.Name, "err", rerr)
+				}
+			}
+		}
 		for _, c := range need {
 			if fault := logRunnerFault(logs[c.Name]); fault != nil {
 				s.nameFaultHost(ctx, f.ID, fault)

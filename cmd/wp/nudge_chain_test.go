@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -280,10 +282,43 @@ func TestChainNudgeHookNativeSearchTools(t *testing.T) {
 		}
 	}
 
-	// 6. Claude hook matcher stays derived from the same tool list as isNudgeTool.
-	for _, tool := range strings.Split(nudgeToolMatcher, "|") {
+	// 6. The hook entry the installer writes for hookNudge (claudeHooks →
+	// addHookOpts → settings JSON) installs a matcher whose tools are exactly
+	// the ones isNudgeTool evaluates — checked against the settings the
+	// installer actually produces, not against nudgeToolMatcher itself.
+	var nudgeEntry *claudeHook
+	for i := range claudeHooks {
+		if claudeHooks[i].command == hookNudge {
+			nudgeEntry = &claudeHooks[i]
+			break
+		}
+	}
+	if nudgeEntry == nil {
+		t.Fatal("claudeHooks has no hookNudge entry")
+	}
+	hsettings := map[string]any{}
+	if _, err := addHookOpts(hsettings, nudgeEntry.event, "/usr/local/bin/wp "+hookNudge, hookNudge, nudgeEntry.opts); err != nil {
+		t.Fatalf("addHookOpts: %v", err)
+	}
+	var matcher string
+	for _, g := range hsettings["hooks"].(map[string]any)[nudgeEntry.event].([]any) {
+		gm := g.(map[string]any)
+		for _, h := range gm["hooks"].([]any) {
+			if cmd, _ := h.(map[string]any)["command"].(string); strings.Contains(cmd, hookNudge) {
+				matcher = fmt.Sprint(gm["matcher"])
+			}
+		}
+	}
+	if matcher == "" {
+		t.Fatal("installed hookNudge group has no matcher")
+	}
+	tools := strings.Split(matcher, "|")
+	if !slices.Equal(tools, nudgeTools) {
+		t.Errorf("installed matcher %q splits to %v, want %v", matcher, tools, nudgeTools)
+	}
+	for _, tool := range tools {
 		if !isNudgeTool(tool) {
-			t.Errorf("nudgeToolMatcher includes %q which isNudgeTool rejects", tool)
+			t.Errorf("installed matcher includes %q which isNudgeTool rejects", tool)
 		}
 	}
 }

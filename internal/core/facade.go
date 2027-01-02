@@ -465,6 +465,8 @@ var ErrEgressBlocked = egress.ErrBlocked
 
 func PublicError(err error) string { return egress.PublicError(err) }
 
+func ParseCheckReportURLs(raw string) ([]string, error) { return egress.ParseCheckReportURLs(raw) }
+
 // The project domain's types, constants and helpers (internal/core/project, WP-2497).
 type (
 	Project         = project.Project

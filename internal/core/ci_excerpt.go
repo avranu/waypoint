@@ -276,6 +276,33 @@ func failingExcerpt(log string, limit int) LogExcerpt {
 	return ex
 }
 
+// reportExcerpt returns the top of a plain-text or markdown check report (at
+// most limit lines; 0 uses excerptMaxLines). Unlike a streaming build log whose
+// failure sits near the tail, a check report puts its summary and new blocking
+// findings at the top.
+func reportExcerpt(report string, limit int) LogExcerpt {
+	if limit <= 0 {
+		limit = excerptMaxLines
+	}
+	lines := cleanLog(report)
+	ex := LogExcerpt{Lines: len(lines)}
+	if len(lines) == 0 {
+		return ex
+	}
+	ex.Found = true
+	if len(lines) > limit {
+		lines, ex.Cut = lines[:limit], true
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(cutLine(l))
+		b.WriteByte('\n')
+	}
+	ex.Shown = len(lines)
+	ex.Text = b.String()
+	return ex
+}
+
 // cutLine shortens a very long line (minified output, a JSON blob).
 func cutLine(l string) string {
 	if len(l) <= excerptLineMax {

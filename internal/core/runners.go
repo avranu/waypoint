@@ -195,7 +195,16 @@ const FeatureUnreported = "unreported"
 // session can inspect PR diffs larger than the inline prompt cap (WP-2862).
 const FeatureReviewDiff = "review_diff"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers}
+// FeatureCodeql: the runner has WP_CODEQL_IMAGE set and that image is present
+// in its local Docker daemon, so `wp codeql scan` can verify fixes locally
+// (WP-2058).
+const FeatureCodeql = "codeql"
+
+// FeatureCodeqlMissingImage: the runner has WP_CODEQL_IMAGE set, but that
+// image is missing from local Docker or Docker is unusable (WP-2058).
+const FeatureCodeqlMissingImage = "codeql_missing_image"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureUnreported, FeatureWorkClock, FeatureConfine, FeatureReviewDiff, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureT3Message, FeatureTmuxMessage, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs, FeatureGatewayHelpers, FeatureCodeql, FeatureCodeqlMissingImage}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
