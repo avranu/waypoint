@@ -26,6 +26,8 @@ type runnerCLI struct {
 	Models              []core.RunnerModel `json:"models,omitempty"`
 	excludeDynamic      bool
 	excludeDynamicKnown bool
+	disableSlash        bool
+	disableSlashKnown   bool
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
@@ -96,6 +98,10 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 			out[i].excludeDynamic = prev[j].excludeDynamic
 			out[i].excludeDynamicKnown = true
 		}
+		if !c.disableSlashKnown && prev[j].disableSlashKnown {
+			out[i].disableSlash = prev[j].disableSlash
+			out[i].disableSlashKnown = true
+		}
 	}
 	return out
 }
@@ -162,7 +168,7 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 		switch name {
 		case "claude":
 			if helpOut, hcode := cliProbe(ctx, path, "--help"); hcode != probeKilled {
-				c.excludeDynamic = strings.Contains(helpOut, "--exclude-dynamic-system-prompt-sections")
+				c.excludeDynamic = helpListsFlag(helpOut, "--exclude-dynamic-system-prompt-sections")
 				c.excludeDynamicKnown = true
 			}
 			o, code := cliProbe(ctx, path, "auth", "status")
@@ -198,11 +204,110 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 				c.Detail = "no saved credentials (free models only)"
 			}
 		case "antigravity":
+			if helpOut, hcode := cliProbe(ctx, path, "--help"); hcode != probeKilled {
+				c.disableSlash = helpListsFlag(helpOut, "--disable-slash-commands")
+				c.disableSlashKnown = true
+			}
 			c.SignedIn, c.Detail, c.Models = antigravityStatusModels(ctx, path)
 		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// helpListsFlag reports whether CLI --help output lists flag as an option
+// definition line (e.g. "  --disable-slash-commands   Disable ..."), avoiding
+// false positives on prose deprecation/removal notes — even when a prose note
+// or wrapped line starts with the flag name (Audit 7051.3, 7523.4).
+func helpListsFlag(helpOut, flag string) bool {
+	for raw := range strings.SplitSeq(helpOut, "\n") {
+		line := strings.TrimRight(raw, "\r")
+		s := strings.TrimLeft(line, " \t")
+		// Allow optional short flag prefix like "-x, --flag".
+		if len(s) >= 4 && s[0] == '-' && s[1] != '-' && s[2] == ',' {
+			s = strings.TrimLeft(s[3:], " \t")
+		}
+		if !strings.HasPrefix(s, flag) {
+			continue
+		}
+		if helpFlagTailIsOption(s[len(flag):]) {
+			return true
+		}
+	}
+	return false
+}
+
+// helpFlagTailIsOption checks what follows a candidate flag token on a --help
+// line: EOL, 2+ spaces or tab before description, "=VALUE" / ", -x" alias, or a
+// single-space metavar placeholder (<val>, [val], UPPERCASE, or Go flag type)
+// followed by EOL/2+ spaces/tab. Plain English prose ("--flag is deprecated")
+// is rejected.
+func helpFlagTailIsOption(rest string) bool {
+	for {
+		if rest == "" || strings.HasPrefix(rest, "  ") || strings.HasPrefix(rest, "\t") {
+			return true
+		}
+		switch rest[0] {
+		case '=':
+			// --flag=<val> or --flag=VALUE followed by EOL or column separator.
+			val, after := cutHelpToken(rest[1:])
+			return val != "" && (after == "" || strings.HasPrefix(after, "  ") || strings.HasPrefix(after, "\t"))
+		case ',':
+			// --flag, -x ... or --flag, --alias ...
+			next := strings.TrimLeft(rest[1:], " \t")
+			if !strings.HasPrefix(next, "-") {
+				return false
+			}
+			_, after := cutHelpToken(next)
+			rest = after
+			continue
+		case ' ':
+			tok, after := cutHelpToken(rest[1:])
+			if tok == "" {
+				return false
+			}
+			if after != "" && !strings.HasPrefix(after, "  ") && !strings.HasPrefix(after, "\t") {
+				return false
+			}
+			if tok[0] == '<' || tok[0] == '[' || isUpperHelpMetavar(tok) {
+				return true
+			}
+			if after == "" && isGoFlagType(tok) {
+				return true
+			}
+			return false
+		default:
+			return false
+		}
+	}
+}
+
+func cutHelpToken(s string) (tok, after string) {
+	if i := strings.IndexAny(s, " \t"); i >= 0 {
+		return s[:i], s[i:]
+	}
+	return s, ""
+}
+
+func isUpperHelpMetavar(tok string) bool {
+	hasUpper := false
+	for _, r := range tok {
+		if unicode.IsLower(r) {
+			return false
+		}
+		if unicode.IsUpper(r) {
+			hasUpper = true
+		}
+	}
+	return hasUpper
+}
+
+func isGoFlagType(tok string) bool {
+	switch tok {
+	case "string", "int", "uint", "float", "bool", "duration", "value":
+		return true
+	}
+	return false
 }
 
 // agyModelIDRE is a model's id, the first column of a row of `agy models`

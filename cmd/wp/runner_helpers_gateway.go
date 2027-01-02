@@ -128,10 +128,10 @@ var gatewayHelperToolSpecs = func() []json.RawMessage {
 
 // helperGatewayRole maps a helper invocation to the server-enforced OpenLLMs
 // helper role. Matches openLLMsRouteAndBar (runner_helpers.go): stage-2 judges
-// and sonnet/opus-tiered panel check overrides map to "judge" so they receive
-// JudgeWeakest (elevatedAuditBar) instead of the Haiku floor bar (5837.8).
+// and sonnet/opus/fable/mythos-tiered panel check overrides map to "judge" so
+// they receive JudgeWeakest (elevatedAuditBar) instead of the Haiku floor bar
+// (5837.8, Audit 7119.4).
 func helperGatewayRole(model, schema string) string {
-	low := strings.ToLower(strings.TrimSpace(model))
 	switch {
 	case schema == verifySchema || schema == verifyBatchSchema:
 		return "verify"
@@ -139,7 +139,7 @@ func helperGatewayRole(model, schema string) string {
 		return "read"
 	case schema == combineSchema:
 		return "combine"
-	case schema == judgeSchema || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):
+	case isSonnetTierHelperCall(model, schema):
 		return "judge"
 	default:
 		return "panel"

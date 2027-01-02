@@ -1637,7 +1637,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			if !slices.Contains(r.Features, FeatureTieredHelpers) {
 				updated = stripTieredJudgeChecks(updated)
 			}
-			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, r, updated)
+			updated = s.applyAuditHelpersForRunnerQ(ctx, s.db.R, r.Owner.ID, r, updated, claimAuditID)
 			claim.Input = updated
 		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {

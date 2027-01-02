@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // reviewMaxReviewers bounds the chains one review runs in parallel.
@@ -60,7 +61,8 @@ func reviewerChains(first []ChainModel, more [][]ChainModel, gateway int64) [][]
 			continue
 		}
 		key := fmt.Sprint(c)
-		if seen[key] && (gateway == 0 || c[0].ProviderID != gateway) {
+		isGatewayVirtual := (gateway != 0 && c[0].ProviderID == gateway) || (c[0].CLI == "opencode" && opencode.IsOpenLLMs(c[0].Model))
+		if seen[key] && !isGatewayVirtual {
 			continue
 		}
 		seen[key] = true
@@ -71,12 +73,13 @@ func reviewerChains(first []ChainModel, more [][]ChainModel, gateway int64) [][]
 
 // reviewerAnswer is one reviewer's findings on one part of the diff.
 type reviewerAnswer struct {
-	findings  []Finding
-	model     string
-	log       []ModelAttempt
-	err       error
-	requestID string
-	salvaged  int
+	findings   []Finding
+	model      string
+	usedRunner bool
+	log        []ModelAttempt
+	err        error
+	requestID  string
+	salvaged   int
 }
 
 // reviewChunk runs a run's reviewers on one part of the diff, each with
@@ -91,7 +94,7 @@ func (s *Service) reviewChunk(ctx context.Context, chains [][]ChainModel, prompt
 	out[0] = s.reviewOnce(ctx, chains[0], prompts[0])
 	rest := ctx
 	if out[0].err == nil {
-		rest = withGatewayExclude(ctx, []string{out[0].model})
+		rest = mergeGatewayExclude(ctx, []string{out[0].model})
 	}
 	var wg sync.WaitGroup
 	for n := 1; n < len(chains); n++ {
@@ -160,7 +163,7 @@ func (s *Service) reviewOnce(ctx context.Context, chain []ChainModel, prompt str
 			s.coolStalls(ctx, gw, gatewayReviewRoute, chain, more)
 		}
 	}
-	out := reviewerAnswer{findings: ans.Findings, model: used.Model, log: attempts, err: err}
+	out := reviewerAnswer{findings: ans.Findings, model: used.Model, usedRunner: used.CLI != "", log: attempts, err: err}
 	if err == nil {
 		note.mu.Lock()
 		out.salvaged = note.findings

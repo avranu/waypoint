@@ -16,6 +16,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // PR events; they reach automations, live updates and webhooks.
@@ -2149,7 +2150,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				manifest = plan.manifest
 			}
 			prompt := reviewPromptForRunner(fp, rules, opts.Focus, conv, intent, history, churn, manifest, ch, n+1, len(plan.chunks))
-			callCtx := withLLMTools(aiContext(runCtx, "review"), reviewToolCfg)
+			// The runner path carries the run's gateway routing like Phase B's
+			// HTTP calls do: openllms/* jobs read it in runnerAttempt for their
+			// capability bar, and an HTTP entry in such a chain asks the gateway
+			// under the run's request ids.
+			callCtx := withLLMTools(withGatewayRouting(aiContext(runCtx, "review"), reviewRouting(r.ID)), reviewToolCfg)
 			if n == 0 && len(plan.reviewDiff) > 0 {
 				callCtx = withRunnerReviewDiff(callCtx, plan.reviewDiff)
 			}
@@ -2197,8 +2202,27 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(leadJobs) == 1 {
 		leadJobs[0].out = runRunnerChain(ctx, leadJobs[0].runners, files)
 	} else if len(leadJobs) > 1 {
-		var wg sync.WaitGroup
+		// WP-365 model diversity: only slots containing an opencode/openllms/*
+		// entry consume GatewayExclude in runnerAttempt. Non-OpenLLMs leads
+		// run concurrently with each other (no latency penalty), and then
+		// OpenLLMs leads run sequentially in slot order with every already-
+		// answered lead model excluded via mergeGatewayExclude so 2- and 3-slot
+		// reviews never pick the same upstream weights (c12782, Audit 7638.1).
+		chainUsesOpenLLMs := func(chain []ChainModel) bool {
+			return slices.ContainsFunc(chain, func(cm ChainModel) bool {
+				return cm.CLI == "opencode" && opencode.IsOpenLLMs(cm.Model)
+			})
+		}
+		var nonOpenLLMs, openLLMs []int
 		for j := range leadJobs {
+			if chainUsesOpenLLMs(leadJobs[j].runners) {
+				openLLMs = append(openLLMs, j)
+			} else {
+				nonOpenLLMs = append(nonOpenLLMs, j)
+			}
+		}
+		var wg sync.WaitGroup
+		for _, j := range nonOpenLLMs {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -2206,6 +2230,21 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			}()
 		}
 		wg.Wait()
+		leadCtx := ctx
+		addAnswered := func(out runnerReviewOutcome) {
+			for _, rc := range out.results {
+				if rc.ans.err == nil && rc.ans.model != "" {
+					leadCtx = mergeGatewayExclude(leadCtx, []string{rc.ans.model})
+				}
+			}
+		}
+		for _, j := range nonOpenLLMs {
+			addAnswered(leadJobs[j].out)
+		}
+		for _, j := range openLLMs {
+			leadJobs[j].out = runRunnerChain(leadCtx, leadJobs[j].runners, files)
+			addAnswered(leadJobs[j].out)
+		}
 	}
 	var deferredLeadFails []runnerChunkAns
 	for _, lj := range leadJobs {
@@ -2276,7 +2315,16 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				}
 			}
 		}
-		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg)
+		// Propagate all models that already answered in Phase A as gateway
+		// exclusions so mixed Phase A + Phase B reviews (and Phase B fallbacks)
+		// do not pick the same upstream weights (WP-365, Audit 7638.1).
+		phaseBCtx := ctx
+		for _, m := range slotModels {
+			if m != "" {
+				phaseBCtx = mergeGatewayExclude(phaseBCtx, []string{m})
+			}
+		}
+		httpCtxBase := withLLMTools(withGatewayRouting(aiContext(phaseBCtx, "review"), reviewRouting(r.ID)), reviewToolCfg)
 		var fallbackFailed bool
 		for n, ch := range chunks {
 			if n > 0 {
@@ -2305,6 +2353,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			answers := s.reviewChunk(httpCtxBase, chunkChains, chunkPrompts)
 			reviewed := false
 			slotAnsweredHTTP := make([]bool, len(activeSlots))
+			var chunkAnsweredModels []string
 			for k, a := range answers {
 				i := activeSlots[k]
 				res.log = append(res.log, a.log...)
@@ -2315,6 +2364,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				slotAnsweredHTTP[k] = true
 				recordAnswer(i, a)
 				cov.markCovered(i, ch, true)
+				if a.model != "" {
+					chunkAnsweredModels = append(chunkAnsweredModels, a.model)
+				}
 			}
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -2330,10 +2382,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					cov.markSlotHTTPFailed(i)
 					continue
 				}
-				fbHTTPCtx := httpCtxBase
-				if k > 0 && answers[0].err == nil && answers[0].model != "" {
-					fbHTTPCtx = withGatewayExclude(httpCtxBase, []string{answers[0].model})
-				}
+				fbHTTPCtx := mergeGatewayExclude(httpCtxBase, chunkAnsweredModels)
+				fbRunCtx := mergeGatewayExclude(phaseBCtx, chunkAnsweredModels)
 				for segIdx := 1; segIdx < len(slotSegs[i]); segIdx++ {
 					if slotSegExhausted[i][segIdx] {
 						continue
@@ -2341,7 +2391,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					seg := slotSegs[i][segIdx]
 					if seg.runner {
 						trTarget := uncoveredFiles(files, cov.slotUncut[i])
-						trOut := runRunnerChain(ctx, seg.models, trTarget)
+						trOut := runRunnerChain(fbRunCtx, seg.models, trTarget)
 						res.log = append(res.log, trOut.log...)
 						if trOut.err != nil {
 							return res, trOut.err
@@ -2352,6 +2402,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 								recordAnswer(i, rc.ans)
 								cov.markCovered(i, rc.ch, false)
 								trAnswered++
+								if rc.ans.model != "" {
+									chunkAnsweredModels = append(chunkAnsweredModels, rc.ans.model)
+								}
 							} else {
 								answers = append(answers, rc.ans)
 								cov.recordFileFail(rc.ch.files, rc.ans)
@@ -2393,6 +2446,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 						slotAnsweredHTTP[k] = true
 						recordAnswer(i, fbAns)
 						cov.markCovered(i, ch, true)
+						if fbAns.model != "" {
+							chunkAnsweredModels = append(chunkAnsweredModels, fbAns.model)
+						}
 						break
 					}
 					answers = append(answers, fbAns)
@@ -2404,7 +2460,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			if !reviewed && !fallbackFailed && (cov.answered == 0 || !cov.allCovered(ch.files)) {
 				cands, ownerID, draining := s.localReviewFallback(ctx, cur, origChains)
 				if len(cands) > 0 {
-					fbCtx := withRunnerFallback(ctx, ownerID)
+					fbCtx := withRunnerFallback(mergeGatewayExclude(phaseBCtx, chunkAnsweredModels), ownerID)
 					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
 					fbTarget := uncoveredFiles(files, cov.uncut)

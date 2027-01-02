@@ -654,8 +654,21 @@ func (s *Service) applyEscalation(ctx context.Context, t *tx, j *claimedJob, tar
 	obj["model"] = target.model
 	obj["escalated_from"] = in.Model
 	obj["escalated_reason"] = in.Complex
+	// Never carry a prior model/CLI's warm resume_session across ANY escalation
+	// (same-CLI model change or cross-CLI switch).
+	delete(obj, "resume_session")
 	if target.cli != j.cli {
 		obj["cli"] = target.cli
+		if wk, _ := obj["warm_key"].(string); strings.TrimSpace(wk) != "" {
+			if WarmAuditCLISupported(target.cli) {
+				obj["warm_ttl_secs"] = WarmAuditDefaultTTLSecs(target.cli)
+			} else {
+				delete(obj, "warm_key")
+				delete(obj, "warm_ttl_secs")
+			}
+		} else {
+			delete(obj, "warm_ttl_secs")
+		}
 		if effort := cmp(target.effort, in.Effort); effort != "" {
 			obj["effort"] = effort
 		}

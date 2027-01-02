@@ -506,7 +506,7 @@ func TestPROverlapDispatchAbortsWhenSharedBaseMovesDuringDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	sig := &proverlap.OverlapSignal{Severity: proverlap.SeverityHigh, Reasons: []string{proverlap.ReasonHunkConflict}, SharedFiles: []string{"internal/base.go"}, ConflictFiles: []string{"internal/base.go"}}
-	if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(170), be.pr(171), sig, false); err != nil {
+	if _, _, err := be.s.recordDetectedOverlap(be.ctx, be.p.ID, be.pr(170), be.pr(171), sig, "", false); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseDiff)

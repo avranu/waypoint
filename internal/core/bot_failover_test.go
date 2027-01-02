@@ -457,8 +457,8 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 	}
 	var secondJob AgentJob
 	_ = json.Unmarshal(claims2[1].Input, &secondJob)
-	if secondJob.CLI != "opencode" || secondJob.Model != opencode.OpenLLMsFree {
-		t.Fatalf("second candidate = %q/%q, want opencode/%s", secondJob.CLI, secondJob.Model, opencode.OpenLLMsFree)
+	if secondJob.CLI != "opencode" || secondJob.Model != opencode.OpenLLMsReview || secondJob.GatewayWeakest == "" {
+		t.Fatalf("second candidate = %q/%q (weakest=%q), want opencode/%s with capability bar", secondJob.CLI, secondJob.Model, secondJob.GatewayWeakest, opencode.OpenLLMsReview)
 	}
 
 	// 3. Fork PR must still be refused by the runner gate (never sent to local runner).

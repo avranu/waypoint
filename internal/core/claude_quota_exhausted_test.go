@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -195,17 +197,166 @@ func TestLocalReviewFallbackSkipsExhaustedClaude(t *testing.T) {
 		t.Fatal(err)
 	}
 	after, _, _ := e.s.localReviewFallback(ctx, pr, nil)
-	if len(after) != 1 || after[0].CLI != "opencode" || after[0].Model != opencode.OpenLLMsFree {
-		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode/%s", after, opencode.OpenLLMsFree)
+	if len(after) != 1 || after[0].CLI != "opencode" || after[0].Model != opencode.OpenLLMsReview {
+		t.Fatalf("at 100%% claude quota: candidates = %+v, want only opencode/%s", after, opencode.OpenLLMsReview)
 	}
 
-	// A plain opencode runner lacking FeatureOpenLLMs must NOT be offered for openllms/free.
+	// A plain opencode runner lacking FeatureOpenLLMs must NOT be offered for openllms/review.
 	if _, err := e.s.db.W.Exec(`UPDATE runners SET features = '["confine"]' WHERE name = 'revbox'`); err != nil {
 		t.Fatal(err)
 	}
 	withoutOL, _, _ := e.s.localReviewFallback(ctx, pr, nil)
 	if len(withoutOL) != 0 {
-		t.Fatalf("opencode runner without FeatureOpenLLMs must not be offered for openllms/free: %+v", withoutOL)
+		t.Fatalf("opencode runner without FeatureOpenLLMs must not be offered for openllms/review: %+v", withoutOL)
+	}
+}
+
+// Competence-gated routing works irrespective of quota pressure:
+//   - localReviewFallback keeps claude/sonnet primary and uses barred
+//     opencode/openllms/review (never unbarred openllms/free) as candidate #2
+//     even when Claude 5h quota is 75% (hot, not held);
+//   - resolveAuditHelpersForRunner never downgrades on hot-but-unheld quota;
+//   - applyAuditHelpersForRunnerQ alternates Haiku-tier helpers onto barred
+//     cross-family OpenLLMs on Claude-primary audits while preserving
+//     FallbackCLI="claude" (for bidirectional failover & Sonnet judges) and
+//     setting primary-family Exclude.
+func TestCompetenceGatedMultiFamilyAlternationIrrespectiveOfQuota(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "APP", "kanban")
+	yes := true
+	r := e.runner(e.admin, "revbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{
+			{Name: claudeCLI, Version: "2.1", SignedIn: &yes},
+			{Name: "opencode", Version: "1.0", SignedIn: &yes},
+		}
+		r.Features = []string{FeatureConfine, FeatureOpenLLMs}
+	})
+	pr := &PullRequest{Repo: "me/app", Number: 2}
+
+	// Simulate 5-hour Claude window at 75% (hot, not held): neither
+	// localReviewFallback nor resolveAuditHelpersForRunner downgrades quality.
+	now := e.clockNow()
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		e.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, QuotaSpanFiveHour, 75.0, now.Add(2*time.Hour).UnixMilli(), "revbox"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(e.ctx, runnerScopeKey{}, &runnerScope{owner: e.admin.User.ID, projectID: p.ID, runID: 11})
+	cands, _, _ := e.s.localReviewFallback(ctx, pr, nil)
+	if len(cands) != 2 || cands[0].CLI != claudeCLI || cands[1].CLI != "opencode" || cands[1].Model != opencode.OpenLLMsReview {
+		t.Fatalf("hot-but-unheld fallback = %+v, want [claude/sonnet, opencode/%s]", cands, opencode.OpenLLMsReview)
+	}
+	baseHelpers := &AuditHelpers{
+		CLI:           helperCLI,
+		Model:         helperModel,
+		FallbackCLI:   helperFallbackCLI,
+		FallbackModel: helperFallbackModel,
+		Verify:        true,
+	}
+	h := e.s.resolveAuditHelpersForRunner(e.ctx, e.admin.User.ID, r, baseHelpers)
+	if h == nil || h.CLI != helperCLI || h.FallbackCLI != helperFallbackCLI {
+		t.Fatalf("healthy 75%% resolveAuditHelpersForRunner = %+v, want claude primary with openllms fallback", h)
+	}
+
+	// On a Claude-primary audit job, applyAuditHelpersForRunnerQ alternates
+	// Haiku-tier helpers onto cross-family OpenLLMs WITH FallbackCLI="claude"
+	// preserved and Claude family excluded from self-verification.
+	rawIn, _ := json.Marshal(AgentJob{CLI: claudeCLI, Model: "sonnet", Helpers: baseHelpers})
+	rewritten := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, r, rawIn, 10)
+	var gotJob AgentJob
+	if err := json.Unmarshal(rewritten, &gotJob); err != nil || gotJob.Helpers == nil {
+		t.Fatalf("unmarshal rewritten job: err=%v job=%+v", err, gotJob)
+	}
+	if gotJob.Helpers.CLI != helperFallbackCLI || gotJob.Helpers.FallbackCLI != helperCLI || gotJob.Helpers.FallbackModel != helperModel || len(gotJob.Helpers.Exclude) == 0 {
+		t.Fatalf("cross-family claude-audit helpers = %+v, want primary=%s fallback=%s/%s with non-empty Exclude", gotJob.Helpers, helperFallbackCLI, helperCLI, helperModel)
+	}
+
+	// Antigravity/Cursor audits alternate odd audits onto barred OpenLLMs (with
+	// Claude fallback) and even audits onto Claude Haiku (with OpenLLMs fallback).
+	rawAgy, _ := json.Marshal(AgentJob{CLI: assessorCLI, Model: assessorModel, Helpers: baseHelpers})
+	oddAgy := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, r, rawAgy, 11)
+	evenAgy := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, r, rawAgy, 12)
+	var gotOdd, gotEven AgentJob
+	_ = json.Unmarshal(oddAgy, &gotOdd)
+	_ = json.Unmarshal(evenAgy, &gotEven)
+	if gotOdd.Helpers.CLI != helperFallbackCLI || gotOdd.Helpers.FallbackCLI != helperCLI {
+		t.Fatalf("odd antigravity audit helpers = %+v, want primary=%s fallback=%s", gotOdd.Helpers, helperFallbackCLI, helperCLI)
+	}
+	if gotEven.Helpers.CLI != helperCLI || gotEven.Helpers.FallbackCLI != helperFallbackCLI {
+		t.Fatalf("even antigravity audit helpers = %+v, want primary=%s fallback=%s", gotEven.Helpers, helperCLI, helperFallbackCLI)
+	}
+
+	// 3P Claude on Antigravity is recognized as Claude primary and sets Claude family Exclude.
+	rawAgyClaude, _ := json.Marshal(AgentJob{CLI: assessorCLI, Model: "claude-sonnet-5-6", Helpers: baseHelpers})
+	rewrittenAgyClaude := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, r, rawAgyClaude, 12)
+	var gotAgyClaude AgentJob
+	_ = json.Unmarshal(rewrittenAgyClaude, &gotAgyClaude)
+	if gotAgyClaude.Helpers.CLI != helperFallbackCLI || len(gotAgyClaude.Helpers.Exclude) == 0 {
+		t.Fatalf("antigravity 3P Claude helpers = %+v, want primary=%s with non-empty Claude Exclude", gotAgyClaude.Helpers, helperFallbackCLI)
+	}
+
+	// Claude-only runner (no FeatureOpenLLMs, no gateway) MUST NOT be flipped to opencode!
+	claudeOnly := e.runner(e.admin, "claude-only-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: claudeCLI, Version: "2.1", SignedIn: &yes}}
+		r.Features = []string{FeatureConfine}
+	})
+	rewrittenCO := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, claudeOnly, rawIn, 10)
+	var gotCO AgentJob
+	_ = json.Unmarshal(rewrittenCO, &gotCO)
+	if gotCO.Helpers.CLI != helperCLI {
+		t.Fatalf("claude-only runner helpers flipped to %+v, must stay on %s", gotCO.Helpers, helperCLI)
+	}
+
+	// sanitizeRunnerGatewayExclude expands runner display labels into real
+	// family globs (*claude*) that actually match served upstream Claude models.
+	san := sanitizeRunnerGatewayExclude([]string{"claude sonnet (runner)", "*/claude sonnet (runner)", "opus", "invalid\nentry"})
+	if !slices.Contains(san, "*claude*") || !slices.Contains(san, "opus") {
+		t.Fatalf("sanitizeRunnerGatewayExclude = %v, want *claude* and opus", san)
+	}
+	if !gatewayExcludes(san, "anthropic/claude-sonnet-5-6") {
+		t.Fatalf("sanitized exclude %v failed to match anthropic/claude-sonnet-5-6", san)
+	}
+	// c12611: expanding runner labels + many cooled models must never exceed
+	// maxExcludes (32) and must preserve earlier reviewer exclusions first.
+	manyRaw := []string{"opencode mistral/large (runner)"}
+	for i := 0; i < 40; i++ {
+		manyRaw = append(manyRaw, "provider/cooled-model-"+string(rune('a'+i/26))+string(rune('a'+i%26)))
+	}
+	sanCapped := sanitizeRunnerGatewayExclude(manyRaw)
+	if len(sanCapped) != maxExcludes {
+		t.Fatalf("sanitizeRunnerGatewayExclude len = %d, want capped at %d", len(sanCapped), maxExcludes)
+	}
+	if _, err := cleanGatewayExclude(sanCapped); err != nil {
+		t.Fatalf("cleanGatewayExclude(sanCapped) failed: %v", err)
+	}
+	if !slices.Contains(sanCapped, "*mistral*") {
+		t.Fatalf("sanitizeRunnerGatewayExclude dropped reviewer exclusion *mistral*: %v", sanCapped)
+	}
+
+	// Untargeted gateway/audit primary inherits job.GatewayExclude onto Helpers.Exclude.
+	rawUntargetedGW, _ := json.Marshal(AgentJob{
+		CLI: GatewayCLI, Model: gatewayAuditModel,
+		GatewayExclude: []string{"*gemini*"},
+		Helpers:        baseHelpers,
+	})
+	rewrittenGW := e.s.applyAuditHelpersForRunnerQ(e.ctx, e.s.db.R, e.admin.User.ID, r, rawUntargetedGW, 10)
+	var gotGW AgentJob
+	_ = json.Unmarshal(rewrittenGW, &gotGW)
+	if !slices.Contains(gotGW.Helpers.Exclude, "*gemini*") {
+		t.Fatalf("untargeted gateway/audit helpers lost GatewayExclude: %+v", gotGW.Helpers)
+	}
+
+	// guardJobClaudeFields uses exact claude_cost_usd on mixed OpenLLMs+Sonnet-judge
+	// runs and classifies legacy haiku+openllms/... and sonnet[1m] entries accurately.
+	mixedHelpersJSON := `[
+		{"check":"sec","model":"openllms/deepseek/deepseek-v4.1-flash","judge_model":"sonnet","cost_usd":0.15,"claude_cost_usd":0.12},
+		{"check":"style","model":"openllms/deepseek/deepseek-v4.1-flash","cost_usd":0.05,"claude_cost_usd":0},
+		{"check":"legacy_verify","model":"haiku+openllms/meta/muse-ember-1.1:free","cost_usd":0.03},
+		{"check":"legacy_ctx","model":"sonnet[1m]","cost_usd":0.04}
+	]`
+	totCost, hCost, _, _ := guardJobClaudeFields(assessorCLI, helperFallbackCLI, 9.99, "agy-1", "", `["sess-1"]`, mixedHelpersJSON)
+	wantCost := 0.12 + 0.03 + 0.04
+	if math.Abs(hCost-wantCost) > 1e-6 || math.Abs(totCost-wantCost) > 1e-6 {
+		t.Fatalf("guardJobClaudeFields mixed = (cost=%v, helperCost=%v), want %v", totCost, hCost, wantCost)
 	}
 }
 

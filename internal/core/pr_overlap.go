@@ -67,7 +67,7 @@ const prOverlapCols = `id, forge_id, repo, base_ref, low_pr_id, high_pr_id, low_
 	status, stage, severity, reasons_json, shared_files_json, conflict_files_json, relations_json,
 	suggested_parent_pr_id, target_pr_id, runner_job_id, action, parent_pr_id, child_pr_id,
 	keep_pr_id, close_pr_id, decision_json, context_summary, outcome_note, request_id,
-	attempts, next_retry_at, created_at, updated_at, resolved_at, stage_started_at, defer_count`
+	attempts, next_retry_at, created_at, updated_at, resolved_at, stage_started_at, defer_count, prod_diff_hash`
 
 type prOverlapRow struct {
 	proverlap.Record
@@ -84,7 +84,7 @@ func scanPROverlap(sc interface{ Scan(...any) error }) (*prOverlapRow, error) {
 		&r.Status, &r.Stage, &r.Severity, &reasonsRaw, &sharedRaw, &conflictRaw, &relsRaw,
 		&suggestedParent, &targetPR, &jobID, &r.Action, &parentPR, &childPR,
 		&keepPR, &closePR, &decRaw, &r.ContextSummary, &r.OutcomeNote, &reqID,
-		&r.Attempts, &nextRetry, &createdAt, &updatedAt, &resolvedAt, &stageStartedAt, &r.DeferCount,
+		&r.Attempts, &nextRetry, &createdAt, &updatedAt, &resolvedAt, &stageStartedAt, &r.DeferCount, &r.ProdDiffHash,
 	)
 	if err != nil {
 		return nil, err
