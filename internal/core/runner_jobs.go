@@ -973,16 +973,27 @@ func (s *Service) ownerRunnersQ(ctx context.Context, q queryer, owner int64) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []*Runner
 	for rows.Next() {
 		r, err := s.scanRunner(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if slices.ContainsFunc(out, runnerNeedsOpenLLMsProxy) {
+		hasProxy := s.hasOpenLLMsProxyQ(ctx, q)
+		for _, r := range out {
+			applyOpenLLMsProxyFeature(r, hasProxy)
+		}
+	}
+	return out, nil
 }
 
 // jobAccess: the owner and the person who queued a job see all of it; an
@@ -1487,6 +1498,7 @@ func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
 	delete(t.s.runners.gatewayHelperCalls, id)
+	delete(t.s.runners.openLLMsProxyCalls, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
 	return true, nil

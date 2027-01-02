@@ -279,6 +279,9 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, bare
 func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env []string, clock *jobClock) func(context.Context, string) (tokenUse, error) {
 	return func(ctx context.Context, output string) (tokenUse, error) {
 		in2 := in
+		if run != nil && run.id > 0 {
+			in2.JobID = run.id
+		}
 		in2.JSONSchema = ""
 		in2.Prompt = prePushFixPrompt(output)
 		drv, err := p.buildDriver(ctx, in2, path, work)
