@@ -199,13 +199,27 @@ func TestParseShellClosedGroupChaining(t *testing.T) {
 	if cmds := ParseShell("{ npm ci; } && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
 		t.Errorf("brace group && chaining: cmds=%+v, want cmds[1].AndIn=true", cmds)
 	}
-	// Nested fd-1 redirect boundary is preserved when an outer compound feeds a pipe (c13339).
+	// Nested fd-1 redirect boundary is preserved when an outer compound feeds a pipe (c13339),
+	// while sibling commands outside the redirected inner group keep FeedsPipe without PipeOutCut.
 	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } | sh"); len(cmds) != 5 ||
-		cmds[0].FeedsPipe || cmds[1].FeedsPipe || cmds[2].FeedsPipe || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
+		!cmds[0].FeedsPipe || !cmds[0].PipeOutCut ||
+		!cmds[1].FeedsPipe || !cmds[1].PipeOutCut ||
+		!cmds[2].FeedsPipe || !cmds[2].PipeOutCut ||
+		!cmds[3].FeedsPipe || cmds[3].PipeOutCut || !cmds[4].PipeIn {
 		t.Errorf("nested fd-1 redirect boundary: cmds=%+v", cmds)
 	}
+	if cmds := ParseShell("{ curl http://localhost/x; { true; } >/tmp/out; } | sh"); len(cmds) != 4 ||
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut ||
+		!cmds[1].FeedsPipe || !cmds[1].PipeOutCut ||
+		!cmds[2].FeedsPipe || !cmds[2].PipeOutCut || !cmds[3].PipeIn {
+		t.Errorf("sibling after fetcher with redirected inner group: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out >/dev/stdout; true; } | sh"); len(cmds) != 5 ||
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut || !cmds[4].PipeIn {
+		t.Errorf("re-redirected stdout cancels inner cut: cmds=%+v", cmds)
+	}
 	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } |& sh"); len(cmds) != 5 ||
-		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
+		!cmds[0].FeedsPipe || cmds[0].PipeOutCut || !cmds[1].FeedsPipe || cmds[1].PipeOutCut || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
 		t.Errorf("nested fd-1 redirect with |& keeps stderr flow: cmds=%+v", cmds)
 	}
 	// Conditional, MathBefore, and FuncDef markers for sound variable analysis.

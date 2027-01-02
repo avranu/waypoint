@@ -329,18 +329,29 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 		}
 		var savedVars map[string][]string
+		var prefixVars map[string][]string
 		scopedAssigns := len(rest) > 0 && len(assigns) > 0
 		if scopedAssigns {
 			savedVars = cloneVars(g.vars)
 			g.recordAssigns(assigns, false)
-			// In POSIX sh, prefix assignments on special builtins (`:`, `export`)
-			// persist in the outer shell; drop those keys from safeVars.
-			if !inChild && !inSubshell && (name == ":" || name == "export") {
+			if name == "eval" && !inChild && !inSubshell {
+				prefixVars = cloneVars(g.vars)
+			}
+			// In POSIX sh, prefix assignments on special builtins persist in
+			// the outer shell; drop those keys from safeVars and propagate
+			// IFS/server-var taint so no stale binding survives.
+			if !inChild && !inSubshell && posixSpecialBuiltins[name] {
 				for _, w := range assigns {
 					if k, _, ok := strings.Cut(w, "="); ok {
 						k = strings.TrimSuffix(k, "+")
 						delete(g.safeVars, k)
 						delete(g.safeVarsCond, k)
+						if k == "IFS" {
+							g.ifsTouched = true
+						}
+						if k == "WAYPOINT_SERVER" || k == "WP_SERVER" {
+							g.serverVarMayBeTainted = true
+						}
 					}
 				}
 			}
@@ -373,25 +384,19 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		if scopedAssigns {
 			if name == "eval" && !inChild && !inSubshell {
-				// Preserve non-prefix variable writes that eval made to g.vars
-				// while restoring the prefix-assigned names.
-				prefixNames := map[string]bool{}
-				for _, w := range assigns {
-					if k, _, ok := strings.Cut(w, "="); ok {
-						prefixNames[strings.TrimSuffix(k, "+")] = true
+				// Preserve variable writes that eval made to g.vars (including
+				// POSIX-persisted writes to prefix-assigned names) while
+				// restoring untouched prefix-assigned names to savedVars.
+				evalVars := g.vars
+				g.vars = savedVars
+				for k, vs := range evalVars {
+					if !slices.Equal(vs, prefixVars[k]) {
+						g.setVarValues(k, vs, true)
 					}
 				}
-				for k, vs := range g.vars {
-					if prefixNames[k] {
-						continue
-					}
-					if savedVars == nil {
-						savedVars = map[string][]string{}
-					}
-					savedVars[k] = vs
-				}
+			} else {
+				g.vars = savedVars
 			}
-			g.vars = savedVars
 		}
 		// After the restore: track outer-shell dynamic writers and update safeVars.
 		if !inChild && !inSubshell {
@@ -408,7 +413,9 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		switch {
 		case isFetcher(name):
-			fetch = true
+			if !c.PipeOutCut || (i+1 < len(cmds) && cmds[i+1].PipeIn) {
+				fetch = true
+			}
 		case fetch && c.PipeIn && readsStdinAsCode(name, args):
 			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
 				return h
@@ -541,6 +548,14 @@ func (g *guard) markUnknown(name string) {
 	// Added even to a full list, so it is never the value left out.
 	if !slices.Contains(vs, guardUnknownVal) {
 		g.vars[name] = append(slices.Clip(vs), guardUnknownVal)
+	}
+}
+
+// markAllVarsUnknown marks every tracked variable in g.vars as potentially
+// overwritten when a dynamic builtin writes an unresolvable/indirect target.
+func (g *guard) markAllVarsUnknown() {
+	for k := range g.vars {
+		g.markUnknown(k)
 	}
 }
 
@@ -1670,12 +1685,22 @@ func (g *guard) recordFor(args []string) {
 }
 
 // recordRead marks the variables read fills from input as unknown.
+// Indirect/dynamic target names (e.g. `read "$N"`) fail closed across all
+// tracked variables in g.vars as well.
 func (g *guard) recordRead(args []string) {
 	named := false
 	mark := func(name string) {
-		if name != "" && isShellVarStart(name[0]) {
+		if name == "" {
+			return
+		}
+		if isShellIdent(name) {
 			named = true
 			g.markUnknown(name)
+			return
+		}
+		if strings.Contains(name, "$") || strings.Contains(name, subPlaceholder) {
+			named = true
+			g.markAllVarsUnknown()
 		}
 	}
 	for i := 0; i < len(args); i++ {
@@ -1890,6 +1915,14 @@ func (g *guard) recordSafeAssigns(assigns []string, conditional, andIn bool) {
 	}
 }
 
+// posixSpecialBuiltins persist command-prefix assignments in POSIX sh.
+var posixSpecialBuiltins = map[string]bool{
+	":": true, ".": true, "source": true, "break": true, "continue": true,
+	"eval": true, "exec": true, "export": true, "readonly": true,
+	"return": true, "set": true, "shift": true, "times": true,
+	"trap": true, "unset": true,
+}
+
 // safeVarsPoisonBuiltins can run arbitrary shell code, change variable
 // attributes (readonly/nameref/local), or alter command dispatch in the
 // current shell, so seeing one permanently poisons safeVars for the shell.
@@ -1924,15 +1957,42 @@ func (g *guard) updateSafeVarsAfterCmd(c *guardCmd, rest []string, name string, 
 	switch {
 	case safeVarsPoisonBuiltins[name]:
 		g.poisonSafeVars()
+		if name == "source" || name == "." ||
+			(name == "eval" && slices.ContainsFunc(args, func(a string) bool {
+				return strings.Contains(a, "$") || strings.Contains(a, subPlaceholder)
+			})) {
+			g.markAllVarsUnknown()
+		}
 	case safeVarsWipeBuiltins[name]:
 		if name == "unset" && slices.Contains(args, "IFS") {
 			g.ifsTouched = true
 		}
 		g.wipeSafeVars()
+		switch name {
+		case "mapfile", "readarray", "getopts":
+			g.markAllVarsUnknown()
+		case "unset":
+			for _, a := range args {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				if strings.Contains(a, "$") || strings.Contains(a, subPlaceholder) {
+					g.markAllVarsUnknown()
+					break
+				}
+			}
+		}
 	case name == "printf":
 		// Bash printf accepts -v varname only before the format string.
 		if len(args) > 0 && (strings.HasPrefix(args[0], "-") || strings.Contains(args[0], "$") || strings.Contains(args[0], subPlaceholder)) {
 			g.wipeSafeVars()
+			if args[0] == "-v" && len(args) > 1 && isShellIdent(args[1]) {
+				g.markUnknown(args[1])
+			} else if strings.HasPrefix(args[0], "-v") && len(args[0]) > 2 && isShellIdent(args[0][2:]) {
+				g.markUnknown(args[0][2:])
+			} else if args[0] != "--" {
+				g.markAllVarsUnknown()
+			}
 		}
 	case name == "export":
 		var assigns []string
@@ -3948,7 +4008,9 @@ func (g *guard) gitConfigFlagHit(args []string) *guardHit {
 			var vals []string
 			var found bool
 			if v, ok := g.safeVars[envName]; ok {
-				vals, found = []string{v}, true
+				if cur, has := g.vars[envName]; has && len(cur) == 1 && cur[0] == v {
+					vals, found = []string{v}, true
+				}
 			}
 			if h := gitDangerousConfigHit(key, vals, found, "--config-env="+opt.val); h != nil {
 				return h

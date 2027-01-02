@@ -28,7 +28,12 @@ type ShellCmd struct {
 	// a following pipeline stage (e.g. `{ curl URL; true; } | sh`), so
 	// pipeline dataflow survives `;`-separated siblings inside the compound.
 	FeedsPipe bool
-	AndIn     bool
+	// PipeOutCut: this command's fd 1 was statically redirected away from
+	// stdout by an enclosing compound redirect before a stdout-only `|`, so
+	// its stdout does not feed that outer pipe (while siblings before or
+	// after the inner group still share FeedsPipe).
+	PipeOutCut bool
+	AndIn      bool
 
 	Detached bool
 
@@ -214,10 +219,10 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	}
 	markFeedsPipe := func(nextPipe int) {
 		for j := closedStart; j < len(out); j++ {
-			if nextPipe == pipeStdout && cutOut[j] {
-				continue
-			}
 			out[j].FeedsPipe = true
+			if nextPipe == pipeStdout && cutOut[j] {
+				out[j].PipeOutCut = true
+			}
 		}
 	}
 	pushGroup := func(closer string, subshell bool) {
@@ -527,6 +532,14 @@ func (p *shellParser) redirect(cur *ShellCmd, redirOut, dupOut *bool) {
 	if c == '>' && amp && w == "1" && !*redirOut {
 		*dupOut = true
 	}
+	if c == '>' && amp && (fd == "" || fd == "1") && (IsDigits(w) || w == "-") {
+		// Re-redirecting fd 1 (e.g. >/tmp/out 1>&2 or >&1) cancels an earlier
+		// static fd-1 redirect unless fd 1 is explicitly closed (>&-).
+		if w != "-" {
+			*redirOut = false
+		}
+		return
+	}
 	if c == '<' || w == "" || (amp && (IsDigits(w) || w == "-")) {
 		return
 	}
@@ -536,8 +549,10 @@ func (p *shellParser) redirect(cur *ShellCmd, redirOut, dupOut *bool) {
 	}
 	if fd != "" && fd != "1" {
 		cur.NotOut = append(cur.NotOut, w)
-	} else if isStaticNonStdoutTarget(w) {
-		*redirOut = true
+	} else {
+		// Assign unconditionally so a later fd-1 redirect (e.g. >/tmp/out >/dev/stdout
+		// or >/tmp/out >$OUT) clears an earlier static cut.
+		*redirOut = isStaticNonStdoutTarget(w)
 	}
 }
 
