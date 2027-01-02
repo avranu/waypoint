@@ -828,13 +828,24 @@ func (s *Service) onPROverlapEvent(ctx context.Context, e *Event) {
 	}
 	switch e.Kind {
 	case EvPRActivity:
-		switch e.New {
-		case "opened", "reopened", "pushed", "ready", "edited", "closed", "merged", "superseded", "unsuperseded":
-		default:
-			return
-		}
 		prID := dataInt(e, "pr_id")
 		if prID == 0 {
+			return
+		}
+		if e.New == "urgent" {
+			bg := withoutLineLocks(context.WithoutCancel(ctx))
+			s.goBG(func() {
+				s.clearReconcileMergeAfterForUrgentPR(bg, prID)
+				s.unblockUrgentPROverlaps(bg, prID)
+				if _, err := s.DetectPROverlaps(bg, prID); err != nil && readFault(err) {
+					s.log.WarnContext(bg, "proactive PR overlap check after ci-urgent failed", "pr", prID, "err", err)
+				}
+			})
+			return
+		}
+		switch e.New {
+		case "opened", "reopened", "pushed", "ready", "edited", "closed", "merged", "superseded", "unsuperseded", "not urgent":
+		default:
 			return
 		}
 		bg := withoutLineLocks(context.WithoutCancel(ctx))

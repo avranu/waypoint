@@ -16,6 +16,8 @@ import (
 	"git.jmann.me/claude/waypoint/internal/sandbox"
 )
 
+const ruleProtected = "protected"
+
 // guardMode is "deny", "warn" or "off".
 func guardMode() string {
 	switch m := strings.ToLower(os.Getenv("WP_GUARD")); m {
@@ -310,21 +312,29 @@ func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
 			c.countNudge(kind, hookCountWait(hookGuardTimeout))
 		}
 	}
-	if protRep, ok := evalProtectedPreTool(in); ok {
+	if protRep, protHit, ok := evalProtectedPreTool(in); ok {
 		if protRep.Decision == "deny" {
-			return protRep, nil
+			return protRep, func() {
+				c.logGuard(in, mode, protHit, hookCountWait(hookGuardTimeout))
+			}
 		}
 		// Warn mode: still run unattended guardCheck below so hard guard
-		// refusals aren't masked, and combine any advisory context.
+		// refusals aren't masked, and combine any advisory context. Log both
+		// distinct rule hits when both protected-file and unattended rules fire.
 		if mode != "off" && c.guardActive(in.SessionID) {
 			if h := c.guardCheck(in); h != nil {
-				post := func() { c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout)) }
+				post := func() {
+					c.logGuard(in, mode, protHit, hookCountWait(hookGuardTimeout))
+					c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout))
+				}
 				c.claimWait(in)
 				return harness.Reply{Event: harness.EventPreToolUse, Context: joinParts(protRep.Context, h.message())}, post
 			}
 		}
 		c.claimWait(in)
-		return protRep, nil
+		return protRep, func() {
+			c.logGuard(in, mode, protHit, hookCountWait(hookGuardTimeout))
+		}
 	}
 	if mode == "off" || !c.guardActive(in.SessionID) {
 		c.claimWait(in)
@@ -425,42 +435,72 @@ const (
 	guardLogWhatMax = 64 << 10
 )
 
-// logGuard appends one line to guard.log in the config directory: when,
-// which session, task and directory, which rule, the part that matched, and
-// the whole call that was refused (WP-860: a log that kept only the start of
-// the command couldn't say why most refusals happened). Local only.
+// logGuard appends one line to guard.log in the config directory: schema
+// version, when, session, task, directory, rule, projected match, and
+// fail-closed projected call structure (keeping command heads, flags,
+// redirections, safe paths, and URL hosts while masking values/payloads).
+// Local only.
 func (c *cli) logGuard(in hookEventInput, mode string, h *guardHit, wait time.Duration) {
 	if c.dir == "" {
 		return
 	}
-	what := h.what
 	var ti struct {
-		Command  string `json:"command"`
-		FilePath string `json:"file_path"`
-		URL      string `json:"url"`
+		Command      string   `json:"command"`
+		FilePath     string   `json:"file_path"`
+		FilePaths    []string `json:"file_paths"`
+		NotebookPath string   `json:"notebook_path"`
+		URL          string   `json:"url"`
 	}
 	_ = json.Unmarshal(in.ToolInput, &ti)
+	tok := c.token()
+	var rawWhat, what string
 	switch {
 	case ti.Command != "":
-		what = ti.Command
+		rawWhat = ti.Command
+		what = projectGuardCommand(ti.Command, tok)
 	case ti.FilePath != "":
-		what = ti.FilePath
+		rawWhat = ti.FilePath
+		what = sanitizeToolFilePath(ti.FilePath, tok)
+	case ti.NotebookPath != "":
+		rawWhat = ti.NotebookPath
+		what = sanitizeToolFilePath(ti.NotebookPath, tok)
+	case len(ti.FilePaths) > 0:
+		rawWhat = strings.Join(ti.FilePaths, ", ")
+		what = sanitizeToolFilePathList(rawWhat, tok)
 	case ti.URL != "":
-		what = ti.URL
+		rawWhat = ti.URL
+		what = redactGuardURL(ti.URL, tok)
+	default:
+		rawWhat = h.what
+		what = projectGuardMatched(in.ToolName, h.what, tok)
 	}
-	e := map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "session_id": in.SessionID,
-		"tool": in.ToolName, "mode": mode, "rule": h.rule, "reason": h.reason, "matched": h.what, "what": what}
+	matched := projectGuardMatched(in.ToolName, h.what, tok)
+	reason := redactGuardText(h.reason, tok)
+	e := map[string]any{
+		"v":          guardLogSchemaVersion,
+		"time":       time.Now().UTC().Format(time.RFC3339),
+		"session_id": in.SessionID,
+		"tool":       in.ToolName,
+		"mode":       mode,
+		"rule":       h.rule,
+		"reason":     reason,
+		"matched":    matched,
+		"what":       what,
+	}
 	if len(what) > guardLogWhatMax {
-		e["what"], e["what_bytes"] = strings.ToValidUTF8(what[:guardLogWhatMax], ""), len(what)
+		e["what"] = truncateGuardField(what, guardLogWhatMax, tok)
 	}
-	if len(h.what) > guardLogWhatMax {
-		e["matched"] = strings.ToValidUTF8(h.what[:guardLogWhatMax], "")
+	if len(rawWhat) > guardLogWhatMax {
+		e["what_bytes"] = len(rawWhat)
+	}
+	if len(matched) > guardLogWhatMax {
+		e["matched"] = truncateGuardField(matched, guardLogWhatMax, tok)
 	}
 	if in.Cwd != "" {
-		e["cwd"] = in.Cwd
+		e["cwd"] = redactGuardText(in.Cwd, tok)
 	}
 	if task := os.Getenv("WP_TASK"); task != "" {
-		e["task"] = task
+		e["task"] = redactGuardText(task, tok)
 	}
 	line, err := json.Marshal(e)
 	if err != nil {

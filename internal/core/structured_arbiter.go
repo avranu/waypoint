@@ -194,8 +194,8 @@ func hasArbiterRetry(reflexion []stages.ReflexionEntry) bool {
 
 func (s *Service) resolveStageAuthorModel(ctx context.Context, cur StructuredStageRun, iss *Issue, auditID int64) string {
 	var authorModel string
-	if cur.SessionID != nil && *cur.SessionID > 0 {
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, *cur.SessionID).Scan(&authorModel)
+	if authSess := cur.EffectiveAuthorSessionID(); authSess > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, authSess).Scan(&authorModel)
 		authorModel = strings.TrimSpace(authorModel)
 	}
 	if authorModel == "" && auditID > 0 {
