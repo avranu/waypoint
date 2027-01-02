@@ -1053,7 +1053,7 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,
-			Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
+			Context:  c.sessionStartContextWithHost(c.withTidyHint("", in), c.hostManifestForHook(in), kit),
 		}
 	}
 	text := c.withTidyHint(res.Text, in)
@@ -1074,7 +1074,7 @@ func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, r
 	return harness.Reply{
 		Event:    harness.EventSessionStart,
 		RawEvent: in.RawEvent,
-		Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
+		Context:  c.sessionStartContextWithHost(joinParts(res.Instructions, text), c.hostManifestForHook(in), kit),
 	}
 }
 
@@ -1084,8 +1084,8 @@ func buildSessionStartContext(text, kit string) string {
 	return ctx
 }
 
-func (c *cli) sessionStartContext(text, kit string) string {
-	ctx, cut := buildSessionStartContextTracked(text, kit)
+func (c *cli) sessionStartContextWithHost(text, hostCap, kit string) string {
+	ctx, cut := buildSessionStartContextWithHostTracked(text, hostCap, kit)
 	if cut {
 		c.countDrop("context_cut", "SessionStart", 1)
 	}
@@ -1100,6 +1100,10 @@ func (c *cli) cutHookContext(event, s string) string {
 }
 
 func buildSessionStartContextTracked(text, kit string) (string, bool) {
+	return buildSessionStartContextWithHostTracked(text, "", kit)
+}
+
+func buildSessionStartContextWithHostTracked(text, hostCap, kit string) (string, bool) {
 	ctx := sessionHint
 	cut := false
 	if text = strings.TrimSpace(text); text != "" {
@@ -1111,22 +1115,28 @@ func buildSessionStartContextTracked(text, kit string) (string, bool) {
 			ctx = text + "\n\n" + ctx
 		}
 	}
-	if kit = strings.TrimSpace(kit); kit != "" {
-		const kitEllipsis = "…"
-		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
+	appendBounded := func(block string) {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			return
+		}
+		const ellipsis = "…"
+		if room := maxSessionContext - len(ctx) - 2; room < len(block) {
 			cut = true
-			if room <= len(kitEllipsis) {
-				kit = ""
-			} else if clipped := truncateUTF8(kit, room-len(kitEllipsis)); clipped != "" {
-				kit = clipped + kitEllipsis
+			if room <= len(ellipsis) {
+				block = ""
+			} else if clipped := truncateUTF8(block, room-len(ellipsis)); clipped != "" {
+				block = clipped + ellipsis
 			} else {
-				kit = ""
+				block = ""
 			}
 		}
-		if kit != "" {
-			ctx += "\n\n" + kit
+		if block != "" {
+			ctx += "\n\n" + block
 		}
 	}
+	appendBounded(kit)
+	appendBounded(hostCap)
 	return ctx, cut
 }
 

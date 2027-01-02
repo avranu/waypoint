@@ -75,6 +75,31 @@ func TestDetectEnvSessionID(t *testing.T) {
 			t.Fatalf("got (%q, %q)", id, cli)
 		}
 	})
+	t.Run("antigravity falls back to WP_CHAT_THREAD_ID when no conversation id", func(t *testing.T) {
+		g := func(k string) string {
+			return map[string]string{
+				"ANTIGRAVITY_AGENT": "1",
+				"WP_CHAT_THREAD_ID": "thr_wpchat_789",
+			}[k]
+		}
+		id, cli := DetectEnvSessionID(g)
+		if id != "antigravity-thr_wpchat_789" || cli != "antigravity" {
+			t.Fatalf("got (%q, %q)", id, cli)
+		}
+	})
+	t.Run("opencode ignores inherited WP_CHAT_THREAD_ID in favor of OPENCODE_SESSION_ID", func(t *testing.T) {
+		g := func(k string) string {
+			return map[string]string{
+				"OPENCODE":            "1",
+				"WP_CHAT_THREAD_ID":   "outer",
+				"OPENCODE_SESSION_ID": "inner",
+			}[k]
+		}
+		id, cli := DetectEnvSessionID(g)
+		if id != "opencode-inner" || cli != "opencode" {
+			t.Fatalf("got (%q, %q), want (opencode-inner, opencode)", id, cli)
+		}
+	})
 	t.Run("claude returns empty", func(t *testing.T) {
 		g := func(k string) string {
 			return map[string]string{"CLAUDECODE": "1", "T3CODE_THREAD_ID": "thr_1"}[k]
@@ -90,7 +115,7 @@ func TestAntigravityCodec(t *testing.T) {
 	if a == nil {
 		t.Fatal("antigravity adapter missing")
 	}
-	if ByName("agy") != a || ByName("t3code") != a {
+	if ByName("agy") != a || ByName("t3code") != a || ByName("t3") != a || ByName("wp-chat") != a || ByName("wpchat") != a {
 		t.Fatal("aliases did not resolve")
 	}
 

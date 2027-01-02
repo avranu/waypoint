@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
+	"git.jmann.me/claude/waypoint/internal/hostmanifest"
 )
 
 // SetupCheck is one of Waypoint's checks on a repo or machine.
@@ -77,16 +79,18 @@ type AgentRepo struct {
 
 // AgentMachine is one machine's last report.
 type AgentMachine struct {
-	User       UserRef          `json:"user"`
-	Machine    string           `json:"machine"`
-	OS         string           `json:"os"`
-	WPVersion  string           `json:"wp_version"`
-	ReportedAt time.Time        `json:"reported_at"`
-	Files      []AgentFile      `json:"files"`
-	Components []SetupComponent `json:"components"`
-	Missing    []AgentComponent `json:"missing"`
-	Checks     []SetupCheck     `json:"checks"`
-	Status     string           `json:"status"`
+	User         UserRef                `json:"user"`
+	Machine      string                 `json:"machine"`
+	OS           string                 `json:"os"`
+	WPVersion    string                 `json:"wp_version"`
+	ReportedAt   time.Time              `json:"reported_at"`
+	Files        []AgentFile            `json:"files"`
+	Components   []SetupComponent       `json:"components"`
+	Missing      []AgentComponent       `json:"missing"`
+	Checks       []SetupCheck           `json:"checks"`
+	Status       string                 `json:"status"`
+	HostManifest *hostmanifest.Document `json:"host_manifest,omitempty"`
+	HostSummary  string                 `json:"host_summary,omitempty"`
 }
 
 // SharedInfo is the shared instructions and where the repos stand.
@@ -575,11 +579,12 @@ func (s *Service) GetAgentFile(ctx context.Context, actor *Actor, forgeID int64,
 
 // MachineReport is what `wp` reports about the machine it runs on.
 type MachineReport struct {
-	Machine   string        `json:"machine"`
-	OS        string        `json:"os"`
-	WPVersion string        `json:"wp_version"`
-	Files     []MachineFile `json:"files"`
-	Checks    []SetupCheck  `json:"checks"`
+	Machine      string          `json:"machine"`
+	OS           string          `json:"os"`
+	WPVersion    string          `json:"wp_version"`
+	Files        []MachineFile   `json:"files"`
+	Checks       []SetupCheck    `json:"checks"`
+	HostManifest json.RawMessage `json:"host_manifest,omitempty"`
 }
 
 // MachineFile is one of a machine's agent files, its path relative to the
@@ -663,11 +668,30 @@ func (s *Service) ReportMachine(ctx context.Context, actor *Actor, in MachineRep
 	}
 	fj, _ := json.Marshal(files)
 	cj, _ := json.Marshal(checks)
+	hmJSON := ""
+	if raw := bytes.TrimSpace(in.HostManifest); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		var hdr struct {
+			SchemaVersion uint32 `json:"schema_version"`
+		}
+		if err := json.Unmarshal(raw, &hdr); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "invalid_json", "err", err)
+		} else if hdr.SchemaVersion != hostmanifest.SchemaVersion {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "unsupported_schema", "schema_version", hdr.SchemaVersion)
+		} else if doc, err := hostmanifest.ParseDocument(raw); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "invalid_document", "err", err)
+		} else if encoded, err := json.Marshal(doc); err != nil {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "marshal_error", "err", err)
+		} else if len(encoded) > hostmanifest.MaxDocumentBytes {
+			s.log.WarnContext(ctx, "machine report dropped host_manifest", "machine", in.Machine, "reason", "oversized", "bytes", len(encoded))
+		} else {
+			hmJSON = string(encoded)
+		}
+	}
 	return s.write(ctx, actor, func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `INSERT INTO machine_reports(user_id, machine, os, wp_version, files, checks, reported_at) VALUES (?,?,?,?,?,?,?)
+		if _, err := t.ExecContext(ctx, `INSERT INTO machine_reports(user_id, machine, os, wp_version, files, checks, host_manifest, reported_at) VALUES (?,?,?,?,?,?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET os = excluded.os, wp_version = excluded.wp_version, files = excluded.files,
-				checks = excluded.checks, reported_at = excluded.reported_at`,
-			actor.ID(), in.Machine, in.OS, in.WPVersion, string(fj), string(cj), s.nowMS()); err != nil {
+				checks = excluded.checks, host_manifest = excluded.host_manifest, reported_at = excluded.reported_at`,
+			actor.ID(), in.Machine, in.OS, in.WPVersion, string(fj), string(cj), hmJSON, s.nowMS()); err != nil {
 			return err
 		}
 		t.emit(&Event{Kind: EvAgentSetupUpdated, Data: map[string]any{"machine": in.Machine}})
@@ -686,7 +710,7 @@ type storedMachineFile struct {
 // machineReports are the viewer's machines (admins: everyone's), newest
 // report first, without file text.
 func (s *Service) machineReports(ctx context.Context, actor *Actor) ([]AgentMachine, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT u.id, u.username, u.display_name, u.avatar_version, m.machine, m.os, m.wp_version, m.files, m.checks, m.reported_at
+	rows, err := s.db.R.QueryContext(ctx, `SELECT u.id, u.username, u.display_name, u.avatar_version, m.machine, m.os, m.wp_version, m.files, m.checks, m.host_manifest, m.reported_at
 		FROM machine_reports m JOIN users u ON u.id = m.user_id WHERE ? OR m.user_id = ? ORDER BY m.reported_at DESC LIMIT 200`, actor.IsAdmin(), actor.ID())
 	if err != nil {
 		return nil, err
@@ -695,13 +719,19 @@ func (s *Service) machineReports(ctx context.Context, actor *Actor) ([]AgentMach
 	out := []AgentMachine{}
 	for rows.Next() {
 		var m AgentMachine
-		var dname, files, checks string
+		var dname, files, checks, hmRaw string
 		var av, at int64
-		if err := rows.Scan(&m.User.ID, &m.User.Username, &dname, &av, &m.Machine, &m.OS, &m.WPVersion, &files, &checks, &at); err != nil {
+		if err := rows.Scan(&m.User.ID, &m.User.Username, &dname, &av, &m.Machine, &m.OS, &m.WPVersion, &files, &checks, &hmRaw, &at); err != nil {
 			return nil, err
 		}
 		m.User.DisplayName, m.User.AvatarURL = cmp(dname, m.User.Username), avatarURL(m.User.ID, av)
 		m.ReportedAt = msTime(at)
+		if hmRaw != "" {
+			if doc, err := hostmanifest.ParseDocument([]byte(hmRaw)); err == nil {
+				m.HostManifest = doc
+				m.HostSummary = hostmanifest.Render(doc, "")
+			}
+		}
 		var fs []storedMachineFile
 		_ = json.Unmarshal([]byte(files), &fs)
 		_ = json.Unmarshal([]byte(checks), &m.Checks)

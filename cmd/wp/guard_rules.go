@@ -1474,16 +1474,26 @@ func wpHit(args []string) *guardHit {
 			return hit(ruleGuard, "changing which custom pre-task commands this machine trusts", "wp runner", a)
 		}
 	}
-	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
-	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
-		if len(words) > 1 {
-			if s := hookCmd.sub(words[1]); s != nil && s.hidden {
-				return hit(ruleGuard, stateWhy, "wp hook", words[1])
+	// The words wp runs: an alias, or a task or issue prefix, still runs hook
+	// or host-manifest.
+	if words, _ := commandWords(args); len(words) > 0 {
+		switch findCommand(words[0]) {
+		case hookCmd:
+			if len(words) > 1 {
+				if s := hookCmd.sub(words[1]); s != nil && s.hidden {
+					return hit(ruleGuard, stateWhy, "wp hook", words[1])
+				}
 			}
-		}
-		for _, a := range words[1:] {
-			if setsBoolFlag(a, "uninstall") {
-				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
+			for _, a := range words[1:] {
+				if setsBoolFlag(a, "uninstall") {
+					return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
+				}
+			}
+		case hostManifestCmd:
+			for _, a := range words[1:] {
+				if setsBoolFlag(a, "refresh") || setsBoolFlag(a, "quiet") {
+					return hit(ruleGuard, stateWhy, "wp host-manifest", a)
+				}
 			}
 		}
 	}

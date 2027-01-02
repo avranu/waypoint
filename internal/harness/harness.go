@@ -714,6 +714,13 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 		if raw := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
 			return SanitizeSessionID(raw), cliName
 		}
+		if s := sanitizeSessionToken(getenv("WP_CHAT_THREAD_ID")); s != "" {
+			out := cliName + "-" + s
+			if len(out) > 96 {
+				out = out[:96]
+			}
+			return out, cliName
+		}
 	}
 	if cliName == "gemini-cli" {
 		if raw := sanitizeSessionToken(getenv("GEMINI_SESSION_ID")); raw != "" {

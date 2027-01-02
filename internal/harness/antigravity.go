@@ -24,8 +24,10 @@ const (
 
 type antigravityAdapter struct{}
 
-func (antigravityAdapter) Name() string          { return "antigravity" }
-func (antigravityAdapter) Aliases() []string     { return []string{"agy", "t3", "t3code"} }
+func (antigravityAdapter) Name() string { return "antigravity" }
+func (antigravityAdapter) Aliases() []string {
+	return []string{"agy", "t3", "t3code", "wp-chat", "wpchat"}
+}
 func (antigravityAdapter) Label() string         { return "Antigravity" }
 func (antigravityAdapter) AgentIdentity() string { return "google/antigravity" }
 func (antigravityAdapter) SchemaVersion() int    { return antigravityHookSchema }
@@ -73,7 +75,8 @@ func (antigravityAdapter) Installed(home string, getenv func(string) string, loo
 	if dirExists(filepath.Join(home, ".gemini", "config")) ||
 		dirExists(filepath.Join(home, ".gemini", "antigravity")) ||
 		dirExists(filepath.Join(home, ".gemini", "antigravity-cli")) ||
-		dirExists(filepath.Join(home, ".t3", "userdata", "providers", "antigravity")) {
+		dirExists(filepath.Join(home, ".t3", "userdata", "providers", "antigravity")) ||
+		dirExists(filepath.Join(home, ".wp-chat", "userdata", "providers", "antigravity")) {
 		return true
 	}
 	return false

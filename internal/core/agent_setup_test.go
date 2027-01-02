@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
+	"git.jmann.me/claude/waypoint/internal/hostmanifest"
 )
 
 func TestAgentFileKinds(t *testing.T) {
@@ -886,5 +887,121 @@ func TestRedactSettingsAnyURLAndCommandKey(t *testing.T) {
 		if !strings.Contains(out, keep) {
 			t.Errorf("%q lost: %s", keep, out)
 		}
+	}
+}
+
+func TestAgentSetupMachineHostManifest(t *testing.T) {
+	se := newSetupEnv(t)
+	sam := se.user("sam", false)
+
+	lvl := "x86-64-v3"
+	doc := &hostmanifest.Document{
+		SchemaVersion: hostmanifest.SchemaVersion,
+		Tool:          hostmanifest.SourceDoctor,
+		Version:       "0.1.0",
+		CollectedAt:   1798761600,
+		HostManifest: hostmanifest.Manifest{
+			Hostname: "devhost\ninjected-line",
+			Role:     "staging",
+			Tier:     "staging",
+			OS:       hostmanifest.OSInfo{Name: "Ubuntu", Version: "24.04", ID: "ubuntu", Kernel: "6.8.0", Virtualization: "kvm"},
+			Hardware: hostmanifest.HardwareInfo{Arch: "x86_64", CPUCores: 8, X86_64Level: &lvl, MemTotalBytes: 40 << 30, MemAvailableBytes: 24 << 30},
+			Mounts: []hostmanifest.MountCapability{
+				{Path: "/mnt/fastvol", FSType: "xfs", TotalBytes: 300 << 30, AvailBytes: 180 << 30, FastStorage: true, ReflinkCapable: true},
+				{Path: "/mnt/ntfs-personal", FSType: "ntfs3", TotalBytes: 1000 << 30, AvailBytes: 500 << 30},
+			},
+			Services: hostmanifest.ServiceCapabilities{DockerSocket: true, SystemdUser: true, Detected: []string{"dockerd", "t3"}},
+			Conventions: hostmanifest.HostConventions{
+				BackgroundDevServer: hostmanifest.DefaultBackgroundDevServer,
+				TargetCPUBaseline:   hostmanifest.DefaultTargetCPUBaseline,
+			},
+			EnvVarNames: []string{"MY_SENSITIVE_ENV", "API_KEY=sk-secret-must-strip"},
+		},
+	}
+	rawDoc, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := se.s.ReportMachine(se.ctx, sam, MachineReport{
+		Machine:      "devhost",
+		OS:           "linux/amd64",
+		WPVersion:    "v0.218.1",
+		HostManifest: rawDoc,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mine := se.setup(sam).Machines
+	if len(mine) != 1 || mine[0].HostManifest == nil {
+		t.Fatalf("expected persisted HostManifest, got %+v", mine)
+	}
+	gotDoc := mine[0].HostManifest
+	if strings.Contains(gotDoc.HostManifest.Hostname, "\n") {
+		t.Errorf("hostname kept newline: %q", gotDoc.HostManifest.Hostname)
+	}
+	for _, m := range gotDoc.HostManifest.Mounts {
+		if m.FSType == "ntfs3" {
+			t.Errorf("NTFS mount was not stripped: %+v", m)
+		}
+	}
+	if slices.Contains(gotDoc.HostManifest.EnvVarNames, "API_KEY=sk-secret-must-strip") {
+		t.Errorf("env var value was not stripped: %v", gotDoc.HostManifest.EnvVarNames)
+	}
+	if !strings.Contains(mine[0].HostSummary, "/mnt/fastvol") || !strings.Contains(mine[0].HostSummary, hostmanifest.DefaultBackgroundDevServer) {
+		t.Errorf("HostSummary missing expected fields:\n%s", mine[0].HostSummary)
+	}
+	if strings.Contains(mine[0].HostSummary, "MY_SENSITIVE_ENV") || strings.Contains(mine[0].HostSummary, "sk-secret") {
+		t.Errorf("HostSummary leaked env var name or secret:\n%s", mine[0].HostSummary)
+	}
+
+	// Oversized host_manifest (>64 KiB) is dropped cleanly without failing ReportMachine (Audit #7565.25).
+	hugeDoc := &hostmanifest.Document{
+		SchemaVersion: hostmanifest.SchemaVersion,
+		Tool:          hostmanifest.SourceDoctor,
+		HostManifest: hostmanifest.Manifest{
+			Hostname: "devhost",
+			Role:     strings.Repeat("x", hostmanifest.MaxDocumentBytes+1024),
+		},
+	}
+	rawHuge, err := json.Marshal(hugeDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := se.s.ReportMachine(se.ctx, sam, MachineReport{
+		Machine:      "devhost",
+		OS:           "linux/amd64",
+		WPVersion:    "v0.218.1",
+		HostManifest: rawHuge,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mine = se.setup(sam).Machines
+	if mine[0].HostManifest != nil || mine[0].HostSummary != "" {
+		t.Fatalf("oversized host_manifest should be dropped, got %+v", mine[0].HostManifest)
+	}
+
+	// Corrupt stored host_manifest in machine_reports does not break GetAgentSetup (Audit #7565.29).
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE machine_reports SET host_manifest = ? WHERE user_id = ? AND machine = ?`, `{corrupt-json`, sam.ID(), "devhost"); err != nil {
+		t.Fatal(err)
+	}
+	mine = se.setup(sam).Machines
+	if len(mine) != 1 || mine[0].HostManifest != nil || mine[0].HostSummary != "" {
+		t.Fatalf("corrupt stored host_manifest should degrade cleanly, got %+v", mine)
+	}
+
+	// Future schema_version with breaking field types (e.g. cpu_cores as string)
+	// must not reject the rest of the MachineReport (c13098).
+	futurePayload := json.RawMessage(`{"schema_version":99,"host_manifest":{"hostname":"devhost","hardware":{"cpu_cores":"8"}}}`)
+	var decoded MachineReport
+	if err := json.Unmarshal([]byte(`{"machine":"devhost","os":"linux/amd64","wp_version":"v0.218.1","host_manifest":`+string(futurePayload)+`}`), &decoded); err != nil {
+		t.Fatalf("future schema payload failed MachineReport decode: %v", err)
+	}
+	if err := se.s.ReportMachine(se.ctx, sam, decoded); err != nil {
+		t.Fatal(err)
+	}
+	mine = se.setup(sam).Machines
+	if mine[0].HostManifest != nil || mine[0].HostSummary != "" {
+		t.Fatalf("unsupported schema_version should be dropped, got %+v / %q", mine[0].HostManifest, mine[0].HostSummary)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
+	"git.jmann.me/claude/waypoint/internal/hostmanifest"
 	wpredact "git.jmann.me/claude/waypoint/internal/redact"
 )
 
@@ -49,11 +50,12 @@ type machineCheck struct {
 }
 
 type machineReport struct {
-	Machine   string         `json:"machine"`
-	OS        string         `json:"os"`
-	WPVersion string         `json:"wp_version"`
-	Files     []machineFile  `json:"files"`
-	Checks    []machineCheck `json:"checks"`
+	Machine      string                 `json:"machine"`
+	OS           string                 `json:"os"`
+	WPVersion    string                 `json:"wp_version"`
+	Files        []machineFile          `json:"files"`
+	Checks       []machineCheck         `json:"checks"`
+	HostManifest *hostmanifest.Document `json:"host_manifest,omitempty"`
 }
 
 func kitReport(c *cli, args []string) error {
@@ -74,6 +76,14 @@ func kitReport(c *cli, args []string) error {
 		}
 		for _, k := range r.Checks {
 			c.printf("  %-4s %s%s\n", k.State, k.Label, prefixed(": ", k.Note))
+		}
+		if r.HostManifest != nil {
+			hm := r.HostManifest.HostManifest
+			role := hm.Role
+			if role == "" || role == "unknown" {
+				role = r.OS
+			}
+			c.printf("  host %s (%s, via %s)\n", hm.Hostname, role, orDash(r.HostManifest.Tool))
 		}
 		return nil
 	}
@@ -241,6 +251,7 @@ func (c *cli) machineReport() machineReport {
 	if k, ok := c.kitMarketplaceCheck(); ok {
 		r.Checks = append(r.Checks, k)
 	}
+	r.HostManifest = c.hostManifestForReport()
 	return r
 }
 
