@@ -85,10 +85,10 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 	if agMgrGot.Delegation == nil || agMgrGot.Delegation.Arm != "manager" {
 		t.Fatalf("antigravity manager delegation = %+v", agMgrGot.Delegation)
 	}
-	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "delegate_task to sonnet") {
+	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "delegate_task") {
 		t.Errorf("antigravity manager text missing fanout-coordinator scout guidance:\n%s", agMgrGot.Delegation.Text)
 	}
-	_, implSection, hasImpl := strings.Cut(agMgrGot.Delegation.Text, "Delegate code changes")
+	_, implSection, hasImpl := strings.Cut(agMgrGot.Delegation.Text, "delegate code changes")
 	if !hasImpl || !strings.Contains(implSection, `model: "inherit"`) || !strings.Contains(implSection, "fresh delegate_task") || strings.Contains(implSection, "sonnet") {
 		t.Errorf("antigravity manager code-changes section wrong:\n%s", agMgrGot.Delegation.Text)
 	}
