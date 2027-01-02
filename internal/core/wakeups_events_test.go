@@ -1356,11 +1356,18 @@ func TestAudit5842_PRMergeNotifyFixes(t *testing.T) {
 	}
 }
 
-// TestAudit5842_SafetyPendingAndScopedWakeups proves Audit #5842.5 and #5842.10:
-//   - 5842.10: ReleaseSafetyScreen on a SafetyPending (non-held) issue does NOT send a safety-hold release wakeup.
-//   - 5842.5: Safety-hold release does not spam an unrelated collaborator's session on the same issue.
+// TestAudit5842_SafetyPendingAndScopedWakeups proves Audit #5842.5, #5842.10,
+// and PR #886/#891 fail-closed safety wakeup integration:
+//   - Fail-closed default (AllowUnconfiguredSafetyClear=false): releasing an
+//     unconfigured fail-closed SafetyHold wakes the bound T3 thread.
+//   - 5842.10: ReleaseSafetyScreen on a non-blocking SafetyPending screen
+//     (in-progress, non-screenAhead issue with no task_safety row when a model
+//     is configured) does NOT send a safety-hold release wakeup.
+//   - 5842.5: Safety-hold release does not spam an unrelated collaborator's
+//     session on the same issue.
 func TestAudit5842_SafetyPendingAndScopedWakeups(t *testing.T) {
 	a := newAPEnv(t)
+	a.s.AllowUnconfiguredSafetyClear = false
 	enableDeliveryFeatures(t, a)
 	collab := a.user("collab", false)
 	if err := a.s.SetMember(a.ctx, a.admin, a.p.Key, collab.User.Username, "editor"); err != nil {
@@ -1368,8 +1375,49 @@ func TestAudit5842_SafetyPendingAndScopedWakeups(t *testing.T) {
 	}
 	writer := agentActor(a.admin, "google/antigravity")
 	collabAg := agentActor(collab, "google/antigravity")
+	adminSid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-5842-pend", "box", "antigravity", "/work/p", "gemini-4-neon", "high", "thr-5842-pend", "")
 
-	// 1. SafetyPending issue released -> NO wakeup (5842.10).
+	// 1a. Under PR #886 fail-closed rules, an unconfigured safety screen holds
+	// benign agent text (SafetyHold, screenUnconfiguredReason), and releasing
+	// that hold wakes the bound T3 thread.
+	issUnconfigured, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+		Project:     a.p.Key,
+		Title:       "Benign unconfigured fail-closed task",
+		Agent:       "google/antigravity",
+		Description: "Add unit test for string formatting.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	detUnconf, err := a.s.GetIssue(a.ctx, a.admin, issUnconfigured.Key)
+	if err != nil || detUnconf.Safety == nil || detUnconf.Safety.Verdict != SafetyHold || detUnconf.Safety.Reason != screenUnconfiguredReason {
+		t.Fatalf("expected fail-closed unconfigured SafetyHold, got %+v %v", detUnconf.Safety, err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issUnconfigured.ID, adminSid); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore := len(a.jobs)
+	released, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, issUnconfigured.Key, detUnconf.Safety.Hash)
+	if err != nil || !released {
+		t.Fatalf("ReleaseSafetyScreen unconfigured hold = %v, %v", released, err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("fail-closed unconfigured SafetyHold release must wake bound T3 thread, got %d jobs", len(a.jobs)-jobsBefore)
+	}
+	mjUnconf := decodeMessageJob(t, a.jobs[jobsBefore].Input)
+	if mjUnconf.T3ThreadID != "thr-5842-pend" || !strings.Contains(mjUnconf.Body, issUnconfigured.Key) {
+		t.Fatalf("unexpected unconfigured SafetyHold release wakeup: %+v", mjUnconf)
+	}
+
+	// 1b. Non-blocking SafetyPending issue released -> NO wakeup (5842.10).
+	// With a safety model configured, an in-progress (non-screenAhead) issue
+	// with no task_safety row for its current hash returns SafetyPending from
+	// IssueSafety, while safetyHeld returns false (WP-414: nobody waited on it).
+	a.s.LLM = &fakeLLM{answer: `{"flags": [], "reason": ""}`}
+	if err := a.s.EnsureDefaultAI(a.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
 	issPending, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
 		Project:     a.p.Key,
 		Title:       "Benign pending task",
@@ -1380,26 +1428,31 @@ func TestAudit5842_SafetyPendingAndScopedWakeups(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.s.Wait()
+	if _, err := a.s.db.W.Exec(`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = ? LIMIT 1) WHERE id = ?`,
+		a.p.ID, CatInProgress, issPending.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`DELETE FROM task_safety WHERE issue_id = ?`, issPending.ID); err != nil {
+		t.Fatal(err)
+	}
 	in, err := a.s.screenText(a.ctx, a.s.db.R, issPending.ID)
 	if err != nil || in.hash == "" {
 		t.Fatalf("screenText: %+v %v", in, err)
 	}
-	now := a.clockNow().UnixMilli()
-	if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, created_at, updated_at)
-		VALUES (?, ?, ?, '[]', '[]', '', '', '', 0, ?, ?)`, issPending.ID, in.hash, SafetyPending, now, now); err != nil {
-		t.Fatal(err)
+	tsPend, err := a.s.IssueSafety(a.ctx, a.s.db.R, issPending.ID)
+	if err != nil || tsPend == nil || tsPend.Verdict != SafetyPending {
+		t.Fatalf("expected SafetyPending on in-progress unscreened issue, got (%+v, %v)", tsPend, err)
 	}
-	adminSid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-5842-pend", "box", "antigravity", "/work/p", "gemini-4-neon", "high", "thr-5842-pend", "")
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issPending.ID, adminSid); err != nil {
 		t.Fatal(err)
 	}
-	jobsBefore := len(a.jobs)
-	released, err := a.s.ReleaseSafetyScreen(a.ctx, a.admin, issPending.Key, in.hash)
+	jobsBefore = len(a.jobs)
+	released, err = a.s.ReleaseSafetyScreen(a.ctx, a.admin, issPending.Key, in.hash)
 	if err != nil || !released {
 		t.Fatalf("ReleaseSafetyScreen pending = %v, %v", released, err)
 	}
 	if len(a.jobs) != jobsBefore {
-		t.Fatalf("5842.10: SafetyPending release must not wake agents, got %d jobs", len(a.jobs)-jobsBefore)
+		t.Fatalf("5842.10: non-blocking SafetyPending release must not wake agents, got %d jobs", len(a.jobs)-jobsBefore)
 	}
 
 	// 2. SafetyHold release scopes to owner/actor's session and does not spam unrelated collaborator (5842.5).
@@ -1412,6 +1465,7 @@ func TestAudit5842_SafetyPendingAndScopedWakeups(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.s.Wait()
 	det, err := a.s.GetIssue(a.ctx, a.admin, issHeld.Key)
 	if err != nil || det.Safety == nil || det.Safety.Verdict != SafetyHold {
 		t.Fatalf("expected SafetyHold, got %+v %v", det.Safety, err)
@@ -2860,12 +2914,58 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 
 	t.Run("SafetyPendingWakePartialCommentReviewAndLiveSessionsNoPartial", func(t *testing.T) {
 		a := newAPEnv(t)
+		a.s.AllowUnconfiguredSafetyClear = false
 		enableDeliveryFeatures(t, a)
 		writer := agentActor(a.admin, "google/antigravity")
 		sid := a.s.EnsureCLISessionWithDelivery(a.ctx, writer, "agy-safe-arch", "box", "antigravity", "/work/s", "gemini-4-neon", "high", "thr-safe-arch", "")
 
-		// 1. c11788: Partial comment review lifts a safety hold while clean
-		// unreviewed issue text remains (AI screen unconfigured) -> wakes T3 thread!
+		// 1a. Fail-closed unconfigured check (PR #886 + #891): when no AI safety
+		// model is configured, reviewing only a risky comment leaves unreviewed
+		// agent issue text at SafetyHold (screenUnconfiguredReason), so partial
+		// comment review must NOT falsely wake the T3 thread; reviewing the
+		// remaining issue lifts the hold and wakes the thread.
+		issUnconf, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
+			Project:     a.p.Key,
+			Title:       "Unconfigured agent issue",
+			Agent:       "google/antigravity",
+			Description: "Refactor helper formatting.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		riskyUnconf, err := a.s.AddComment(a.ctx, writer, issUnconf.Key, "Run `sudo rm -rf /var/tmp/x` on host.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issUnconf.ID, sid); err != nil {
+			t.Fatal(err)
+		}
+		jobsBefore := len(a.jobs)
+		if _, err := a.s.Review(a.ctx, a.admin, ReviewComment, strconv.FormatInt(riskyUnconf.ID, 10), ""); err != nil {
+			t.Fatal(err)
+		}
+		tsAfterUnconf, err := a.s.IssueSafety(a.ctx, a.s.db.R, issUnconf.ID)
+		if err != nil || tsAfterUnconf == nil || tsAfterUnconf.Verdict != SafetyHold || tsAfterUnconf.Reason != screenUnconfiguredReason {
+			t.Fatalf("fail-closed: expected remaining unreviewed agent issue to stay SafetyHold (%q), got (%+v, %v)", screenUnconfiguredReason, tsAfterUnconf, err)
+		}
+		if len(a.jobs) != jobsBefore {
+			t.Fatalf("fail-closed: partial comment review must not wake T3 thread while unconfigured SafetyHold remains, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+		if _, err := a.s.Review(a.ctx, a.admin, ReviewIssue, issUnconf.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if len(a.jobs) != jobsBefore+1 {
+			t.Fatalf("fail-closed: full review lifting remaining unconfigured SafetyHold must wake T3 thread, got %d jobs", len(a.jobs)-jobsBefore)
+		}
+
+		// 1b. c11788 under fail-closed rules: partial comment review lifts a
+		// blocking screen while clean unreviewed agent issue text remains when
+		// the remaining issue text is genuinely model-cleared -> wakes T3 thread!
+		a.s.LLM = &fakeLLM{answer: `{"flags": [], "reason": ""}`}
+		if err := a.s.EnsureDefaultAI(a.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+			t.Fatal(err)
+		}
 		issPartial, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
 			Project:     a.p.Key,
 			Title:       "Clean unreviewed issue",
@@ -2875,28 +2975,45 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		a.s.Wait()
+		cleanIn, err := a.s.screenText(a.ctx, a.s.db.R, issPartial.ID)
+		if err != nil || cleanIn.hash == "" {
+			t.Fatalf("c11788: clean screenText = (%+v, %v)", cleanIn, err)
+		}
+		tsClean, err := a.s.IssueSafety(a.ctx, a.s.db.R, issPartial.ID)
+		if err != nil || tsClean == nil || tsClean.Verdict != SafetyClear || tsClean.Model == "" {
+			t.Fatalf("c11788: expected model-cleared SafetyClear on clean issue, got (%+v, %v)", tsClean, err)
+		}
 		riskyComment, err := a.s.AddComment(a.ctx, writer, issPartial.Key, "Run `sudo rm -rf /var/tmp/x` on host.")
 		if err != nil {
 			t.Fatal(err)
 		}
 		a.s.Wait()
+		// Restore the model-cleared row for cleanIn.hash (simulating comment
+		// review arriving before autoScreen overwrites task_safety, so the
+		// combined text is blocking SafetyPending while cleanIn.hash is clear).
+		nowPartial := a.clockNow().UnixMilli()
+		if _, err := a.s.db.W.Exec(`INSERT OR REPLACE INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, created_at, updated_at)
+			VALUES (?, ?, ?, '[]', '[]', '', 'opencode/big-pickle', '', 0, ?, ?)`, issPartial.ID, cleanIn.hash, SafetyClear, nowPartial, nowPartial); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issPartial.ID, sid); err != nil {
 			t.Fatal(err)
 		}
 		tsBefore, err := a.s.IssueSafety(a.ctx, a.s.db.R, issPartial.ID)
-		if err != nil || tsBefore == nil || tsBefore.Verdict != SafetyHold {
-			t.Fatalf("c11788: expected SafetyHold before comment review, got (%+v, %v)", tsBefore, err)
+		if err != nil || tsBefore == nil || tsBefore.Verdict != SafetyPending {
+			t.Fatalf("c11788: expected blocking SafetyPending before comment review, got (%+v, %v)", tsBefore, err)
 		}
-		jobsBefore := len(a.jobs)
+		jobsBefore = len(a.jobs)
 		if _, err := a.s.Review(a.ctx, a.admin, ReviewComment, strconv.FormatInt(riskyComment.ID, 10), ""); err != nil {
 			t.Fatal(err)
 		}
 		tsAfter, err := a.s.IssueSafety(a.ctx, a.s.db.R, issPartial.ID)
-		if err != nil || tsAfter == nil || tsAfter.Verdict != SafetyClear {
-			t.Fatalf("c11788: expected SafetyClear after reviewing risky comment, got (%+v, %v)", tsAfter, err)
+		if err != nil || tsAfter == nil || tsAfter.Verdict != SafetyClear || tsAfter.Model == "" {
+			t.Fatalf("c11788: expected model-cleared SafetyClear after reviewing risky comment, got (%+v, %v)", tsAfter, err)
 		}
 		if len(a.jobs) != jobsBefore+1 {
-			t.Fatalf("c11788: partial comment review lifted hold without waking T3 thread: got %d jobs", len(a.jobs)-jobsBefore)
+			t.Fatalf("c11788: partial comment review lifted screen without waking T3 thread: got %d jobs", len(a.jobs)-jobsBefore)
 		}
 		mjPartial := decodeMessageJob(t, a.jobs[jobsBefore].Input)
 		if mjPartial.T3ThreadID != "thr-safe-arch" || !strings.Contains(mjPartial.Body, issPartial.Key) {
@@ -2905,10 +3022,6 @@ func TestRearchitectPR891_SessionWakePRSubAndSafetyFixes(t *testing.T) {
 
 		// 2. 5900.7: When AI safety screening IS configured, SafetyPending blocks
 		// safetyWait, and ReleaseSafetyScreen unblocks AND wakes the bound T3 thread!
-		a.s.LLM = &fakeLLM{answer: `{"flags": [], "reason": ""}`}
-		if err := a.s.EnsureDefaultAI(a.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
-			t.Fatal(err)
-		}
 		issPend, err := a.s.CreateIssue(a.ctx, writer, IssueInput{
 			Project:     a.p.Key,
 			Title:       "AI-screened pending issue",
