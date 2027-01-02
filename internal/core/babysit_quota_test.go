@@ -2469,4 +2469,176 @@ func TestCancelledStartedClaudeJobReservedAndKickVerified(t *testing.T) {
 			t.Fatalf("finished in-flight query plan missing runner_jobs_prune index:\n%s", finPlan)
 		}
 	})
+
+	t.Run("last-slot Claude audit dispatched during pace hold keeps helpers when hold lifts", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		yes := true
+		claudeOnly, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-only-keep-helpers",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}},
+			Features: []string{FeatureAudit},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed Claude over pace (not exhausted): 60% vs ~18% even.
+		resetsAt := now.Add(5*24*time.Hour + 18*time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 60.0, resetsAt.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Queue a single-slot Claude audit with Claude helpers while Claude is pace-held.
+		a, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+			Project:      be.p.Key,
+			Repo:         "me/app",
+			Target:       "branch",
+			Ref:          "feat-keep-helpers",
+			Base:         "main",
+			Instructions: "Audit this change",
+			purpose:      AuditReview,
+			chain:        []AgentModel{{CLI: claudeCLI, Model: "sonnet"}},
+			owner:        be.admin.User.ID,
+			helpers:      &AuditHelpers{Verify: true, Panel: []PanelCheck{{Name: "goals", Ask: "check"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		_ = a
+
+		// While pace-held, claudeOnly cannot claim the queued Claude audit job.
+		zero := 0.0
+		wHeld, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeOnly.ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wHeld.Job != nil {
+			t.Fatalf("expected queued Claude audit to stay held while over pace, got job #%d", wHeld.Job.ID)
+		}
+
+		// Lift the pace hold by recording a fresh healthy sample after weekly reset.
+		later := now.Add(2 * time.Minute)
+		be.setClock(later)
+		resetsAt2 := resetsAt.Add(7 * 24 * time.Hour)
+		if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			be.admin.User.ID, later.UnixMilli(), QuotaPoolClaude, "seven_day", 10.0, resetsAt2.UnixMilli(), "eshu"); err != nil {
+			t.Fatal(err)
+		}
+
+		wClaim, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: claudeOnly.ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wClaim.Job == nil {
+			t.Fatalf("expected claudeOnly to claim audit job after pace hold cleared")
+		}
+		got := agentJobOf(t, wClaim.Job)
+		if got.Helpers == nil || got.Helpers.CLI != claudeCLI {
+			t.Fatalf("expected Claude audit helpers to be preserved after hold lifted, got Helpers=%+v HelpersOmitted=%q", got.Helpers, got.HelpersOmitted)
+		}
+	})
+
+	t.Run("live quota guard hold reports PauseGuard kind not exhausted", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		// Activate a live quota guard hold without hitting 99% exhaustion.
+		seedGuardHold(t, be.s, be.admin.User.ID, now.Add(-time.Minute), now.Add(30*time.Minute), GuardRuleBurst)
+
+		cache := be.s.newClaudeQuotaCache(be.s.db.R, be.admin.User.ID)
+		kind, err := be.s.claudeHelpersQuotaHoldKindCachedQ(be.ctx, be.s.db.R, cache, be.admin.User.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind != PauseGuard {
+			t.Fatalf("cached helper hold kind under live guard = %q, want %q", kind, PauseGuard)
+		}
+		kindUncached, err := be.s.claudeHelpersQuotaHoldKindCachedQ(be.ctx, be.s.db.R, nil, be.admin.User.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kindUncached != PauseGuard {
+			t.Fatalf("uncached helper hold kind under live guard = %q, want %q", kindUncached, PauseGuard)
+		}
+	})
+
+	t.Run("in-flight hold reports triggering window count only", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 27, 23, 10, 0, 0, time.UTC)
+		be.setClock(now)
+
+		yes := true
+		if _, err := be.s.RegisterRunner(be.ctx, be.admin, RunnerRegistration{
+			Name:     "claude-inflight-window",
+			Version:  "test",
+			CLIs:     []RunnerCLI{{Name: claudeCLI, SignedIn: &yes}},
+			Features: []string{FeatureAudit},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Enqueue and finish 3 Claude jobs 90s ago (within claudeInFlightLag).
+		for i := range 3 {
+			raw, _ := json.Marshal(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "work", Repo: "https://git.example/me/app.git", Base: "main"})
+			j, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+				Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: raw, Source: auditSource, SourceID: int64(100 + i), Timeout: 600,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fin := now.Add(-90 * time.Second).UnixMilli()
+			if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET state='done', started_at=?, finished_at=? WHERE id=?`, fin-10000, fin, j.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 1 currently running Claude job.
+		rawRun, _ := json.Marshal(AgentJob{CLI: claudeCLI, Model: "sonnet", Prompt: "running", Repo: "https://git.example/me/app.git", Base: "main"})
+		jRun, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: be.admin.User.ID, ProjectID: be.p.ID, Input: rawRun, Source: auditSource, SourceID: 200, Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET state='running', started_at=? WHERE id=?`, now.Add(-30*time.Second).UnixMilli(), jRun.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		// Week reading is old (3m ago -> sees all 3 finished + 1 running = 4),
+		// well under cap (20% vs 50% even). Five-hour reading is fresh (10s ago ->
+		// sees ONLY the 1 running job, NOT the 3 finished jobs) and at 89% (cap 90%).
+		// Five-hour triggers the hold, so InFlightCount must be 1, not 4!
+		weekPct, weekEven, fivePct := 20.0, 50.0, 89.0
+		weekSampled := now.Add(-3 * time.Minute)
+		fiveSampled := now.Add(-10 * time.Second)
+		resets := now.Add(3 * 24 * time.Hour)
+		fiveResets := now.Add(2 * time.Hour)
+		m := &AutopilotMeter{
+			MeasuredAt:   now,
+			ActivePool:   QuotaPoolClaude,
+			WeekPercent:  &weekPct,
+			WeekEven:     &weekEven,
+			WeekResetsAt: &resets,
+			FiveHour:     &fivePct,
+			FiveResetsAt: &fiveResets,
+			QuotaSampled: &weekSampled,
+			FiveSampled:  &fiveSampled,
+		}
+		lim := waypointAutopilotDefaults()
+		hold, err := be.s.claudeInFlightPaceHoldQ(be.ctx, be.s.db.R, be.admin.User.ID, m, lim, now, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hold == nil || !hold.InFlight || hold.Kind != PauseFiveHour {
+			t.Fatalf("hold = %+v, want InFlight PauseFiveHour", hold)
+		}
+		if hold.InFlightCount != 1 {
+			t.Fatalf("InFlightCount = %d, want 1 (only five-hour window's running job, not week's 4)", hold.InFlightCount)
+		}
+	})
 }

@@ -320,10 +320,10 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 			_ = rows.Close()
 			return nil, err
 		}
-		if fin > weekCutoff {
+		if m.WeekPercent != nil && fin > weekCutoff {
 			weekUnmeasured++
 		}
-		if fin > fiveCutoff {
+		if m.FiveHour != nil && fin > fiveCutoff {
 			fiveUnmeasured++
 		}
 	}
@@ -333,8 +333,13 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	weekInFlight := running + weekUnmeasured
-	fiveInFlight := running + fiveUnmeasured
+	var weekInFlight, fiveInFlight int
+	if m.WeekPercent != nil {
+		weekInFlight = running + weekUnmeasured
+	}
+	if m.FiveHour != nil {
+		fiveInFlight = running + fiveUnmeasured
+	}
 	if weekInFlight == 0 && fiveInFlight == 0 {
 		return nil, nil
 	}
@@ -351,9 +356,18 @@ func (s *Service) claudeInFlightPaceHoldQ(ctx context.Context, q queryer, ownerI
 	if why == "" {
 		return nil, nil
 	}
-	count := max(weekInFlight, fiveInFlight)
+	kind := pauseReason(why)
+	var count int
+	switch kind {
+	case PauseFiveHour:
+		count = fiveInFlight
+	case PauseWeek, PauseWeekMax:
+		count = weekInFlight
+	default:
+		count = max(weekInFlight, fiveInFlight)
+	}
 	return &claudeQuotaHold{
-		Kind:          pauseReason(why),
+		Kind:          kind,
 		Reason:        fmt.Sprintf("waiting for %s to report quota near the Claude limit", plural1(count, "in-flight Claude job")),
 		InFlight:      true,
 		InFlightCount: count,
@@ -466,18 +480,27 @@ func (s *Service) wakeLimitWaitingBabysits(ctx context.Context, ownerID int64) {
 	}
 }
 
-// claudeQuotaCache memoizes Claude quota hold lookups by projectID for one
-// owner across a single runner claim poll, jobsAhead scan or CheckRunners
-// sweep, keeping recorded quota holds (byProj) separate from claim-time
-// in-flight reservations (claimByProj) and caching claudeQuotaUnavailableQ /
-// auditSpentClaudeActive once per cache. A failed read is kept as one: what
-// "unknown" means is the caller's to decide.
+// claudeQuotaCache memoizes Claude quota state for one owner across a single
+// runner claim poll, jobsAhead scan or CheckRunners sweep. It loads the owner's
+// live guard hold, autopilot settings rows, and Claude quota meter ONCE, then
+// evaluates per-project limits purely in memory—avoiding O(num_projects)
+// quota_samples range scans inside claimRunnerJob's SQLite write transaction.
+// Recorded quota holds (byProj) stay separate from claim-time in-flight
+// reservations (claimByProj). A failed read is kept as one: what "unknown"
+// means is the caller's to decide.
 type claudeQuotaCache struct {
 	s           *Service
 	q           queryer
 	ownerID     int64
-	unavailSet  bool
-	unavail     bool
+	snapLoaded  bool
+	snapErr     error
+	snapNow     time.Time
+	snapGuard   *GuardHold
+	snapRows    map[int64]autopilotRow
+	snapOff     bool
+	snapMeter   *AutopilotMeter
+	exhaustSet  bool
+	exhausted   bool
 	byProj      map[int64]claudeQuotaRead
 	claimByProj map[int64]claudeQuotaRead
 }
@@ -497,15 +520,125 @@ func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCach
 	}
 }
 
-func (c *claudeQuotaCache) quotaUnavailable(ctx context.Context) bool {
+func (c *claudeQuotaCache) loadSnap(ctx context.Context) error {
+	if c.snapLoaded || c.ownerID == 0 {
+		return c.snapErr
+	}
+	c.snapLoaded = true
+	now := c.s.now()
+	c.snapNow = now
+	h, err := c.s.guardHoldForQ(ctx, c.q, c.ownerID)
+	if err != nil {
+		c.snapErr = err
+		return err
+	}
+	if h != nil && h.Until.After(now) {
+		c.snapGuard = h
+		return nil
+	}
+	rows, err := c.s.autopilotRows(ctx, c.q, c.ownerID)
+	if err != nil {
+		c.snapErr = err
+		return err
+	}
+	c.snapRows = rows
+	if rows[0].quotaOffUntil > now.UnixMilli() {
+		c.snapOff = true
+		return nil
+	}
+	p, err := c.s.readQuotaPoolQ(ctx, c.q, c.ownerID, QuotaPoolClaude, now)
+	if err != nil {
+		c.snapErr = err
+		return err
+	}
+	c.snapMeter = &AutopilotMeter{
+		MeasuredAt:   now,
+		ActivePool:   QuotaPoolClaude,
+		WeekPercent:  p.WeekPercent,
+		WeekEven:     p.WeekEven,
+		WeekResetsAt: p.WeekResetsAt,
+		WeekReset:    p.WeekReset,
+		WeekResetWas: p.WeekResetWas,
+		FiveHour:     p.FiveHour,
+		FiveResetsAt: p.FiveResetsAt,
+		QuotaSampled: p.QuotaSampled,
+		FiveSampled:  p.FiveSampled,
+		QuotaUnknown: p.QuotaUnknown,
+	}
+	return nil
+}
+
+func (c *claudeQuotaCache) evalProject(ctx context.Context, projectID int64) (*claudeQuotaHold, *AutopilotMeter, AutopilotLimits, error) {
+	var zeroLim AutopilotLimits
+	if c.ownerID == 0 {
+		return nil, nil, zeroLim, nil
+	}
+	if err := c.loadSnap(ctx); err != nil {
+		return nil, nil, zeroLim, err
+	}
+	if c.snapGuard != nil {
+		return &claudeQuotaHold{
+			Kind:   PauseGuard,
+			Reason: guardPausePrefix + c.snapGuard.Reason,
+			Until:  c.snapGuard.Until,
+		}, nil, zeroLim, nil
+	}
+	if c.snapOff || c.snapMeter == nil {
+		return nil, nil, zeroLim, nil
+	}
+	lim := waypointAutopilotDefaults().over(c.snapRows[0].limits)
+	if projectID != 0 {
+		if p, ok := c.snapRows[projectID]; ok {
+			lim = lim.over(p.limits)
+		}
+	}
+	why, recheck := quotaPaused(c.snapMeter, lim, c.snapNow)
+	if why != "" {
+		return &claudeQuotaHold{
+			Kind:   pauseReason(why),
+			Reason: why,
+			Until:  recheck,
+		}, c.snapMeter, lim, nil
+	}
+	return nil, c.snapMeter, lim, nil
+}
+
+func (c *claudeQuotaCache) autopilotProjectRows(ctx context.Context) (map[int64]autopilotRow, error) {
+	if c.ownerID == 0 {
+		return nil, nil
+	}
+	if err := c.loadSnap(ctx); err != nil {
+		return nil, err
+	}
+	return c.snapRows, nil
+}
+
+// quotaExhausted reports whether Claude Code quota is physically exhausted
+// (>=99% full, unless limits are off) or hit a runtime plan-limit 429
+// (auditSpent), distinct from a live quota guard hold (PauseGuard).
+func (c *claudeQuotaCache) quotaExhausted(ctx context.Context) bool {
 	if c.ownerID == 0 {
 		return false
 	}
-	if !c.unavailSet {
-		c.unavail = c.s.claudeQuotaUnavailableQ(ctx, c.q, c.ownerID) || c.s.auditSpentClaudeActive(ctx, c.ownerID, c.s.now())
-		c.unavailSet = true
+	if !c.exhaustSet {
+		now := c.s.now()
+		c.exhausted = c.s.claudeQuotaExhaustedQ(ctx, c.q, c.ownerID, now)
+		c.exhaustSet = true
 	}
-	return c.unavail
+	return c.exhausted
+}
+
+func (s *Service) claudeQuotaExhaustedQ(ctx context.Context, q queryer, ownerID int64, now time.Time) bool {
+	if ownerID == 0 {
+		return false
+	}
+	if s.auditSpentClaudeActive(ctx, ownerID, now) {
+		return true
+	}
+	if s.claudeQuotaLimitsOffQ(ctx, q, ownerID, now) {
+		return false
+	}
+	return s.quotaFullUntilPoolQ(ctx, q, ownerID, QuotaPoolClaude, now).After(now)
 }
 
 // projectHold returns the recorded Claude quota hold for projectID (0 for owner
@@ -516,7 +649,7 @@ func (c *claudeQuotaCache) projectHold(ctx context.Context, projectID int64) (*c
 	}
 	r, ok := c.byProj[projectID]
 	if !ok {
-		r.hold, r.err = c.s.claudeQuotaHoldFor(ctx, c.q, c.ownerID, projectID)
+		r.hold, _, _, r.err = c.evalProject(ctx, projectID)
 		if readFault(r.err) {
 			c.s.log.WarnContext(ctx, "read Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", r.err)
 		}
@@ -532,21 +665,35 @@ func (c *claudeQuotaCache) projectHeld(ctx context.Context, projectID int64) (bo
 	return h != nil, err
 }
 
-// claimHold returns the claim-time Claude quota hold for projectID, including
-// in-flight job serialization near the pace/ceiling limit.
-func (c *claudeQuotaCache) claimHold(ctx context.Context, projectID int64) (*claudeQuotaHold, error) {
+// claimHoldExcluding returns the claim-time Claude quota hold for projectID
+// (including in-flight job serialization excluding excludeJobID), reusing the
+// cache's single owner quota snapshot without re-scanning quota_samples.
+func (c *claudeQuotaCache) claimHoldExcluding(ctx context.Context, projectID, excludeJobID int64) (*claudeQuotaHold, error) {
 	if c.ownerID == 0 {
 		return nil, nil
 	}
-	r, ok := c.claimByProj[projectID]
-	if !ok {
-		r.hold, r.err = c.s.claudeClaimQuotaHoldFor(ctx, c.q, c.ownerID, projectID, 0)
-		if readFault(r.err) {
-			c.s.log.WarnContext(ctx, "read claim-time Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", r.err)
+	if excludeJobID == 0 {
+		if r, ok := c.claimByProj[projectID]; ok {
+			return r.hold, r.err
 		}
-		c.claimByProj[projectID] = r
 	}
-	return r.hold, r.err
+	hold, m, lim, err := c.evalProject(ctx, projectID)
+	if err == nil && hold == nil && m != nil {
+		hold, err = c.s.claudeInFlightPaceHoldQ(ctx, c.q, c.ownerID, m, lim, c.snapNow, excludeJobID)
+	}
+	if readFault(err) {
+		c.s.log.WarnContext(ctx, "read claim-time Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", err)
+	}
+	if excludeJobID == 0 {
+		c.claimByProj[projectID] = claudeQuotaRead{hold: hold, err: err}
+	}
+	return hold, err
+}
+
+// claimHold returns the claim-time Claude quota hold for projectID, including
+// in-flight job serialization near the pace/ceiling limit.
+func (c *claudeQuotaCache) claimHold(ctx context.Context, projectID int64) (*claudeQuotaHold, error) {
+	return c.claimHoldExcluding(ctx, projectID, 0)
 }
 
 // held is whether Claude quota (including in-flight claim serialization) holds

@@ -196,19 +196,25 @@ func (s *Service) claudeHelpersQuotaHoldKindCachedQ(ctx context.Context, q query
 		return "", nil
 	}
 	if cache != nil && cache.ownerID == ownerID {
-		if cache.quotaUnavailable(ctx) {
+		hold, err := cache.projectHold(ctx, projectID)
+		if hold != nil && hold.Kind == PauseGuard {
+			return PauseGuard, nil
+		}
+		if cache.quotaExhausted(ctx) {
 			return "exhausted", nil
 		}
-		hold, err := cache.projectHold(ctx, projectID)
 		if err != nil || hold == nil {
 			return "", err
 		}
 		return cmp(hold.Kind, "limit"), nil
 	}
-	if s.claudeQuotaUnavailableQ(ctx, q, ownerID) || s.auditSpentClaudeActive(ctx, ownerID, s.now()) {
+	hold, err := s.claudeQuotaHoldFor(ctx, q, ownerID, projectID)
+	if hold != nil && hold.Kind == PauseGuard {
+		return PauseGuard, nil
+	}
+	if s.claudeQuotaExhaustedQ(ctx, q, ownerID, s.now()) {
 		return "exhausted", nil
 	}
-	hold, err := s.claudeQuotaHoldFor(ctx, q, ownerID, projectID)
 	if err != nil || hold == nil {
 		return "", err
 	}
@@ -234,7 +240,12 @@ func (s *Service) claudeHelpersQuotaHeldAnyProjectQ(ctx context.Context, q query
 	if err != nil || held {
 		return held, err
 	}
-	rows, err := s.autopilotRows(ctx, q, ownerID)
+	var rows map[int64]autopilotRow
+	if cache != nil && cache.ownerID == ownerID {
+		rows, err = cache.autopilotProjectRows(ctx)
+	} else {
+		rows, err = s.autopilotRows(ctx, q, ownerID)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -311,7 +322,14 @@ func (s *Service) resolveAuditHelpersForRunnerCachedQ(ctx context.Context, q que
 		// quota edge, divert helpers off Claude so concurrent non-Claude audits
 		// neither stall nor stampede Claude Haiku.
 		if divertReason == "" && openLLMsReady && excludeJobID > 0 {
-			if hold, err := s.claudeClaimQuotaHoldFor(ctx, q, ownerID, projectID, excludeJobID); err == nil && hold != nil && hold.InFlight {
+			var hold *claudeQuotaHold
+			var err error
+			if cache != nil && cache.ownerID == ownerID {
+				hold, err = cache.claimHoldExcluding(ctx, projectID, excludeJobID)
+			} else {
+				hold, err = s.claudeClaimQuotaHoldFor(ctx, q, ownerID, projectID, excludeJobID)
+			}
+			if err == nil && hold != nil && hold.InFlight {
 				divertReason = "in_flight"
 			}
 		}
@@ -540,8 +558,10 @@ func (s *Service) auditHelperDefersToOpenLLMsRunner(ctx context.Context, q query
 // auditHelperDefersToOpenLLMsRunnerByID rechecks OpenLLMs helper deferral inside
 // claimRunnerJob's write transaction so a runner that came online after
 // claimable() scanned the queue still receives the audit job (WP-2538, WP-2742).
-func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, cache *claudeQuotaCache, r *Runner, jobID int64, openLLMsRunners []*Runner) bool {
-	if r == nil || len(openLLMsRunners) == 0 || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
+// openLLMsFn is invoked lazily only when jobID is actually a queued audit job,
+// keeping non-audit claims free of quota/runner lookup overhead inside s.write.
+func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q queryer, cache *claudeQuotaCache, r *Runner, jobID int64, openLLMsFn func() []*Runner) bool {
+	if r == nil || openLLMsFn == nil || s.runnerOpenLLMsHelperReadyQ(ctx, q, r) {
 		return false
 	}
 	var n jobNeeds
@@ -555,6 +575,10 @@ func (s *Service) auditHelperDefersToOpenLLMsRunnerByID(ctx context.Context, q q
 		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(
 		&n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &projectID, &helperCLIVal, &fallbackCLIVal)
 	if err != nil || n.kind != JobAudit || n.source != auditSource {
+		return false
+	}
+	openLLMsRunners := openLLMsFn()
+	if len(openLLMsRunners) == 0 {
 		return false
 	}
 	if cliReady(claudeCLI)(r) {

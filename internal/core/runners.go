@@ -1602,7 +1602,15 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			claimStrippedPanel = false
 			claimOmittedHelpers = false
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
-			inTxOpenLLMs := s.openLLMsHelperRunnersForCachedQ(ctx, t, inTxHold, r)
+			var inTxOpenLLMsLoaded bool
+			var inTxOpenLLMs []*Runner
+			getInTxOpenLLMs := func() []*Runner {
+				if !inTxOpenLLMsLoaded {
+					inTxOpenLLMs = s.openLLMsHelperRunnersForCachedQ(ctx, t, inTxHold, r)
+					inTxOpenLLMsLoaded = true
+				}
+				return inTxOpenLLMs
+			}
 			for _, id := range ids {
 				if hold, err := s.jobQuotaHoldInfoQ(ctx, t, inTxHold, id); err == nil && hold != nil {
 					deferred = true
@@ -1620,7 +1628,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue
 				}
-				if len(inTxOpenLLMs) > 0 && s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, inTxHold, r, id, inTxOpenLLMs) {
+				if s.auditHelperDefersToOpenLLMsRunnerByID(ctx, t, inTxHold, r, id, getInTxOpenLLMs) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring audit claim to online OpenLLMs helper runner", "job", id, "runner", r.ID)
 					continue
@@ -1703,18 +1711,19 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						}
 						c.Input = updated
 					} else if updated, changed, divertReason := s.applyAuditHelpersForRunnerCachedQ(ctx, t, inTxHold, r.Owner.ID, claimProjectID, c.ID, r, c.Input); changed {
-						// Persist rewritten helper CLI so in-flight Claude-helper
-						// accounting and quota_guard know truthfully whether this
-						// job ran Claude helpers or Gateway/OpenLLMs helpers.
-						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
-							return err
-						}
-						c.Input = updated
+						// Persist rewritten helper CLI only when helpers actually
+						// diverted off Claude so in-flight Claude-helper accounting
+						// and quota_guard stay accurate without extra DB writes on
+						// healthy FallbackCLI-only adjustments.
 						if divertReason != "" {
+							if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+								return err
+							}
 							claudeQuotaHoldActionsTotal.WithLabelValues("helper_reroute", divertReason).Inc()
 							s.log.InfoContext(ctx, "rerouted audit helpers off Claude at claim",
 								"job", c.ID, "audit", sid, "owner", r.Owner.ID, "project", claimProjectID, "reason", divertReason)
 						}
+						c.Input = updated
 					}
 				}
 				if !slices.Contains(r.Features, FeatureWorkClock) {

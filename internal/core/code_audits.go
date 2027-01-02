@@ -1388,11 +1388,18 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 		}
 		in := auditJobForSlot(a, repo, m)
+		var dispatchOmitKind string
 		if in.Helpers != nil && in.Helpers.CLI == claudeCLI {
 			omitKind := ""
 			if s.auditModelSpent(ctx, a.ownerID, AgentModel{CLI: claudeCLI, Model: in.Helpers.Model}, s.now()) {
 				omitKind = "exhausted"
-			} else {
+			} else if m.CLI != claudeCLI {
+				// Only omit Claude helpers at dispatch for non-Claude audit slots
+				// when Claude is pace-held: a queued Claude CLI audit slot cannot
+				// be claimed until the pace hold lifts, so stripping its helpers
+				// at enqueue would permanently run it without a panel once quota
+				// recovers (claim-time omitQuotaHeldClaudeHelpersQ still covers
+				// any hold active when claimed).
 				holdKind, qerr := s.claudeHelpersQuotaHoldKindCachedQ(ctx, s.db.R, nil, a.ownerID, a.projectID)
 				if readFault(qerr) {
 					s.log.WarnContext(ctx, "read Claude quota hold for audit helper dispatch", "audit", a.ID, "owner", a.ownerID, "project", a.projectID, "err", qerr)
@@ -1400,8 +1407,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				omitKind = holdKind
 			}
 			if omitKind != "" && (!helperHasOpenLLMsFallback(in.Helpers) || !s.hasOnlineOpenLLMsAuditRunner(ctx, a.ownerID, in)) {
-				claudeQuotaHoldActionsTotal.WithLabelValues("helper_omit_dispatch", omitKind).Inc()
-				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota held or exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m), "kind", omitKind)
+				dispatchOmitKind = omitKind
 				in.Helpers = nil
 				in.HelpersOmitted = "quota"
 			}
@@ -1688,6 +1694,10 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		}
 		if err == nil {
+			if dispatchOmitKind != "" {
+				claudeQuotaHoldActionsTotal.WithLabelValues("helper_omit_dispatch", dispatchOmitKind).Inc()
+				s.log.InfoContext(ctx, "omitting Claude audit helpers: Claude quota held or exhausted and no OpenLLMs helper runner online", "audit", a.ID, "model", auditModelName(m), "kind", dispatchOmitKind)
+			}
 			err = s.write(ctx, SystemActor(), func(t *tx) error {
 				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
 					AuditRunning, job.ID, a.Slot, attemptsJSON(a.Attempts), s.nowMS(), a.ID); err != nil {
