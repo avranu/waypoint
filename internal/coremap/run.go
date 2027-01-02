@@ -100,6 +100,9 @@ func Run(args []string, stdout, stderr io.Writer) error {
 	if err := checkComplete(a, false); err != nil {
 		return err
 	}
+	if len(ld.IgnoredNonTestFiles) > 0 {
+		fmt.Fprintf(stderr, "coremap: warning: %d non-test file(s) skipped by linux/amd64 CGO_ENABLED=0 build constraints: %s\n", len(ld.IgnoredNonTestFiles), strings.Join(ld.IgnoredNonTestFiles, ", "))
+	}
 
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")

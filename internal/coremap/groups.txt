@@ -1,5 +1,12 @@
 # Grouping of internal/core's non-test files into domains (WP-1664, WP-ADR151).
 #
+# *_test.go files are intentionally excluded: cross-domain integration tests
+# stay in internal/core until their domain extracts (WP-ADR151 section 5).
+# Non-test files in internal/core must compile under linux/amd64 CGO_ENABLED=0
+# (build-tagged non-linux/cgo non-test files are rejected by coremap; move
+# OS/build-specific code into a leaf package under internal/core/<domain> or
+# internal/, WP-1964).
+#
 # Each line is `domain: glob glob ...`; a glob matches a file name (path.Match),
 # and a name without wildcards beats any glob. A file no line matches falls to
 # the group named by its stem before the first underscore. A test requires every

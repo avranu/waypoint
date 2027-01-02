@@ -53,6 +53,11 @@ type Loaded struct {
 	ImportPath string
 	// Files are the type-checked (build-constraint-selected, non-test) file names.
 	Files []string
+	// IgnoredNonTestFiles lists non-test .go files in Dir skipped by the fixed
+	// linux/amd64 CGO_ENABLED=0 build constraints (from go list's IgnoredGoFiles).
+	// Ignored *_test.go files (such as race-tagged tests) are excluded because
+	// coremap maps production files only (WP-1964).
+	IgnoredNonTestFiles []string
 	// Lines is the line count per type-checked file.
 	Lines map[string]int
 	// Top and Subpackages count the Go files of Dir and of each directory below
@@ -82,18 +87,26 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 		t0 = time.Now()
 	}
 
-	out, err := goList(abs, "-json=ImportPath,GoFiles,Imports", ".")
+	out, err := goList(abs, "-json=ImportPath,GoFiles,IgnoredGoFiles,Imports", ".")
 	if err != nil {
 		return nil, err
 	}
 	var info struct {
-		ImportPath string
-		GoFiles    []string
-		Imports    []string
+		ImportPath     string
+		GoFiles        []string
+		IgnoredGoFiles []string
+		Imports        []string
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
 		return nil, fmt.Errorf("go list: %w", err)
 	}
+	var ignoredNonTest []string
+	for _, f := range info.IgnoredGoFiles {
+		if strings.HasSuffix(f, ".go") && !strings.HasSuffix(f, "_test.go") {
+			ignoredNonTest = append(ignoredNonTest, f)
+		}
+	}
+	sort.Strings(ignoredNonTest)
 	lap("go list")
 
 	top, subs, err := sizes(abs)
@@ -126,7 +139,14 @@ func Load(dir string, groups *Groups, log io.Writer) (*Loaded, error) {
 	lap("export data")
 
 	fset := token.NewFileSet()
-	ld := &Loaded{Dir: abs, ImportPath: info.ImportPath, Lines: map[string]int{}, Top: top, Subpackages: subs}
+	ld := &Loaded{
+		Dir:                 abs,
+		ImportPath:          info.ImportPath,
+		IgnoredNonTestFiles: ignoredNonTest,
+		Lines:               map[string]int{},
+		Top:                 top,
+		Subpackages:         subs,
+	}
 	var files []*ast.File
 	for _, f := range info.GoFiles {
 		src, err := os.ReadFile(filepath.Join(abs, f)) // #nosec G304 -- a file of the package go list named

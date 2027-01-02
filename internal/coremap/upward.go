@@ -17,7 +17,9 @@ import (
 // kernel group never count. Groups in a cycle have no order of their own: they
 // are judged by their lines in groups.txt, like everywhere else in the tool, so
 // a cycle always has some pairs here, and they are the ones recorded in
-// upward.txt. Each pair's references are sorted by file, line and symbol.
+// upward.txt. Only non-test files are mapped: cross-domain integration
+// *_test.go files stay in internal/core until their domain extracts (WP-ADR151
+// section 5). Each pair's references are sorted by file, line and symbol.
 func (a *Analysis) UpwardPairs() map[string][]Ref {
 	out := map[string][]Ref{}
 	for _, r := range a.ld.Refs {
@@ -108,10 +110,29 @@ func parseUpwardLine(raw string) (line string, nonEmpty, valid bool) {
 	return line, true, true
 }
 
+// CheckIgnoredNonTestFiles reports an error when any non-test .go file was
+// skipped by coremap's fixed linux/amd64 CGO_ENABLED=0 build constraints.
+// Because coremap type-checks only that build, build-tagged non-linux or cgo
+// non-test files in internal/core would otherwise be invisible to upward
+// reference checks (WP-1964).
+func CheckIgnoredNonTestFiles(files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"%d non-test file(s) in internal/core skipped by linux/amd64 CGO_ENABLED=0 build constraints (%s): "+
+			"coremap cannot see upward references in build-tagged non-linux or cgo files; "+
+			"avoid build tags in internal/core or move OS/build-specific code into a leaf package under internal/core/<domain> or internal/",
+		len(files), strings.Join(files, ", "),
+	)
+}
+
 // checkComplete verifies that the analysis has no type errors and — when
-// requirePlaced is set — no unplaced groups or stem-placed files. Both
+// requirePlaced is set — no non-test files skipped by the linux/amd64
+// CGO_ENABLED=0 build constraints, unplaced groups, or stem-placed files. Both
 // TestNoNewUpwardReferences and writeBaseline for the committed baseline use
-// this so neither can pass or regenerate on an incomplete or unplaced map.
+// this so neither can pass or regenerate on an incomplete, partially blind, or
+// unplaced map.
 func checkComplete(a *Analysis, requirePlaced bool) error {
 	if n := a.ld.TypeErrors; n > 0 {
 		if a.ld.firstTypeErr != nil {
@@ -119,8 +140,13 @@ func checkComplete(a *Analysis, requirePlaced bool) error {
 		}
 		return fmt.Errorf("%d type errors: the map is incomplete", n)
 	}
-	if requirePlaced && (len(a.unplaced) > 0 || len(a.stemPlaced) > 0) {
-		return fmt.Errorf("every file must be placed by a line of internal/coremap/groups.txt (unplaced groups: %v, stem-placed files: %v)", a.unplaced, a.stemPlaced)
+	if requirePlaced {
+		if err := CheckIgnoredNonTestFiles(a.ld.IgnoredNonTestFiles); err != nil {
+			return err
+		}
+		if len(a.unplaced) > 0 || len(a.stemPlaced) > 0 {
+			return fmt.Errorf("every file must be placed by a line of internal/coremap/groups.txt (unplaced groups: %v, stem-placed files: %v)", a.unplaced, a.stemPlaced)
+		}
 	}
 	return nil
 }
