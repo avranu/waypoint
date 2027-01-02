@@ -322,8 +322,12 @@ func TestLoadIgnoresTheHostTarget(t *testing.T) {
 		"a_linux.go":   "package m\n",
 		"a_windows.go": "package m\n",
 	})
-	if got, want := load(t, dir, "a: a*.go").Files, []string{"a.go", "a_linux.go"}; !slices.Equal(got, want) {
+	ld := load(t, dir, "a: a*.go")
+	if got, want := ld.Files, []string{"a.go", "a_linux.go"}; !slices.Equal(got, want) {
 		t.Errorf("files %v, want %v", got, want)
+	}
+	if got, want := ld.IgnoredNonTestFiles, []string{"a_windows.go"}; !slices.Equal(got, want) {
+		t.Errorf("ignored non-test files %v, want %v", got, want)
 	}
 }
 

@@ -489,6 +489,111 @@ func TestWriteUpwardThroughRunRefusesUnplacedAndBrokenPackage(t *testing.T) {
 	}
 }
 
+// TestIgnoredNonTestFilesGuard proves through the public coremap API that
+// build-tagged non-test .go files skipped by linux/amd64 CGO_ENABLED=0 (such as
+// darwin-only or cgo-only files) are surfaced in Loaded.IgnoredNonTestFiles and
+// rejected by CheckIgnoredNonTestFiles and committed upward.txt regeneration,
+// while build-tagged *_test.go files (such as race_on_test.go) are cleanly
+// allowed (WP-1964).
+func TestIgnoredNonTestFilesGuard(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.test/r\n\ngo 1.22\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coreDir := filepath.Join(repo, "internal", "core")
+	coremapDir := filepath.Join(repo, "internal", "coremap")
+	for _, d := range []string{coreDir, coremapDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(coreDir, "core.go"), []byte("package core\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	darwinPath := filepath.Join(coreDir, "platform_darwin.go")
+	if err := os.WriteFile(darwinPath, []byte("//go:build darwin\n\npackage core\n\nfunc darwinOnly() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cgoPath := filepath.Join(coreDir, "cgo_helper.go")
+	if err := os.WriteFile(cgoPath, []byte("//go:build cgo\n\npackage core\n\nfunc cgoOnly() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raceTestPath := filepath.Join(coreDir, "race_on_test.go")
+	if err := os.WriteFile(raceTestPath, []byte("//go:build race\n\npackage core\n\nimport \"testing\"\n\nfunc TestRace(t *testing.T) {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	groupsText := "kernel: core.go platform_darwin.go cgo_helper.go\n"
+	if err := os.WriteFile(filepath.Join(coremapDir, "groups.txt"), []byte(groupsText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := "old>pair\n"
+	repoUpward := filepath.Join(coremapDir, "upward.txt")
+	if err := os.WriteFile(repoUpward, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := ParseGroups(strings.NewReader(groupsText))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ld, err := Load(coreDir, g, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"core.go"}; !slices.Equal(ld.Files, want) {
+		t.Errorf("Files = %v, want %v", ld.Files, want)
+	}
+	if want := []string{"cgo_helper.go", "platform_darwin.go"}; !slices.Equal(ld.IgnoredNonTestFiles, want) {
+		t.Fatalf("IgnoredNonTestFiles = %v, want %v", ld.IgnoredNonTestFiles, want)
+	}
+	err = CheckIgnoredNonTestFiles(ld.IgnoredNonTestFiles)
+	if err == nil {
+		t.Fatal("CheckIgnoredNonTestFiles returned nil for ignored darwin/cgo non-test files")
+	}
+	for _, want := range []string{"cgo_helper.go", "platform_darwin.go", "linux/amd64", "CGO_ENABLED=0", "internal/core/<domain>"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("CheckIgnoredNonTestFiles error %q lacks %q", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), "race_on_test.go") {
+		t.Errorf("CheckIgnoredNonTestFiles error should not name ignored test file: %q", err.Error())
+	}
+
+	// Committed upward.txt regeneration through Run refuses ignored non-test
+	// files and leaves upward.txt untouched.
+	t.Chdir(repo)
+	if err := Run([]string{"-write-upward", "-allow-new-upward"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "platform_darwin.go") {
+		t.Errorf("Run -write-upward with ignored non-test files: got %v, want refusal naming platform_darwin.go", err)
+	}
+	if b, err := os.ReadFile(repoUpward); err != nil || string(b) != sentinel {
+		t.Errorf("refused write modified upward.txt: %v %q", err, b)
+	}
+
+	// Removing the non-test build-tagged files while keeping race_on_test.go
+	// must pass Load, CheckIgnoredNonTestFiles, and Run -write-upward cleanly.
+	for _, p := range []string{darwinPath, cgoPath} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ld, err = Load(coreDir, g, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ld.IgnoredNonTestFiles) != 0 {
+		t.Errorf("IgnoredNonTestFiles with only race_on_test.go = %v, want empty", ld.IgnoredNonTestFiles)
+	}
+	if err := CheckIgnoredNonTestFiles(ld.IgnoredNonTestFiles); err != nil {
+		t.Errorf("CheckIgnoredNonTestFiles with only race_on_test.go: %v", err)
+	}
+	if err := Run([]string{"-write-upward", "-allow-new-upward"}, io.Discard, io.Discard); err != nil {
+		t.Errorf("Run -write-upward with only race_on_test.go failed: %v", err)
+	}
+}
+
 // TestNoNewUpwardReferences loads the real internal/core (about as long as
 // `make coremap`) and holds its upward group pairs to upward.txt (WP-1925,
 // WP-ADR151 section 6): a pair not listed fails with its references; a
@@ -498,6 +603,14 @@ func TestWriteUpwardThroughRunRefusesUnplacedAndBrokenPackage(t *testing.T) {
 // order of groups.txt; groups in one cycle are not special: whichever of the
 // two directions the order makes upward is listed, the other is down.
 // References to the kernel group and within a group never count.
+//
+// Only non-test files are mapped: cross-domain integration *_test.go files
+// stay in internal/core until their domain extracts (WP-ADR151 section 5), so
+// *_test.go files (including build-tagged test files like race_on_test.go) are
+// intentionally excluded from upward.txt. Non-test .go files skipped by the
+// linux/amd64 CGO_ENABLED=0 build constraints fail checkComplete so
+// build-tagged non-linux/cgo production files cannot hide upward references
+// (WP-1964).
 func TestNoNewUpwardReferences(t *testing.T) {
 	root, ok := repoRootFrom(".")
 	if !ok {

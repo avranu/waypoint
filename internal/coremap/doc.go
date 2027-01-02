@@ -4,7 +4,13 @@
 //
 // Run `make coremap`, which waits for the machine's tests slot (`go run
 // ./cmd/coremap` does not). The package is type-checked once with go/types, as
-// built for linux/amd64 without cgo on any host. Every identifier use in file A
+// built for linux/amd64 without cgo on any host. Test files (*_test.go) are
+// intentionally excluded because cross-domain integration tests stay in
+// internal/core until their domain extracts (WP-ADR151 section 5). Any non-test
+// .go file skipped by the linux/amd64 CGO_ENABLED=0 build constraints is
+// recorded in Loaded.IgnoredNonTestFiles and refused by TestNoNewUpwardReferences
+// and committed upward.txt regeneration so build-tagged non-linux/cgo files
+// cannot hide upward references (WP-1964). Every identifier use in file A
 // that resolves to a package-level object, method or struct field declared in
 // file B is one reference from group(A) to group(B); references within a group
 // are ignored. Each is classed type, field, func, service-method (a method on
