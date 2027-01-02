@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/needsperson"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -482,7 +483,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
 	if r == nil {
-		s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+why)
+		s.setNeedsPerson(ctx, b, pr, parkWait+why, needsperson.ReasonParkedNoRound, needsperson.SiteParkNoRound)
 		return
 	}
 	// A re-park (question "") takes the round it parks again with its old
@@ -600,7 +601,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	}
 	if len(r.WaitsOn) > 0 {
 		waits := parkWaitsText(r.WaitsOn)
-		s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+excerpt(waits+", asked already", 200))
+		s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(waits+", asked already", 200), needsperson.ReasonParkedWaitsOnRequest, needsperson.SiteParkWaitsOn)
 		s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 			"%s#%d is out of the merge line: Waypoint's rounds didn't settle it (%s). It waits on %s, which asks a person already, instead of asking again; it goes on when that is closed, its failing checks pass, or a push arrives (%s).",
 			pr.Repo, pr.Number, why, waits, pr.URL))
@@ -611,7 +612,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 		s.log.Info("babysit rests out of the merge line", "repo", pr.Repo, "number", pr.Number, "why", why, "until", r.RestUntil)
 		return
 	}
-	s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+excerpt(question, 200))
+	s.setNeedsPerson(ctx, b, pr, parkWait+excerpt(question, 200), needsperson.ReasonParkedQuestion, needsperson.SiteParkQuestion)
 	s.askAboutPark(ctx, b, pr, r, question)
 	s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 		"%s#%d is out of the merge line until its owner answers: %s (%s).", pr.Repo, pr.Number, question, pr.URL))

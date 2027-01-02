@@ -171,7 +171,8 @@ func (s *Service) reviewProgress(ctx context.Context, ask *reviewAsk) string {
 			lines = append(lines, "  Now: "+r.stepDetail+".")
 		}
 		if rv, err := s.roundReviewer(ctx, r.id); err == nil && rv != nil {
-			lines = append(lines, fmt.Sprintf("  %s, a new Claude Code session, reviews the change too (%s, asked for %s ago); the round uses whichever ends first.", reviewerLabel(rv), rv.Status, ago(rv.CreatedAt.UnixMilli())))
+			label, session := s.reviewerWaitDesc(ctx, rv)
+			lines = append(lines, fmt.Sprintf("  %s, %s, reviews the change too (%s, asked for %s ago); the round uses whichever ends first.", label, session, rv.Status, ago(rv.CreatedAt.UnixMilli())))
 		}
 	case r.stepState == StepDue || (r.stepDue.Valid && r.stepDue.Int64 <= now):
 		lines = append(lines, head+": queued; it starts within a minute or so.")

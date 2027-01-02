@@ -275,7 +275,54 @@ var opencodeInstalledFn = func() bool {
 	return false
 }
 
+// hookLookPath resolves bare PATH-based hook commands (tests swap it so host
+// PATH entries don't leak into doctor assertions).
+var hookLookPath = exec.LookPath
+
+// brokenHookBinary inspects Waypoint hook commands in path and returns a
+// human-readable warning when any referenced wp binary is missing on disk,
+// missing on PATH, relative, or points at a temporary/worktree build (WP-2795).
+func brokenHookBinary(path string, match func(string) bool, currentExe string) string {
+	exes := harness.InstalledHookExes(path, match)
+	_, curErr := os.Stat(currentExe)
+	currentExists := curErr == nil
+	for _, exe := range exes {
+		if !strings.ContainsAny(exe, `/\`) {
+			if throwawayBuild(exe) {
+				return fmt.Sprintf("temporary/worktree hook binary (%s) in %s", exe, path)
+			}
+			resolved, err := hookLookPath(exe)
+			if err != nil {
+				return fmt.Sprintf("missing hook binary (%s not found on PATH) in %s", exe, path)
+			}
+			if ephemeralHookExe(resolved) {
+				return fmt.Sprintf("temporary/worktree hook binary (%s -> %s) in %s", exe, resolved, path)
+			}
+			continue
+		}
+		if ephemeralHookExe(exe) {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("broken hook binary (deleted temporary build %s) in %s", exe, path)
+			}
+			return fmt.Sprintf("temporary/worktree hook binary (%s) in %s", exe, path)
+		}
+		if !filepath.IsAbs(exe) {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("missing hook binary (%s) in %s", exe, path)
+			}
+			return fmt.Sprintf("relative hook binary (%s) in %s", exe, path)
+		}
+		if currentExists || exe != currentExe {
+			if _, err := os.Stat(exe); err != nil {
+				return fmt.Sprintf("missing hook binary (%s) in %s", exe, path)
+			}
+		}
+	}
+	return ""
+}
+
 func (c *cli) checkHooks(add addCheck) {
+	curExe := hookExe()
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
 	} else {
@@ -283,10 +330,13 @@ func (c *cli) checkHooks(add addCheck) {
 		if err != nil {
 			add(checkWarn, "hooks", "%v", err)
 		} else {
-			res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: curExe, keepNoPrompts: true, dryRun: true})
+			broken := brokenHookBinary(res.path, isOurClaudeHookCommand, curExe)
 			switch {
 			case err != nil:
 				add(checkWarn, "hooks", "%v", err)
+			case broken != "":
+				add(checkWarn, "hooks", "%s: wp hook claude", broken)
 			case res.legacyDrift:
 				add(checkWarn, "hooks", "drifted legacy protect_files.py hook in %s: wp hook claude", res.path)
 			case !res.changed:
@@ -311,11 +361,24 @@ func (c *cli) checkHooks(add addCheck) {
 		if path == "" {
 			continue
 		}
-		res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
+		res, err := a.Install(path, harness.InstallOpts{Exe: curExe, KeepNoPrompts: true, DryRun: true})
+		if err == nil && res.Present && a.Name() == "antigravity" {
+			if skillCh, sErr := syncAntigravityHookSkills(false, true); sErr == nil && skillCh {
+				res.Changed = true
+			}
+		}
+		marker := "hook run --harness " + a.Name()
+		broken := brokenHookBinary(res.Path, func(cmd string) bool { return strings.Contains(cmd, marker) }, curExe)
 		label := a.Name() + " hooks"
 		switch {
 		case err != nil:
 			add(checkWarn, label, "%v", err)
+		case broken != "":
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "%s: wp hook %s, then approve with /hooks", broken, a.Name())
+			} else {
+				add(checkWarn, label, "%s: wp hook %s", broken, a.Name())
+			}
 		case res.LegacyDrift:
 			if a.Caps().RequiresHookTrust {
 				add(checkWarn, label, "drifted legacy protect_files.py hook in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())

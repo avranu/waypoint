@@ -1256,6 +1256,11 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
         (queued, running, succeeded, failed, cancelled), or refused (it took no task;
         retry_after seconds when sending again may work), or unknown (ask again)
     POST /runner/jobs/{id}/gateway/cancel  stop the job's task at the gateway
+    POST /runner/jobs/{id}/gateway/chat    {role: panel|judge|read|verify|combine, messages[], tools[],
+        tool_choice, response_format, max_tokens} → {content, tool_calls[], model, bar, input_tokens,
+        output_tokens, cache_read_tokens, cost_usd, error_kind, error, http_status}: proxy one audit
+        helper chat turn through Waypoint's authenticated LLM gateway using the job's server-enforced
+        OpenLLMs route and capability bar (WP-2742)
     POST /runner/jobs/{id}/cancel  (people) same as POST /runner-jobs/{id}/cancel
     POST /runner/stalled-jobs    {runner, v, jobs[{session, task, pid, group, command, started_at,
         quiet_minutes, timeout_minutes, expected_seconds, elapsed_seconds, overrun, evidence[],
@@ -1479,6 +1484,16 @@ A run collected with server-wide telemetry is for instance admins: the runs list
                                     default model fallback order for adversarial audits (admins;
                                     PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
+    GET /model-select/resolve?role=scout|worker|reasoning|background[&surface=cli|t3][&project=KEY|&repo=OWNER/REPO][&confined=true|false][&parent_model=MODEL][&exclude_family=FAM]
+                                    ordered eligible models for a role by the caller's quota
+                                    (agents:read; carries no quota figures or internal hold codes)
+    GET|PUT /admin/model-select/policy {"version","roles","exclusions","block_direct_opencode_zen","in_flight_penalty","reset"}
+                                    editable role membership and exclusion policy for model
+                                    selection (admins; PUT people only; {"reset":true} restores default)
+    GET|PUT /admin/job-escalation {"enabled","target","cli","model","effort","until","reset"}
+                                    claim-time escalation for complex Claude runner jobs (admins;
+                                    PUT people only): off by default; set target cli/model,
+                                    optional effort and RFC 3339 until without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)

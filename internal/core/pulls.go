@@ -1636,11 +1636,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if len(chain) == 0 {
 		return res, &errSkip{"no model is set up to review: choose one under Admin → AI → Review pull requests"}
 	}
-	var verified verifyOutcome
-	if len(sr.findings) > 0 {
-		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
-		res.log = append(res.log, verified.log...)
-	}
 
 	eyes, _ := cl.React(ctx, bf, pr.Repo, pr.Number, "", "eyes")
 	var eyesOnComment string
@@ -1673,6 +1668,15 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if err := checkDiffRef("pull request diff ref is not at %s yet; will retry"); err != nil {
 		return res, err
+	}
+	// Run fix_check after confirming the diff ref is at fp.HeadSHA (so stale-ref
+	// retries and superseded pushes never waste LLM calls) and BEFORE PRDiff so
+	// oversized PR diffs (errDiffTooLarge) still resolve fixed open findings
+	// using FileAt (Audit #5630.3).
+	var verified verifyOutcome
+	if len(sr.findings) > 0 {
+		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
+		res.log = append(res.log, verified.log...)
 	}
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, fp)
 	if errors.Is(err, errDiffTooLarge) {

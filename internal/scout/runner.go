@@ -44,7 +44,7 @@ type WorkerResponse struct {
 	ToolCalls   int
 	RateLimited bool
 	PlanLimit   bool
-	ErrorKind   string // optional: "timeout" | "rate_limited" | "canceled" | "error"
+	ErrorKind   string // optional: "timeout" | "rate_limited" | "canceled" | "setup_error" | "error"
 	// NotStarted: the call failed before any model process was launched
 	// (unknown or missing CLI, refused confinement), so nothing was spent.
 	NotStarted bool
@@ -161,11 +161,15 @@ func ValidateManifest(m *Manifest, models []ModelSpec, maxSlices int) error {
 	return nil
 }
 
+// spentModel is why a batch stopped calling a model: the status its calls now
+// end with, and the message they report.
+type spentModel struct{ status, msg string }
+
 type batchState struct {
 	mu            sync.Mutex
 	sems          map[string]chan struct{}
 	parallel      int
-	spentModels   map[string]bool
+	spentModels   map[string]spentModel // models no later call may use
 	spentUSD      float64
 	reservedUSD   float64
 	budgetUSD     float64
@@ -180,7 +184,7 @@ func newBatchState(cfg RunConfig) *batchState {
 	return &batchState{
 		sems:          map[string]chan struct{}{},
 		parallel:      cfg.Parallel,
-		spentModels:   map[string]bool{},
+		spentModels:   map[string]spentModel{},
 		budgetUSD:     cfg.BudgetUSD,
 		inFlightByCLI: map[string]int{},
 		budgetWake:    make(chan struct{}),
@@ -308,8 +312,8 @@ func priceUnknownTokens(input, output, cacheRead int64) float64 {
 type spendKind int
 
 const (
-	// spendNothing: no model was launched, or a rate or plan limit refused
-	// the call before it reported any usage.
+	// spendNothing: no model was launched, or a rate or plan limit or a setup
+	// error refused the call before it reported any usage.
 	spendNothing spendKind = iota
 	// spendMeasured: the call's reported or priced CostUSD ($0 for a free
 	// model's tokens).
@@ -334,7 +338,7 @@ func classifySpend(r WorkerResponse, err error) spendKind {
 		return spendNothing
 	case u.Unpriced:
 		return spendUnpricedTokens
-	case r.RateLimited || r.PlanLimit || r.ErrorKind == StatusRateLimited:
+	case r.RateLimited || r.PlanLimit || r.ErrorKind == StatusRateLimited || r.ErrorKind == StatusSetupError:
 		return spendNothing
 	case err != nil || u.Unmeasured:
 		return spendUnknown
@@ -379,28 +383,34 @@ func (bs *batchState) unknownSpendEstimate(k spendKind, u TokenUsage, prompt str
 	return est
 }
 
-func (bs *batchState) isSpent(m ModelSpec) bool {
+func (bs *batchState) spentReason(m ModelSpec) (spentModel, bool) {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
-	return bs.spentModels[m.Canonical()]
+	why, ok := bs.spentModels[m.Canonical()]
+	return why, ok
 }
 
-func (bs *batchState) markSpent(m ModelSpec) {
+func (bs *batchState) markSpent(m ModelSpec, status, msg string) {
 	bs.mu.Lock()
-	bs.spentModels[m.Canonical()] = true
+	bs.spentModels[m.Canonical()] = spentModel{status, msg}
 	bs.mu.Unlock()
 }
 
-func (bs *batchState) chooseModel(primary ModelSpec) (active ModelSpec, fallbackFrom string, ok bool) {
+func (bs *batchState) usableLocked(m ModelSpec) bool {
+	_, spent := bs.spentModels[m.Canonical()]
+	return !spent
+}
+
+func (bs *batchState) chooseModel(primary ModelSpec) (active ModelSpec, fallbackFrom, fallbackReason string, ok bool) {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
-	if !bs.spentModels[primary.Canonical()] {
-		return primary, "", true
+	if bs.usableLocked(primary) {
+		return primary, "", "", true
 	}
-	if bs.fallback != nil && bs.fallback.Canonical() != primary.Canonical() && !bs.spentModels[bs.fallback.Canonical()] {
-		return *bs.fallback, primary.Canonical(), true
+	if bs.fallback != nil && bs.fallback.Canonical() != primary.Canonical() && bs.usableLocked(*bs.fallback) {
+		return *bs.fallback, primary.Canonical(), bs.spentModels[primary.Canonical()].status, true
 	}
-	return ModelSpec{}, "", false
+	return ModelSpec{}, "", "", false
 }
 
 func (bs *batchState) fallbackFor(active, primary ModelSpec) (ModelSpec, bool) {
@@ -413,7 +423,7 @@ func (bs *batchState) fallbackFor(active, primary ModelSpec) (ModelSpec, bool) {
 	if fb.Canonical() == active.Canonical() || fb.Canonical() == primary.Canonical() {
 		return ModelSpec{}, false
 	}
-	if bs.spentModels[fb.Canonical()] {
+	if !bs.usableLocked(fb) {
 		return ModelSpec{}, false
 	}
 	return fb, true
@@ -834,7 +844,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	prompt := BuildLeafPrompt(goal, s)
 	schema := CompactSchema(LeafSchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, fallbackReason, repaired, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "leaf", s.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateLeafOutput(raw)
@@ -843,6 +853,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	)
 	sr.Model = usedModel.Canonical()
 	sr.FallbackFrom = fallbackFrom
+	sr.FallbackReason = fallbackReason
 	sr.Repaired = repaired
 	sr.Usage = resp.Usage
 	sr.ToolCalls = resp.ToolCalls
@@ -891,7 +902,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	prompt := BuildVerifyPrompt(cl)
 	schema := CompactSchema(VerifySchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, fallbackReason, repaired, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "verify", cl.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateVerifyOutput(raw)
@@ -900,6 +911,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	)
 	vr.Model = usedModel.Canonical()
 	vr.FallbackFrom = fallbackFrom
+	vr.FallbackReason = fallbackReason
 	vr.Repaired = repaired
 	vr.Usage = resp.Usage
 	vr.DurationMS = time.Since(t0).Milliseconds()
@@ -947,7 +959,7 @@ func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving 
 	prompt := BuildDedupPrompt(surviving)
 	schema := CompactSchema(DedupSchemaJSON)
 
-	resp, usedModel, _, _, status, errMsg := runWithResilience(
+	resp, usedModel, _, _, _, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "dedup", "dedup", primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateDedupOutput(raw)
@@ -965,8 +977,8 @@ func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving 
 }
 
 // runWithResilience handles circuit-breaker model selection, budget checks,
-// per-provider concurrency acquisition, fallback on rate-limit, and at most 1
-// bounded schema repair retry.
+// per-provider concurrency acquisition, fallback on a rate limit or setup error,
+// and at most 1 bounded schema repair retry.
 func runWithResilience(
 	ctx context.Context,
 	bs *batchState,
@@ -976,13 +988,15 @@ func runWithResilience(
 	prompt, schema string,
 	runner WorkerRunner,
 	validate func([]byte) error,
-) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom string, repaired bool, status string, errMsg string) {
-	active, fbFrom, ok := bs.chooseModel(primary)
+) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom, fallbackReason string, repaired bool, status string, errMsg string) {
+	active, fbFrom, fbReason, ok := bs.chooseModel(primary)
 	if !ok {
-		return WorkerResponse{}, primary, "", false, StatusRateLimited, fmt.Sprintf("model %s rate-limited earlier in batch", primary.Canonical())
+		why, _ := bs.spentReason(primary)
+		return WorkerResponse{}, primary, "", "", false, why.status, why.msg
 	}
 	usedModel = active
 	fallbackFrom = fbFrom
+	fallbackReason = fbReason
 
 	var totalUsage TokenUsage
 	var totalToolCalls int
@@ -997,8 +1011,8 @@ func runWithResilience(
 		defer bs.release(m.CLI)
 
 		// Re-check circuit breaker and reserve budget share after acquiring semaphore.
-		if bs.isSpent(m) {
-			return WorkerResponse{RateLimited: true, PlanLimit: true}, StatusRateLimited, errors.New("model plan limit hit while queued")
+		if why, spent := bs.spentReason(m); spent {
+			return WorkerResponse{}, why.status, errors.New(why.msg)
 		}
 		share, exceeded, rerr := bs.reserveBudget(ctx, m.CLI)
 		if rerr != nil {
@@ -1032,63 +1046,78 @@ func runWithResilience(
 		totalToolCalls += r.ToolCalls
 		if r.PlanLimit || r.RateLimited || r.ErrorKind == StatusRateLimited {
 			if r.PlanLimit {
-				bs.markSpent(m)
+				bs.markSpent(m, StatusRateLimited, fmt.Sprintf("model %s rate-limited earlier in batch", m.Canonical()))
 			}
 			return r, StatusRateLimited, err
 		}
-		if err != nil {
+		// A call that never launched, or was refused for how the CLI is set up.
+		setup := r.NotStarted || r.ErrorKind == StatusSetupError
+		if err != nil || setup {
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return r, StatusCanceled, err
 			}
 			if errors.Is(callCtx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || r.ErrorKind == StatusTimeout {
 				return r, StatusTimeout, err
 			}
+			if setup {
+				return r, StatusSetupError, err
+			}
 			return r, StatusError, err
 		}
 		return r, StatusOK, nil
 	}
 
-	r, st, err := invoke(active, prompt)
-	if st == StatusRateLimited {
-		if fb, hasFB := bs.fallbackFor(active, primary); hasFB {
-			usedModel = fb
-			fallbackFrom = primary.Canonical()
-			r, st, err = invoke(fb, prompt)
+	// failover is the model to retry on after m ended with st. With a
+	// --fallback configured, a model that can't be set up is not tried again.
+	failover := func(m ModelSpec, st string, err error) (ModelSpec, bool) {
+		switch {
+		case st == StatusSetupError && bs.fallback != nil:
+			bs.markSpent(m, st, fmt.Sprintf("model %s could not start earlier in batch: %s", m.Canonical(), invokeFailure(st, err, m, cfg.BudgetUSD)))
+		case st != StatusRateLimited:
+			return ModelSpec{}, false
 		}
+		return bs.fallbackFor(m, primary)
+	}
+
+	r, st, err := invoke(active, prompt)
+	if fb, hasFB := failover(active, st, err); hasFB {
+		usedModel = fb
+		fallbackFrom = primary.Canonical()
+		fallbackReason = st
+		r, st, err = invoke(fb, prompt)
 	}
 
 	if st != StatusOK {
 		r.Usage = totalUsage
 		r.ToolCalls = totalToolCalls
-		return r, usedModel, fallbackFrom, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
+		return r, usedModel, fallbackFrom, fallbackReason, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
 	}
 
 	// Validate structured JSON output strictly; perform at most 1 repair retry.
 	if verr := validate(extractCandidateJSON(r)); verr != nil {
 		repairPrompt := BuildRepairPrompt(prompt, r.RawText, verr.Error(), schema)
 		rr, rst, rerr := invoke(usedModel, repairPrompt)
-		if rst == StatusRateLimited {
-			if fb, hasFB := bs.fallbackFor(usedModel, primary); hasFB {
-				usedModel = fb
-				fallbackFrom = primary.Canonical()
-				rr, rst, rerr = invoke(fb, repairPrompt)
-			}
+		if fb, hasFB := failover(usedModel, rst, rerr); hasFB {
+			usedModel = fb
+			fallbackFrom = primary.Canonical()
+			fallbackReason = rst
+			rr, rst, rerr = invoke(fb, repairPrompt)
 		}
 		rr.Usage = totalUsage
 		rr.ToolCalls = totalToolCalls
 		if rst != StatusOK {
 			msg := fmt.Sprintf("schema validation failed (%v); repair failed: %s", verr, invokeFailure(rst, rerr, usedModel, cfg.BudgetUSD))
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, msg
+			return rr, usedModel, fallbackFrom, fallbackReason, false, StatusSchemaError, msg
 		}
 		if verr2 := validate(extractCandidateJSON(rr)); verr2 != nil {
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
+			return rr, usedModel, fallbackFrom, fallbackReason, false, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
 		}
-		return rr, usedModel, fallbackFrom, true, StatusOK, ""
+		return rr, usedModel, fallbackFrom, fallbackReason, true, StatusOK, ""
 	}
 
 	r.Usage = totalUsage
 	r.ToolCalls = totalToolCalls
-	return r, usedModel, fallbackFrom, false, StatusOK, ""
+	return r, usedModel, fallbackFrom, fallbackReason, false, StatusOK, ""
 }
 
 // invokeFailure says why an invoke ended with status st. A runner may report
@@ -1103,6 +1132,8 @@ func invokeFailure(st string, err error, m ModelSpec, budgetUSD float64) string 
 		return fmt.Sprintf("dispatch budget cap ($%.2f) reached", budgetUSD)
 	case StatusRateLimited:
 		return fmt.Sprintf("model %s hit a rate or plan limit", m.Canonical())
+	case StatusSetupError:
+		return fmt.Sprintf("model %s could not be used as set up", m.Canonical())
 	}
 	return st
 }

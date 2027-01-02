@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -37,7 +38,10 @@ func (s *Server) requestAudit(w http.ResponseWriter, r *http.Request) (any, erro
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	if in.Via == "" {
+	switch via := strings.ToLower(strings.TrimSpace(in.Via)); via {
+	case "web", "cli", "api":
+		in.Via = via
+	default:
 		in.Via = "api"
 	}
 	return s.svc.RequestAudit(r.Context(), actorFrom(r), in)

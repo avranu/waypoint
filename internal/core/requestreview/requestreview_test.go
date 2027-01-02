@@ -170,6 +170,13 @@ func TestBuildPromptEscapesVariantsRedactsSecretsAndMarksTruncation(t *testing.T
 			t.Errorf("prompt leaked unescaped/unredacted %q", bad)
 		}
 	}
+	// The reviewer is told what was cut, so a partial patch isn't judged as
+	// the whole one.
+	for _, want := range []string{"diff truncated:", "diff omitted:", "Note: file diffs exceeded"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing truncation marker %q", want)
+		}
+	}
 	if strings.Contains(prompt, "+small change") {
 		t.Errorf("second file diff was not omitted after exceeding budget")
 	}

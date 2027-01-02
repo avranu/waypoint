@@ -206,6 +206,7 @@ func TestNudgeIsFast(t *testing.T) {
 // Big reads: a whole-file Read, cat or wide sed of a large file gets a note;
 // small files, limited reads and piped cats stay quiet.
 func TestBigReadNudges(t *testing.T) {
+	interactiveSession(t)
 	dir := t.TempDir()
 	write := func(name string, lines int) {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("line of text\n", lines)), 0o600); err != nil {
@@ -392,5 +393,125 @@ func TestSleepSeconds(t *testing.T) {
 		if got := sleepSeconds(cmd); got != want {
 			t.Errorf("sleepSeconds(%q) = %v, want %v", cmd, got, want)
 		}
+	}
+}
+
+func TestBigReadAndChainNudgeReadOnlyRunner(t *testing.T) {
+	dir := t.TempDir()
+	// Make it look like a git checkout so outlineHint / chainNudge would normally trigger.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(dir, "big.go")
+	if err := os.WriteFile(big, []byte("package p\n"+strings.Repeat("// line\n", 900)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(dir, "small.go")
+	if err := os.WriteFile(small, []byte("package p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+
+	seedChain := func(t *testing.T, sid string) string {
+		t.Helper()
+		cfgDir := t.TempDir()
+		chainFile := filepath.Join(cfgDir, "nudge", sid+".json")
+		if err := os.MkdirAll(filepath.Dir(chainFile), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(chainFile, []byte(`{"finds":3,"looks":3}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return cfgDir
+	}
+
+	// Normal (interactive / writable) session and Codex read-only jobs (which set
+	// runnerReadJobEnv only and keep a shell) still get grep -n / chainNudge hints.
+	for name, readJobVal := range map[string]string{"interactive": "", "codex_readonly_shell": "1"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(runnerNoBashEnv, "")
+			t.Setenv(runnerReadOnlyEnv, "")
+			t.Setenv(runnerReadJobEnv, readJobVal)
+
+			kind, text := bigReadFor("Read", dir, "big.go", 0, "")
+			if kind != "big-read" || !strings.Contains(text, "grep -n") || !strings.Contains(text, "offset/limit") {
+				t.Fatalf("%s bigReadFor = (%q, %q), want grep -n and offset/limit", name, kind, text)
+			}
+
+			// Positive control: seeded chain state emits chainText ("wp code find") when Bash is available.
+			cfgDir := seedChain(t, "sess-pos-chain")
+			inSmall, _ := json.Marshal(map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       "Read",
+				"cwd":             dir,
+				"session_id":      "sess-pos-chain",
+				"tool_input":      map[string]any{"file_path": "small.go"},
+			})
+			var out bytes.Buffer
+			hookClaudeNudge(&cli{dir: cfgDir}, bytes.NewReader(inSmall), &out)
+			if !strings.Contains(out.String(), "wp code find") {
+				t.Errorf("%s positive control did not emit chainNudge: %q", name, out.String())
+			}
+		})
+	}
+
+	// No-Bash read-only runner sessions (Claude --tools Read,Grep,Glob via runnerNoBashEnv,
+	// Antigravity via runnerReadOnlyEnv) must NOT suggest grep -n, wp code show, or wp code find.
+	for _, env := range []string{runnerNoBashEnv, runnerReadOnlyEnv} {
+		t.Run(env, func(t *testing.T) {
+			t.Setenv(runnerNoBashEnv, "")
+			t.Setenv(runnerReadOnlyEnv, "")
+			t.Setenv(runnerReadJobEnv, "")
+			t.Setenv(env, "1")
+
+			kind, text := bigReadFor("Read", dir, "big.go", 0, "")
+			if kind != "big-read" {
+				t.Fatalf("kind = %q, want big-read", kind)
+			}
+			for _, want := range []string{"Grep", "Read with offset/limit"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("read-only bigReadFor missing %q: %q", want, text)
+				}
+			}
+			for _, bad := range []string{"grep -n", "wp code show"} {
+				if strings.Contains(text, bad) {
+					t.Errorf("read-only bigReadFor leaked shell command %q: %q", bad, text)
+				}
+			}
+
+			in, _ := json.Marshal(map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       "Read",
+				"permission_mode": "dontAsk",
+				"cwd":             dir,
+				"session_id":      "sess-ro-1",
+				"tool_input":      map[string]any{"file_path": "big.go"},
+			})
+			var out bytes.Buffer
+			hookClaudeNudge(&cli{dir: t.TempDir()}, bytes.NewReader(in), &out)
+			got := out.String()
+			if !strings.Contains(got, "Grep") || !strings.Contains(got, "Read with offset/limit") {
+				t.Errorf("hookClaudeNudge missing read-only guidance: %q", got)
+			}
+			for _, bad := range []string{"grep -n", "wp code show", "wp code find"} {
+				if strings.Contains(got, bad) {
+					t.Errorf("hookClaudeNudge leaked shell command %q: %q", bad, got)
+				}
+			}
+
+			cfgDir := seedChain(t, "sess-ro-chain")
+			inSmall, _ := json.Marshal(map[string]any{
+				"hook_event_name": "PreToolUse",
+				"tool_name":       "Read",
+				"cwd":             dir,
+				"session_id":      "sess-ro-chain",
+				"tool_input":      map[string]any{"file_path": "small.go"},
+			})
+			out.Reset()
+			hookClaudeNudge(&cli{dir: cfgDir}, bytes.NewReader(inSmall), &out)
+			if strings.Contains(out.String(), "wp code") {
+				t.Errorf("no-Bash runner emitted chainNudge shell command: %q", out.String())
+			}
+		})
 	}
 }

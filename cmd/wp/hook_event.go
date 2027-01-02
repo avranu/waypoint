@@ -368,8 +368,14 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
 		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
-	cwd, _ := os.Getwd()
-	id, hcli := c.resolveSession(cwd, true)
+	cwd := c.hookCwd
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	id, hcli := c.hookSessionID, c.hookHarness
+	if id == "" {
+		id, hcli = c.resolveSession(cwd, true)
+	}
 	if id == "" {
 		return
 	}
@@ -720,7 +726,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			if cmd == "review" {
 				slashArg = wpReviewKey(rest)
 			}
-		} else if strings.EqualFold(strings.TrimSpace(in.Prompt), "/keep") {
+		} else if isKeepCommand(in.Prompt) {
 			slash = "keep"
 		}
 	}
@@ -771,7 +777,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = hookModel, in.Source
-		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
+		ev.SpawnedBy = spawnedBy(os.Getenv)
 		if in.Source != "compact" {
 			ev.Checkouts = hookCheckouts(in.Cwd, nil)
 		}
@@ -784,7 +790,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		ev.ReadOnly = isReadOnlyRunnerJob()
-		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
+		ev.SpawnedBy = spawnedBy(os.Getenv)
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -795,7 +801,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Key = newHookKey()
 		if slash != "" {
 			ev.Prompt = strings.TrimSpace("/wp " + slash + " " + slashArg)
-			if slash == "keep" && strings.EqualFold(p, "/keep") {
+			if slash == "keep" && isKeepCommand(p) {
 				ev.Prompt = "/keep"
 			}
 		} else if key, ok := c.pastedPromptKey(in.SessionID, p); ok {
@@ -1762,4 +1768,16 @@ func (c *cli) matchTyped(in hookEventInput) (id int64, kind string, answered boo
 		}
 	}
 	return 0, "", true
+}
+
+// spawnedBy is what started this session: the runner job that asked for a
+// follow-up, else the session a scout works for (WP-ADR129).
+func spawnedBy(getenv func(string) string) string {
+	if job := strings.TrimSpace(getenv("WAYPOINT_FOLLOWUP")); job != "" {
+		return job
+	}
+	if parent := strings.TrimSpace(getenv(scoutParentSessionEnv)); parent != "" {
+		return core.ScoutSpawnedByPrefix + parent
+	}
+	return ""
 }

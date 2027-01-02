@@ -529,6 +529,7 @@ func TestHookIgnoresWhatItShould(t *testing.T) {
 }
 
 func TestHookInstallSet(t *testing.T) {
+	swapHookExe(t, "/usr/local/bin/wp")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "settings.json")
 	t.Setenv("WP_CLAUDE_SETTINGS", path)

@@ -101,6 +101,28 @@ func TestUsageAnalyticsAPI(t *testing.T) {
 	if code, _ := adminC.do("DELETE", "/api/v1/usage/prices?model=x-1", nil); code != 200 && code != 204 {
 		t.Errorf("delete price: %d", code)
 	}
+	var withDel []core.ModelPrice
+	if code := pat.json("GET", "/api/v1/usage/prices?include_deleted=1", nil, &withDel); code != 200 {
+		t.Errorf("prices include_deleted: %d", code)
+	}
+	sawDeleted := false
+	for _, p := range withDel {
+		if p.Model == "x-1" && p.Deleted {
+			sawDeleted = true
+		}
+	}
+	if !sawDeleted {
+		t.Errorf("include_deleted=1 missing tombstone for x-1")
+	}
+	var activeOnly []core.ModelPrice
+	if code := pat.json("GET", "/api/v1/usage/prices", nil, &activeOnly); code != 200 {
+		t.Errorf("prices active only: %d", code)
+	}
+	for _, p := range activeOnly {
+		if p.Deleted {
+			t.Errorf("default GET /usage/prices leaked tombstone: %+v", p)
+		}
+	}
 }
 
 // GET /usage/no-task needs usage.read; days and user are accepted, and

@@ -81,6 +81,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	s.shippingRoutes(mux)
 	s.babysitRoutes(mux)
 	s.codeAuditRoutes(mux)
+	s.modelSelectRoutes(mux)
 	s.ciBoardRoutes(mux)
 	s.serverDiagRoutes(mux)
 	s.runnersRoutes(mux)

@@ -258,7 +258,7 @@ func adviceModel(book *priceBook, b *usageTokenData) *UsageAdvice {
 	if n < 10 {
 		return nil
 	}
-	alt, ok := book.find("claude-haiku-5-5")
+	alt, ok := book.find("haiku")
 	altName := "Haiku"
 	if !ok {
 		return nil

@@ -25,6 +25,7 @@ func (s *Server) autopilotRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/autopilot/summaries/reviewed", a(s.reviewTaskSummaries))
 	mux.HandleFunc("GET /api/v1/autopilot/review-models", a(s.reviewModelOptions))
 	mux.HandleFunc("GET /api/v1/autopilot/models", a(s.autopilotModelOptions))
+	mux.HandleFunc("GET /api/v1/models/catalog", a(s.modelCatalog))
 	mux.HandleFunc("GET /api/v1/autopilot/text", a(s.autopilotText))
 	mux.HandleFunc("PUT /api/v1/admin/autopilot-text", a(s.setAutopilotText))
 	mux.HandleFunc("GET /api/v1/projects/{key}/autopilot-text", a(s.projectAutopilotText))
@@ -59,6 +60,10 @@ func (s *Server) reviewModelOptions(w http.ResponseWriter, r *http.Request) (any
 
 func (s *Server) autopilotModelOptions(w http.ResponseWriter, r *http.Request) (any, error) {
 	return s.svc.AutopilotModelOptions(r.Context(), actorFrom(r))
+}
+
+func (s *Server) modelCatalog(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.ModelCatalog(r.Context(), actorFrom(r))
 }
 
 func (s *Server) autopilotText(w http.ResponseWriter, r *http.Request) (any, error) {

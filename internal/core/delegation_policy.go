@@ -17,7 +17,10 @@ import (
 )
 
 const (
-	delegArmNone    = "none"
+	delegArmNone     = "none"
+	delegArmScouts2  = "scouts-2"
+	delegArmManager2 = "manager-2"
+	// Retired (WP-2722): never drawn, kept for tasks already given them.
 	delegArmScouts  = "scouts"
 	delegArmManager = "manager"
 
@@ -43,8 +46,8 @@ const (
 )
 
 // delegArmDef is a delegation strategy. Changing an arm's strategy is a new
-// key (scouts-2), tested as new; a key no longer here stays in the history
-// and the estimate, and is never drawn. Translating the same strategy into a
+// key (scouts-2), tested as new; a key no longer in delegArmDefs stays in the
+// history and the estimate, and is never drawn. Translating the same strategy into a
 // non-Claude harness's native subagent primitives keeps the strategy key so
 // Claude's trial history stays continuous, and records the harness column on
 // delegation_assignments so estimates can adjust for harness differences
@@ -55,8 +58,43 @@ type delegArmDef struct {
 
 const delegClaims = "A worker's findings are leads, not facts; use your own reasoning, designs, and decisions, and check worker claims before relying on them."
 
+const delegScout = "`wp scout` (omit `--models`; Waypoint routes automatically) for parallel read-only searching, reading, log and test-output summarization, claim verification, and diff-slice checks. "
+
+const delegManages = "You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. "
+
+// delegManager2Text is the manager-2 arm with a harness's way of handing
+// scoped work to a worker.
+func delegManager2Text(worker string) string {
+	return "Delegation (Waypoint's delegation trial, arm manager-2): work as the manager. Use " + delegScout +
+		"For well-defined scoped implementation, test writing, and vetted review fixes, " + worker + delegManages + delegClaims
+}
+
+// delegNativeWorker is delegManager2Text's worker for a harness with its own
+// subagents, started with tool.
+func delegNativeWorker(tool string) string {
+	return "use a dedicated worker subagent (" + tool + ") with a focused, scoped brief: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to a worker rather than fixing them yourself. "
+}
+
+func delegManager2Round(worker string) string {
+	return "Delegation (arm manager-2): use wp scout (omit --models) to check findings, and hand findings you judge real to " + worker +
+		" to write the failing test and the fix; read its diff and record each verdict yourself."
+}
+
+// delegArmDefs are the arms drawn now, in Claude Code's words.
 var delegArmDefs = []delegArmDef{
 	{Key: delegArmNone, Label: "nothing said"},
+	{Key: delegArmScouts2, Label: "wp scout fanouts",
+		Text: "Delegation (Waypoint's delegation trial, arm scouts-2): run " + delegScout +
+			"Brief each slice with the paths and the question and ask for file:line evidence. You design, edit, and fix yourself. " + delegClaims,
+		Round: "Delegation (arm scouts-2): use wp scout (omit --models; Waypoint routes automatically) to check findings with file:line evidence; you decide each verdict and make the fixes."},
+	{Key: delegArmManager2, Label: "wp scout fanouts, scoped worker implements",
+		Text:  delegManager2Text(delegNativeWorker("the Agent tool")),
+		Round: delegManager2Round("a scoped worker subagent")},
+}
+
+// legacyDelegArmDefs are retired arms: no new task is drawn one, and a task
+// that already has one is still told it in the same words.
+var legacyDelegArmDefs = []delegArmDef{
 	{Key: delegArmScouts, Label: "Haiku scouts",
 		Text:  "Instead of reading lengthy text into context, use Haiku subagents (`haiku-worker` or `Agent` with model `haiku`) in parallel to search, verify, or summarize. This allows wide investigations while you stay focused. " + delegClaims,
 		Round: "Haiku workers (`haiku-worker`) can check findings against the code; decide each verdict and make the fixes yourself."},
@@ -65,13 +103,21 @@ var delegArmDefs = []delegArmDef{
 		Round: "Hand findings you judge real to your Sonnet worker (`sonnet-worker`) to write tests and fixes, review its diff, and record each verdict yourself."},
 }
 
-func delegArmDef0(key string) (delegArmDef, bool) {
-	for _, d := range delegArmDefs {
+func delegArmIn(defs []delegArmDef, key string) (delegArmDef, bool) {
+	for _, d := range defs {
 		if d.Key == key {
 			return d, true
 		}
 	}
 	return delegArmDef{}, false
+}
+
+// delegArmDef0 is the arm of key, drawn now or retired.
+func delegArmDef0(key string) (delegArmDef, bool) {
+	if d, ok := delegArmIn(delegArmDefs, key); ok {
+		return d, true
+	}
+	return delegArmIn(legacyDelegArmDefs, key)
 }
 
 // classifyDelegCLI maps an agent_sessions.cli value to a delegation harness
@@ -145,15 +191,86 @@ func delegGenericArmRound(arm, subagentHint string) string {
 	return ""
 }
 
+// delegArm2Text is a current arm's take text for a non-Claude harness, ""
+// where Claude Code's words serve.
+func delegArm2Text(arm, h string) string {
+	if arm != delegArmManager2 {
+		return ""
+	}
+	switch h {
+	case "antigravity":
+		return delegManager2Text("delegate with `delegate_task`, `role: \"implementation\"` and `target: { routing: \"auto\" }` " +
+			"(if `target.routing` is not available yet, pick a mid-tier worker from `orchestrator_capabilities`; never start a second flagship reasoning session to execute a settled plan). " +
+			"Give the worker the plan, the files, and the tests to write first. Send test failures and review findings to a fresh `delegate_task`, not `t3_thread_send`, rather than fixing them yourself. ")
+	case "codex":
+		return delegManager2Text(delegNativeWorker("via spawn_agent"))
+	}
+	return delegManager2Text(delegNativeWorker("using your harness's subagent tool"))
+}
+
+// delegArm2Round is delegArm2Text for a review round's line.
+func delegArm2Round(arm, h string) string {
+	if arm != delegArmManager2 {
+		return ""
+	}
+	switch h {
+	case "antigravity":
+		return delegManager2Round("a fresh scoped worker via delegate_task (role: \"implementation\", target: { routing: \"auto\" }, or a mid-tier worker from orchestrator_capabilities — never t3_thread_send and never a second flagship reasoning session)")
+	case "codex":
+		return delegManager2Round("a scoped worker subagent (via spawn_agent)")
+	}
+	return delegManager2Round("a scoped worker subagent")
+}
+
+type delegModels struct {
+	sonnet string
+	haiku  string
+	neon   string
+}
+
+const (
+	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
+	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
+	delegAgyNeon   = "antigravity/gemini-4-neon"
+)
+
+func defaultDelegModels() delegModels {
+	return delegModels{sonnet: delegAgySonnet, haiku: delegAgyHaiku, neon: delegAgyNeon}
+}
+
+func (s *Service) currentDelegModels(ctx context.Context) delegModels {
+	m := defaultDelegModels()
+	if s == nil {
+		return m
+	}
+	if v := s.CurrentModelAlias(ctx, "sonnet"); v != "" {
+		m.sonnet = "claudeAgent/" + v
+	}
+	if v := s.CurrentModelAlias(ctx, "haiku"); v != "" {
+		m.haiku = "claudeAgent/" + v
+	}
+	if v := s.CurrentModelAlias(ctx, "neon"); v != "" {
+		m.neon = "antigravity/" + v
+	}
+	return m
+}
+
 // delegArmText returns the initial take delegation instructions for arm,
 // adapted to harness while keeping arm keys continuous (WP-2260).
 func delegArmText(arm, h string) string {
+	return delegArmTextWith(arm, h, defaultDelegModels())
+}
+
+func delegArmTextWith(arm, h string, m delegModels) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
 	if h == "" || h == "claude" || h == "unknown" {
 		return d.Text
+	}
+	if s := delegArm2Text(arm, h); s != "" {
+		return s
 	}
 	switch h {
 	case "antigravity":
@@ -179,12 +296,19 @@ func delegArmText(arm, h string) string {
 // delegArmRound returns the review-round delegation line for arm, adapted to
 // harness (WP-2260).
 func delegArmRound(arm, h string) string {
+	return delegArmRoundWith(arm, h, defaultDelegModels())
+}
+
+func delegArmRoundWith(arm, h string, m delegModels) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
 	if h == "" || h == "claude" || h == "unknown" {
 		return d.Round
+	}
+	if s := delegArm2Round(arm, h); s != "" {
+		return s
 	}
 	switch h {
 	case "antigravity":
@@ -207,7 +331,7 @@ func delegArmRound(arm, h string) string {
 }
 
 func delegArmLabel(key string) string {
-	if d, ok := delegArmDef0(key); ok {
+	if d, ok := delegArmIn(delegArmDefs, key); ok {
 		return d.Label
 	}
 	return key + " (no longer drawn)"
@@ -796,8 +920,8 @@ func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int6
 }
 
 // out is the arm as told to a caller on harness caller ("" when unknown).
-func (d *delegAssignment) out(caller string) *DelegationArm {
-	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmText(d.arm, delegTextHarness(caller, d.harness))}
+func (d *delegAssignment) out(caller string, m delegModels) *DelegationArm {
+	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmTextWith(d.arm, delegTextHarness(caller, d.harness), m)}
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -829,7 +953,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if got == nil {
 			return nil, err
 		}
-		return got.out(h), err
+		return got.out(h, s.currentDelegModels(ctx)), err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -873,7 +997,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	if got == nil {
 		return nil, err
 	}
-	return got.out(h), err
+	return got.out(h, s.currentDelegModels(ctx)), err
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
@@ -889,7 +1013,7 @@ func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID in
 		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
 		h = ""
 	}
-	return delegArmRound(got.arm, delegTextHarness(h, got.harness))
+	return delegArmRoundWith(got.arm, delegTextHarness(h, got.harness), s.currentDelegModels(ctx))
 }
 
 // DelegationArmReport is one arm's figures.
@@ -1008,7 +1132,7 @@ func (p *delegPolicy) report(now time.Time) *DelegationReport {
 			a.Lo, a.Hi = p.primary.interval(j)
 			a.Text = prepEffectText(&delegPrimary, a.Effect, a.Lo, a.Hi)
 			a.Inconclusive = delegInconclusiveNote(a.N, a.Lo, a.Hi) != ""
-			if _, ok := delegArmDef0(arm); !ok && a.Out == "" {
+			if _, ok := delegArmIn(delegArmDefs, arm); !ok && a.Out == "" {
 				a.Out = "no longer drawn"
 			}
 		}
@@ -1115,6 +1239,12 @@ func delegFigures(rows []*delegRow, now time.Time) DelegationFigures {
 // String is the report as wp report behavior delegation prints it: figures, no
 // verdict.
 func (r *DelegationReport) String() string {
+	return r.text() + "\n  Not fully measured: wp scout calls on non-Claude backends (such as opencode or codex) may not report " +
+		"API-priced Claude usage into usage_hours, so the cost of a scouts-2 or manager-2 task can leave them out.\n"
+}
+
+// text is one estimate's figures, with each harness's under it.
+func (r *DelegationReport) text() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "How agents are told to delegate (WP-1262), decided on %s, as of %s:\n", r.Outcome, r.At.Format("2006-01-02 15:04"))
 	fmt.Fprintf(&b, "  %d tasks given an arm: %d excluded (high risk: nothing said), %d the best arm (usage not seen); the rest drawn.\n", r.Given, r.Excluded, r.Best)
@@ -1122,8 +1252,12 @@ func (r *DelegationReport) String() string {
 		fmt.Fprintf(&b, "  One task's cost varies by a factor of %.1f once covariates are out.\n", math.Exp(r.Spread))
 	}
 	for _, a := range r.Arms {
-		fmt.Fprintf(&b, "\n  %s (%s): %.0f%% of new tasks, best with probability %.2f; %d drawn, %d measured (count as %.0f)\n",
-			a.Arm, a.Label, a.Share*100, a.PBest, a.Drawn, a.Measured, a.N)
+		name := a.Arm + " (" + a.Label + ")"
+		if strings.HasPrefix(a.Label, a.Arm+" (") {
+			name = a.Label // a retired arm's label already names it
+		}
+		fmt.Fprintf(&b, "\n  %s: %.0f%% of new tasks, best with probability %.2f; %d drawn, %d measured (count as %.0f)\n",
+			name, a.Share*100, a.PBest, a.Drawn, a.Measured, a.N)
 		if a.Text != "" {
 			if note := delegInconclusiveNote(a.N, a.Lo, a.Hi); note != "" {
 				fmt.Fprintf(&b, "    cost against nothing said: %s — inconclusive (%s)\n", a.Text, note)
@@ -1154,10 +1288,10 @@ func (r *DelegationReport) String() string {
 				if note == "" {
 					note = fmt.Sprintf("n=%.0f", g.N)
 				}
-				fmt.Fprintf(&b, "    %-8s %-65s %s — inconclusive (%s; p_worse=%.2f)\n", g.Arm, g.Label, g.Text, note, g.Worse)
+				fmt.Fprintf(&b, "    %-9s %-65s %s — inconclusive (%s; p_worse=%.2f)\n", g.Arm, g.Label, g.Text, note, g.Worse)
 				continue
 			}
-			fmt.Fprintf(&b, "    %-8s %-65s %s, worse with probability %.2f (%.0f tasks)\n", g.Arm, g.Label, g.Text, g.Worse, g.N)
+			fmt.Fprintf(&b, "    %-9s %-65s %s, worse with probability %.2f (%.0f tasks)\n", g.Arm, g.Label, g.Text, g.Worse, g.N)
 		}
 	}
 	if len(r.ByHarness) > 0 {
@@ -1167,7 +1301,7 @@ func (r *DelegationReport) String() string {
 		}
 		slices.Sort(harnesses)
 		for _, h := range harnesses {
-			fmt.Fprintf(&b, "\n--- Harness: %s ---\n%s", h, r.ByHarness[h].String())
+			fmt.Fprintf(&b, "\n--- Harness: %s ---\n%s", h, r.ByHarness[h].text())
 		}
 	}
 	return b.String()

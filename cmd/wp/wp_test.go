@@ -73,7 +73,7 @@ func TestMain(m *testing.M) {
 // leaves out the hints and kit notes (WP-2486).
 func interactiveSession(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv} {
+	for _, k := range []string{runnerJobEnv, runnerReadJobEnv, runnerReadOnlyEnv, runnerNoBashEnv} {
 		t.Setenv(k, "")
 	}
 }
@@ -530,6 +530,7 @@ func TestCLIAgainstServer(t *testing.T) {
 }
 
 func TestHookInstall(t *testing.T) {
+	swapHookExe(t, "/usr/local/bin/wp")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "settings.json")
 	t.Setenv("WP_CLAUDE_SETTINGS", path)

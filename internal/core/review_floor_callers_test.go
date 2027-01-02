@@ -152,12 +152,13 @@ func TestFixCheckAndReplyCallersCarryTheirRouting(t *testing.T) {
 	g.mu.Unlock()
 }
 
-// Work that is not code review sends no minimum, through its real callers.
+// Work that is not code review or safety screening sends no minimum, through
+// its real callers (task_safety carries safetyFloorBar per WP-2716).
 func TestNonReviewCallersSendNoMinimum(t *testing.T) {
 	g := &fakeGateway{answer: `{"points": 5, "confidence": "medium", "reason": "fine", "flags": [], "summary": "ok"}`}
 	e, _ := floorEnv(t, g)
 	pid := e.s.gatewayID(e.ctx)
-	for _, task := range []string{"estimate", "task_safety", "prep"} {
+	for _, task := range []string{"estimate", "prep"} {
 		if err := e.s.SetAITask(e.ctx, e.admin, task, pid, "free", nil); err != nil {
 			t.Fatal(task, err)
 		}
@@ -183,8 +184,6 @@ func TestNonReviewCallersSendNoMinimum(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := seen("estimate", 0)
-	_, _, _ = e.s.screenByModel(e.ctx, i.Key, &screenInput{title: "Do a thing", desc: "text", textAgent: "bot"})
-	n = seen("task safety", n)
 	var out struct {
 		Points int `json:"points"`
 	}

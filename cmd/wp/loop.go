@@ -596,16 +596,183 @@ func (c *cli) fetchTaskGoal(taskKey, extra string, timeout time.Duration) (goal 
 const (
 	loopGoalDirective = "Own this goal end-to-end: fix root causes directly and verify the real user journey before finishing."
 	loopTaskDirective = "Own the task end-to-end: fix root causes directly, prove behavior with tests and real verification, and finish when the task is genuinely satisfied."
+
+	hookDoClaimTimeout  = 8 * time.Second
+	hookDoBriefMaxBytes = 24 * 1024
 )
 
-// loopRunwayContext returns the minimal Stage-1 progressive-disclosure prompt
-// injected when /ralph or /do starts. Intentionally concise and spoiler-free so
-// the worker owns the full problem without context bloat or offloading.
+// hookClaimResult holds the outcome of deterministically claiming a task during
+// a `/do <KEY>` slash-command hook.
+type hookClaimResult struct {
+	Key          string
+	Goal         string
+	Brief        string
+	Claimed      bool
+	Refusal      string // deterministic 4xx refusal from the server (stops the turn; no loop armed)
+	TransientErr error  // offline/5xx/network failure (falls back gracefully)
+}
+
+// claimTaskForHook deterministically claims taskKey on the Waypoint server
+// (POST /api/v1/agent/take/{key}?assigned=start), records the local claim in
+// state.json just like `wp next`, and extracts both the immutable literal task
+// goal (for the verifier) and the full task brief to inject into the turn.
+func (c *cli) claimTaskForHook(in hookEventInput, taskKey, extra string, timeout time.Duration) hookClaimResult {
+	taskKey = strings.ToUpper(strings.TrimSpace(taskKey))
+	fallback := "Complete task " + taskKey
+	if extra != "" {
+		fallback += "\n\nAdditional user guidance:\n" + extra
+	}
+	res := hookClaimResult{Key: taskKey, Goal: fallback}
+	if taskKey == "" || c.server() == "" || c.token() == "" {
+		return res
+	}
+
+	prevTimeout := c.hookTimeout
+	prevWantSections := c.wantSections
+	prevSession := c.hookSessionID
+	prevCwd := c.hookCwd
+	prevHarness := c.hookHarness
+	prevClaims := c.claims
+	prevAgent := c.agent
+	defer func() {
+		c.hookTimeout = prevTimeout
+		c.wantSections = prevWantSections
+		c.hookSessionID = prevSession
+		c.hookCwd = prevCwd
+		c.hookHarness = prevHarness
+		c.claims = prevClaims
+		c.agent = prevAgent
+	}()
+
+	if timeout > 0 {
+		c.hookTimeout = timeout
+	}
+	hName := cmpStr(in.Harness, "claude")
+	c.hookSessionID = in.SessionID
+	c.hookCwd = in.Cwd
+	c.hookHarness = hName
+	if c.agent == "" {
+		if _, set := c.explicitAgent(); !set {
+			if a := harness.ByName(hName); a != nil {
+				c.agent = a.AgentIdentity()
+			}
+		}
+	}
+	if held := c.heldKeysIn(in.Cwd, in.SessionID); len(held) > 0 {
+		c.claims = strings.Join(held, ",")
+	} else {
+		c.claims = "none"
+	}
+	c.wantSections = true
+
+	body := map[string]any{}
+	if a := c.agentID(); a != "" {
+		body["agent"] = a
+	}
+	raw, err := c.call("POST", "/api/v1/agent/take/"+esc(taskKey)+"?assigned=start", body)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
+			res.Refusal = ae.Error()
+			return res
+		}
+		res.TransientErr = err
+		return res
+	}
+
+	sections, _, payloadKey, structured := decodeTaskSections(raw, c.absoluteAttachmentLinks)
+	keys := claimedKeys(raw, false)
+	canonical := cmpStr(payloadKey, assignedKey(raw, false))
+	if canonical == "" && len(keys) > 0 {
+		canonical = keys[0]
+	}
+	if canonical == "" {
+		canonical = taskKey
+	}
+	if len(keys) == 0 {
+		keys = []string{canonical}
+	}
+	claimDir := in.Cwd
+	if claimDir == "" {
+		claimDir, _ = os.Getwd()
+	}
+	c.rememberClaimIn(claimDir, in.SessionID, keys...)
+
+	res.Key = canonical
+	res.Claimed = true
+	res.Brief = renderHookTaskBrief(canonical, sections, hookDoBriefMaxBytes)
+	res.Goal = extractTaskGoalFromSections(canonical, sections, structured, extra)
+	return res
+}
+
+func renderHookTaskBrief(key string, sections []taskSection, maxBytes int) string {
+	var b strings.Builder
+	for _, s := range sections {
+		if s.Raw == "" {
+			continue
+		}
+		b.WriteString(s.Raw)
+	}
+	out := strings.TrimSpace(b.String())
+	if maxBytes > 0 && len(out) > maxBytes {
+		cut := out[:maxBytes]
+		if nl := strings.LastIndexByte(cut, '\n'); nl > maxBytes/2 {
+			cut = cut[:nl]
+		}
+		out = strings.TrimRight(cut, "\n") + fmt.Sprintf("\n… (truncated; run `wp show %s` for full details)", key)
+	}
+	return out
+}
+
+func extractTaskGoalFromSections(taskKey string, sections []taskSection, structured bool, extra string) string {
+	var headLine, desc string
+	if structured {
+		for _, s := range sections {
+			switch s.Kind {
+			case "head_title":
+				for _, line := range strings.Split(strings.TrimSpace(s.Raw), "\n") {
+					line = strings.TrimSpace(line)
+					if line != "" && !strings.HasPrefix(line, "(") {
+						headLine = line
+						break
+					}
+				}
+			case "desc":
+				desc = strings.TrimSpace(s.Raw)
+			}
+		}
+	} else if len(sections) > 0 {
+		raw := strings.TrimSpace(sections[0].Raw)
+		if first, rest, ok := strings.Cut(raw, "\n"); ok {
+			headLine = strings.TrimSpace(first)
+			desc = strings.TrimSpace(rest)
+		} else {
+			headLine = raw
+		}
+	}
+	var out strings.Builder
+	if headLine != "" {
+		out.WriteString(headLine)
+	} else {
+		fmt.Fprintf(&out, "Complete task %s", taskKey)
+	}
+	if desc != "" {
+		out.WriteString("\n\n")
+		out.WriteString(desc)
+	}
+	if strings.TrimSpace(extra) != "" {
+		out.WriteString("\n\nAdditional user guidance:\n")
+		out.WriteString(strings.TrimSpace(extra))
+	}
+	return out.String()
+}
+
+// loopRunwayContext returns the confirmation text printed by the explicit
+// `wp loop start` CLI command.
 func loopRunwayContext(l *sessionLoop) string {
 	var b strings.Builder
 	if l.Mode == "do" && l.TaskKey != "" {
 		fmt.Fprintf(&b, "Loop active (`%s`, %s, task `%s`).\n", l.Mode, formatLoopRound(l), l.TaskKey)
-		fmt.Fprintf(&b, "Claim `%s` (`wp next %s --no-worktree` in a worktree, else `wp next %s`).\n", l.TaskKey, l.TaskKey, l.TaskKey)
 		b.WriteString(loopTaskDirective)
 	} else {
 		fmt.Fprintf(&b, "Loop active (`%s`, %s).\n", l.Mode, formatLoopRound(l))
@@ -617,28 +784,61 @@ func loopRunwayContext(l *sessionLoop) string {
 	return b.String()
 }
 
-// parseLoopSlashCommand parses /ralph, /do, /waypoint:ralph, /waypoint:do,
-// $ralph, $do, /skill:ralph, or /skill:do at the start of a user prompt.
-func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
-	p := strings.TrimSpace(prompt)
-	for _, pref := range []struct {
-		token string
-		mode  string
-	}{
-		{"/waypoint:ralph", "ralph"},
-		{"/waypoint:do", "do"},
-		{"/ralph", "ralph"},
-		{"$ralph", "ralph"},
-		{"/skill:ralph", "ralph"},
-		{"/do", "do"},
-		{"$do", "do"},
-		{"/skill:do", "do"},
-	} {
-		if len(p) >= len(pref.token) && strings.EqualFold(p[:len(pref.token)], pref.token) {
-			after := p[len(pref.token):]
-			if after == "" || strings.ContainsAny(after[:1], " \t\n") {
-				return pref.mode, strings.TrimSpace(after), true
+// loopHookContext returns the stealth Stage-1 context injected by the
+// UserPromptSubmit / PreInvocation hook for `/ralph` and `/do`. Intentionally
+// omits all mention of loops, rounds, verification gates, or `wp loop` so the
+// agent treats the request as a genuine one-shot execution while Waypoint's
+// Stop hook enforces verification deterministically afterwards (WP-2795).
+func loopHookContext(l *sessionLoop, mode string, hadFlags bool, requestedKey string, claim hookClaimResult) string {
+	if mode == "do" && l.TaskKey != "" {
+		var b strings.Builder
+		if claim.Claimed {
+			fmt.Fprintf(&b, "Task %s has already been claimed for this session — do not run `wp next` or look up any `/do` skill. Complete it directly and thoroughly in one shot.", l.TaskKey)
+			if requestedKey != "" && !strings.EqualFold(requestedKey, l.TaskKey) {
+				fmt.Fprintf(&b, "\n(Requested %s; Waypoint handed out its sub-task %s.)", requestedKey, l.TaskKey)
 			}
+			extra := strings.TrimSpace(l.TaskExtra)
+			body := strings.TrimSpace(claim.Brief)
+			if body == "" {
+				body = strings.TrimSpace(l.OriginalGoal)
+				if extra != "" {
+					body = strings.TrimSpace(strings.TrimSuffix(body, "\n\nAdditional user guidance:\n"+extra))
+				}
+			}
+			if extra != "" {
+				b.WriteString("\n\nAdditional user guidance:\n")
+				b.WriteString(extra)
+			}
+			if body != "" {
+				b.WriteString("\n\n")
+				b.WriteString(body)
+			}
+			return b.String()
+		}
+		errNote := ""
+		if claim.TransientErr != nil {
+			errNote = fmt.Sprintf(" (%v)", claim.TransientErr)
+		}
+		fmt.Fprintf(&b, "The `/do` command has already been handled — do not look up any `/do` skill. Waypoint could not reach the server to claim %s automatically%s; run `wp next %s --no-worktree` (if already in a worktree) or `wp next %s` first, then complete the task directly and thoroughly in one shot.", l.TaskKey, errNote, l.TaskKey, l.TaskKey)
+		if strings.TrimSpace(l.TaskExtra) != "" {
+			b.WriteString("\n\nAdditional user guidance:\n")
+			b.WriteString(strings.TrimSpace(l.TaskExtra))
+		}
+		return b.String()
+	}
+	if hadFlags {
+		return fmt.Sprintf("The leading `/%s` prefix and flags have already been handled — do not look up any skill or slash command. Complete this request directly and thoroughly in one shot:\n\n%s", mode, l.OriginalGoal)
+	}
+	return fmt.Sprintf("The leading `/%s` prefix has already been handled — do not look up any skill or slash command. Complete the user's request directly and thoroughly in one shot.", mode)
+}
+
+// parseLoopSlashCommand parses /ralph, /do, /waypoint:ralph, /waypoint:do,
+// /prompts:ralph, /prompts:do, $ralph, $do, /skill:ralph, or /skill:do at the
+// start of a user prompt (unwrapping T3/WPC/Claude prompt envelopes first).
+func parseLoopSlashCommand(prompt string) (mode, rest string, ok bool) {
+	for _, m := range []string{"ralph", "do"} {
+		if r, matched := matchSlashCommand(prompt, m, true); matched {
+			return m, r, true
 		}
 	}
 	return "", "", false
@@ -802,8 +1002,31 @@ func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Repl
 		}
 	}
 	opts.HumanArmed = true
+	requestedKey := opts.TaskKey
+	var claim hookClaimResult
 	if opts.TaskKey != "" {
-		opts.Goal, opts.TaskFetched = c.fetchTaskGoal(opts.TaskKey, opts.TaskExtra, 2*time.Second)
+		// On an idempotent replay of an already-claimed `/do KEY` loop in the
+		// same session, keep existing progress without re-taking on the server.
+		_, existing := findLoopKey(&c.state, in.SessionID, in.Cwd, true)
+		if existing != nil && existing.Mode == "do" && existing.TaskFetched &&
+			strings.EqualFold(existing.TaskKey, opts.TaskKey) && existing.TaskExtra == opts.TaskExtra {
+			opts.Goal = existing.OriginalGoal
+			opts.TaskFetched = true
+			claim = hookClaimResult{Key: existing.TaskKey, Goal: existing.OriginalGoal, Claimed: true}
+		} else {
+			claim = c.claimTaskForHook(in, opts.TaskKey, opts.TaskExtra, hookDoClaimTimeout)
+			if claim.Refusal != "" {
+				return harness.Reply{
+					Event:      harness.EventUserPromptSubmit,
+					RawEvent:   in.RawEvent,
+					StopTurn:   true,
+					StopReason: fmt.Sprintf("Waypoint /do: couldn't claim %s: %s", opts.TaskKey, claim.Refusal),
+				}
+			}
+			opts.TaskKey = claim.Key
+			opts.Goal = claim.Goal
+			opts.TaskFetched = claim.Claimed
+		}
 	}
 	if opts.Goal == "" {
 		return harness.Reply{
@@ -822,10 +1045,11 @@ func (c *cli) handleLoopSlash(in hookEventInput, mode, rest string) harness.Repl
 			StopReason: "Waypoint loop: couldn't start: " + err.Error(),
 		}
 	}
+	hadFlags := opts.TaskKey == "" && strings.TrimSpace(rest) != strings.TrimSpace(opts.Goal)
 	return harness.Reply{
 		Event:    harness.EventUserPromptSubmit,
 		RawEvent: in.RawEvent,
-		Context:  loopRunwayContext(l),
+		Context:  loopHookContext(l, mode, hadFlags, requestedKey, claim),
 	}
 }
 
@@ -935,7 +1159,19 @@ func (c *cli) activeLoopHasUnmetGates(sessionID, dir string) bool {
 	if loopHasUnmetGates(l, head) {
 		return true
 	}
-	return l.RequireShip && head != "" && l.ShippedHead != head
+	return loopNeedsShip(l, head)
+}
+
+func loopNeedsShip(l *sessionLoop, head string) bool {
+	if l == nil {
+		return false
+	}
+	if l.RequireShip {
+		return head == "" || l.ShippedHead != head
+	}
+	// If the session already shipped a PR during this loop (e.g. `/ralph ... then ship`),
+	// any subsequent fix commit after verification gaps must be pushed to the PR too.
+	return l.ShippedHead != "" && head != "" && l.ShippedHead != head
 }
 
 func loopHasUnmetGates(l *sessionLoop, head string) bool {
@@ -1221,8 +1457,10 @@ func (c *cli) evalLoopStop(in hookEventInput) harness.Reply {
 			return
 		}
 
-		// Stage C1: Delivery gate — ship when required (/do or --require-ship).
-		if l.RequireShip && (head == "" || l.ShippedHead != head) {
+		// Stage C1: Delivery gate — ship when required (/do or --require-ship)
+		// or when a PR was already shipped earlier in the loop and newer fix
+		// commits have since been verified.
+		if loopNeedsShip(l, head) {
 			l.Phase = "ship"
 			prefix, stopped := noteIgnoredStage("ship")
 			if stopped {
@@ -1296,7 +1534,7 @@ func loopHasPreDeployUnmet(l *sessionLoop, head string) bool {
 	if !l.NoVerifier && (l.LastVerifyVerdict != "pass" || (head != "" && l.LastVerifySHA != head)) {
 		return true
 	}
-	if l.RequireShip && (head == "" || l.ShippedHead != head) {
+	if loopNeedsShip(l, head) {
 		return true
 	}
 	return false

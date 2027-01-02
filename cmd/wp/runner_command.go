@@ -88,8 +88,13 @@ type agentJob struct {
 	GatewayFileMax    int64 `json:"gateway_file_max,omitempty"`
 	// GatewayQueueMax (seconds), for such an audit: how long its task may
 	// wait queued at the gateway before the runner stops it, so Waypoint
-	// can go on to a local model (WP-2101); 0: as long as the job has.
+	// can go on to a local model (WP-2101); 0: runner default.
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayRunMax (seconds), for such an audit: how long its task may stay
+	// in the running state before the runner cancels it and reports
+	// gateway_stalled so Waypoint can fail over to the next model (WP-2743);
+	// 0: runner default (core.GatewayRunMax).
+	GatewayRunMax int64 `json:"gateway_run_max,omitempty"`
 	// GatewayPurpose, GatewayPriorFamilies, GatewayWarmKey, and
 	// GatewayWarmSession carry optional OpenLLMs routing hints (WP-2573, WP-ADR178).
 	GatewayPurpose       string   `json:"gateway_purpose,omitempty"`

@@ -21,15 +21,16 @@ import (
 // whatever LLM the environment had.
 type taskLLM struct {
 	LLM
-	mu      sync.Mutex
-	specs   []gatewayTaskSpec
-	sizes   []int64
-	refuse  []error
-	tasks   map[string]*gatewayTask
-	taskErr error
-	cancels []string
-	reports []feedbackReport
-	report  error
+	mu        sync.Mutex
+	specs     []gatewayTaskSpec
+	sizes     []int64
+	refuse    []error
+	tasks     map[string]*gatewayTask
+	taskErr   error
+	cancelErr error
+	cancels   []string
+	reports   []feedbackReport
+	report    error
 	// limits and limitsErr are what the key's task_limits answer;
 	// limitsCalls counts the asks.
 	limits      GatewayLimits
@@ -87,6 +88,9 @@ func (l *taskLLM) Task(ctx context.Context, p *AIProvider, id string) (*gatewayT
 func (l *taskLLM) CancelTask(ctx context.Context, p *AIProvider, id string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.cancelErr != nil {
+		return l.cancelErr
+	}
 	l.cancels = append(l.cancels, id)
 	return nil
 }
@@ -271,7 +275,7 @@ func TestAuditThroughGateway(t *testing.T) {
 
 	v := ae.startTask(claim.ID)
 	n, spec := gw.sent()
-	if v.Status != "queued" || v.ID != "task_1" || n != 1 || spec.Model != "audit" || spec.Schema != in.JSONSchema || spec.Timeout != gatewayTaskRunMax ||
+	if v.Status != "queued" || v.ID != "task_1" || n != 1 || spec.Model != "audit" || spec.Schema != in.JSONSchema || spec.Timeout != gatewayTaskRunCap(in.GatewayRunMax) ||
 		!strings.Contains(spec.Prompt, "The change") || gw.sizes[0] != int64(len("a packed checkout")) {
 		t.Fatalf("view = %+v, sent %d %+v (%v bytes)", v, n, spec, gw.sizes)
 	}
@@ -551,8 +555,9 @@ func TestGatewayTaskRelay(t *testing.T) {
 	if v := ae.startTask(claim.ID); v.ID != "task_3" {
 		t.Fatalf("third = %+v", v)
 	}
-	if _, spec := gw.sent(); spec.Timeout != min(gatewayTaskRunMax, jobTime-20*60-gatewayTaskSlack) {
-		t.Errorf("timeout = %d", spec.Timeout)
+	wantTimeout := min(gatewayTaskRunCap(int64(GatewayRunMax/time.Second)), jobTime-20*60-gatewayTaskSlack)
+	if _, spec := gw.sent(); spec.Timeout != wantTimeout {
+		t.Errorf("timeout = %d, want %d", spec.Timeout, wantTimeout)
 	}
 	if v := ae.startTask(claim.ID); v.ID != "task_4" {
 		t.Fatalf("fourth = %+v", v)
@@ -3172,11 +3177,12 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("a running task showing no progress keeps its active place", func(t *testing.T) {
-		// 4462.1: the gateway counts a task's tokens only as an attempt ends,
-		// so a running task that shows none for hours is indistinguishable
-		// from a slow one, and still holds one of the gateway's own places.
-		// It stays active until its job ends; there is no stalled class.
+	t.Run("a running task showing no progress stays active within GatewayRunMax and is flagged once past it", func(t *testing.T) {
+		// 4462.1 / WP-2743: the gateway counts a task's tokens only as an
+		// attempt ends, so a running task with 0 tokens stays active and
+		// unflagged throughout GatewayRunMax. Once past GatewayRunMax it still
+		// counts as active (still occupying a gateway slot until cancelled)
+		// while inspectGatewayAudits flags it as stalled.
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
@@ -3193,7 +3199,7 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 		gw.tasks[v.ID].ServedBy = "vendor/model-a"
 		gw.mu.Unlock()
 		start := ae.clockNow()
-		for at := time.Duration(0); at <= gatewayTaskRunMax*time.Second; at += time.Hour {
+		for _, at := range []time.Duration{0, 10 * time.Minute, GatewayRunMax - time.Minute} {
 			ae.setClock(start.Add(at))
 			if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
 				t.Fatal(err)
@@ -3205,16 +3211,29 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 			if st.active != 1 || st.total != 1 {
 				t.Fatalf("running with no tokens for %s: %+v, want it active", at, st)
 			}
+			rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, ae.clockNow())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.active != 1 || len(rep.flagged) != 0 {
+				t.Fatalf("inspector flagged a polled running task at %s (< %s): %+v", at, GatewayRunMax, rep)
+			}
 		}
 		if line := ae.s.gatewayTaskLine(ae.ctx, claim.ID, ae.clockNow().UnixMilli()); !strings.Contains(line, "(none reported yet)") {
 			t.Errorf("gatewayTaskLine with 0 tokens = %q, want '(none reported yet)'", line)
+		}
+		// Past GatewayRunMax, it still counts against active capacity until
+		// cancelled, and inspectGatewayAudits flags it as GatewayStalled.
+		ae.setClock(start.Add(GatewayRunMax + time.Minute))
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
 		}
 		rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, ae.clockNow())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rep.active != 1 || len(rep.flagged) != 0 {
-			t.Fatalf("inspector flagged a polled running task: %+v", rep)
+		if rep.active != 1 || len(rep.flagged) != 1 || rep.flagged[0].errKind != GatewayStalled || rep.flagged[0].recoverable {
+			t.Fatalf("inspector at GatewayRunMax+1m = %+v, want 1 flagged non-recoverable GatewayStalled", rep)
 		}
 	})
 
@@ -3331,5 +3350,437 @@ func TestAuditCursorNonLimitFailureStillAsksLaterCursorModel(t *testing.T) {
 	}
 	if slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool { return x.Outcome == "spent" }) {
 		t.Fatalf("a timeout was recorded as a usage limit: %+v", got.Attempts)
+	}
+}
+
+// WP-2743: running gateway audits carry purpose- and pool-aware GatewayRunMax
+// bounds (and matching OpenLLMs timeout_seconds caps), fail over immediately on
+// gateway_stalled to the next slot or local fallback, retry with backoff when
+// no fallback exists, and cancel any leaked remote task on non-done exit.
+func TestGatewayRunMaxAndStalledFailover(t *testing.T) {
+	t.Run("footprint audit bounds gateway/free and gateway/audit and fails over to local fallback", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}, {Name: "cursor"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			purpose:     AuditFootprint,
+			authorModel: "claude-opus-5-5",
+			weakest:     reviewFloorBar,
+			prContext:   "footprint scope check",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c1 := ae.takeOn(box)
+		in1 := agentJobOf(t, c1)
+		if in1.CLI != GatewayCLI || in1.Model != gatewayFreeModel || in1.GatewayRunMax != int64(gatewayFootprintFreeRunMax/time.Second) {
+			t.Fatalf("slot 0 = %+v, want gateway/free with GatewayRunMax=%d", in1, int64(gatewayFootprintFreeRunMax/time.Second))
+		}
+		v1 := ae.startTask(c1.ID)
+		_, spec1 := gw.sent()
+		if want := gatewayTaskRunCap(in1.GatewayRunMax); spec1.Timeout != want {
+			t.Fatalf("footprint gateway/free timeout_seconds = %d, want %d", spec1.Timeout, want)
+		}
+		// Simulate runner cancelling at GatewayRunMax and failing with gateway_stalled.
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, c1.ID); err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(c1.ID, "failed", map[string]any{"gateway_error": GatewayStalled, "gateway_task": v1.ID}, "The audit stayed running at the gateway for 20m0s without finishing")
+		ae.work()
+
+		// Advances immediately to slot 1 (gateway/audit) with GatewayFootprintRunMax.
+		c2 := ae.takeOn(box)
+		in2 := agentJobOf(t, c2)
+		if in2.CLI != GatewayCLI || in2.Model != gatewayAuditModel || in2.GatewayRunMax != int64(GatewayFootprintRunMax/time.Second) {
+			t.Fatalf("slot 1 = %+v, want gateway/audit with GatewayRunMax=%d", in2, int64(GatewayFootprintRunMax/time.Second))
+		}
+		v2 := ae.startTask(c2.ID)
+		_, spec2 := gw.sent()
+		if want := gatewayTaskRunCap(in2.GatewayRunMax); spec2.Timeout != want {
+			t.Fatalf("footprint gateway/audit timeout_seconds = %d, want %d", spec2.Timeout, want)
+		}
+		// Fail slot 1 WITHOUT runner calling CancelGatewayTask first: server
+		// settleAuditMode must cancel the still-active remote task as a backup
+		// so no orphan leaks, and immediately fall back to local claude/sonnet.
+		ae.finish(c2.ID, "failed", map[string]any{"gateway_error": GatewayStalled, "gateway_task": v2.ID}, "The audit stayed running at the gateway for 25m0s without finishing")
+		ae.work()
+
+		gw.mu.Lock()
+		cancels := slices.Clone(gw.cancels)
+		gw.mu.Unlock()
+		if !slices.Contains(cancels, v1.ID) || !slices.Contains(cancels, v2.ID) || len(cancels) != 2 {
+			t.Fatalf("cancels = %v, want exactly [%s %s]", cancels, v1.ID, v2.ID)
+		}
+
+		c3 := ae.takeOn(box)
+		if in3 := agentJobOf(t, c3); in3.CLI != "claude" || in3.Model != "sonnet" {
+			t.Fatalf("local fallback = %+v, want claude/sonnet", in3)
+		}
+		ae.finish(c3.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
+		ae.work()
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" || len(got.Attempts) != 3 {
+			t.Fatalf("audit = %s model=%q attempts=%+v", got.Status, got.Model, got.Attempts)
+		}
+		for i := range 2 {
+			att := got.Attempts[i]
+			if att.Outcome != "timeout" || att.GatewayError != GatewayStalled || !att.Outage {
+				t.Errorf("attempt[%d] = %+v, want Outcome=timeout GatewayError=%q Outage=true", i, att, GatewayStalled)
+			}
+		}
+	})
+
+	t.Run("gateway/audit stalls fail over to next chain model and retry with backoff when alone", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/audit", "cursor/grok-4.7-medium"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c1 := ae.takeOn(box)
+		in1 := agentJobOf(t, c1)
+		if in1.GatewayRunMax != int64(GatewayRunMax/time.Second) {
+			t.Fatalf("gateway/audit GatewayRunMax = %d, want %d", in1.GatewayRunMax, int64(GatewayRunMax/time.Second))
+		}
+		v1 := ae.startTask(c1.ID)
+		_, spec1 := gw.sent()
+		if want := gatewayTaskRunCap(in1.GatewayRunMax); spec1.Timeout != want {
+			t.Fatalf("gateway/audit timeout_seconds = %d, want %d", spec1.Timeout, want)
+		}
+		ae.finish(c1.ID, "failed", map[string]any{"gateway_error": GatewayStalled, "gateway_task": v1.ID}, "stalled")
+		ae.work()
+		c2 := ae.takeOn(box)
+		if in2 := agentJobOf(t, c2); in2.CLI != "cursor" || in2.Model != "grok-4.7-medium" {
+			t.Fatalf("failover slot = %+v, want cursor/grok-4.7-medium", in2)
+		}
+		ae.finish(c2.ID, "done", auditResult("Read it.", gatewayFinding), "")
+		ae.work()
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "cursor/grok-4.7-medium" {
+			t.Fatalf("audit = %s model=%q", got.Status, got.Model)
+		}
+
+		// Gateway-only chain with no local fallback requeues with backoff on gateway_stalled.
+		alone, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/audit"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		ca := ae.takeOn(box)
+		ae.finish(ca.ID, "failed", map[string]any{"gateway_error": GatewayStalled}, "stalled")
+		ae.work()
+		gotAlone := ae.audit(alone.ID)
+		if gotAlone.Status != AuditQueued || gotAlone.Retries != 1 || gotAlone.RetryAt == nil {
+			t.Fatalf("gateway-only stalled audit = %s retries=%d retryAt=%v, want queued retry with backoff", gotAlone.Status, gotAlone.Retries, gotAlone.RetryAt)
+		}
+	})
+
+	t.Run("last-slot AuditCheck bounds queue+run inside checkPatience", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			purpose: AuditCheck,
+			Models:  []string{"gateway/audit"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		in := agentJobOf(t, c)
+		if in.GatewayRunMax != int64(checkGatewayRunMax/time.Second) {
+			t.Fatalf("AuditCheck GatewayRunMax = %d, want %d", in.GatewayRunMax, int64(checkGatewayRunMax/time.Second))
+		}
+		if total := time.Duration(in.GatewayQueueMax+in.GatewayRunMax) * time.Second; total >= checkPatience {
+			t.Fatalf("last-slot AuditCheck queue (%ds) + run (%ds) = %s >= checkPatience (%s)",
+				in.GatewayQueueMax, in.GatewayRunMax, total, checkPatience)
+		}
+	})
+}
+
+// c11875 / c11757: running_at must honestly record the first instant
+// status='running' is observed — never backdated to created_at + queueMax —
+// and remain immutable across subsequent polls and running->queued flaps;
+// excluded-model rewrites in gatewayView must persist status='failed'.
+func TestGatewayTaskRunningAtHonestFirstObserved(t *testing.T) {
+	t.Run("queued->running past queueMax stamps honest first observed running_at", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free", "cursor/grok-4.7-medium"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+		t0 := ae.clockNow()
+
+		// Task enters running after GatewayQueueMax (e.g. after a poll gap).
+		// Server must stamp running_at = resumedAt, never backdating to
+		// t0 + GatewayQueueMax and never flagging it stalled immediately.
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "running"
+		gw.mu.Unlock()
+		resumedAt := t0.Add(GatewayQueueMax + 10*time.Minute)
+		ae.setClock(resumedAt)
+
+		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if polled.RunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("GatewayTask.RunningAt = %d, want honest first observed %d (not backdated %d)",
+				polled.RunningAt, resumedAt.UnixMilli(), t0.Add(GatewayQueueMax).UnixMilli())
+		}
+		var dbRunningAt int64
+		if err := ae.s.db.R.QueryRow(`SELECT running_at FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&dbRunningAt); err != nil {
+			t.Fatal(err)
+		}
+		if dbRunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("db running_at = %d, want %d", dbRunningAt, resumedAt.UnixMilli())
+		}
+		// Immediately after entering running, doctor must NOT flag it stalled.
+		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, resumedAt)
+		if err != nil || len(findings) != 0 {
+			t.Fatalf("doctor right after first observed running = %+v (%v), want none", findings, err)
+		}
+		// Once GatewayFreeRunMax elapses from resumedAt, doctor flags it stalled.
+		stalledAt := resumedAt.Add(GatewayFreeRunMax + time.Minute)
+		ae.setClock(stalledAt)
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		findings, err = ae.s.doctorGatewayAudits(ae.ctx, ae.admin, stalledAt)
+		if err != nil || len(findings) != 1 || !strings.Contains(findings[0].Detail, "stayed running") {
+			t.Fatalf("doctor past GatewayFreeRunMax from resumedAt = %+v (%v), want stalled running finding", findings, err)
+		}
+	})
+
+	t.Run("normal queued->running stamps exact transition time and stays immutable across flaps", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/audit"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+		t0 := ae.clockNow()
+
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "running"
+		gw.mu.Unlock()
+		startedAt := t0.Add(8 * time.Minute)
+		ae.setClock(startedAt)
+
+		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if polled.RunningAt != startedAt.UnixMilli() {
+			t.Fatalf("normal transition RunningAt = %d, want exact %d", polled.RunningAt, startedAt.UnixMilli())
+		}
+		// Subsequent poll past created_at + GatewayQueueMax and running->queued flap preserve startedAt.
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "queued"
+		gw.mu.Unlock()
+		ae.setClock(t0.Add(GatewayQueueMax + 5*time.Minute))
+		polled2, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if polled2.RunningAt != startedAt.UnixMilli() {
+			t.Fatalf("flapped poll RunningAt = %d, want preserved %d", polled2.RunningAt, startedAt.UnixMilli())
+		}
+	})
+
+	t.Run("AuditCheck entering running past checkGatewayQueueMax is not backdated", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			purpose: AuditCheck,
+			Models:  []string{"gateway/audit", "cursor/grok-4.7-medium"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		in := agentJobOf(t, c)
+		if in.GatewayQueueMax != int64(checkGatewayQueueMax/time.Second) {
+			t.Fatalf("AuditCheck GatewayQueueMax = %d, want %d", in.GatewayQueueMax, int64(checkGatewayQueueMax/time.Second))
+		}
+		v := ae.startTask(c.ID)
+		t0 := ae.clockNow()
+
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "running"
+		gw.mu.Unlock()
+		resumedAt := t0.Add(checkGatewayQueueMax + 7*time.Minute)
+		ae.setClock(resumedAt)
+
+		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if polled.RunningAt != resumedAt.UnixMilli() {
+			t.Fatalf("AuditCheck RunningAt = %d, want honest %d (not backdated %d)",
+				polled.RunningAt, resumedAt.UnixMilli(), t0.Add(checkGatewayQueueMax).UnixMilli())
+		}
+	})
+
+	t.Run("a later running or queued poll does not undo cancelling", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Models:  []string{"gateway/free"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+
+		// The gateway can't be told to stop, so the task stays "cancelling".
+		gw.mu.Lock()
+		gw.cancelErr = errors.New("gateway down")
+		gw.mu.Unlock()
+		if err := ae.s.CancelGatewayTask(ae.ctx, ae.admin, c.ID); err != nil {
+			t.Fatal(err)
+		}
+		stored := func() string {
+			var status string
+			if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			return status
+		}
+		for _, answer := range []string{"running", "queued"} {
+			gw.mu.Lock()
+			gw.tasks[v.ID].Status = answer
+			gw.mu.Unlock()
+			ae.task(c.ID)
+			if got := stored(); got != gatewayTaskCancelling {
+				t.Fatalf("stored status after a %q poll = %q, want %q", answer, got, gatewayTaskCancelling)
+			}
+		}
+		// A final state still replaces it.
+		gw.ends(v.ID, GatewayTaskCancelled, "", "cancelled", nil)
+		ae.task(c.ID)
+		if got := stored(); got != GatewayTaskCancelled {
+			t.Fatalf("stored status after the task ended = %q, want %q", got, GatewayTaskCancelled)
+		}
+	})
+
+	t.Run("excluded model rewrite persists status failed in gateway_tasks", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			Via:         "system",
+			purpose:     AuditReview,
+			chain:       []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			authorModel: "claude-opus-5-5",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c := ae.takeOn(box)
+		v := ae.startTask(c.ID)
+		gw.ends(v.ID, GatewayTaskSucceeded, "anthropic/claude-sonnet-5-5", "", map[string]any{"summary": "ok", "findings": []any{}})
+		polled, err := ae.s.GatewayTask(ae.ctx, ae.admin, c.ID)
+		if err != nil || polled.Status != GatewayTaskFailed || polled.ErrorKind != gatewayExcludedModel {
+			t.Fatalf("excluded model poll = %+v (%v), want failed/%s", polled, err, gatewayExcludedModel)
+		}
+		var dbStatus string
+		if err := ae.s.db.R.QueryRow(`SELECT status FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&dbStatus); err != nil || dbStatus != GatewayTaskFailed {
+			t.Fatalf("gateway_tasks.status for excluded model = %q (%v), want %q", dbStatus, err, GatewayTaskFailed)
+		}
+	})
+}
+
+// Audit #5851.2 / #5851.7 / #5878.2 / #5892.3 / #5892.4: verify the gateway
+// timeout hierarchy is consistent across every phase:
+//   - gatewayAuditTimeout (4h10m outer ceiling) comfortably exceeds
+//     (1 + GatewayResends) full cycles of (GatewayAdmitWait +
+//     GatewayRunnerUploadTimeout + GatewayQueueMax + GatewayRunMax) plus
+//     gatewayTaskSlack (leaving >30m for normal checkout/packing) while staying
+//     strictly below reviewAuditWait even with helpersMaxExtra.
+//   - GatewayRunnerUploadTimeout exceeds server-side gatewayUploadTimeout.
+//   - Both fallback-slot and last-slot AuditCheck queue+run bounds stay
+//     strictly below checkPatience (30m). Claim, clone and upload also count
+//     against checkPatience, which may end a check before these bounds do.
+//   - Every purpose/pool GatewayRunMax + slack fits inside gatewayTaskRunMax.
+func TestGatewayTimeoutHierarchyInvariants(t *testing.T) {
+	if GatewayRunnerUploadTimeout <= gatewayUploadTimeout {
+		t.Fatalf("GatewayRunnerUploadTimeout (%s) must exceed server gatewayUploadTimeout (%s)",
+			GatewayRunnerUploadTimeout, gatewayUploadTimeout)
+	}
+	perAttempt := int((GatewayAdmitWait + GatewayRunnerUploadTimeout + GatewayQueueMax + GatewayRunMax) / time.Second)
+	needForResends := (1+GatewayResends)*perAttempt + gatewayTaskSlack
+	if gatewayAuditTimeout <= needForResends {
+		t.Fatalf("gatewayAuditTimeout = %ds <= %ds needed for 1+%d attempts of (admit %s + upload %s + queue %s + run %s) + slack %ds",
+			gatewayAuditTimeout, needForResends, GatewayResends,
+			GatewayAdmitWait, GatewayRunnerUploadTimeout, GatewayQueueMax, GatewayRunMax, gatewayTaskSlack)
+	}
+	if total := gatewayAuditTimeout + helpersMaxExtra; total >= int(reviewAuditWait/time.Second) {
+		t.Fatalf("gatewayAuditTimeout + helpersMaxExtra = %ds >= reviewAuditWait %ds", total, int(reviewAuditWait/time.Second))
+	}
+	if checkGatewayQueueMax+checkGatewayRunMax >= checkPatience {
+		t.Fatalf("fallback AuditCheck queue (%s) + run (%s) >= checkPatience (%s)",
+			checkGatewayQueueMax, checkGatewayRunMax, checkPatience)
+	}
+	if checkGatewayLastSlotQueueMax+checkGatewayRunMax >= checkPatience {
+		t.Fatalf("last-slot AuditCheck queue (%s) + run (%s) >= checkPatience (%s)",
+			checkGatewayLastSlotQueueMax, checkGatewayRunMax, checkPatience)
+	}
+	for _, capDur := range []time.Duration{GatewayRunMax, GatewayFreeRunMax, GatewayFootprintRunMax, gatewayFootprintFreeRunMax, checkGatewayRunMax} {
+		runCap := gatewayTaskRunCap(int64(capDur / time.Second))
+		if runCap <= int(capDur/time.Second) || runCap > gatewayTaskRunMax {
+			t.Fatalf("gatewayTaskRunCap(%s) = %ds, want (%d, %d]", capDur, runCap, int(capDur/time.Second), gatewayTaskRunMax)
+		}
+	}
+	if gatewayTaskRunMax > gatewayAuditTimeout-gatewayTaskSlack {
+		t.Fatalf("gatewayTaskRunMax = %ds > gatewayAuditTimeout-slack (%ds)", gatewayTaskRunMax, gatewayAuditTimeout-gatewayTaskSlack)
+	}
+	if gatewayTerminalFailedGrace <= GatewayAdmitWait+GatewayRunnerUploadTimeout {
+		t.Fatalf("gatewayTerminalFailedGrace (%s) must exceed GatewayAdmitWait (%s) + GatewayRunnerUploadTimeout (%s)",
+			gatewayTerminalFailedGrace, GatewayAdmitWait, GatewayRunnerUploadTimeout)
+	}
+	if gatewayTerminalJoinGrace <= gatewayTerminalPanelGrace {
+		t.Fatalf("gatewayTerminalJoinGrace (%s) must exceed gatewayTerminalPanelGrace (%s)",
+			gatewayTerminalJoinGrace, gatewayTerminalPanelGrace)
 	}
 }

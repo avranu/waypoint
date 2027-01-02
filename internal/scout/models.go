@@ -37,9 +37,9 @@ const (
 	// gateway provider configured for OpenCode via OPENCODE_CONFIG_CONTENT.
 	OpenLLMsProviderPrefix = "openllms/"
 
-	// DefaultOpenLLMsDeepSeekModel is the OpenLLMs-routed DeepSeek model used
-	// by the `deepseek` scout alias.
-	DefaultOpenLLMsDeepSeekModel = OpenLLMsProviderPrefix + "orcarouter/deepseek/deepseek-v4.1-flash-free"
+	// DefaultOpenLLMsDeepSeekModel is what the `deepseek` scout alias runs:
+	// OpenLLMs' free route, not one upstream model id that can go stale.
+	DefaultOpenLLMsDeepSeekModel = opencode.OpenLLMsFree
 )
 
 var modelAliases = map[string]ModelSpec{

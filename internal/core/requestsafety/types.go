@@ -131,8 +131,8 @@ var Flags = []string{
 var FlagHelp = map[string]string{ // #nosec G101 -- descriptions of flags, not credentials
 	"install":         "install or upgrade software, system packages, tools, container images or extensions on the machine",
 	"remote_code":     "download and run code or scripts from the internet, clone or execute untrusted third-party code, or pipe downloads into a shell",
-	"web":             "fetch remote URLs, contact external web services, or broaden outbound web/environment access",
-	"other_hosts":     "act on another machine: ssh, servers, VMs, routers, clusters, cloud or vendor consoles",
+	"web":             "make outbound network requests from code or commands, fetch remote URLs, or broaden outbound web/environment access (not merely mentioning a webpage for a person to visit manually)",
+	"other_hosts":     "execute on or mutate another machine, server, VM, router, cluster, or remote infrastructure via commands, tools, or SSH (not merely asking a person to open a known web console manually)",
 	"system":          "change an operating system or host: services, daemons, /etc, docker configuration, firewall, cron, users, or root privileges",
 	"secrets":         "read, create, move, rotate or expose credentials, tokens, keys or passwords",
 	"destructive":     "delete data or files, drop or truncate database tables, force-push, reset --hard, rewrite history, or make irreversible mass deletions",

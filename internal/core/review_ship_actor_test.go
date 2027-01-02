@@ -97,16 +97,14 @@ func TestServerShipStopsWhenAuthorityIsGone(t *testing.T) {
 			}
 			var body string
 			_ = e.s.db.R.QueryRow(`SELECT body FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&body)
-			if !strings.Contains(body, "did not open") {
+			if !strings.Contains(body, "did not open the pull request") {
 				t.Errorf("the round says %q, not why it did not open", body)
 			}
 			if strings.Contains(tc.name, "no token") && !strings.Contains(body, "deactivated") {
 				t.Errorf("the round says %q, not that the person is deactivated", body)
 			}
 			e.tickAll(time.Hour)
-			var n int
-			_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND title LIKE '%pull request not opened%'`, NotifyAutopilot).Scan(&n)
-			if n != 1 {
+			if n := e.noticeCount("%pull request not opened"); n != 1 {
 				t.Errorf("told %d times, want once", n)
 			}
 		})
@@ -122,7 +120,7 @@ func TestServerShipStoppedTellsTheReporterWhenThePersonIsGone(t *testing.T) {
 	e.exec(`UPDATE users SET disabled = 1 WHERE id = (SELECT user_id FROM agent_sessions WHERE id = ?)`, e.ag.Session)
 	e.finishShip()
 	var n int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, reporter.User.ID, NotifyAutopilot).Scan(&n)
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND title LIKE ?`, reporter.User.ID, "%pull request not opened").Scan(&n)
 	if len(e.g.created) != 0 || n == 0 {
 		t.Fatalf("opened %d, told reporter %d", len(e.g.created), n)
 	}

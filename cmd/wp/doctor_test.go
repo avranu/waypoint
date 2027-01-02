@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -314,5 +315,95 @@ func TestDoctorCrossHarnessHookDrift(t *testing.T) {
 	dryAfterUninstall, err := installClaudeHooks(claudePath, hookInstallOpts{exe: "/usr/local/bin/wp", keepNoPrompts: true, dryRun: true})
 	if err != nil || dryAfterUninstall.legacyDrift {
 		t.Fatalf("claude dry-run after uninstall should have legacyDrift=false: %+v (%v)", dryAfterUninstall, err)
+	}
+
+	// 5. WP-2795: doctor explicitly flags hooks pointing at a deleted temporary
+	//    or worktree wp binary instead of quietly treating them as normal drift.
+	deadTmp := "/home/claude/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-oM3fDX/mw-r6-repro-y8cu5bb8/wp"
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"`+deadTmp+` hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agyPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.WriteFile(agyPath, []byte(`{"waypoint":{"enabled":true,"PreInvocation":[{"type":"command","command":"`+deadTmp+` hook run --harness antigravity --kind pre-invocation"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brokenOut := e.wp("doctor", "setup")
+	for _, want := range []string{
+		"broken hook binary (deleted temporary build " + deadTmp + ") in " + claudePath,
+		"broken hook binary (deleted temporary build " + deadTmp + ") in " + agyPath,
+	} {
+		if !strings.Contains(brokenOut, want) {
+			t.Errorf("broken-binary doctor missing %q in:\n%s", want, brokenOut)
+		}
+	}
+
+	// 6. WP-2795: bare PATH-resolved "wp" hooks resolve via PATH instead of
+	//    being misclassified as deleted temporary builds; relative "./wp" and
+	//    Waypoint runner/work worktree binaries are caught accurately.
+	oldLookPath := hookLookPath
+	t.Cleanup(func() { hookLookPath = oldLookPath })
+
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookLookPath = func(file string) (string, error) { return "/usr/local/bin/wp", nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); got != "" {
+		t.Errorf("bare wp resolved on PATH falsely flagged: %q", got)
+	}
+	hookLookPath = func(file string) (string, error) { return "", exec.ErrNotFound }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "missing hook binary (wp not found on PATH)") {
+		t.Errorf("missing bare wp = %q, want missing on PATH warning", got)
+	}
+	hookLookPath = func(file string) (string, error) { return "/tmp/repro/wp", nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (wp -> /tmp/repro/wp)") {
+		t.Errorf("ephemeral bare wp = %q, want temporary/worktree warning", got)
+	}
+
+	runnerWorkExe := "/home/claude/.cache/waypoint/runner/work/job1-abc/wp"
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"`+runnerWorkExe+` hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "deleted temporary build "+runnerWorkExe) {
+		t.Errorf("runner worktree exe = %q, want deleted temporary build warning", got)
+	}
+
+	relDir := t.TempDir()
+	t.Chdir(relDir)
+	if err := os.WriteFile(filepath.Join(relDir, "wp"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"./wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (./wp)") {
+		t.Errorf("relative ./wp inside temp dir = %q, want temporary/worktree warning", got)
+	}
+
+	// Non-ephemeral symlink pointing into a temp directory must be flagged via
+	// hookEvalSymlinks / filepath.EvalSymlinks, both via PATH and directly.
+	symTarget := filepath.Join(t.TempDir(), "wp")
+	if err := os.WriteFile(symTarget, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realSymLink := filepath.Join(t.TempDir(), "wp-link")
+	if err := os.Symlink(symTarget, realSymLink); err != nil {
+		t.Fatal(err)
+	}
+	const nonEphemeralSym = "/opt/wp/bin/wp-link"
+	oldEval := hookEvalSymlinks
+	hookEvalSymlinks = func(p string) (string, error) {
+		if p == nonEphemeralSym {
+			return filepath.EvalSymlinks(realSymLink)
+		}
+		return filepath.EvalSymlinks(p)
+	}
+	t.Cleanup(func() { hookEvalSymlinks = oldEval })
+
+	if err := os.WriteFile(claudePath, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"wp hook claude-slash"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookLookPath = func(file string) (string, error) { return nonEphemeralSym, nil }
+	if got := brokenHookBinary(claudePath, isOurClaudeHookCommand, "/opt/wp/bin/wp"); !strings.Contains(got, "temporary/worktree hook binary (wp -> "+nonEphemeralSym+")") {
+		t.Errorf("bare wp resolving to symlinked temp binary = %q, want temporary/worktree warning", got)
 	}
 }

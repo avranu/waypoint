@@ -74,7 +74,7 @@ func (s *Service) MeaningState(ctx context.Context, actor *Actor) (*MeaningRepor
 	s.goals.mu.Unlock()
 	rep := &MeaningReport{At: s.now().UTC(), EmbedModel: embed, NLIModel: nli, LLM: "none", Shown: map[string]int{}}
 	if ch := s.meaningChainNow(ctx); ch != nil {
-		rep.LLM = "the " + ch.task + " task's models"
+		rep.LLM = "the " + cmp(ch.sourceTask, ch.task) + " task's models"
 		if ch.gateway {
 			rep.LLM = "the gateway: " + strings.Join(gatewayModels(gatewayJudgePurpose), ", then ")
 			if ex := gatewayJudgeExclude(); len(ex) > 0 && s.gatewayWith(ctx, GatewayExclude) != 0 {
