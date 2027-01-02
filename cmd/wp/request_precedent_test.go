@@ -73,10 +73,40 @@ func TestRequestPrecedentPromoteBriefAndReportCLI(t *testing.T) {
 		t.Fatalf("--new should override precedent deflection:\n%s", overrideOut)
 	}
 
-	// 3. wp brief KEY surfaces compact relevant answered requests.
+	// 3. wp brief KEY surfaces compact related requests.
 	briefOut := s.wp("brief", iss.Key)
-	if !strings.Contains(briefOut, "Relevant answered requests") || !strings.Contains(briefOut, req1.Ref) || !strings.Contains(briefOut, "LRU") {
-		t.Fatalf("wp brief missing relevant answered requests:\n%s", briefOut)
+	if !strings.Contains(briefOut, "Related requests:") || !strings.Contains(briefOut, "R-1 for "+iss.Key+":") || !strings.Contains(briefOut, "LRU") {
+		t.Fatalf("wp brief missing related requests:\n%s", briefOut)
+	}
+
+	// Cross-project wp brief from another project's checkout must keep OTH:R-1 qualified in footer (5732.2).
+	otherProj, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Key: ptr("OTH"), Name: ptr("Other")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherIss, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{Project: otherProj.Key, Title: "Other cache eviction"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherReq, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+		Kind:      core.RequestQuestion,
+		Project:   otherProj.Key,
+		Issue:     otherIss.Key,
+		Title:     "Other eviction strategy?",
+		Questions: []core.Question{{Question: "Other eviction strategy?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.DecideRequest(ctx, s.me, otherReq.Ref, core.RequestDecision{
+		Decision: "answer",
+		Answers:  []core.Answer{{Text: "Use FIFO."}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	crossBrief := s.wp("brief", otherIss.Key)
+	if !strings.Contains(crossBrief, "OTH:R-1") || !strings.Contains(crossBrief, "wp request show OTH:R-1") {
+		t.Fatalf("cross-project wp brief must keep OTH:R-1 qualified:\n%s", crossBrief)
 	}
 
 	// 4. wp request promote R-N --to decision|glossary|instruction (bare numeric ref + personal me:R-1 promoted into -p project)
@@ -205,5 +235,38 @@ func TestFileRequestPrecedentDeflectionAndErrors(t *testing.T) {
 
 	if hits != 3 {
 		t.Fatalf("expected exactly 3 single-round-trip POST /api/v1/requests calls, got %d", hits)
+	}
+}
+
+func TestAnsweredRequestsSectionUsesBriefProject(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/requests/precedent" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":[
+			{"id":7,"ref":"SUB:R-7","title":"Subproject cache policy?","summary":"Use LRU.","state":"answered"},
+			{"id":2,"ref":"HOME:R-2","title":"Checkout project cache policy?","summary":"Use LFU.","state":"answered"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("WAYPOINT_PROJECT", "HOME")
+
+	c := &cli{dir: t.TempDir()}
+	out := c.answeredRequestsSection("SUB-5", "SUB", "Cache policy", "", 150)
+	if !strings.Contains(out, "- R-7:") {
+		t.Errorf("briefed project ref SUB:R-7 should display unqualified as R-7:\n%s", out)
+	}
+	if !strings.Contains(out, "- HOME:R-2:") {
+		t.Errorf("checkout project ref HOME:R-2 must keep HOME: prefix when briefing SUB:\n%s", out)
+	}
+	if !strings.Contains(out, "SUB:R-7") || !strings.Contains(out, "HOME:R-2") {
+		t.Errorf("footer must keep qualified refs:\n%s", out)
 	}
 }

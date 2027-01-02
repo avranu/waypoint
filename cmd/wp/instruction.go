@@ -27,7 +27,7 @@ An instruction belongs to one project or, with -p global, to every project
 	examples: []string{
 		`wp instruction add "Fan out reading" --scope main --model fable --model opus -m "Hand reading to haiku-worker agents; keep decisions here."`,
 		`wp instruction add "Report format" --scope subagent --agent-type '*-worker' -f report.md`,
-		"wp instruction for --scope subagent --agent-type haiku-worker --model claude-haiku-5-5",
+		"wp instruction for --scope subagent --agent-type haiku-worker --model haiku",
 		"wp instruction ls",
 	},
 }
@@ -502,8 +502,8 @@ var instrForCmd = &command{
 	about: `Prints the text the hook would hand it, then each instruction that was
 left out and why. Nothing is recorded as sent.`,
 	examples: []string{
-		"wp instruction for --model claude-fable-5-2",
-		"wp instruction for --scope subagent --agent-type haiku-worker --model claude-haiku-5-5",
+		"wp instruction for --model fable",
+		"wp instruction for --scope subagent --agent-type haiku-worker --model haiku",
 		"wp instruction for --compact",
 	},
 	run: func(c *cli, args []string) error {

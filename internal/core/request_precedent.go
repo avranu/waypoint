@@ -102,6 +102,12 @@ func FormatAnsweredBlock(header string, items []AnsweredSummary, maxItems, maxCh
 	return precedent.FormatAnsweredBlock(header, items, maxItems, maxChars)
 }
 
+// FormatAnsweredBlockForProject formats compact answered request summaries,
+// shortening refs that belong to currentProject.
+func FormatAnsweredBlockForProject(header, currentProject string, items []AnsweredSummary, maxItems, maxChars int) string {
+	return precedent.FormatAnsweredBlockForProject(header, currentProject, items, maxItems, maxChars)
+}
+
 func (s *Service) requestKItem(ctx context.Context, q queryer, actor *Actor, id int64) (*KItem, error) {
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
@@ -530,8 +536,11 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 
 	scanRows := func(where string, args []any, limit int) error {
 		// #nosec G202 -- fixed clauses with bound args
-		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.answer, r.note, r.state, coalesce(r.issue_id, 0), r.updated_at
-			FROM requests r LEFT JOIN projects p ON p.id = r.project_id
+		rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.number, coalesce(p.key, ''), r.title, r.body, r.payload, r.answer, r.note, r.state, coalesce(r.issue_id, 0), coalesce(ip.key || '-' || i.number, ''), r.updated_at
+			FROM requests r
+			LEFT JOIN projects p ON p.id = r.project_id
+			LEFT JOIN issues i ON i.id = r.issue_id AND `+draftsHidden(actor, "i")+`
+			LEFT JOIN projects ip ON ip.id = i.project_id
 			WHERE `+where+` ORDER BY r.updated_at DESC, r.id DESC LIMIT ?`, append(args, limit)...)
 		if err != nil {
 			return err
@@ -541,7 +550,7 @@ func (s *Service) gatherAnsweredRequestCandidates(ctx context.Context, actor *Ac
 			var c precedent.Candidate
 			var number int
 			var payload, answer, note string
-			if err := rows.Scan(&c.ID, &number, &c.ProjectKey, &c.Title, &c.Body, &payload, &answer, &note, &c.State, &c.IssueID, &c.UpdatedAt); err != nil {
+			if err := rows.Scan(&c.ID, &number, &c.ProjectKey, &c.Title, &c.Body, &payload, &answer, &note, &c.State, &c.IssueID, &c.IssueKey, &c.UpdatedAt); err != nil {
 				return err
 			}
 			if seen[c.ID] {
@@ -842,11 +851,12 @@ func (s *Service) RelevantAnsweredRequests(ctx context.Context, actor *Actor, in
 	out := make([]AnsweredSummary, 0, len(res.Hits))
 	for _, h := range res.Hits {
 		out = append(out, AnsweredSummary{
-			ID:     h.ID,
-			Ref:    h.Ref,
-			Title:  h.Title,
-			Answer: h.Summary,
-			State:  h.State,
+			ID:       h.ID,
+			Ref:      h.Ref,
+			Title:    h.Title,
+			Answer:   h.Summary,
+			State:    h.State,
+			IssueKey: h.IssueKey,
 		})
 	}
 	return out, nil
@@ -915,7 +925,8 @@ func (s *Service) PromoteRequest(ctx context.Context, actor *Actor, ref string, 
 	}
 	if projKey == "" && req.issueID.Valid {
 		var ikey string
-		if qerr := s.db.R.QueryRowContext(ctx, `SELECT p.key FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, req.issueID.Int64).Scan(&ikey); qerr == nil && ikey != "" {
+		// #nosec G202 -- draftsHidden is a fixed SQL condition with bound args
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT p.key FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ? AND `+draftsHidden(actor, "i"), req.issueID.Int64).Scan(&ikey); qerr == nil && ikey != "" {
 			projKey = ikey
 		}
 	}

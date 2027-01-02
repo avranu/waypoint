@@ -66,7 +66,7 @@ func TestCheckoutReport(t *testing.T) {
 	}
 	out := checkoutReport(clone, "WP-301", nil)
 	for _, want := range []string{
-		clone + " on main, 1 behind origin/main",
+		clone + " (branch main) 1 behind origin/main",
 		"2 files",
 		" M a.txt",
 		"?? new.txt",
@@ -84,7 +84,7 @@ func TestCheckoutReport(t *testing.T) {
 		t.Errorf("a branch for WP-3010 isn't one for WP-301:\n%s", out)
 	}
 
-	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "fetch failed: no answer from origin in 20s") || !strings.Contains(got, "as of the last fetch") {
+	if got := checkoutReport(clone, "WP-301", errors.New("no answer from origin in 20s")); !strings.Contains(got, "fetch failed: no answer from origin in 20s") || !strings.Contains(got, "as of last fetch") {
 		t.Errorf("a failed fetch says so:\n%s", got)
 	}
 	if got := checkoutReport(t.TempDir(), "WP-301", nil); got != "" {
@@ -104,7 +104,7 @@ func TestCheckoutReportBranchAhead(t *testing.T) {
 	git(t, clone, "add", "d.txt")
 	git(t, clone, "commit", "-q", "-m", "Work")
 	out := checkoutReport(clone, "WP-301", nil)
-	for _, want := range []string{"on wp-301-here, 1 ahead of origin/main"} {
+	for _, want := range []string{"wp-301-here", "1 ahead of origin/main"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
@@ -152,15 +152,15 @@ func TestNextPrintsCheckout(t *testing.T) {
 	}
 	key := mk("Show the checkout")
 	out := s.wp("next", key, "-p", p)
-	for _, want := range []string{"Checkout (just fetched):", "Latest on origin/main:"} {
-		if !strings.Contains(out, want) {
+	for _, want := range []string{"checkout", "origin/main"} {
+		if !strings.Contains(strings.ToLower(out), want) {
 			t.Errorf("next lacks %q:\n%s", want, out)
 		}
 	}
-	if out := s.wp("next", mk("Another"), "--no-git", "-p", p); strings.Contains(out, "Checkout") {
+	if out := s.wp("next", mk("Another"), "--no-git", "-p", p); strings.Contains(strings.ToLower(out), "checkout") {
 		t.Errorf("--no-git:\n%s", out)
 	}
-	if out := s.wp("next", "--peek", "-p", p); strings.Contains(out, "Checkout") {
+	if out := s.wp("next", "--peek", "-p", p); strings.Contains(strings.ToLower(out), "checkout") {
 		t.Errorf("--peek takes nothing, so no checkout:\n%s", out)
 	}
 }

@@ -80,13 +80,13 @@ func TestSlotETAMessage(t *testing.T) {
 	if got := slotETAMessage("tests", false, 0, min2(10), true); !strings.Contains(got, "running") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("running: %s", got)
 	}
-	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.Contains(got, "The command is running") || !strings.Contains(got, "when the command concludes") {
+	if got := slotETAMessage("build", false, 0, min2(10), true); !strings.Contains(got, "The command is running") || !strings.Contains(got, "when the command finishes") {
 		t.Errorf("another slot's command: %s", got)
 	}
 	if got := slotETAMessage("tests", false, 0, min2(1), true); !strings.Contains(got, "1 minute") || strings.Contains(got, "1 minutes") {
 		t.Errorf("singular: %s", got)
 	}
-	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "once it starts") || !strings.Contains(got, "12 minutes") {
+	if got := slotETAMessage("tests", true, -1, min2(10), true); !strings.Contains(got, "queued") || !strings.Contains(got, "12 minutes") {
 		t.Errorf("unknown wait: %s", got)
 	}
 	if got := slotETAMessage("tests", true, min2(5), 0, true); got != "" {

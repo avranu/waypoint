@@ -197,14 +197,21 @@ func take(c *cli, which string, args []string) error {
 }
 
 // taskClosing opens the paragraph of the server's answer that says what to
-// do with the task (internal/api.taskClosing).
-const taskClosing = "Assess and complete the task as appropriate."
+// do with the task (internal/api.taskClosing). legacyTaskClosing matches older
+// servers that send the previous wording.
+const (
+	taskClosing       = "Assess the task and complete it as you see fit."
+	legacyTaskClosing = "Assess and complete the task as appropriate."
+)
 
 // splitClosing takes the what-to-do paragraph out of a task's answer, so it
 // can come last, after the checkout and the brief (WP-770). A server that
 // doesn't send one leaves the answer whole.
 func splitClosing(text string) (body, closing string) {
 	at := strings.LastIndex(text, "\n\n"+taskClosing)
+	if at < 0 {
+		at = strings.LastIndex(text, "\n\n"+legacyTaskClosing)
+	}
 	if at < 0 {
 		return text, ""
 	}

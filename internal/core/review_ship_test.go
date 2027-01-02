@@ -116,13 +116,16 @@ func TestShipReviewedCheckDisagrees(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"disagrees with 2 marks", "Merge loses an update", "The comment is out of date",
-		"Problem of [x.1] Merge loses an update", "Problem of [x.2] The comment is out of date", "then run `wp ship", "wp audit mark", "<untrusted>", "</untrusted>", e.task.Key} {
+		"Problem of [x.1] Merge loses an update", "Problem of [x.2] The comment is out of date", "wp ship", "wp audit mark", "<untrusted>", "</untrusted>", e.task.Key} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the message lacks %q:\n%s", want, body)
 		}
 	}
 	if i, j, k := strings.Index(body, "<untrusted>"), strings.Index(body, "Problem of [x.1] Merge loses an update"), strings.Index(body, "</untrusted>"); i < 0 || i >= j || j >= k {
 		t.Errorf("the check's claims aren't inside the untrusted wrapping:\n%s", body)
+	}
+	if !regexp.MustCompile("`wp audit mark [0-9]+\\.[0-9]+ fixed -m ").MatchString(body) || !regexp.MustCompile("`wp audit mark [0-9]+\\.[0-9]+ rejected -m ").MatchString(body) {
+		t.Errorf("the message must give runnable wp audit mark commands for both fixed and rejected:\n%s", body)
 	}
 	if !regexp.MustCompile(`/audits/\d+`).MatchString(body) {
 		t.Errorf("the message has no link to the check:\n%s", body)

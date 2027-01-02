@@ -1015,28 +1015,28 @@ func ObjectiveText(o *Objective, forAgent bool, now time.Time) string {
 	case o.diagnoseRound():
 		b.WriteString(diagnoseBrief(o))
 	case !o.verified():
-		b.WriteString("  A round is one useful step. Ship it as usual (wp ship): the task opens again for the next round by itself.\n")
+		b.WriteString("  Ship one useful step (`wp ship`); the task reopens for the next round.\n")
 	default:
-		b.WriteString("  A round is one real step toward it, not the whole of it. Ship what you gained (wp ship) even when it isn't met. When the round's work lands, Waypoint reads the result itself")
+		b.WriteString("  Ship one real step toward the goal (`wp ship`), even if not met yet. After merge, Waypoint evaluates the result")
 		if o.Check != "" {
-			b.WriteString(", in a fresh checkout")
+			b.WriteString(" in a fresh checkout")
 		}
 		if o.Judge != "" {
-			b.WriteString(", and a model that didn't do the work judges it against the words above")
+			b.WriteString(" with an independent judge")
 		}
-		b.WriteString("; that reading alone decides whether the task closes or opens for the next round. Nothing you report decides it, and closing or cancelling the task doesn't end it: if the objective itself is wrong or can't be reached, say so with wp request ask.\n")
+		b.WriteString("; that alone closes or reopens the task (closing or cancelling doesn't end it; use `wp request ask` if the objective is wrong or unreachable).\n")
 		if o.Check != "" {
-			b.WriteString("  `wp objective check " + o.Key + "` reads this tree beside its base commit, for you to work by. Don't change what the check runs (its scripts, its inputs) to move the reading: a round that does waits for a person to look at it.\n")
+			b.WriteString("  Run `wp objective check " + o.Key + "` to test locally; don't alter the check's scripts or inputs to move the score.\n")
 		}
 		if o.Judge != "" && len(o.Findings) > 0 {
-			b.WriteString("  Settle each finding in the code. Where one is wrong, say why with the evidence in your closing note (wp ship -m): the next judge reads it.\n")
+			b.WriteString("  Address each finding in code, or explain with evidence in `wp ship -m` why one is wrong.\n")
 		}
 		if o.Diagnosis != nil {
-			b.WriteString("  Start from the diagnosis above, but it is the diagnosing worker's account, not something Waypoint checked: check it against the readings before you rely on it. It says why the rounds before it came no nearer, and what to try.\n")
+			b.WriteString("  Start from the diagnosis above, but verify its claims against the readings before relying on it.\n")
 		} else if o.Stalled >= 2 {
-			fmt.Fprintf(&b, "  The last %s moved nothing. Before another attempt, find out why: read what they tried (this task's comments and pull requests), measure where the problem actually is, and write what you learn in your closing note so the next round builds on it.\n", plural1(o.Stalled, "round"))
+			fmt.Fprintf(&b, "  The last %s made no progress—review prior attempts, measure the bottleneck, and note what you learn in `wp ship -m`.\n", plural1(o.Stalled, "round"))
 		} else {
-			b.WriteString("  If nothing you tried helped, say what you tried in your closing note so the next round doesn't repeat it.\n")
+			b.WriteString("  If an attempt doesn't help, note what you tried in `wp ship -m` so the next round doesn't repeat it.\n")
 		}
 	}
 	return b.String()
@@ -1054,10 +1054,10 @@ func (o *Objective) diagnosisDue(noBetter int) bool {
 // round has been taken up.
 func (o *Objective) diagnoseDoneError(key string, taken bool) error {
 	if !taken {
-		return invalid("%s's round %d is a diagnose round that hasn't been taken up: take it first (wp next %s), find out why the last %s came no nearer, and record it with wp objective diagnose %s -f FILE (or -m 'TEXT')",
+		return invalid("%s round %d is a diagnose round: take it (`wp next %s`), diagnose why the last %s made no progress, and run `wp objective diagnose %s -f FILE` (or `-m TEXT`)",
 			key, o.Round, key, plural1(o.NoBetter, "round"), key)
 	}
-	return invalid("%s's round %d is a diagnose round: the last %s came no nearer, so it ships no code and the task isn't finished by shipping. Find out why, and record it with wp objective diagnose %s -f FILE (or -m 'TEXT'); round %d opens again as a work round after",
+	return invalid("%s round %d is a diagnose round (last %s made no progress): it ships no code. Record a diagnosis with `wp objective diagnose %s -f FILE` (or `-m TEXT`); round %d then reopens as a work round",
 		key, o.Round, plural1(o.NoBetter, "round"), key, o.Round)
 }
 
@@ -1071,14 +1071,13 @@ func (o *Objective) diagnoseRound() bool {
 // nothing, and finds out why the rounds before it came no nearer.
 func diagnoseBrief(o *Objective) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "  THIS ROUND IS A DIAGNOSE ROUND. The last %s came no nearer, so this one ships no code: don't change the repository or open a pull request. wp done, wp ship and wp pr merge of the task's pull request are refused until you have recorded a diagnosis (round %d then opens again as a work round, and that is the round to ship in; a person can skip the diagnosis with wp objective next %s). A pull request opened on the forge directly can't be refused: if one merges in this round it is read as any round, and if it is no better a diagnosis is still owed.\n", plural1(o.NoBetter, "round"), o.Round, o.Key)
-	b.WriteString("  Find out why. Read what those rounds tried (the readings above, this task's comments and pull requests) and measure where the problem actually is. Sort what you find by cause:\n")
-	b.WriteString("    - the code: what the rounds changed doesn't move what is measured (say what would)\n")
-	b.WriteString("    - the check or the judge itself: a bug in it, or it measures the wrong thing\n")
-	b.WriteString("    - noise in the reading: runs that vary more than a round could move them\n")
-	b.WriteString("    - a target out of reach: nothing in this repository gets there\n")
-	fmt.Fprintf(&b, "  Then say what the next round should try, and record it: wp objective diagnose %s -f FILE (or -m 'TEXT'). ", o.Key)
-	fmt.Fprintf(&b, "Round %d then opens again as a work round, and its worker reads your diagnosis. Where a person must act first (the check is wrong, the target can't be reached), add --ask: the objective then waits for them.\n", o.Round)
+	fmt.Fprintf(&b, "  DIAGNOSE ROUND: the last %s made no progress, so this round ships no code—don't change the repo or open a PR (`wp done`, `wp ship`, and `wp pr merge` are refused until diagnosed).\n", plural1(o.NoBetter, "round"))
+	b.WriteString("  Review prior rounds and measure where the problem actually is, classifying the cause:\n")
+	b.WriteString("    - the code: changes aren't moving what's measured (say what would)\n")
+	b.WriteString("    - the check or the judge itself: buggy or measuring the wrong thing\n")
+	b.WriteString("    - noise in the reading: variance exceeds round improvements\n")
+	b.WriteString("    - out of reach: nothing in this repository can hit the target\n")
+	fmt.Fprintf(&b, "  Record what the next round should try with `wp objective diagnose %s -f FILE` (or `-m TEXT`); add `--ask` if a person must act first.\n", o.Key)
 	return b.String()
 }
 

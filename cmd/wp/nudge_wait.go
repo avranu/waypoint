@@ -194,7 +194,7 @@ func taskNudge(tool, cmd, path string, who caller) (kind, text string, deny bool
 	for _, m := range reTaskOutput.FindAllStringSubmatch(src, -1) {
 		file, id := m[1]+m[2]+".output", m[2]
 		if fi, err := os.Lstat(file); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			return "agent-output", "That file is sub-agent " + id + "'s whole transcript. Its report comes when it finishes; reading the transcript fills your context.", false
+			return "agent-output", "That's sub-agent " + id + "'s full transcript; wait for its final report instead of filling context.", false
 		}
 		if !heldOpen(file) {
 			continue
@@ -209,20 +209,20 @@ func taskNudge(tool, cmd, path string, who caller) (kind, text string, deny bool
 		switch who {
 		case callerBg:
 			if tool == "Bash" && reSleep.MatchString(cmd) {
-				return "task-wait", "Background task " + id + " is still running; sleeping on it re-reads your whole context for nothing. End your turn: you are woken when it exits.", true
+				return "task-wait", "Background task " + id + " is still running. End your turn to be woken on exit.", true
 			}
-			return "task-poll", "Background task " + id + " is still running; reading its output again is polling. End your turn: you are woken when it exits.", false
+			return "task-poll", "Background task " + id + " is still running; end your turn to be woken on exit.", false
 		case callerFg:
 			kind := "task-poll"
 			if tool == "Bash" && reSleep.MatchString(cmd) {
 				kind = "task-wait"
 			}
-			return kind, "Background task " + id + " is still running, and reading or sleeping on it again re-reads your whole context. Wait for it in ONE foreground Bash call with the timeout set to 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`); ending your turn instead ends your run and stops the task.", false
+			return kind, "Background task " + id + " is still running. Wait in one foreground Bash call with timeout 600000 (`timeout 590 bash -c 'until CHECK; do sleep 5; done'`); stopping your turn stops the task.", false
 		}
 		if tool == "Bash" && reSleep.MatchString(cmd) {
-			return "task-wait", "Background task " + id + " is still running; Claude Code tells you when it exits.", true
+			return "task-wait", "Background task " + id + " is still running; you'll be notified on exit.", true
 		}
-		return "task-poll", "Background task " + id + " is still running; Claude Code tells you when it exits, so reading its output again is polling.", false
+		return "task-poll", "Background task " + id + " is still running; you'll be notified on exit.", false
 	}
 	return
 }

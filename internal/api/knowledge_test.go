@@ -95,7 +95,7 @@ func TestKnowledgeAPI(t *testing.T) {
 		t.Errorf("issue links: %d %v", code, links)
 	}
 	code, b = agent.do("POST", "/api/v1/agent/take/WID-1", nil)
-	if code != 200 || !strings.Contains(string(b), "Design: #") || !strings.Contains(string(b), "Assess and complete") {
+	if code != 200 || !strings.Contains(string(b), "Design: #") || !strings.Contains(string(b), "Assess the task") {
 		t.Errorf("take: %d %s", code, b)
 	}
 	code, b = agent.do("GET", "/api/v1/search/all?q=board&project=WID&format=text", nil)

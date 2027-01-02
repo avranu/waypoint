@@ -357,7 +357,7 @@ func TestStructuredFinishStageMCPAndFinalStage(t *testing.T) {
 	if code, b := web.do("POST", "/api/v1/projects/STR/issues/"+iss.Key+"/stages/start", map[string]any{"repo": "robin/str-app"}); code != 200 {
 		t.Fatalf("start: %d %s", code, b)
 	}
-	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || strings.Contains(string(b), "Assess and complete the task") {
+	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || strings.Contains(string(b), "Assess the task") {
 		t.Fatalf("take of a first stage: %d %s", code, b)
 	}
 
@@ -408,7 +408,7 @@ func TestStructuredFinishStageMCPAndFinalStage(t *testing.T) {
 		t.Fatalf("settle: %d %s", code, b)
 	}
 	svc.Wait()
-	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || !strings.Contains(string(b), "Assess and complete the task") {
+	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || !strings.Contains(string(b), "Assess the task") {
 		t.Fatalf("take of the final stage: %d %s", code, b)
 	}
 }

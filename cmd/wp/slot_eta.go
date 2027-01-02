@@ -379,7 +379,7 @@ func slotETAMessage(name string, queued bool, wait, run time.Duration, advice bo
 	if !advice {
 		return head
 	}
-	return fmt.Sprintf("%s If you have other work to do in the meantime, handle it while you wait. Otherwise, end your turn and you'll be notified when the %s concludes.", head, what)
+	return fmt.Sprintf("%s Handle other work while waiting, or end your turn to be notified when the %s finishes.", head, what)
 }
 
 // slotRunsFrom projects completed, non-failed waitRec entries into slotRunRecs
