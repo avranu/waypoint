@@ -2836,6 +2836,7 @@ func TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics(t *testing.T)
 	jsonPass := "hunter2" + "jsonpw"
 	yamlTok := "yaml_tok_" + "secret99"
 	pemBody := "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" + "ggSjAgEAAoIBAQCtest"
+	pemShortTail := "AgMB" + "AAE=="
 	ghFine := "github_" + "pat_" + strings.Repeat("a", 24)
 	slackTok := "xox" + "b-" + strings.Repeat("1", 12) + "-" + strings.Repeat("b", 12)
 	googleKey := "AI" + "za" + strings.Repeat("c", 35)
@@ -2850,6 +2851,7 @@ func TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics(t *testing.T)
 		"ERROR: tok" + "en: " + yamlTok,
 		"-----BEGIN " + "PRIVATE KEY-----",
 		pemBody,
+		pemShortTail,
 		"-----END " + "PRIVATE KEY-----",
 		"ERROR: extra " + ghFine + " " + slackTok + " " + googleKey + " " + npmTok + " " + jwtTok,
 		"ERROR: clone https://" + hexTok + "@git.example.com/me/app.git",
@@ -2859,7 +2861,7 @@ func TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics(t *testing.T)
 	}, "\n")
 
 	got := redactCIExcerpt(input)
-	for _, secret := range []string{bearerVal, jsonPass, yamlTok, pemBody, ghFine, slackTok, googleKey, npmTok, jwtTok, hexTok} {
+	for _, secret := range []string{bearerVal, jsonPass, yamlTok, pemBody, pemShortTail, ghFine, slackTok, googleKey, npmTok, jwtTok, hexTok} {
 		if strings.Contains(got, secret) {
 			t.Errorf("secret %q leaked in redactCIExcerpt output:\n%s", secret, got)
 		}
@@ -2882,11 +2884,12 @@ func TestRedactCIExcerptCoversCommonSecretsAndPreservesDiagnostics(t *testing.T)
 	for range 30 {
 		big.WriteString(pemBody + "\n")
 	}
+	big.WriteString(pemShortTail + "\n")
 	big.WriteString("-----END " + "PRIVATE KEY-----\n")
-	big.WriteString("ERROR: " + strings.Repeat("a", 395) + " " + ghFine + "\n")
+	big.WriteString("ERROR: " + strings.Repeat("a", 380) + " " + ghFine + "\n")
 	big.WriteString("ERROR: FINAL_MARKER\n")
 	ex := mainRecoveryLogExcerpt(big.String(), mainRecoveryExcerptMax)
-	if strings.Contains(ex, pemBody) || strings.Contains(ex, ghFine) || strings.Contains(ex, "github_pat_") {
+	if strings.Contains(ex, pemBody) || strings.Contains(ex, pemShortTail) || strings.Contains(ex, ghFine) || strings.Contains(ex, "github_pat_") {
 		t.Errorf("mainRecoveryLogExcerpt leaked secret across truncation boundary:\n%s", ex)
 	}
 	if !strings.Contains(ex, "FINAL_MARKER") {

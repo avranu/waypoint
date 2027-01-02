@@ -71,7 +71,7 @@ var (
 	ciPEMBeginRE        = lazyre.New(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
 	ciPEMEndRE          = lazyre.New(`-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	ciPEMInlineRE       = lazyre.New(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\n|[^\n])*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	ciPEMBodyLineRE     = lazyre.New(`^(?:[A-Za-z0-9+/=]{16,}|(?:Proc-Type|DEK-Info):.*)$`)
+	ciPEMBodyLineRE     = lazyre.New(`^(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/]{2,15}={1,2}|(?:Proc-Type|DEK-Info):.*)$`)
 	ciAuthHeaderRE      = lazyre.New(`(?i)((?:proxy-)?authorization["']?\s*[:=]\s*\[?\s*["']?(?:(?:bearer|basic|token)\s+)?)([^\s"'\],;}]+)`)
 	ciBearerSchemeRE    = lazyre.New(`(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
 	ciTokenPrefRE       = lazyre.New(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|npm_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
@@ -256,10 +256,6 @@ func splitJobTokens(name string) []string {
 	}
 	flush()
 	return tokens
-}
-
-func hasJobWord(name, word string) bool {
-	return slices.Contains(splitJobTokens(name), strings.ToLower(word))
 }
 
 // containsTestToken reports whether text mentions testName as a standalone
