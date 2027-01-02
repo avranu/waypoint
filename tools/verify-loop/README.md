@@ -17,13 +17,35 @@ Reusable, zero-dependency, local-first verification, audit, mining, and UAT loop
     4. **Safety screening (`request.safety` exact `pending|clear|flagged|error` + `current`, `request.adversarialReview`, plus `files` diffs, `tool`, `cells`, `blocking`):** deterministic policy gates block Stage 0 auto-dismissal on any non-`clear` safety screen or adverse review and require explicit `safety_assessment`/`safety_confirmed` across all 3 LLM stages.
     5. **Grounding validation (`validateRequestGrounding`):** rejects fabricated evidence sources not present in `evidence.json` or mounted `:ro` repos.
     6. **Guarded apply (`applyAction` + `preflightApply`):** re-verifies live `state === 'open'`, `updated_at`, `safety.verdict`, and motivating PR/originTask states, then dismisses via HTTP `POST /api/v1/requests/{ref}/decide` (checking the returned `state !== 'open'`) — no CLI dismissal call. Waypoint's `DecideRequest` actor behavior: semantic dismissals require a **person token**; agent tokens are routed to own-request withdrawal only (own requests satisfying server-verified mootness), and `preflightApply` logs a warning when a restricted/agent token is in use.
+  - **`adapters/pr-fleet.mjs` (Adapter #2 — `WP-3121`):** Strictly read-only PR fleet, merge-line, stacking, overlap, churn, nudge, and manual-merge assessment engine designed to be self-started by a local Qwen4 agent from a fresh T3 session with **zero Claude/Gemini quota**:
+    1. **Fleet-wide Stage 0 snapshot (`fleet-snapshot.json`, 0 LLM tokens):** Queries live Waypoint APIs (`/api/v1/pulls`, `/readiness`, `/todo`, `/babysit`, `/overlaps`, `/churn`, `/api/v1/ci/doctor`, `/api/v1/ci`, `/api/v1/ci/line`, `/api/v1/babysit/rounds`, optional `/api/v1/usage/guard` + `/api/v1/usage/guard/live` & `/api/v1/server/status`) plus read-only local `git` plumbing (`ahead`/`behind`, `git merge-tree --write-tree` conflict detection against default & base branches, changed files, empty-net-diff already-on-main detection, stacking DAG from `base_ref` + `merge_after` + `git merge-base --is-ancestor`, and cross-PR shared-file + pairwise conflict matrix).
+    2. **Fail-closed manual-merge hard gates (`evaluateManualMergeEligibility`):** Deterministically blocks `manual_merge_candidate` if a PR is stacked / non-default base, has conflicts or unverified mergeability, empty net diff, failed/pending/missing CI, open review comments or blocking current-head findings, active change requests, failing review gate, open audit holds, or an active churn hold. No LLM stage can override a failed hard gate. Explicitly distinguishes `full_green` vs `draft_green` CI and requires explicit caveats.
+    3. **3-stage cross-family verification (0 Claude/Gemini quota):** Stage 1 local Qwen4 (`basalt-eshu/qwen4-35b-a3b-abliterated`, `:ro` Docker sandbox) → Stage 2 fresh adversarial Qwen4 refuter (`:ro` Docker sandbox) → Stage 3 cross-family free verifier (`opencode/deepseek-v4.1-flash-free` -> `opencode/muse-ember-1.1-free`, paid fallback off by default). Strict citation grounding (`validatePrFleetGrounding`) rejects fabricated PR numbers, SHAs, files, or overstated `ci_tier`. Disagreement, low confidence, or free-tier rate limits fail closed to `escalated` or `pending_cross_verify`.
+    4. **Outputs:** Ranked `REPORT.md` (with zero-hallucination agent presentation rules), machine-readable `fleet-summary.json`, and `fleet-snapshot.json`. Never mutates or merges PRs.
   - **Network modes (`networkMode`):** Docker LLM stages default to `bridge` for cloud/external models (`opencode/*`, `opencode-go/*`, cloud stall probes, Stage 3 verifiers — isolated from host loopback `127.0.0.1` services); only local loopback `basalt-*` models default to `host` (configurable via `localModelNetworkMode`, overridable by explicit `config.networkMode`); deterministic command gates always use `none` (zero egress).
 
 ## Usage
 
 ```bash
 # Run unit tests (0 external deps, no network)
-node --test tools/verify-loop/verify-loop.test.mjs
+node --test tools/verify-loop/verify-loop.test.mjs tools/verify-loop/pr-fleet.test.mjs
+
+# --- PR Fleet & Merge-Line Assessment (self-startable by Qwen4 in any fresh T3 session; 0 Claude/Gemini quota) ---
+
+# Recommended native wp CLI entrypoint (works from any repo/directory via embedded runtime):
+wp ci investigate                                                # fast Stage 0 sweep (~15s, 0 LLM tokens) for current repo
+wp ci investigate -A --fresh                                     # Stage 0 sweep across all repos
+wp ci investigate --run --fresh --limit 8                        # multi-stage verified Qwen4 -> Adversarial Qwen4 -> free verifier (:ro Docker)
+wp ci investigate --run -A --fresh --detach --dashboard          # full multi-repo sweep in background with live dashboard
+wp ci investigate --cross-verify-only                            # resume deferred Stage 3 checks (pass -A for --all runs)
+wp ci investigate --status                                       # live progress JSON (pass -A or --state-dir for --all runs)
+wp ci investigate --report                                       # regenerate REPORT.md & fleet-summary.json
+
+# Direct Node script equivalent (inside Waypoint checkout):
+node tools/verify-loop/pr-fleet.mjs --stage0-only --fresh
+node tools/verify-loop/pr-fleet.mjs --run --all --fresh --detach --dashboard
+
+# --- Waypoint Request Inbox Triage ---
 
 # Pass 1: Deterministic Stage 0 evidence sweep (0 LLM tokens)
 node tools/verify-loop/cli.mjs --adapter waypoint-requests --stage0-only

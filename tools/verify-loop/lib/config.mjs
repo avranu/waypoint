@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,11 +48,41 @@ export function resolveBin(name, fallbacks = []) {
   return name;
 }
 
+export function defaultStateDirForAdapter(hostHome, adapterName, adapterOpts = {}) {
+  const base = path.join(hostHome, '.cache', 'wp-verify-loop', adapterName);
+  if (adapterName === 'pr-fleet') {
+    const repos = Array.isArray(adapterOpts?.repos)
+      ? [...new Set(adapterOpts.repos.map((r) => String(r).trim().toLowerCase()).filter(Boolean))].sort()
+      : [];
+    const proj = String(adapterOpts?.project || '').trim().toLowerCase();
+    const allRepos = Boolean(adapterOpts?.allRepos);
+    const scopeKey = JSON.stringify({ repos, project: proj, allRepos });
+    const h = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 8);
+    let scopeSlug = 'all';
+    if (repos.length === 1) {
+      const safe = repos[0].replace(/[^a-z0-9.-]+/g, '_').slice(0, 48);
+      scopeSlug = `repo_${safe}_${h}`;
+    } else if (repos.length > 1) {
+      const lead = repos[0].replace(/[^a-z0-9.-]+/g, '_').slice(0, 32);
+      scopeSlug = `repos_${lead}_n${repos.length}_${h}`;
+    } else if (proj && !allRepos) {
+      const safe = proj.replace(/[^a-z0-9.-]+/g, '_').slice(0, 32);
+      scopeSlug = `project_${safe}_${h}`;
+    }
+    return path.join(base, scopeSlug);
+  }
+  return base;
+}
+
 export function buildConfig(overrides = {}) {
   const hostHome = path.resolve(overrides.hostHome || os.homedir());
   const adapterName = overrides.adapter || 'waypoint-requests';
+  const adapterOpts =
+    overrides.adapterOpts && typeof overrides.adapterOpts === 'object'
+      ? { ...overrides.adapterOpts }
+      : {};
   const stateDir = path.resolve(
-    overrides.stateDir || path.join(hostHome, '.cache', 'wp-verify-loop', adapterName)
+    overrides.stateDir || defaultStateDirForAdapter(hostHome, adapterName, adapterOpts)
   );
 
   const allowGoFallback = Boolean(overrides.allowGoFallback);
@@ -69,6 +100,7 @@ export function buildConfig(overrides = {}) {
 
   return {
     adapter: adapterName,
+    adapterOpts,
     stateDir,
     rubricExtensionsFile: path.resolve(
       overrides.rubricExtensionsFile || path.join(stateDir, 'rubric-extensions.md')

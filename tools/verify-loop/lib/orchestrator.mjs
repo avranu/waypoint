@@ -286,11 +286,18 @@ export async function runVerifyLoop({
       terminalAppliedBucket: adapter.appliedBucket || '',
       getSourceVersion: adapter.getSourceVersion,
     });
-    saveStateAtomic(config.stateDir, state);
-    log(`[verify-loop] Loaded ${state.order.length} items.`);
-
     const stages = Array.isArray(adapter.stages) ? adapter.stages : [];
     const stageFilter = Array.isArray(onlyStageIds) && onlyStageIds.length > 0 ? new Set(onlyStageIds) : null;
+    if (typeof adapter.reconcileState === 'function') {
+      await adapter.reconcileState(state, listedByKey, config, {
+        stage0Only,
+        stageFilter,
+        log,
+        itemStepDir: (itemKey) => itemStepDir(config.stateDir, itemKey),
+      });
+    }
+    saveStateAtomic(config.stateDir, state);
+    log(`[verify-loop] Loaded ${state.order.length} items.`);
     const maxOuter = Math.max(1, config.maxOuterPasses || 1);
 
     let totalProcessed = 0;

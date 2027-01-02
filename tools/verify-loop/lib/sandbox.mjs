@@ -129,13 +129,24 @@ export function isDockerAvailable(dockerBin = 'docker') {
   }
 }
 
-export function selectDockerImage({ preferredImage = '', dockerBin = 'docker' } = {}) {
+export function selectDockerImage({
+  preferredImage = '',
+  dockerBin = 'docker',
+  execFn = execFileSync,
+} = {}) {
   const candidates = [];
   if (preferredImage) candidates.push(preferredImage);
-  candidates.push('ubuntu:24.04', 'node:24.20.0-trixie-slim', 'golang:1.27-bookworm');
+  candidates.push(
+    'ubuntu:24.04',
+    'node:24.20.0-trixie-slim',
+    'golang:1.27-bookworm',
+    'node:24-bookworm-slim',
+    'node:24-slim',
+    'debian:bookworm-slim'
+  );
   for (const img of candidates) {
     try {
-      execFileSync(dockerBin, ['image', 'inspect', img], {
+      execFn(dockerBin, ['image', 'inspect', img], {
         stdio: 'ignore',
         timeout: 5000,
       });
@@ -333,6 +344,8 @@ export function buildSandboxInvocation({
     'run',
     '--rm',
     '--init',
+    '--entrypoint',
+    '',
     '--name',
     containerName,
     '--user',

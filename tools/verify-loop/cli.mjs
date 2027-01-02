@@ -1,14 +1,19 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createPrFleetAdapter } from './adapters/pr-fleet.mjs';
 import { createWaypointRequestsAdapter } from './adapters/waypoint-requests.mjs';
 import { buildConfig } from './lib/config.mjs';
 import { startDashboardServer } from './lib/dashboard.mjs';
 import { applyAdapterActions, runVerifyLoop, writeReports } from './lib/orchestrator.mjs';
 import { SANDBOX_MODES, validateSandboxMode } from './lib/sandbox.mjs';
-import { loadHeartbeat, loadState, summarizeState } from './lib/state.mjs';
+import { acquireStateLock, loadHeartbeat, loadState, summarizeState } from './lib/state.mjs';
 
 const ADAPTERS = {
   'waypoint-requests': createWaypointRequestsAdapter,
+  'pr-fleet': createPrFleetAdapter,
 };
 
 /**
@@ -47,6 +52,13 @@ export function parseArgs(argv) {
     dashboardHost: '127.0.0.1',
     includeDeterministic: true,
     includeVerified: true,
+    repos: [],
+    project: '',
+    allRepos: false,
+    noFetch: false,
+    deep: false,
+    fresh: false,
+    detach: false,
   };
   const MODE_FLAGS = {
     '--run': 'run',
@@ -73,10 +85,21 @@ export function parseArgs(argv) {
     else if (a === '--dashboard') opts.dashboard = true;
     else if (a === '--allow-go-fallback') opts.allowGoFallback = true;
     else if (a === '--allow-unsafe-host') opts.allowUnsafeHost = true;
+    else if (a === '--all') opts.allRepos = true;
+    else if (a === '--no-fetch') opts.noFetch = true;
+    else if (a === '--deep') opts.deep = true;
+    else if (a === '--fresh') opts.fresh = true;
+    else if (a === '--detach') opts.detach = true;
     else if (a === '--deterministic-only') {
       opts.includeDeterministic = true;
       opts.includeVerified = false;
     } else if (a === '--adapter') opts.adapter = parseStringFlagValue('--adapter', argv[++i]);
+    else if (a === '--repo') {
+      const val = parseStringFlagValue('--repo', argv[++i]);
+      for (const r of val.split(',').map((s) => s.trim()).filter(Boolean)) {
+        if (!opts.repos.includes(r)) opts.repos.push(r);
+      }
+    } else if (a === '--project') opts.project = parseStringFlagValue('--project', argv[++i]);
     else if (a === '--state-dir') opts.stateDir = parseStringFlagValue('--state-dir', argv[++i]);
     else if (a === '--limit') opts.limit = parsePositiveIntFlag('--limit', argv[++i]);
     else if (a === '--sandbox') opts.sandboxMode = validateSandboxMode(parseStringFlagValue('--sandbox', argv[++i]));
@@ -95,7 +118,14 @@ Modes:
   --apply-actions        Explicitly execute opt-in adapter actions (alias: --apply-dismiss)
 
 Options:
-  --adapter NAME         Adapter name (default: waypoint-requests)
+  --adapter NAME         Adapter name: waypoint-requests (default) | pr-fleet
+  --repo OWNER/NAME      Scope pr-fleet to specific repo(s) (repeatable or comma-separated)
+  --project KEY          Scope pr-fleet to a Waypoint project key
+  --all                  Scope pr-fleet across all repos tracked by Waypoint
+  --no-fetch             Skip git fetch during pr-fleet Stage 0 (use existing local refs)
+  --deep                 Disable Stage 0 fast short-circuits and run full LLM verification on every PR
+  --fresh                Clear prior state.json & item artifacts in state-dir before running
+  --detach               Launch --run / --stage0-only / --cross-verify-only detached in background
   --state-dir DIR        Persistent resumable state directory
   --limit N              Process at most N items in this invocation
   --sandbox MODE         docker (default, fail-closed hardened container) | host
@@ -114,6 +144,31 @@ Options:
   return opts;
 }
 
+export function resetStateDirForFreshRun(stateDir) {
+  if (!stateDir) return;
+  const unlock = acquireStateLock(stateDir);
+  try {
+    for (const name of [
+      'state.json',
+      'heartbeat.json',
+      'verify-summary.json',
+      'fleet-summary.json',
+      'fleet-snapshot.json',
+      'REPORT.md',
+      'apply-actions.sh',
+      'worker.log',
+      'worker.pid',
+    ]) {
+      const p = path.join(stateDir, name);
+      if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+    }
+    const itemsDir = path.join(stateDir, 'items');
+    if (fs.existsSync(itemsDir)) fs.rmSync(itemsDir, { recursive: true, force: true });
+  } finally {
+    unlock();
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const RUN_MODES = new Set(['run', 'stage0-only', 'cross-verify-only']);
@@ -130,6 +185,14 @@ async function main() {
   const adapter = factory();
   const config = buildConfig({
     adapter: opts.adapter,
+    adapterOpts: {
+      repos: opts.repos,
+      project: opts.project,
+      allRepos: opts.allRepos,
+      noFetch: opts.noFetch,
+      deep: opts.deep,
+      fresh: opts.fresh,
+    },
     stateDir: opts.stateDir || undefined,
     limit: opts.limit,
     sandboxMode: opts.sandboxMode,
@@ -139,6 +202,74 @@ async function main() {
     dashboardPort: opts.dashboardPort,
     dashboardHost: opts.dashboardHost,
   });
+
+  if (opts.fresh && !['run', 'stage0-only'].includes(opts.mode)) {
+    console.error(`Error: --fresh is only valid with --run or --stage0-only (got --${opts.mode}).`);
+    process.exit(2);
+  }
+
+  if (opts.detach && ['run', 'stage0-only', 'cross-verify-only', 'dashboard'].includes(opts.mode)) {
+    fs.mkdirSync(config.stateDir, { recursive: true });
+    const resetBeforeDetach = opts.fresh && ['run', 'stage0-only'].includes(opts.mode);
+    // Fail fast if another worker already holds the state lock (never report detached:true for an immediate lock crash).
+    if (resetBeforeDetach) {
+      // Reset under state.lock BEFORE opening worker.log / writing worker.pid so the
+      // detached child does not unlink its own live log or PID file (c13193).
+      resetStateDirForFreshRun(config.stateDir);
+    } else if (opts.mode !== 'dashboard') {
+      const probeUnlock = acquireStateLock(config.stateDir);
+      probeUnlock();
+    }
+    const logFile = path.join(config.stateDir, 'worker.log');
+    const pidFile = path.join(config.stateDir, 'worker.pid');
+    const cliPath = fileURLToPath(import.meta.url);
+    const childArgs = [
+      cliPath,
+      ...process.argv
+        .slice(2)
+        .filter((a) => a !== '--detach' && (!resetBeforeDetach || a !== '--fresh')),
+    ];
+    const logFd = fs.openSync(logFile, 'a');
+    try {
+      const child = spawn(process.execPath, childArgs, {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        env: process.env,
+      });
+      child.unref();
+      fs.writeFileSync(pidFile, `${child.pid}\n`, 'utf8');
+      console.log(
+        JSON.stringify(
+          {
+            detached: true,
+            pid: child.pid,
+            adapter: adapter.name,
+            mode: opts.mode,
+            stateDir: config.stateDir,
+            logFile,
+            reportPath: path.join(config.stateDir, 'REPORT.md'),
+            summaryPath: path.join(
+              config.stateDir,
+              adapter.name === 'pr-fleet' ? 'fleet-summary.json' : 'verify-summary.json'
+            ),
+            statusCommand:
+              process.env.WP_CI_INVESTIGATE === '1' && adapter.name === 'pr-fleet'
+                ? `wp ci investigate --state-dir ${config.stateDir} --status`
+                : `node ${cliPath} --adapter ${adapter.name} --state-dir ${config.stateDir} --status`,
+          },
+          null,
+          2
+        )
+      );
+    } finally {
+      fs.closeSync(logFd);
+    }
+    return;
+  }
+
+  if (opts.fresh && ['run', 'stage0-only'].includes(opts.mode)) {
+    resetStateDirForFreshRun(config.stateDir);
+  }
 
   if (opts.mode === 'status') {
     const state = loadState(config.stateDir, adapter.name);
@@ -160,7 +291,10 @@ async function main() {
   if (opts.mode === 'report') {
     const state = loadState(config.stateDir, adapter.name);
     writeReports(config, adapter, state);
-    console.log(`Wrote ${config.stateDir}/REPORT.md and apply-actions.sh`);
+    const extras = [];
+    if (fs.existsSync(path.join(config.stateDir, 'fleet-summary.json'))) extras.push('fleet-summary.json');
+    if (fs.existsSync(path.join(config.stateDir, 'apply-actions.sh'))) extras.push('apply-actions.sh');
+    console.log(`Wrote ${config.stateDir}/REPORT.md${extras.length ? ` and ${extras.join(', ')}` : ''}`);
     return;
   }
 
@@ -223,7 +357,20 @@ async function main() {
       stage0Only: opts.mode === 'stage0-only',
       onlyStageIds: opts.mode === 'cross-verify-only' ? adapter.resumeStageIds || null : null,
     });
-    console.log(JSON.stringify(summary, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ...summary,
+          stateDir: config.stateDir,
+          reportPath: path.join(config.stateDir, 'REPORT.md'),
+          ...(fs.existsSync(path.join(config.stateDir, 'fleet-summary.json'))
+            ? { fleetSummaryPath: path.join(config.stateDir, 'fleet-summary.json') }
+            : {}),
+        },
+        null,
+        2
+      )
+    );
   } finally {
     if (dashServer) dashServer.close();
   }
