@@ -237,3 +237,36 @@ func TestFileRequestPrecedentDeflectionAndErrors(t *testing.T) {
 		t.Fatalf("expected exactly 3 single-round-trip POST /api/v1/requests calls, got %d", hits)
 	}
 }
+
+func TestAnsweredRequestsSectionUsesBriefProject(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/requests/precedent" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":[
+			{"id":7,"ref":"SUB:R-7","title":"Subproject cache policy?","summary":"Use LRU.","state":"answered"},
+			{"id":2,"ref":"HOME:R-2","title":"Checkout project cache policy?","summary":"Use LFU.","state":"answered"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("WAYPOINT_PROJECT", "HOME")
+
+	c := &cli{dir: t.TempDir()}
+	out := c.answeredRequestsSection("SUB-5", "SUB", "Cache policy", "", 150)
+	if !strings.Contains(out, "- R-7:") {
+		t.Errorf("briefed project ref SUB:R-7 should display unqualified as R-7:\n%s", out)
+	}
+	if !strings.Contains(out, "- HOME:R-2:") {
+		t.Errorf("checkout project ref HOME:R-2 must keep HOME: prefix when briefing SUB:\n%s", out)
+	}
+	if !strings.Contains(out, "SUB:R-7") || !strings.Contains(out, "HOME:R-2") {
+		t.Errorf("footer must keep qualified refs:\n%s", out)
+	}
+}

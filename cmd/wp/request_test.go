@@ -1317,21 +1317,21 @@ func TestRequestSafetyCLIOutput(t *testing.T) {
 }
 
 func TestRequestCodesFlexibleFormats(t *testing.T) {
-	// Read-only show accepts all unambiguous forms including project shorthands and comma lists (c11723).
-	got, err := requestShowCodes([]string{"211", "R-139", "WP-677", "WP:123,456", "WP:R-789", "WP900,901", "R555,556", "me:3,4", "me:R-9"})
+	// Read-only show accepts explicit forms, dash project shorthands, and comma/space lists (c11723, c13378, c13379).
+	got, err := requestShowCodes([]string{"211", "R-139", "WP-677,678", "WP:123,456", "WP:R-789", "790", "my.proj:R12,13", "R555,556", "me:3,4", "5", "me:R-9"})
 	if err != nil {
 		t.Fatalf("requestShowCodes valid: %v", err)
 	}
-	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-900", "WP:R-901", "R-555", "R-556", "me:R-3", "me:R-4", "me:R-9"}
+	want := []string{"R-211", "R-139", "WP:R-677", "WP:R-678", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-790", "MY.PROJ:R-12", "MY.PROJ:R-13", "R-555", "R-556", "me:R-3", "me:R-4", "me:R-5", "me:R-9"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("requestShowCodes = %v, want %v", got, want)
 	}
 	// Mutating requestCodes accepts R- and colon forms, but rejects stray words like option2 and issue-key WP-677 (WP-2180).
-	mutGot, err := requestCodes([]string{"211", "R-139", "R555", "WP:123,456", "WP:R-789", "me:3"})
+	mutGot, err := requestCodes([]string{"211", "R-139", "R555", "WP:123,456", "WP:R-789", "790", "me:3"})
 	if err != nil {
 		t.Fatalf("requestCodes valid: %v", err)
 	}
-	mutWant := []string{"R-211", "R-139", "R-555", "WP:R-123", "WP:R-456", "WP:R-789", "me:R-3"}
+	mutWant := []string{"R-211", "R-139", "R-555", "WP:R-123", "WP:R-456", "WP:R-789", "WP:R-790", "me:R-3"}
 	if strings.Join(mutGot, ",") != strings.Join(mutWant, ",") {
 		t.Fatalf("requestCodes = %v, want %v", mutGot, mutWant)
 	}
@@ -1340,8 +1340,8 @@ func TestRequestCodesFlexibleFormats(t *testing.T) {
 			t.Errorf("requestCodes(%v) succeeded, want error", bad)
 		}
 	}
-	// Read-only show must still reject page/decision codes like PL13 and ADR-7 (5732.5).
-	for _, bad := range [][]string{{"PL13"}, {"ADR-7"}, {"ADR7"}, {"WP-PL13"}, {"WP-ADR7"}, {"option", "2"}} {
+	// Read-only show must reject page/decision codes and delimiter-free word+digit tokens (5732.5, c13379).
+	for _, bad := range [][]string{{"PL13"}, {"ADR-7"}, {"ADR7"}, {"WP-PL13"}, {"WP-ADR7"}, {"WP900"}, {"qa2"}, {"p3"}, {"t10"}, {"v2"}, {"option2"}, {"option", "2"}} {
 		if _, err := requestShowCodes(bad); err == nil {
 			t.Errorf("requestShowCodes(%v) succeeded, want error", bad)
 		}
@@ -1399,7 +1399,7 @@ func TestRequestShowFlexibleFormatsAndProjectScope(t *testing.T) {
 	}
 
 	pk := s.project.Key
-	out, code := s.run("request", "show", "1", "R-2", pk+"-1", pk+":2", pk+":R-1", pk+"2", "R1")
+	out, code := s.run("request", "show", "1", "R-2", pk+"-1", pk+":2", pk+":R-1", "R1")
 	if code != 0 {
 		t.Fatalf("wp request show flexible formats failed (%d):\n%s", code, out)
 	}

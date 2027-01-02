@@ -1281,12 +1281,11 @@ func requestLs(c *cli, args []string) error {
 }
 
 var (
-	// requestColonRE accepts PROJ:123, PROJ:R-123, PROJ:R123, me:123, me:R-123.
-	requestColonRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{0,9}):(?:r-?)?(\d+)$`)
-	// requestProjDashRE accepts WP-677 or P2-12 (project key with dash).
+	// requestColonRE accepts PROJ:123, PROJ:R-123, PROJ:R123, me:123, me:R-123
+	// (including dotted/dashed project keys like my.proj:R123).
+	requestColonRE = lazyre.New(`(?i)^([A-Za-z0-9_.-]+):(?:r-?)?(\d+)$`)
+	// requestProjDashRE accepts WP-677 or P2-12 (project key with explicit dash).
 	requestProjDashRE = lazyre.New(`(?i)^([A-Za-z][A-Za-z0-9]{1,9})-(\d+)$`)
-	// requestProjCompactRE accepts WP789 (2+ letter project key without dash).
-	requestProjCompactRE = lazyre.New(`(?i)^([A-Za-z]{2,10})(\d+)$`)
 )
 
 // requestRefPath builds /api/v1/requests/<ref><suffix> with ?project=<hint>
@@ -1353,8 +1352,8 @@ func requestShow(c *cli, args []string) error {
 }
 
 // requestShowCodes reads request codes for read-only lookup (`wp request show`),
-// accepting all unambiguous forms: 211, R-139, R555, WP-677, WP789, WP:123,
-// WP:R-456, me:3, or comma lists like R-5,6,7 and WP:123,456.
+// accepting unambiguous forms: 211, R-139, R555, WP-677, WP:123, WP:R-456,
+// me:3, or comma/space lists like R-5,6,7, WP:123,456, and WP-677,678.
 func requestShowCodes(pos []string) ([]string, error) {
 	return parseRequestCodes(pos, true)
 }
@@ -1388,7 +1387,11 @@ func parseRequestCodes(pos []string, allowProjectShorthand bool) ([]string, erro
 				return nil, fmt.Errorf("expected a request code like R-12, not %q", tok)
 			}
 			codes = append(codes, norm)
-			prefix = strings.TrimRight(norm, "0123456789")
+			if i := strings.Index(norm, ":"); i >= 0 {
+				prefix = norm[:i+1] + "R-"
+			} else {
+				prefix = "R-"
+			}
 		}
 	}
 	if len(codes) == 0 {
@@ -1412,21 +1415,18 @@ func normalizeRequestCode(code string, allowProjectShorthand bool) (string, bool
 		return proj + ":R-" + m[2], true
 	}
 	if requestShapeRE.MatchString(code) {
-		if !strings.Contains(code, ":") && len(code) > 1 && (code[0] == 'r' || code[0] == 'R') {
+		if len(code) > 1 && (code[0] == 'r' || code[0] == 'R') {
 			return "R-" + strings.TrimPrefix(code[1:], "-"), true
 		}
 		return code, true
 	}
 	if allowProjectShorthand {
-		// Reject unambiguous decision-note (ADR-7, ADR7) and page (PL13, D12) codes
-		// so they are never misread as project request shorthands.
+		// Reject decision-note (ADR-7) and page (WP-PL13) codes so they are
+		// never misread as dash-scoped project request codes.
 		if codeShapes[1].re.MatchString(code) || codeShapes[2].re.MatchString(code) {
 			return "", false
 		}
 		if m := requestProjDashRE.FindStringSubmatch(code); m != nil {
-			return strings.ToUpper(m[1]) + ":R-" + m[2], true
-		}
-		if m := requestProjCompactRE.FindStringSubmatch(code); m != nil {
 			return strings.ToUpper(m[1]) + ":R-" + m[2], true
 		}
 	}

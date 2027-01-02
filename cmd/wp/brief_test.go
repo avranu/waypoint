@@ -863,6 +863,16 @@ func TestNitpickSectionBoundedKeepsCompactTokenCap(t *testing.T) {
 			t.Errorf("maxBytes=%d: want leading rows and a count of the rest:\n%s", maxBytes, out)
 		}
 	}
+	header, _ := nitpickRows(list[:1])
+	for _, want := range []string{
+		"`wp audit mark AUDIT-9.1 fixed`",
+		"`wp audit mark AUDIT-9.1 confirmed --issue KEY`",
+		"`wp audit mark AUDIT-9.1 rejected -m WHY --evidence TEXT`",
+	} {
+		if !strings.Contains(header, want) {
+			t.Errorf("nitpickRows header must give runnable command %s:\n%s", want, header)
+		}
+	}
 }
 
 func TestTaskSectionTightBudget(t *testing.T) {

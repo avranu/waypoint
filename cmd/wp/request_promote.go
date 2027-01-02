@@ -185,5 +185,9 @@ func (c *cli) answeredRequestsSection(key, project, title, question string, maxT
 	if maxTokens > 0 && maxTokens*4 < maxChars {
 		maxChars = maxTokens * 4
 	}
-	return precedent.FormatAnsweredBlockForProject("Related requests:", c.homeProject(), items, 3, maxChars)
+	displayProject := project
+	if displayProject == "" {
+		displayProject = c.homeProject()
+	}
+	return precedent.FormatAnsweredBlockForProject("Related requests:", displayProject, items, 3, maxChars)
 }
