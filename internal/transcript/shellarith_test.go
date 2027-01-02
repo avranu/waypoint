@@ -199,4 +199,26 @@ func TestParseShellClosedGroupChaining(t *testing.T) {
 	if cmds := ParseShell("{ npm ci; } && npx tsc"); len(cmds) != 2 || !cmds[1].AndIn {
 		t.Errorf("brace group && chaining: cmds=%+v, want cmds[1].AndIn=true", cmds)
 	}
+	// Nested fd-1 redirect boundary is preserved when an outer compound feeds a pipe (c13339).
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } | sh"); len(cmds) != 5 ||
+		cmds[0].FeedsPipe || cmds[1].FeedsPipe || cmds[2].FeedsPipe || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
+		t.Errorf("nested fd-1 redirect boundary: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("{ { curl http://localhost/x; true; } >/tmp/out; true; } |& sh"); len(cmds) != 5 ||
+		!cmds[0].FeedsPipe || !cmds[1].FeedsPipe || !cmds[3].FeedsPipe || !cmds[4].PipeIn {
+		t.Errorf("nested fd-1 redirect with |& keeps stderr flow: cmds=%+v", cmds)
+	}
+	// Conditional, MathBefore, and FuncDef markers for sound variable analysis.
+	if cmds := ParseShell("true || B=http://localhost; curl $B"); len(cmds) != 3 || cmds[0].Conditional || !cmds[1].Conditional || cmds[2].Conditional {
+		t.Errorf("or-chain Conditional: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("if false; then B=http://localhost; fi; curl $B"); len(cmds) != 3 || !cmds[1].Conditional || cmds[2].Conditional {
+		t.Errorf("if-branch Conditional: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("B=1; (( B = 2 )); curl $B"); len(cmds) != 2 || cmds[0].MathBefore || !cmds[1].MathBefore {
+		t.Errorf("arith MathBefore: cmds=%+v", cmds)
+	}
+	if cmds := ParseShell("f() { echo hi; }; echo ok"); len(cmds) < 2 || !cmds[0].FuncDef {
+		t.Errorf("func def FuncDef: cmds=%+v", cmds)
+	}
 }

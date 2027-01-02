@@ -36,6 +36,18 @@ type ShellCmd struct {
 	// select, or in a substitution there.
 	InLoop bool
 
+	// Conditional: the command may be skipped at runtime (inside if/case/
+	// while/until/for/select, or after ||).
+	Conditional bool
+
+	// MathBefore: a (( ... )) arithmetic command ran immediately before this
+	// command (and emitted no ShellCmd of its own).
+	MathBefore bool
+
+	// FuncDef: this command defines a shell function (`name() ...` or
+	// `function name ...`).
+	FuncDef bool
+
 	// Cut, on the last command of a line, says the parser did not read all of
 	// the line as bash does: it nests deeper than the parser reads
 	// (shellMaxNest), or holds a (( or $(( the parser could not tell from
@@ -167,9 +179,13 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	outerLoop, loops := p.looped, 0 // the loops open in this list
 	defer func() { p.looped = outerLoop }()
 	var out []*ShellCmd
+	var cutOut []bool // out[j] had its fd 1 redirected to a static non-stdout target
 	cur := &ShellCmd{}
 	pipe := false
 	and := false
+	orIn := false
+	sawMath := false
+	sawFuncDef := false
 	listStart := 0
 	inner := 0 // { } groups open inside ${ cmd; }
 	type groupState struct {
@@ -178,6 +194,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		group     *ShellGroup
 		closer    string // ")", "}", "fi", "done", "esac"
 		pipeIn    bool   // group (or an ancestor) receives piped stdin
+		cond      bool   // group (or an ancestor) is conditional (if/case/loop/||)
 	}
 	var stack []groupState
 	var grp *ShellGroup
@@ -195,20 +212,26 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	hasCur := func() bool {
 		return len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0
 	}
-	markFeedsPipe := func() {
-		for _, x := range out[closedStart:] {
-			x.FeedsPipe = true
+	markFeedsPipe := func(nextPipe int) {
+		for j := closedStart; j < len(out); j++ {
+			if nextPipe == pipeStdout && cutOut[j] {
+				continue
+			}
+			out[j].FeedsPipe = true
 		}
 	}
 	pushGroup := func(closer string, subshell bool) {
 		closedGroup = false
 		parentPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
+		parentCond := len(stack) > 0 && stack[len(stack)-1].cond
+		isCond := orIn || parentCond || closer == "fi" || closer == "esac" || closer == "done"
 		stack = append(stack, groupState{
 			listStart: listStart,
 			outStart:  len(out),
 			group:     grp,
 			closer:    closer,
 			pipeIn:    pipe || parentPipe,
+			cond:      isCond,
 		})
 		pipe = false
 		if subshell && (grp == nil || grp.depth < shellMaxGroups) {
@@ -240,25 +263,37 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		if hasCur() {
 			groupRedir := closedGroup && len(cur.Words) == 0
 			groupPipe := len(stack) > 0 && stack[len(stack)-1].pipeIn
+			groupCond := len(stack) > 0 && stack[len(stack)-1].cond
+			if groupRedir && redirOut && !dupOut {
+				for j := closedStart; j < len(out); j++ {
+					cutOut[j] = true
+				}
+			}
 			stdoutCut := nextPipe == pipeStdout && redirOut && !dupOut
 			groupFeeds := groupRedir && isPipe && !stdoutCut
 			if groupFeeds {
-				markFeedsPipe()
+				markFeedsPipe(nextPipe)
 			}
 			cur.PipeIn = pipe || groupPipe || groupFeeds
 			cur.FeedsPipe = groupFeeds
 			cur.AndIn = (and || groupRedir) && !cut
+			cur.Conditional = orIn || groupCond
+			cur.MathBefore = cur.MathBefore || sawMath
+			cur.FuncDef = cur.FuncDef || sawFuncDef
+			sawMath, sawFuncDef = false, false
 			cur.Group, cur.InLoop = grp, p.looped
 			out = append(out, cur)
+			cutOut = append(cutOut, groupRedir && redirOut && !dupOut)
 			pipe, and, cut, closedGroup, added = isPipe, false, false, false, true
 		} else if math {
 			// && and | follow it as any command; the && before it ends here.
 			cut = cut || !and && len(out) > 0
+			sawMath = true
 			pipe, and, closedGroup, added = isPipe, false, false, true
 		} else if closedGroup {
 			// Preserve cut so `(cmd; ((1))) && next` does not clear the math cut.
 			if isPipe {
-				markFeedsPipe()
+				markFeedsPipe(nextPipe)
 			}
 			pipe, and, closedGroup, added = isPipe, false, false, true
 		} else if !isPipe {
@@ -282,6 +317,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == '\n':
 			p.i++
 			flush(pipeNone)
+			orIn = false
 			listStart = len(out)
 			p.readHeredocs()
 		case c == '#':
@@ -294,6 +330,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == ';':
 			p.i++
 			flush(pipeNone)
+			orIn = false
 			listStart = len(out)
 		case c == '&' && p.peek(1) == '&':
 			p.i += 2
@@ -304,6 +341,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == '&':
 			p.i++
 			flush(pipeNone)
+			orIn = false
 			for _, x := range out[listStart:] {
 				x.Detached = true
 			}
@@ -314,6 +352,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			case '|':
 				p.i++
 				flush(pipeNone)
+				orIn = true
 			case '&':
 				p.i++
 				flush(pipeBoth)
@@ -325,7 +364,12 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		case c == '(':
 			p.i++
 			if beforeCompound(cur.Words) {
+				if cur.Words[0] == "function" {
+					sawFuncDef = true
+				}
 				cur.Words, cur.Open = nil, nil
+			} else if len(cur.Words) > 0 && !strings.Contains(cur.Words[len(cur.Words)-1], "=") {
+				cur.FuncDef = true
 			}
 			if hasCur() || math {
 				flush(pipeNone)
@@ -354,6 +398,9 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
 				// time while …, function f { …: what opens here is read as it
 				// is at the start of a command.
+				if cur.Words[0] == "function" {
+					sawFuncDef = true
+				}
 				cur.Words, cur.Open = nil, nil
 			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {

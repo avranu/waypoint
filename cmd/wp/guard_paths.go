@@ -2073,10 +2073,14 @@ func (s guardSite) confined(p string) bool {
 			agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", sub))
 		}
 		// T3 Code hosts Antigravity ACP artifacts under ~/.t3/userdata/providers/antigravity/<id>/antigravity-acp/brain/.
-		if rel, ok := strings.CutPrefix(p, realPath(filepath.Join(s.home, ".t3", "userdata", "providers", "antigravity"))+"/"); ok {
+		t3Base := realPath(filepath.Join(s.home, ".t3", "userdata", "providers", "antigravity"))
+		if rel, ok := strings.CutPrefix(p, t3Base+"/"); ok {
 			parts := strings.Split(rel, "/")
-			if len(parts) >= 4 && parts[0] != "" && parts[0] != ".." && parts[1] == "antigravity-acp" && parts[2] == "brain" {
-				return true
+			if len(parts) >= 4 && parts[0] != "" && parts[1] == "antigravity-acp" && parts[2] == "brain" {
+				t3Brain := realPath(filepath.Join(t3Base, parts[0], "antigravity-acp", "brain"))
+				if within(t3Base, t3Brain) && within(t3Brain, p) {
+					return true
+				}
 			}
 		}
 	}
@@ -2084,7 +2088,9 @@ func (s guardSite) confined(p string) bool {
 		if root == "" {
 			continue
 		}
-		if within(realPath(filepath.Join(root, "brain")), p) {
+		realRoot := realPath(root)
+		realBrain := realPath(filepath.Join(realRoot, "brain"))
+		if within(realRoot, realBrain) && within(realBrain, p) {
 			return true
 		}
 	}
