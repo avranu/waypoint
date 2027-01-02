@@ -467,6 +467,26 @@ func normalizeOpenCodeTool(rawTool string, rawArgs json.RawMessage) (string, jso
 			if t := firstString(args, "subagent_type", "agent", "type"); t != "" {
 				out["subagent_type"] = t
 			}
+			if rawModel, present := args["model"]; present {
+				switch rm := rawModel.(type) {
+				case string:
+					// keep canonical string model
+				case map[string]any:
+					id := firstString(rm, "id", "modelID")
+					prov := firstString(rm, "providerID")
+					if id != "" {
+						if prov != "" && !strings.HasPrefix(id, prov+"/") {
+							out["model"] = prov + "/" + id
+						} else {
+							out["model"] = id
+						}
+					} else {
+						delete(out, "model")
+					}
+				default:
+					delete(out, "model")
+				}
+			}
 			if d := firstString(args, "description"); d != "" {
 				out["description"] = d
 			}
@@ -675,6 +695,9 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 		out := map[string]any{}
 		if t := firstString(args, "agent_name", "agent", "type", "subagent_type"); t != "" {
 			out["subagent_type"] = t
+		}
+		if m := firstString(args, "model"); m != "" {
+			out["model"] = m
 		}
 		if p := firstString(args, "prompt", "query", "task", "message"); p != "" {
 			out["prompt"] = p

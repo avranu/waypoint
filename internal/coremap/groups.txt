@@ -37,6 +37,7 @@ users: users.go users_*.go
 bugreports: bugreports.go bugreports_*.go bug_reports.go bug_reports_*.go
 permissions: permissions.go permissions_*.go
 project: project*.go
+instructions: instructions.go instructions_*.go
 job: job_*.go
 pasted: pasted.go pasted_*.go
 run: run.go run_*.go
@@ -142,7 +143,6 @@ surplus: surplus.go surplus_*.go
 changes: changes.go changes_*.go
 branches: branches.go branches_*.go
 overview: overview.go overview_*.go
-instructions: instructions.go instructions_*.go
 cross: cross.go cross_*.go
 reply: reply.go reply_*.go
 templates: templates.go templates_*.go
