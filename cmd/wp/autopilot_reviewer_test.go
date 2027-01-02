@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,5 +70,28 @@ func TestAutopilotReviewerFlags(t *testing.T) {
 	}
 	if got := e.wp("autopilot", "reviewer"); !strings.Contains(got, "Modes:") || !strings.Contains(got, "Behind the LLM gateway:") || !strings.Contains(got, "On your runners:") || !strings.Contains(got, "--review-model VALUE") {
 		t.Errorf("reviewer printed\n%s", got)
+	}
+}
+
+func TestAutopilotTextDistinguishesAllOffPause(t *testing.T) {
+	makeOverview := func(enabled bool) *apOverview {
+		t.Helper()
+		raw := `{"projects":[{"project_key":"WP","enabled":false}],"meter":{"hourly_usd":90,"paused_because":"the last hour cost $90, over the $75 limit"}}`
+		if enabled {
+			raw = `{"projects":[{"project_key":"WP","enabled":true}],"meter":{"hourly_usd":90,"paused_because":"the last hour cost $90, over the $75 limit"}}`
+		}
+		var o apOverview
+		if err := json.Unmarshal([]byte(raw), &o); err != nil {
+			t.Fatal(err)
+		}
+		return &o
+	}
+	offText := autopilotText(makeOverview(false))
+	if !strings.Contains(offText, "Would pause by your defaults if on: the last hour cost $90, over the $75 limit.") {
+		t.Errorf("all-off text = %q", offText)
+	}
+	onText := autopilotText(makeOverview(true))
+	if !strings.Contains(onText, "Paused by your defaults now: the last hour cost $90, over the $75 limit.") {
+		t.Errorf("enabled text = %q", onText)
 	}
 }

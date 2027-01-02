@@ -471,7 +471,11 @@ func (s *Service) finishGatewaySetup(ctx context.Context, pid int64, g GatewaySe
 			return err
 		}
 	}
-	return s.setGatewayExtensions(ctx, exts)
+	if err := s.setGatewayExtensions(ctx, exts); err != nil {
+		return err
+	}
+	s.kickRunners()
+	return nil
 }
 
 // setGatewayExtensions records what the gateway declares.
