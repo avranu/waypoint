@@ -663,7 +663,10 @@ func (s *Service) retakeForReview(ctx context.Context, actor *Actor, g *reviewGa
 	if id == "" {
 		return g.key + " isn't under way in this session (wp next takes it)", nil
 	}
-	if where := s.heldElsewhere(ctx, actor, g.issueID, id); where != "" {
+	if where, herr := s.heldElsewhere(ctx, actor, g.issueID, id); herr != nil {
+		s.log.WarnContext(ctx, "review gate: check session ownership failed", "task", g.key, "err", herr)
+		return "checking whether another session holds it failed: " + herr.Error(), nil
+	} else if where != "" {
 		return g.key + " is under way elsewhere: " + where, nil
 	}
 	err := s.claimIssue(ctx, actor, g.issueID, id, true)
